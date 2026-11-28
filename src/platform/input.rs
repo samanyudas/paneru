@@ -17,7 +17,7 @@ use std::ffi::c_void;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::ptr::null_mut;
-#[cfg(not(test))]
+#[cfg(any(not(test), feature = "lua"))]
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
