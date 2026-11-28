@@ -407,15 +407,19 @@ pub(crate) fn finish_setup(
 
     // Restoring a session must not activate or raise a window. Mirror native
     // focus instead, as for an all-floating workspace on a fresh launch.
-    if !focused_managed_window
-        && let Some(focused_window_id) = applications
-            .iter()
-            .find(|app| app.is_frontmost())
-            .and_then(|app| app.focused_window_id().ok())
-        && let Some((_, entity)) = windows.find(focused_window_id)
-        && let Ok(mut entity_commands) = commands.get_entity(entity)
-    {
-        entity_commands.try_insert(FocusedMarker);
+    if !focused_managed_window {
+        if let Some(frontmost_app) = applications.iter().find(|app| app.is_frontmost()) {
+            if let Ok(focused_window_id) = frontmost_app.focused_window_id()
+                && let Some((_, entity)) = windows.find(focused_window_id)
+                && let Ok(mut entity_commands) = commands.get_entity(entity)
+            {
+                entity_commands.try_insert(FocusedMarker);
+            } else {
+                super::triggers::update_app_passthrough(frontmost_app, &config);
+            }
+        } else if let Some(bundle_id) = crate::manager::app::native_frontmost_bundle_id() {
+            super::triggers::update_bundle_passthrough(&bundle_id, &config);
+        }
     }
 
     commands.remove_resource::<Initializing>();

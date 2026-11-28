@@ -17,7 +17,9 @@ use std::ffi::c_void;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
 use std::ptr::null_mut;
-use std::sync::{Arc, LazyLock};
+#[cfg(not(test))]
+use std::sync::Arc;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use stdext::function_name;
 use tracing::{error, info, warn};
@@ -37,10 +39,28 @@ const NX_DEVICEFNKEYMASK: u64 = 0x0080_0100;
 static FOCUSED_PASSTHROUGH: LazyLock<ArcSwap<Vec<(u8, Modifiers)>>> =
     LazyLock::new(|| ArcSwap::from_pointee(Vec::new()));
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FOCUSED_PASSTHROUGH: std::cell::RefCell<Vec<(u8, Modifiers)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Replace the passthrough keybinding set that the event tap checks on every
 /// key-down. Called from the ECS thread on focus change and config reload.
 pub fn set_focused_passthrough(keys: Vec<(u8, Modifiers)>) {
-    FOCUSED_PASSTHROUGH.store(Arc::new(keys));
+    #[cfg(test)]
+    {
+        TEST_FOCUSED_PASSTHROUGH.with(|cell| *cell.borrow_mut() = keys);
+    }
+    #[cfg(not(test))]
+    {
+        FOCUSED_PASSTHROUGH.store(Arc::new(keys));
+    }
+}
+
+#[cfg(test)]
+pub fn focused_passthrough() -> Vec<(u8, Modifiers)> {
+    TEST_FOCUSED_PASSTHROUGH.with(|cell| cell.borrow().clone())
 }
 
 /// How long to suppress momentum scroll wheel events after a swipe gesture,

@@ -370,17 +370,26 @@ fn clear_pending_focus_layout(
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn maintain_focus_singleton(
     trigger: On<Add<FocusedMarker>>,
-    windows: Query<(Entity, Has<FocusedMarker>), With<Window>>,
+    windows: Query<(Entity, &Window, Option<&ChildOf>, Has<FocusedMarker>)>,
+    applications: Query<&Application>,
+    app_config: Option<Res<Config>>,
     mut config: GlobalState,
     mut history: ResMut<FocusHistory>,
     mut commands: Commands,
 ) {
     let focused_entity = trigger.event().entity;
-    if windows.contains(focused_entity) {
+    if let Ok((_, window, child_of, _)) = windows.get(focused_entity) {
         history.record_window_focus(focused_entity);
+        if let Some(app_config) = app_config
+            && let Some(child_of) = child_of
+            && let Ok(app) = applications.get(child_of.parent())
+            && app.is_frontmost()
+        {
+            super::triggers::update_passthrough(window, app, &app_config);
+        }
     }
 
-    for (entity, focused) in windows {
+    for (entity, _, _, focused) in windows {
         if focused
             && entity != focused_entity
             && let Ok(mut entity_commands) = commands.get_entity(entity)
@@ -1870,5 +1879,104 @@ mod tests {
         );
         assert!(in_strip(&mut world, target));
         assert!(world.get::<VerifyFocus>(target).is_none());
+    }
+
+    #[test]
+    fn passthrough_syncs_on_focus_marker_and_app_switch() {
+        let mut world = World::new();
+        let config = Config::try_from(
+            r#"
+[windows."miri-shortcut-exception-com.mitchellh.ghostty"]
+title = ".*"
+bundle_id = "com.mitchellh.ghostty"
+bindings_passthrough = ["ctrl-h"]
+"#,
+        )
+        .expect("config parses");
+        world.insert_resource(config.clone());
+        world.insert_resource(FocusHistory::default());
+        world.insert_resource(crate::ecs::SkipReshuffle(false));
+        world.insert_resource(crate::ecs::FocusFollowsMouse(None));
+        world.add_observer(maintain_focus_singleton);
+
+        let mut mock_ghostty = MockApplicationApi::new();
+        mock_ghostty
+            .expect_bundle_id()
+            .returning(|| Some("com.mitchellh.ghostty".to_string()));
+        let ghostty_frontmost = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ghostty_front_flag = ghostty_frontmost.clone();
+        mock_ghostty
+            .expect_is_frontmost()
+            .returning(move || ghostty_front_flag.load(Ordering::SeqCst));
+        let ghostty_app = world.spawn(Application::new(Box::new(mock_ghostty))).id();
+
+        let mut win_api = MockWindowApi::new();
+        win_api.expect_id().returning(|| 10);
+        win_api.expect_title().returning(|| Ok("Ghostty".into()));
+        win_api.expect_role().returning(|| Ok("AXWindow".into()));
+        win_api
+            .expect_subrole()
+            .returning(|| Ok("AXStandardWindow".into()));
+        win_api.expect_is_resizable().returning(|| true);
+        win_api
+            .expect_is_above_ordinary_windows()
+            .returning(|| false);
+        let ghostty_win = world
+            .spawn((
+                Window::new(Box::new(win_api)),
+                Position(bevy::math::IVec2::ZERO),
+                Bounds(bevy::math::IVec2::new(800, 600)),
+                ChildOf(ghostty_app),
+            ))
+            .id();
+
+        let expected =
+            config.find_window_properties("Ghostty", "com.mitchellh.ghostty", None, None)[0]
+                .passthrough_keys()
+                .to_vec();
+        assert_eq!(expected.len(), 1);
+
+        crate::platform::input::set_focused_passthrough(Vec::new());
+        // Inserting FocusedMarker directly (as startup and focus_entity do) must populate passthrough.
+        world.entity_mut(ghostty_win).insert(FocusedMarker);
+        assert_eq!(
+            crate::platform::input::focused_passthrough(),
+            expected,
+            "FocusedMarker insertion must populate passthrough keys for excluded app"
+        );
+
+        // Switching to Finder with no managed window leaves Ghostty's FocusedMarker in place,
+        // so a config reload must respect frontmost app rather than restoring Ghostty's keys.
+        ghostty_frontmost.store(false, Ordering::SeqCst);
+        let mut finder_api = MockApplicationApi::new();
+        finder_api
+            .expect_bundle_id()
+            .returning(|| Some("com.apple.finder".to_string()));
+        finder_api.expect_is_frontmost().returning(|| true);
+        let finder = Application::new(Box::new(finder_api));
+        crate::ecs::triggers::update_app_passthrough(&finder, &config);
+        assert!(
+            crate::platform::input::focused_passthrough().is_empty(),
+            "switching to a non-excluded app must clear passthrough keys"
+        );
+        world.spawn(finder);
+        let reload_system = world.register_system(
+            |config: Res<Config>,
+             mut displays: Query<&mut Display>,
+             windows: Windows,
+             apps: Query<&Application>| {
+                crate::ecs::triggers::apply_config_side_effects(
+                    &config,
+                    &mut displays,
+                    &windows,
+                    &apps,
+                );
+            },
+        );
+        _ = world.run_system(reload_system);
+        assert!(
+            crate::platform::input::focused_passthrough().is_empty(),
+            "config reload while Finder is frontmost must not restore stale Ghostty passthrough"
+        );
     }
 }
