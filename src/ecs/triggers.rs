@@ -152,9 +152,30 @@ pub(super) fn refresh_window_padding(
 
 /// Computes the passthrough keybinding set for the given window/app and
 /// publishes it to the input thread. Called on focus change and config reload.
-fn update_passthrough(window: &Window, app: &Application, config: &Config) {
+pub(super) fn update_passthrough(window: &Window, app: &Application, config: &Config) {
     let properties = WindowProperties::new(app, window, config);
     crate::platform::input::set_focused_passthrough(properties.passthrough_keys());
+}
+
+/// Computes the app-level passthrough keybinding set for `bundle_id` (matching
+/// rules that apply regardless of window title) and publishes it to the input
+/// thread.
+pub(super) fn update_bundle_passthrough(bundle_id: &str, config: &Config) {
+    let keys = config
+        .find_window_properties("", bundle_id, None, None)
+        .into_iter()
+        .flat_map(|p| p.passthrough_keys().to_vec())
+        .collect();
+    crate::platform::input::set_focused_passthrough(keys);
+}
+
+/// Computes the app-level passthrough keybinding set for `app` (matching rules
+/// that apply regardless of window title) and publishes it to the input thread.
+/// Used when an app becomes frontmost before (or without) a focused window, so
+/// the previous app's passthrough keys do not linger.
+pub(super) fn update_app_passthrough(app: &Application, config: &Config) {
+    let bundle_id = app.bundle_id().unwrap_or_default();
+    update_bundle_passthrough(&bundle_id, config);
 }
 
 /// Re-applies the configuration side effects that must follow any config change:
@@ -172,12 +193,22 @@ pub(crate) fn apply_config_side_effects(
         display.set_menubar_height_override(height);
     }
 
-    // Recompute passthrough keys for the currently focused window.
+    // Recompute passthrough keys for the currently focused window only if its
+    // app is still frontmost; otherwise fall back to the frontmost app so a
+    // stale FocusedMarker does not restore exclusions after switching to an
+    // app with no managed windows (e.g. Finder desktop).
     if let Some((window, entity)) = windows.focused()
         && let Some(parent) = windows.parent_of(entity)
         && let Ok(app) = applications.get(parent)
+        && app.is_frontmost()
     {
         update_passthrough(window, app, config);
+    } else if let Some(app) = applications.iter().find(|app| app.is_frontmost()) {
+        update_app_passthrough(app, config);
+    } else if let Some(bundle_id) = crate::manager::app::native_frontmost_bundle_id() {
+        update_bundle_passthrough(&bundle_id, config);
+    } else {
+        crate::platform::input::set_focused_passthrough(Vec::new());
     }
 }
 
@@ -186,16 +217,19 @@ pub(crate) fn apply_config_side_effects(
 /// can take the whole Accessibility timeout to answer, and a frame that
 /// waited on it stopped every window. [`answer_front_switch`] reads the
 /// answer.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn front_switched_trigger(
     mut messages: MessageReader<Event>,
-    processes: Query<(&BProcess, &Children)>,
+    processes: Query<(&BProcess, Option<&Children>)>,
     applications: Query<&Application>,
     questions: Query<Entity, With<FrontSwitchQuestion>>,
     window_manager: Res<WindowManager>,
+    app_config: Res<Config>,
     mut config: GlobalState,
     mut commands: Commands,
 ) {
     let mut latest = None;
+    let mut latest_bundle: Option<Option<String>> = None;
     for event in messages.read() {
         let Event::ApplicationFrontSwitched { psn } = event else {
             continue;
@@ -205,6 +239,15 @@ pub(super) fn front_switched_trigger(
             processes.iter().find(|process| &process.0.psn() == psn)
         else {
             debug!("Unable to find process with PSN {psn:?}");
+            latest = None;
+            latest_bundle = Some(None);
+            continue;
+        };
+
+        latest_bundle = Some(process.bundle_id());
+        let Some(children) = children else {
+            error!("No application for process '{}'.", process.name());
+            latest = None;
             continue;
         };
 
@@ -213,15 +256,26 @@ pub(super) fn front_switched_trigger(
         }
         let Some(&app_entity) = children.first() else {
             error!("No application for process '{}'.", process.name());
+            latest = None;
             continue;
         };
         let Ok(app) = applications.get(app_entity) else {
             error!("No application for process '{}'.", process.name());
+            latest = None;
             continue;
         };
 
         debug!("front switching process: {}", process.name());
         latest = Some((process.name().to_string(), app_entity, app));
+    }
+
+    if let Some((_, _, app)) = latest {
+        update_app_passthrough(app, &app_config);
+    } else if let Some(bundle_id) = latest_bundle {
+        match bundle_id.or_else(crate::manager::app::native_frontmost_bundle_id) {
+            Some(id) => update_bundle_passthrough(&id, &app_config),
+            None => crate::platform::input::set_focused_passthrough(Vec::new()),
+        }
     }
 
     let Some((process_name, app_entity, app)) = latest else {

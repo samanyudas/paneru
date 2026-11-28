@@ -352,6 +352,34 @@ impl ApplicationApi for ApplicationOS {
     }
 }
 
+/// Returns the bundle identifier of the native frontmost macOS application,
+/// even if Paneru has not attached an `Application` entity to its process yet.
+#[cfg(not(test))]
+pub(crate) fn native_frontmost_bundle_id() -> Option<String> {
+    unsafe extern "C" {
+        fn GetProcessPID(
+            psn: *const ProcessSerialNumber,
+            pid: *mut Pid,
+        ) -> crate::platform::OSStatus;
+    }
+    let mut psn = ProcessSerialNumber::default();
+    unsafe { _SLPSGetFrontProcess(&mut psn) }
+        .to_result(function_name!())
+        .ok()?;
+    let mut pid: Pid = 0;
+    if unsafe { GetProcessPID(&raw const psn, &raw mut pid) } != 0 || pid <= 0 {
+        return None;
+    }
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .and_then(|app| app.bundleIdentifier())
+        .map(|id| id.to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn native_frontmost_bundle_id() -> Option<String> {
+    None
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ObserverType {
     Application,
