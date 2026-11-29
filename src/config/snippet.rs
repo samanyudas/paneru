@@ -282,7 +282,11 @@ mod tests {
             .windows
             .as_ref()
             .expect("snippet defines a windows table");
-        let rule = rules.values().next().expect("exactly one rule");
+        let rule = rules
+            .iter()
+            .map(|(_, p)| p)
+            .next()
+            .expect("exactly one rule");
         assert!(rule.title.is_match(title));
         assert_eq!(rule.bundle_id.as_deref(), Some(bundle_id));
     }
@@ -292,7 +296,11 @@ mod tests {
         let snippet = window_rule_snippet(SnippetDialect::Toml, &subject("Term", "com.x", "build"));
         let config = InnerConfig::new(&snippet).expect("snippet parses as TOML config");
         let rules = config.windows.as_ref().expect("windows table");
-        let rule = rules.values().next().expect("exactly one rule");
+        let rule = rules
+            .iter()
+            .map(|(_, p)| p)
+            .next()
+            .expect("exactly one rule");
         assert!(rule.title.is_match("build"));
         assert!(!rule.title.is_match("rebuild all"));
     }
@@ -310,7 +318,15 @@ mod tests {
         assert!(snippet.contains("# bundle_id = \"\"   # unknown; rule matches every app\n"));
         let config = InnerConfig::new(&snippet).expect("snippet parses as TOML config");
         let rules = config.windows.as_ref().expect("windows table");
-        assert!(rules.values().next().expect("one rule").bundle_id.is_none());
+        assert!(
+            rules
+                .iter()
+                .map(|(_, p)| p)
+                .next()
+                .expect("one rule")
+                .bundle_id
+                .is_none()
+        );
     }
 
     #[test]

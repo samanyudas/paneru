@@ -345,6 +345,10 @@ pub enum Operation {
     Balance,
     /// Toggles the managed state of the focused window.
     Manage,
+    /// Floats a specific tracked window by its native window ID without
+    /// changing focus. No-op if the window is missing, already unmanaged, or
+    /// in native fullscreen.
+    FloatId(i32),
     /// Moves the focused window out of its column to the bottom of the
     /// neighbouring column on the given side.
     Stack(Side),

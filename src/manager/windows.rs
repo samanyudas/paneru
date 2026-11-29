@@ -1303,12 +1303,14 @@ impl WindowOS {
         // Same transient-AX-failure caveat as `WindowProperties::new`.
         let role = self.role().ok();
         let subrole = self.subrole().ok();
+        let identifier = self.identifier().ok().filter(|id| !id.is_empty());
         config
             .find_window_properties(
                 &title,
                 bundle_id.unwrap_or_default(),
                 role.as_deref(),
                 subrole.as_deref(),
+                identifier.as_deref(),
             )
             .iter()
             .any(|params| params.manage.is_some_and(|manage| manage))

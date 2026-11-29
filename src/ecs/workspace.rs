@@ -352,12 +352,47 @@ fn workspace_change_handler(
     }
 }
 
+fn should_float_after_fullscreen(
+    window: Entity,
+    windows: &Query<(
+        &Window,
+        &ChildOf,
+        Option<&crate::ecs::ManualPlacementOverride>,
+    )>,
+    apps: &Query<&crate::manager::Application>,
+    config: &Config,
+    overrides: &crate::ecs::tile_overrides::TileOverrides,
+) -> bool {
+    let Ok((win, child_of, manual)) = windows.get(window) else {
+        return false;
+    };
+    let Ok(app) = apps.get(child_of.parent()) else {
+        return false;
+    };
+    match manual {
+        Some(crate::ecs::ManualPlacementOverride::Float) => true,
+        Some(crate::ecs::ManualPlacementOverride::Tile) => false,
+        None => {
+            !overrides.contains(win, app)
+                && crate::ecs::WindowProperties::new(app, win, config).floating()
+        }
+    }
+}
+
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 #[allow(clippy::too_many_arguments)]
 fn workspace_destroyed_handler(
     mut messages: MessageReader<Event>,
     mut workspaces: DestroyableStrips,
     displays: Query<&Display>,
+    windows: Query<(
+        &Window,
+        &ChildOf,
+        Option<&crate::ecs::ManualPlacementOverride>,
+    )>,
+    apps: Query<&crate::manager::Application>,
+    config: Res<Config>,
+    overrides: Res<crate::ecs::tile_overrides::TileOverrides>,
     window_manager: Res<WindowManager>,
     mut focus_history: ResMut<FocusHistory>,
     mut display_homes: ResMut<crate::ecs::display_homes::DisplayHomes>,
@@ -433,22 +468,29 @@ fn workspace_destroyed_handler(
                 },
             )) = fullscreen
             {
-                let mut strip = workspaces
-                    .iter_mut()
-                    .find_map(|(strip, entity, _, _)| (entity == layout_strip).then_some(strip));
-                if strip.is_none() {
-                    strip = workspaces
-                        .iter_mut()
-                        .find_map(|(strip, _, _, _)| (strip.id() == workspace_id).then_some(strip));
-                }
+                if should_float_after_fullscreen(window, &windows, &apps, &config, &overrides) {
+                    debug!("previously fullscreened window {window} floats under current rules");
+                    if let Ok(mut entity_commands) = commands.get_entity(window) {
+                        entity_commands.try_insert(Unmanaged::Floating);
+                    }
+                } else {
+                    let mut strip = workspaces.iter_mut().find_map(|(strip, entity, _, _)| {
+                        (entity == layout_strip).then_some(strip)
+                    });
+                    if strip.is_none() {
+                        strip = workspaces.iter_mut().find_map(|(strip, _, _, _)| {
+                            (strip.id() == workspace_id).then_some(strip)
+                        });
+                    }
 
-                debug!(
-                    "previously fullscreened window {entity} inserted at {}",
-                    index
-                );
-                if let Some(mut strip) = strip {
-                    strip.insert_at(index, window);
-                    commands.reshuffle_around(window);
+                    debug!(
+                        "previously fullscreened window {entity} inserted at {}",
+                        index
+                    );
+                    if let Some(mut strip) = strip {
+                        strip.insert_at(index, window);
+                        commands.reshuffle_around(window);
+                    }
                 }
             }
 
