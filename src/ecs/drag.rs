@@ -305,6 +305,36 @@ pub(crate) enum OverlayShape {
     Refusal(IRect),
 }
 
+/// Which side of the display a vertical drop edge sits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GlowSide {
+    /// Left side of the display; glow feathers rightward into the viewport.
+    Left,
+    /// Right side of the display; glow feathers leftward into the viewport.
+    Right,
+}
+
+/// Proximity-driven edge gradient cue shown along the left or right side of a
+/// display when dragging toward off-screen columns on that side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EdgeGlow {
+    /// The vertical display edge rectangle, in absolute screen points.
+    pub edge: IRect,
+    /// Pointer Y coordinate clamped to the display viewport, anchoring the
+    /// brightest part of the gradient to the user's cursor height.
+    pub focus_y: i32,
+    /// Which side of the display the gradient feathers inward from.
+    pub side: GlowSide,
+    /// Continuous nearness in `0.0..=1.0` (0.0 at the outer ramp edge, 1.0
+    /// right at the display edge): lighter when far, darker when near.
+    pub intensity: f32,
+}
+
+/// Horizontal distance (in points) from a display's left or right edge within
+/// which the edge-switch gradient fades in and deepens as the pointer nears
+/// the edge.
+const EDGE_GLOW_REACH: i32 = 260;
+
 /// What the overlay shows for `state`: where a release would land, the
 /// refusal symbol, or nothing.
 pub(crate) fn overlay_shape(state: &DragState, snapshot: &LayoutSnapshot) -> Option<OverlayShape> {
@@ -347,23 +377,7 @@ pub(crate) fn overlay_shape(state: &DragState, snapshot: &LayoutSnapshot) -> Opt
         }
         DropTarget::NewColumn { display, index } => {
             let display = display_of(display)?;
-            let at = |index| display.columns.iter().find(|snap| snap.index == index);
-            let before = index.checked_sub(1).and_then(at).map(|snap| snap.x.end);
-            let after = at(index).map(|snap| snap.x.start);
-            let x = match (before, after) {
-                (Some(before), Some(after)) => i32::midpoint(before, after),
-                (Some(edge), None) | (None, Some(edge)) => edge,
-                (None, None) if display.columns.is_empty() => display.viewport.min.x,
-                (None, None) => return None,
-            };
-            let x = line_across(x, display.viewport.min.x..display.viewport.max.x)?;
-            let viewport = display.viewport;
-            Some(OverlayShape::Line(IRect::new(
-                x.start,
-                viewport.min.y,
-                x.end,
-                viewport.max.y,
-            )))
+            Some(OverlayShape::Line(new_column_line(display, index)?))
         }
         DropTarget::Refused { .. } => {
             let corner = drag.pointer + REFUSAL_OFFSET;
@@ -374,6 +388,85 @@ pub(crate) fn overlay_shape(state: &DragState, snapshot: &LayoutSnapshot) -> Opt
         }
         DropTarget::Home => None,
     }
+}
+
+/// Computes the display-edge proximity gradient for `state`.
+///
+/// Shows only along the left or right side of the display when off-screen
+/// columns actually exist on that side (so you can tell whether you can scroll
+/// or switch further left/right), and ramps continuously from `0.0` (far) to
+/// `1.0` (right at the display edge). Never shows between windows in the
+/// middle of the display or when already at the end of the strip.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn edge_glow(state: &DragState, snapshot: &LayoutSnapshot) -> Option<EdgeGlow> {
+    let DragState::Dragging(drag) = state else {
+        return None;
+    };
+    let display = snapshot.display_under(drag.pointer)?;
+    let viewport = display.viewport;
+    let has_left = display
+        .columns
+        .iter()
+        .any(|col| !col.holds(drag.window) && col.x.start < viewport.min.x);
+    let has_right = display
+        .columns
+        .iter()
+        .any(|col| !col.holds(drag.window) && col.x.end > viewport.max.x);
+
+    let reach = EDGE_GLOW_REACH.min((viewport.width() / 3).max(1));
+    let left_prox = if has_left {
+        let dist = (drag.pointer.x - viewport.min.x).max(0);
+        if dist < reach {
+            1.0 - (dist as f32 / reach as f32)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let right_prox = if has_right {
+        let dist = (viewport.max.x - drag.pointer.x).max(0);
+        if dist < reach {
+            1.0 - (dist as f32 / reach as f32)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let (side, intensity, edge_x) = if left_prox >= right_prox && left_prox > 0.0 {
+        (GlowSide::Left, left_prox, viewport.min.x)
+    } else if right_prox > 0.0 {
+        (GlowSide::Right, right_prox, viewport.max.x)
+    } else {
+        return None;
+    };
+    let x = line_across(edge_x, viewport.min.x..viewport.max.x)?;
+    let edge = IRect::new(x.start, viewport.min.y, x.end, viewport.max.y);
+    let focus_y = drag.pointer.y.clamp(viewport.min.y, viewport.max.y);
+    Some(EdgeGlow {
+        edge,
+        focus_y,
+        side,
+        intensity: intensity.clamp(0.0, 1.0),
+    })
+}
+
+/// The vertical insertion bar rect for a new column at gap `index` on `display`.
+fn new_column_line(display: &DisplaySnap, index: usize) -> Option<IRect> {
+    let at = |idx| display.columns.iter().find(|snap| snap.index == idx);
+    let before = index.checked_sub(1).and_then(at).map(|snap| snap.x.end);
+    let after = at(index).map(|snap| snap.x.start);
+    let x = match (before, after) {
+        (Some(before), Some(after)) => i32::midpoint(before, after),
+        (Some(edge), None) | (None, Some(edge)) => edge,
+        (None, None) if display.columns.is_empty() => display.viewport.min.x,
+        (None, None) => return None,
+    };
+    let x = line_across(x, display.viewport.min.x..display.viewport.max.x)?;
+    let viewport = display.viewport;
+    Some(IRect::new(x.start, viewport.min.y, x.end, viewport.max.y))
 }
 
 /// The span of an insertion line centered on `at`, moved inside `within` so a
@@ -545,8 +638,12 @@ impl DragState {
 /// [`DragOverlay`](crate::overlay::DragOverlay), and tests record the calls.
 pub(crate) trait DragOverlayApi {
     /// Shows an insertion line in `line`, in absolute screen points, drawn in
-    /// `color`.
-    fn show_line(&mut self, line: IRect, color: (f64, f64, f64));
+    /// `color`, with an optional display-edge proximity `glow`.
+    fn show_line(&mut self, line: IRect, color: (f64, f64, f64), glow: Option<EdgeGlow>);
+    /// Shows only a display-edge proximity `glow` when no insertion line is
+    /// active (for example while dragging over the window's own column near an
+    /// off-screen strip edge).
+    fn show_glow(&mut self, glow: EdgeGlow, color: (f64, f64, f64));
     /// Shows the refusal symbol in `square`, in absolute screen points.
     fn show_refusal(&mut self, square: IRect);
     fn hide(&mut self);
@@ -558,10 +655,12 @@ pub(crate) trait DragOverlayApi {
 /// The drag overlay the engine draws with, as a non-send resource.
 pub(crate) struct DragOverlayHandle(pub Box<dyn DragOverlayApi>);
 
-/// The shape the drag overlay shows now and its most recent line color.
+/// The shape the drag overlay shows now, its proximity glow, and its most
+/// recent line color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Resource)]
 pub(crate) struct DragFeedback {
     pub shape: Option<OverlayShape>,
+    pub glow: Option<EdgeGlow>,
     line_color: (f64, f64, f64),
 }
 
@@ -1608,7 +1707,7 @@ fn drag_feedback(
     config: Res<Config>,
     theme: Option<Res<super::SystemTheme>>,
 ) {
-    let shape = match &*state {
+    let (shape, glow) = match &*state {
         DragState::Dragging(drag) => {
             let snapshot = snapshot_of(
                 drag.window,
@@ -1627,17 +1726,23 @@ fn drag_feedback(
             let mut next = drag.clone();
             next.target = target;
             state.set_if_neq(DragState::Dragging(next));
-            overlay_shape(&state, &snapshot)
+            (
+                overlay_shape(&state, &snapshot),
+                edge_glow(&state, &snapshot),
+            )
         }
-        _ => None,
+        _ => (None, None),
     };
-    let line_color = match shape {
-        Some(OverlayShape::Line(_)) => {
-            config.border_color(theme.is_some_and(|theme| theme.is_dark))
-        }
-        _ => feedback.line_color,
+    let line_color = if matches!(shape, Some(OverlayShape::Line(_))) || glow.is_some() {
+        config.border_color(theme.is_some_and(|theme| theme.is_dark))
+    } else {
+        feedback.line_color
     };
-    feedback.set_if_neq(DragFeedback { shape, line_color });
+    feedback.set_if_neq(DragFeedback {
+        shape,
+        glow,
+        line_color,
+    });
 }
 
 /// Samples the line color again for a line already shown, without
@@ -1647,12 +1752,17 @@ fn drag_line_color(
     config: Res<Config>,
     theme: Option<Res<super::SystemTheme>>,
 ) {
-    if !matches!(feedback.shape, Some(OverlayShape::Line(_))) {
+    if !matches!(feedback.shape, Some(OverlayShape::Line(_))) && feedback.glow.is_none() {
         return;
     }
     let line_color = config.border_color(theme.is_some_and(|theme| theme.is_dark));
     let shape = feedback.shape;
-    feedback.set_if_neq(DragFeedback { shape, line_color });
+    let glow = feedback.glow;
+    feedback.set_if_neq(DragFeedback {
+        shape,
+        glow,
+        line_color,
+    });
 }
 
 /// Draws [`DragFeedback`] when it changes. The line takes the focus border's
@@ -1693,9 +1803,17 @@ fn show_drag_feedback(
         overlay.remove();
     }
     match feedback.shape {
-        Some(OverlayShape::Line(line)) => overlay.show_line(line, feedback.line_color),
+        Some(OverlayShape::Line(line)) => {
+            overlay.show_line(line, feedback.line_color, feedback.glow);
+        }
         Some(OverlayShape::Refusal(square)) => overlay.show_refusal(square),
-        None => overlay.hide(),
+        None => {
+            if let Some(glow) = feedback.glow {
+                overlay.show_glow(glow, feedback.line_color);
+            } else {
+                overlay.hide();
+            }
+        }
     }
 }
 

@@ -1210,6 +1210,74 @@ fn a_target_on_a_display_the_snapshot_lacks_shows_nothing() {
     assert_eq!(shape(&e, 4, elsewhere), None);
 }
 
+#[test]
+fn edge_glow_shows_only_when_offscreen_columns_exist_on_that_side() {
+    use crate::ecs::drag::{GlowSide, edge_glow};
+
+    let e = entities(4);
+    // Viewport is 0..1024. Column 0 is off-screen left (-500..0), columns 1 and 2
+    // are on-screen (0..512, 512..1024), and column 3 is off-screen right (1024..1524).
+    let snap = snapshot(vec![
+        column(0, -500..0, vec![band(&[e[0]], 20..768)]),
+        column(1, 0..512, vec![band(&[e[1]], 20..768)]),
+        column(2, 512..1024, vec![band(&[e[2]], 20..768)]),
+        column(3, 1024..1524, vec![band(&[e[3]], 20..768)]),
+    ]);
+
+    // Middle of the display (between windows): no glow.
+    assert_eq!(
+        edge_glow(
+            &dragging_to(e[1], IVec2::new(512, 360), new_column(2)),
+            &snap,
+        ),
+        None
+    );
+
+    // Approaching right display edge -> lighter when far, darker when near.
+    let right_far = edge_glow(&dragging_to(e[1], IVec2::new(860, 400), into(2, 0)), &snap)
+        .expect("off-screen right column should show right glow");
+    let right_near = edge_glow(
+        &dragging_to(e[1], IVec2::new(1016, 420), new_column(3)),
+        &snap,
+    )
+    .expect("near right edge should deepen glow");
+    assert_eq!(right_far.side, GlowSide::Right);
+    assert_eq!(right_near.side, GlowSide::Right);
+    assert!(right_far.intensity > 0.0 && right_far.intensity < right_near.intensity);
+    assert!(right_near.intensity > 0.95);
+    assert_eq!(right_near.focus_y, 420);
+
+    // Approaching left display edge -> shows left glow even over own column.
+    let left_near = edge_glow(
+        &dragging_to(e[1], IVec2::new(40, 250), DropTarget::Home),
+        &snap,
+    )
+    .expect("off-screen left column should show left glow");
+    assert_eq!(left_near.side, GlowSide::Left);
+    assert!(left_near.intensity > 0.8);
+    assert_eq!(left_near.focus_y, 250);
+
+    // At the ends of the strip (no off-screen columns left or right): no glow.
+    let ends = snapshot(vec![
+        column(0, 0..512, vec![band(&[e[0]], 20..768)]),
+        column(1, 512..1024, vec![band(&[e[1]], 20..768)]),
+    ]);
+    assert_eq!(
+        edge_glow(
+            &dragging_to(e[2], IVec2::new(20, 300), new_column(0)),
+            &ends,
+        ),
+        None
+    );
+    assert_eq!(
+        edge_glow(
+            &dragging_to(e[2], IVec2::new(1004, 300), new_column(2)),
+            &ends,
+        ),
+        None
+    );
+}
+
 // --- Drops in the running engine ---
 
 /// One harness frame, as `TestHarness::advance` paces them.
@@ -2151,9 +2219,16 @@ type OverlayLog = std::rc::Rc<std::cell::RefCell<Vec<OverlayCall>>>;
 struct RecordingOverlay(OverlayLog);
 
 impl DragOverlayApi for RecordingOverlay {
-    fn show_line(&mut self, line: IRect, color: (f64, f64, f64)) {
+    fn show_line(
+        &mut self,
+        line: IRect,
+        color: (f64, f64, f64),
+        _glow: Option<crate::ecs::drag::EdgeGlow>,
+    ) {
         self.0.borrow_mut().push(OverlayCall::Line(line, color));
     }
+
+    fn show_glow(&mut self, _glow: crate::ecs::drag::EdgeGlow, _color: (f64, f64, f64)) {}
 
     fn show_refusal(&mut self, square: IRect) {
         self.0.borrow_mut().push(OverlayCall::Refusal(square));
