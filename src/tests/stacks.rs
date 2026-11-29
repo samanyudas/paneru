@@ -650,20 +650,22 @@ fn a_stack_extends_past_the_bottom_only_when_its_top_bars_do_not_fit() {
 }
 
 /// In an overlapping stack each lower window is in front of the window above
-/// it, so every top bar shows. The focused window comes to the front, and
-/// returns to its place when focus leaves it.
+/// it, so every top bar shows initially. Selecting a window brings it to the
+/// front and keeps it there after focus leaves the stack, without moving
+/// frames, until another stack member is selected.
 #[test]
-fn focus_brings_an_overlapped_window_to_the_front_until_it_leaves() {
+fn focus_keeps_selected_overlapped_window_in_front_when_focus_leaves() {
     let mut harness = TestHarness::new().with_windows(4);
     for (id, minimum) in [(0, 200), (1, 500), (2, 200)] {
         set_minimum_height(&harness, id, minimum);
     }
     stack_all(&mut harness, 3);
     let stack = [0, 1, 2];
-    assert!(
-        frame(harness.world(), 2).min.y < frame(harness.world(), 1).max.y,
-        "the stack overlaps"
-    );
+    let frames = stack
+        .iter()
+        .map(|id| frame(harness.world(), *id))
+        .collect::<Vec<_>>();
+    assert!(frames[2].min.y < frames[1].max.y, "the stack overlaps");
     assert_eq!(harness.mock_state.window_order(&stack), vec![0, 1, 2]);
 
     harness.run(vec![command(Operation::Focus(Direction::North))]);
@@ -673,7 +675,24 @@ fn focus_brings_an_overlapped_window_to_the_front_until_it_leaves() {
     assert_eq!(harness.mock_state.window_order(&stack), vec![1, 2, 0]);
 
     harness.run(vec![command(Operation::Focus(Direction::East))]);
-    assert_eq!(harness.mock_state.window_order(&stack), vec![0, 1, 2]);
+    crate::assert_focused!(harness.world(), 3);
+    assert_eq!(harness.mock_state.window_order(&stack), vec![1, 2, 0]);
+    assert_eq!(
+        stack
+            .iter()
+            .map(|id| frame(harness.world(), *id))
+            .collect::<Vec<_>>(),
+        frames
+    );
+
+    // Selecting another member of the stack replaces the retained front window.
+    harness.run(vec![command(Operation::Focus(Direction::West))]);
+    harness.run(vec![command(Operation::Focus(Direction::South))]);
+    assert_eq!(harness.mock_state.window_order(&stack), vec![0, 2, 1]);
+
+    harness.run(vec![command(Operation::Focus(Direction::East))]);
+    crate::assert_focused!(harness.world(), 3);
+    assert_eq!(harness.mock_state.window_order(&stack), vec![0, 2, 1]);
 }
 
 /// `AXRaise` on a window of the frontmost app makes it the app's focused
@@ -763,7 +782,7 @@ fn an_overlapping_stack_of_several_apps_waits_for_the_focused_window() {
     assert_eq!(state.window_order(&stack), vec![0, 2, 1]);
 
     harness.run(vec![command(Operation::Focus(Direction::East))]);
-    assert_eq!(state.window_order(&stack), vec![0, 1, 2]);
+    assert_eq!(state.window_order(&stack), vec![0, 2, 1]);
 
     harness.run(vec![command(Operation::Focus(Direction::West))]);
     crate::assert_focused!(harness.world(), 0);
@@ -864,6 +883,156 @@ fn an_overlapping_stack_interleaves_windows_of_the_frontmost_app() {
                 "native focus jump, app IDs {pids:?}"
             );
         }
+    }
+}
+
+/// Startup focus snapshot does not count as an explicit stack selection:
+/// when focus leaves a stack member that was already focused at startup,
+/// the stack shows normal order; explicitly selecting a member afterwards
+/// retains it in front when focus leaves.
+#[test]
+fn startup_focus_snapshot_is_not_retained_in_overlapping_stack() {
+    let mut harness = TestHarness::new().with_windows(4);
+    for (id, minimum) in [(0, 200), (1, 500), (2, 200)] {
+        set_minimum_height(&harness, id, minimum);
+    }
+    stack_all(&mut harness, 3);
+    let stack = [0, 1, 2];
+
+    // Simulate a fresh restart where window 0 held focus during Initializing.
+    harness.world().insert_resource(crate::ecs::Initializing);
+    let win0 = crate::tests::harness::find_window_entity(0, harness.world());
+    harness
+        .world()
+        .entity_mut(win0)
+        .insert(crate::ecs::FocusedMarker);
+    harness
+        .world()
+        .remove_resource::<crate::ecs::Initializing>();
+    harness.advance(SETTLE);
+    assert_eq!(harness.mock_state.window_order(&stack), vec![1, 2, 0]);
+
+    // Moving focus off the startup snapshot clears to normal stack order.
+    harness.run(vec![command(Operation::Focus(Direction::East))]);
+    crate::assert_focused!(harness.world(), 3);
+    assert_eq!(harness.mock_state.window_order(&stack), vec![0, 1, 2]);
+
+    // Explicitly selecting window 0 after startup retains it when focus leaves.
+    harness.run(vec![command(Operation::Focus(Direction::West))]);
+    crate::assert_focused!(harness.world(), 0);
+    assert_eq!(harness.mock_state.window_order(&stack), vec![1, 2, 0]);
+
+    harness.run(vec![command(Operation::Focus(Direction::East))]);
+    crate::assert_focused!(harness.world(), 3);
+    assert_eq!(harness.mock_state.window_order(&stack), vec![1, 2, 0]);
+}
+
+/// Moving a stacked column within its strip preserves its retained member.
+#[test]
+fn swapping_a_column_preserves_retained_stack_member() {
+    let mut harness = TestHarness::new().with_windows(4);
+    for (id, minimum) in [(0, 200), (1, 500), (2, 200)] {
+        set_minimum_height(&harness, id, minimum);
+    }
+    stack_all(&mut harness, 3);
+    let stack = [0, 1, 2];
+
+    harness.run(vec![command(Operation::Focus(Direction::North))]);
+    harness.run(vec![command(Operation::Focus(Direction::North))]);
+    crate::assert_focused!(harness.world(), 0);
+    assert_eq!(harness.mock_state.window_order(&stack), vec![1, 2, 0]);
+
+    // Swap the stacked column east, then move focus to the neighbor column.
+    harness.run(vec![command(Operation::Swap(Direction::East))]);
+    harness.run(vec![command(Operation::Focus(Direction::West))]);
+    crate::assert_focused!(harness.world(), 3);
+    assert_eq!(harness.mock_state.window_order(&stack), vec![1, 2, 0]);
+}
+
+/// Closing, unstacking, floating, or maximizing the retained member of an
+/// overlapping stack clears that selection without stealing keyboard focus,
+/// and restoring a maximized window returns it to its stack.
+#[test]
+fn removing_retained_member_clears_selection_without_stealing_focus() {
+    // 1. Closing the retained member while another column is focused.
+    {
+        let mut harness = TestHarness::new().with_windows(4);
+        for (id, minimum) in [(0, 500), (1, 500), (2, 500)] {
+            set_minimum_height(&harness, id, minimum);
+        }
+        stack_all(&mut harness, 3);
+        harness.run(vec![command(Operation::Focus(Direction::North))]);
+        harness.run(vec![command(Operation::Focus(Direction::North))]);
+        harness.run(vec![command(Operation::Focus(Direction::East))]);
+        crate::assert_focused!(harness.world(), 3);
+        assert_eq!(harness.mock_state.window_order(&[0, 1, 2]), vec![1, 2, 0]);
+
+        harness.run(vec![Event::WindowDestroyed {
+            window_id: 0,
+            source: crate::events::DestroySource::SpaceNotification,
+        }]);
+        crate::assert_focused!(harness.world(), 3);
+        assert_eq!(harness.mock_state.window_order(&[1, 2]), vec![1, 2]);
+    }
+
+    // 2. Unstacking the retained member clears its retained selection.
+    {
+        let mut harness = TestHarness::new().with_windows(4);
+        for (id, minimum) in [(0, 500), (1, 500), (2, 500)] {
+            set_minimum_height(&harness, id, minimum);
+        }
+        stack_all(&mut harness, 3);
+        harness.run(vec![command(Operation::Focus(Direction::North))]);
+        harness.run(vec![command(Operation::Focus(Direction::North))]);
+        crate::assert_focused!(harness.world(), 0);
+        assert_eq!(harness.mock_state.window_order(&[0, 1, 2]), vec![1, 2, 0]);
+
+        harness.run(vec![command(Operation::Unstack(Side::East))]);
+        crate::assert_focused!(harness.world(), 0);
+        assert_eq!(harness.mock_state.window_order(&[1, 2]), vec![1, 2]);
+    }
+
+    // 3. Floating the retained member clears its retained selection.
+    {
+        let mut harness = TestHarness::new().with_windows(4);
+        for (id, minimum) in [(0, 500), (1, 500), (2, 500)] {
+            set_minimum_height(&harness, id, minimum);
+        }
+        stack_all(&mut harness, 3);
+        harness.run(vec![command(Operation::Focus(Direction::North))]);
+        harness.run(vec![command(Operation::Focus(Direction::North))]);
+        crate::assert_focused!(harness.world(), 0);
+        assert_eq!(harness.mock_state.window_order(&[0, 1, 2]), vec![1, 2, 0]);
+
+        harness.run(vec![command(Operation::Manage)]);
+        crate::assert_focused!(harness.world(), 0);
+        assert_eq!(harness.mock_state.window_order(&[1, 2]), vec![1, 2]);
+    }
+
+    // 4. Maximizing (#106) clears selection without stealing focus; restoring returns it.
+    {
+        let mut harness = TestHarness::new().with_windows(4);
+        for (id, minimum) in [(0, 500), (1, 500), (2, 500)] {
+            set_minimum_height(&harness, id, minimum);
+        }
+        stack_all(&mut harness, 3);
+        harness.run(vec![command(Operation::Focus(Direction::North))]);
+        harness.run(vec![command(Operation::Focus(Direction::North))]);
+        crate::assert_focused!(harness.world(), 0);
+        assert_eq!(harness.mock_state.window_order(&[0, 1, 2]), vec![1, 2, 0]);
+
+        harness.run(vec![command(Operation::Maximize)]);
+        crate::assert_focused!(harness.world(), 0);
+        assert_eq!(harness.mock_state.window_order(&[1, 2]), vec![1, 2]);
+
+        harness.run(vec![command(Operation::Maximize)]);
+        crate::assert_focused!(harness.world(), 0);
+        assert_eq!(harness.mock_state.window_order(&[0, 1, 2]), vec![1, 2, 0]);
+
+        // Restoring without a new selection does not recreate retention when focus leaves.
+        harness.run(vec![command(Operation::Focus(Direction::East))]);
+        crate::assert_focused!(harness.world(), 3);
+        assert_eq!(harness.mock_state.window_order(&[0, 1, 2]), vec![0, 1, 2]);
     }
 }
 
