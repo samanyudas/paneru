@@ -5,17 +5,20 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSAnimationContext, NSBackingStoreType, NSBezierPath, NSColor,
-    NSCompositingOperation, NSFont, NSFontWeightSemibold, NSGraphicsContext, NSImage,
+    NSAffineTransformNSAppKitAdditions, NSAnimatablePropertyContainer, NSAnimationContext,
+    NSBackingStoreType, NSBezierPath, NSColor, NSCompositingOperation, NSFont,
+    NSFontWeightSemibold, NSGradient, NSGradientDrawingOptions, NSGraphicsContext, NSImage,
     NSImageSymbolConfiguration, NSParagraphStyle, NSScreen, NSView, NSWindow,
     NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGFloat;
 use objc2_foundation::{
-    NSAttributedString, NSDictionary, NSMutableCopying, NSPoint, NSRect, NSSize, NSString,
+    NSAffineTransform, NSArray, NSAttributedString, NSDictionary, NSMutableCopying, NSPoint,
+    NSRect, NSSize, NSString,
 };
+use objc2_quartz_core::CAMediaTimingFunction;
 
-use crate::ecs::drag::DragOverlayApi;
+use crate::ecs::drag::{DragOverlayApi, EdgeGlow, GlowSide};
 use crate::platform::cocoa_ui::{
     OverlayLevel, cg_abs_to_cocoa, cocoa_frame, cocoa_to_local_flipped, primary_screen_height,
 };
@@ -282,12 +285,25 @@ impl OverlayManager {
 
 // ── DragOverlay ─────────────────────────────────────────────────────────
 
+/// Display-edge proximity glow in one display's local, flipped coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LocalEdgeGlow {
+    edge: NSRect,
+    focus_y: CGFloat,
+    side: GlowSide,
+    intensity: f32,
+}
+
 /// What one display's drag overlay draws, in that display's local, flipped
 /// coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DragMark {
     Line {
         rect: NSRect,
+        color: (f64, f64, f64),
+    },
+    Aura {
+        glow: LocalEdgeGlow,
         color: (f64, f64, f64),
     },
     Refusal(NSRect),
@@ -319,6 +335,9 @@ define_class!(
                     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius)
                         .fill();
                 }
+                Some(DragMark::Aura { glow, color }) => {
+                    draw_ambient_aura(glow, color);
+                }
                 Some(DragMark::Refusal(rect)) => {
                     if let Some(symbol) = &ivars.symbol {
                         symbol.drawInRect(rect);
@@ -334,6 +353,100 @@ define_class!(
         }
     }
 );
+
+/// Smoothstep easing on `0.0..=1.0` so the proximity aura enters silently from
+/// zero and builds decisively right before the display edge.
+fn smoothstep(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Picks the aura tint, shifting lighter when far (`depth` near 0) and
+/// deeper/darker when near the edge (`depth` near 1). Matches the pure-white
+/// default `(1.0, 1.0, 1.0)` exactly so configured near-white colors are kept.
+fn aura_color(color: (f64, f64, f64), depth: f64, alpha: CGFloat) -> Retained<NSColor> {
+    let depth = depth.clamp(0.0, 1.0);
+    let base = if color.0 >= 1.0 && color.1 >= 1.0 && color.2 >= 1.0 {
+        NSColor::controlAccentColor()
+    } else {
+        NSColor::colorWithSRGBRed_green_blue_alpha(color.0, color.1, color.2, 1.0)
+    };
+    let tinted = if depth < 0.40 {
+        let lift = (1.0 - depth / 0.40) * 0.36;
+        base.blendedColorWithFraction_ofColor(lift, &NSColor::whiteColor())
+            .unwrap_or(base)
+    } else {
+        let darken = ((depth - 0.40) / 0.60) * 0.50;
+        base.blendedColorWithFraction_ofColor(darken, &NSColor::blackColor())
+            .unwrap_or(base)
+    };
+    tinted.colorWithAlphaComponent(alpha)
+}
+
+/// Draws a tall, silky edge aura feathering inward from the left or right side
+/// of the display, lighter when far and darker/deeper as the drag nears the edge.
+fn draw_ambient_aura(glow: LocalEdgeGlow, color: (f64, f64, f64)) {
+    let depth = smoothstep(f64::from(glow.intensity));
+    let spread: CGFloat = 22.0 + 74.0 * depth;
+    let peak_alpha: CGFloat = 0.38 * depth;
+    if peak_alpha <= 0.002 {
+        return;
+    }
+    let edge_x = glow.edge.origin.x + glow.edge.size.width / 2.0;
+    let (clip_x, clip_w, rx) = match glow.side {
+        GlowSide::Left => (glow.edge.origin.x, spread, spread),
+        GlowSide::Right => (
+            glow.edge.origin.x + glow.edge.size.width - spread,
+            spread,
+            spread,
+        ),
+    };
+    let clip = NSRect::new(
+        NSPoint::new(clip_x, glow.edge.origin.y),
+        NSSize::new(clip_w, glow.edge.size.height),
+    );
+    let c0 = aura_color(color, depth, peak_alpha);
+    let c1 = aura_color(color, depth * 0.85, peak_alpha * 0.36);
+    let c2 = aura_color(color, depth * 0.5, 0.0);
+    let colors = NSArray::from_retained_slice(&[c0, c1, c2]);
+    let Some(wash) = NSGradient::initWithColors(NSGradient::alloc(), &colors) else {
+        return;
+    };
+
+    let Some(ctx) = NSGraphicsContext::currentContext() else {
+        return;
+    };
+    ctx.saveGraphicsState();
+    NSBezierPath::clipRect(clip);
+
+    // Full-height silky linear edge wash.
+    match glow.side {
+        GlowSide::Left => wash.drawInRect_angle(clip, 0.0),
+        GlowSide::Right => wash.drawInRect_angle(clip, 180.0),
+    }
+
+    // Subtle pointer-centered bloom so the aura stays anchored to cursor height.
+    let bloom_alpha = peak_alpha * 0.24;
+    let b0 = aura_color(color, depth, bloom_alpha);
+    let b1 = aura_color(color, depth * 0.8, bloom_alpha * 0.30);
+    let b2 = aura_color(color, depth * 0.5, 0.0);
+    let bloom_colors = NSArray::from_retained_slice(&[b0, b1, b2]);
+    if let Some(bloom) = NSGradient::initWithColors(NSGradient::alloc(), &bloom_colors) {
+        let vertical_radius: CGFloat = (glow.edge.size.height * 0.34).clamp(150.0, 320.0);
+        let transform = NSAffineTransform::transform();
+        transform.translateXBy_yBy(edge_x, glow.focus_y);
+        transform.scaleXBy_yBy(rx / vertical_radius, 1.0);
+        transform.concat();
+        bloom.drawFromCenter_radius_toCenter_radius_options(
+            NSPoint::new(0.0, 0.0),
+            0.0,
+            NSPoint::new(0.0, 0.0),
+            vertical_radius,
+            NSGradientDrawingOptions::empty(),
+        );
+    }
+    ctx.restoreGraphicsState();
+}
 
 impl DragView {
     fn new(
@@ -352,18 +465,26 @@ impl DragView {
 /// How long the refusal symbol takes to fade out after the drag ends.
 const REFUSAL_FADE: f64 = 0.15;
 
+/// Asymmetric aura enter/exit durations (`better-motion`: exit shorter than enter).
+const AURA_FADE_IN: f64 = 0.18;
+const AURA_FADE_OUT: f64 = 0.12;
+
 /// The feedback drawn while a window is dragged by its title bar: an
-/// insertion line where a release would put it, or the `nosign` symbol
-/// beside the pointer where a release would be refused.
+/// insertion line where a release would put it, a display-edge proximity aura
+/// when off-screen columns exist on that side, or the `nosign` symbol beside
+/// the pointer where a release would be refused.
 ///
-/// Like [`OverlayManager`], it keeps one click-through window per display,
-/// because one window cannot reliably span displays. Each draws only the
-/// part of the shape on its display.
+/// Keeps separate click-through windows per display for the line/refusal and
+/// for the display-edge aura, so the aura fades in and out smoothly even while
+/// an insertion line or refusal symbol remains visible.
 pub struct DragOverlay {
     mtm: MainThreadMarker,
     symbol: Option<Retained<NSImage>>,
     /// Indexed in lockstep with `NSScreen::screens`.
     overlays: Vec<(Retained<NSWindow>, Retained<DragView>)>,
+    /// Independent per-display windows for the display-edge proximity aura:
+    /// `(window, view, showing)`.
+    auras: Vec<(Retained<NSWindow>, Retained<DragView>, bool)>,
     /// Whether the refusal symbol shows, so hiding fades it out.
     refusing: bool,
 }
@@ -374,6 +495,7 @@ impl DragOverlay {
             mtm,
             symbol: refusal_symbol(),
             overlays: Vec::new(),
+            auras: Vec::new(),
             refusing: false,
         }
     }
@@ -412,12 +534,91 @@ impl DragOverlay {
             window.orderFront(None::<&AnyObject>);
         }
     }
+
+    /// Idempotent aura fade-out so repeated `set_glow(None, _)` calls never
+    /// cut off an in-flight 120 ms fade.
+    fn fade_out_auras(&mut self) {
+        for (window, _, showing) in &mut self.auras {
+            if *showing {
+                fade_aura(window, AURA_FADE_OUT, 0.0);
+                *showing = false;
+            }
+        }
+    }
 }
 
 impl DragOverlayApi for DragOverlay {
     fn show_line(&mut self, line: IRect, color: (f64, f64, f64)) {
         self.show(line, |rect| DragMark::Line { rect, color });
         self.refusing = false;
+    }
+
+    fn set_glow(&mut self, glow: Option<EdgeGlow>, color: (f64, f64, f64)) {
+        let Some(glow) = glow else {
+            self.fade_out_auras();
+            return;
+        };
+        let screens = NSScreen::screens(self.mtm);
+        if self.auras.len() != screens.len() {
+            for (window, _, _) in self.auras.drain(..) {
+                window.orderOut(None::<&AnyObject>);
+            }
+        }
+        let edge_cocoa = cocoa_frame(self.mtm, glow.edge);
+        let focus_cocoa = cocoa_frame(
+            self.mtm,
+            IRect::new(
+                glow.edge.min.x,
+                glow.focus_y,
+                glow.edge.min.x + 1,
+                glow.focus_y + 1,
+            ),
+        );
+
+        for (i, screen) in (&screens).into_iter().enumerate() {
+            let frame = screen.frame();
+            if i == self.auras.len() {
+                let window = make_overlay_window(self.mtm, frame, OverlayLevel::DimOverlay);
+                let view = DragView::new(self.mtm, frame, None);
+                window.setContentView(Some(&view));
+                window.setAlphaValue(0.0);
+                self.auras.push((window, view, false));
+            }
+            let (window, view, showing) = &mut self.auras[i];
+            if window.frame() != frame {
+                window.setFrame_display(frame, false);
+            }
+            if !rects_intersect(edge_cocoa, frame) {
+                if *showing {
+                    fade_aura(window, AURA_FADE_OUT, 0.0);
+                    *showing = false;
+                }
+                continue;
+            }
+            let edge = cocoa_to_local_flipped(edge_cocoa, frame);
+            let focus = cocoa_to_local_flipped(focus_cocoa, frame);
+            view.ivars().mark.set(Some(DragMark::Aura {
+                glow: LocalEdgeGlow {
+                    edge,
+                    focus_y: focus.origin.y,
+                    side: glow.side,
+                    intensity: glow.intensity,
+                },
+                color,
+            }));
+            view.setNeedsDisplay(true);
+            if !*showing {
+                window.orderFront(None::<&AnyObject>);
+                // Keep any visible insertion line or refusal symbol above the aura.
+                if let Some((mark_window, _)) = self.overlays.get(i)
+                    && mark_window.isVisible()
+                {
+                    mark_window.orderFront(None::<&AnyObject>);
+                }
+                fade_aura(window, AURA_FADE_IN, 1.0);
+                *showing = true;
+            }
+        }
     }
 
     fn show_refusal(&mut self, square: IRect) {
@@ -443,6 +644,9 @@ impl DragOverlayApi for DragOverlay {
         for (window, _) in self.overlays.drain(..) {
             window.orderOut(None::<&AnyObject>);
         }
+        for (window, _, _) in self.auras.drain(..) {
+            window.orderOut(None::<&AnyObject>);
+        }
         self.refusing = false;
     }
 }
@@ -452,6 +656,20 @@ impl DragOverlayApi for DragOverlay {
 fn fade(window: &NSWindow, duration: f64, alpha: f64) {
     NSAnimationContext::beginGrouping();
     NSAnimationContext::currentContext().setDuration(duration);
+    window.animator().setAlphaValue(alpha);
+    NSAnimationContext::endGrouping();
+}
+
+/// Animates an aura window's opacity over `duration` seconds using the
+/// `cubic-bezier(0.2, 0, 0, 1)` ease-out curve.
+fn fade_aura(window: &NSWindow, duration: f64, alpha: f64) {
+    NSAnimationContext::beginGrouping();
+    let ctx = NSAnimationContext::currentContext();
+    ctx.setDuration(duration);
+    if duration > 0.0 {
+        let curve = CAMediaTimingFunction::functionWithControlPoints(0.2, 0.0, 0.0, 1.0);
+        ctx.setTimingFunction(Some(&curve));
+    }
     window.animator().setAlphaValue(alpha);
     NSAnimationContext::endGrouping();
 }
