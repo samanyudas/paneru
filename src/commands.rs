@@ -1643,22 +1643,119 @@ fn stepped_heights(heights: &[i32], floors: &[i32], position: usize, height: i32
     stepped
 }
 
-/// Toggles the focused window between managed (tiled) and floating.
+type ManageWorkspaces<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut LayoutStrip,
+        Has<ActiveWorkspaceMarker>,
+        &'static ChildOf,
+        Has<NativeFullscreenMarker>,
+    ),
+>;
+
+/// Floats a specific tiled window by macOS window ID without depending on focus.
+/// No-op if the window does not exist, is already unmanaged, or is fullscreen.
+#[allow(clippy::too_many_arguments)]
+fn float_window_by_id(
+    target_id: crate::platform::WinID,
+    windows: &Windows,
+    apps: &Query<&Application>,
+    workspaces: &mut ManageWorkspaces,
+    displays: &Query<(&Display, Option<&DockPosition>)>,
+    config: &Config,
+    overrides: &mut TileOverrides,
+    commands: &mut Commands,
+) {
+    let Some((_, entity)) = windows.find(target_id) else {
+        return;
+    };
+    let Some((window, entity, unmanaged)) = windows.get_managed(entity) else {
+        return;
+    };
+    let app = windows
+        .parent_of(entity)
+        .and_then(|parent| apps.get(parent).ok());
+    if unmanaged.is_some()
+        || window.is_full_screen()
+        || window.is_minimized()
+        || app.is_some_and(|app| app.is_hidden())
+        || workspaces
+            .iter()
+            .any(|(strip, _, _, is_fs)| is_fs && strip.contains(entity))
+    {
+        return;
+    }
+    let rule_floating =
+        app.is_some_and(|app| WindowProperties::new(app, window, config).floating());
+    overrides.forget(window.id());
+    let inactive_strip = workspaces
+        .iter()
+        .find(|(strip, active, _, _)| !active && strip.contains(entity))
+        .and_then(|(strip, _, _, _)| {
+            strip
+                .index_of(entity)
+                .ok()
+                .map(|index| crate::ecs::PreviousManagedStrip {
+                    workspace_id: strip.id(),
+                    virtual_index: strip.virtual_index,
+                    index,
+                    rejoin: crate::ecs::Rejoin::AnyRow,
+                })
+        });
+    if let Some((mut strip, _, child_of, _)) = workspaces
+        .iter_mut()
+        .find(|(strip, _, _, _)| strip.maximized(entity).is_some())
+        && let Ok((display, dock)) = displays.get(child_of.parent())
+    {
+        let viewport = display.actual_display_bounds(dock, config);
+        restore_tiled(entity, &mut strip, RestoreTo::Float, viewport, commands);
+    }
+    if let Ok(mut entity_commands) = commands.get_entity(entity) {
+        if rule_floating {
+            entity_commands.try_remove::<crate::ecs::ManualPlacementOverride>();
+        } else {
+            entity_commands.try_insert(crate::ecs::ManualPlacementOverride::Float);
+        }
+        entity_commands.try_insert(Unmanaged::Floating);
+        if let Some(previous) = inactive_strip {
+            entity_commands.try_insert(previous);
+        }
+    }
+}
+
+/// Toggles the focused window between managed (tiled) and floating, or floats a
+/// specific window by ID when given [`Operation::FloatId`].
 #[allow(clippy::too_many_arguments)]
 fn manage_window(
     mut messages: MessageReader<Event>,
     windows: Windows,
     apps: Query<&Application>,
-    mut workspaces: Query<(&mut LayoutStrip, Has<ActiveWorkspaceMarker>, &ChildOf)>,
+    mut workspaces: ManageWorkspaces,
     displays: Query<(&Display, Option<&DockPosition>)>,
     config: Res<Config>,
     mut overrides: ResMut<TileOverrides>,
     mut commands: Commands,
 ) {
-    if filter_window_operations(&mut messages, |op| matches!(op, Operation::Manage))
-        .next()
-        .is_none()
-    {
+    let Some(operation) = filter_window_operations(&mut messages, |op| {
+        matches!(op, Operation::Manage | Operation::FloatId(_))
+    })
+    .next()
+    .cloned() else {
+        return;
+    };
+
+    if let Operation::FloatId(target_id) = operation {
+        float_window_by_id(
+            target_id,
+            &windows,
+            &apps,
+            &mut workspaces,
+            &displays,
+            &config,
+            &mut overrides,
+            &mut commands,
+        );
         return;
     }
 
@@ -1714,9 +1811,9 @@ fn manage_window(
     // A maximized window is restored first, so it floats at the size it had
     // before.
     if !was_unmanaged
-        && let Some((mut strip, _, child_of)) = workspaces
+        && let Some((mut strip, _, child_of, _)) = workspaces
             .iter_mut()
-            .find(|(strip, _, _)| strip.maximized(entity).is_some())
+            .find(|(strip, _, _, _)| strip.maximized(entity).is_some())
         && let Ok((display, dock)) = displays.get(child_of.parent())
     {
         let viewport = display.actual_display_bounds(dock, &config);
@@ -1751,10 +1848,10 @@ fn manage_window(
     if was_unmanaged
         && !workspaces
             .iter()
-            .any(|(strip, _, _)| strip.contains(entity))
+            .any(|(strip, _, _, _)| strip.contains(entity))
         && let Some(mut strip) = workspaces
             .iter_mut()
-            .find_map(|(strip, active, _)| active.then_some(strip))
+            .find_map(|(strip, active, _, _)| active.then_some(strip))
     {
         strip.append(entity);
         commands.reshuffle_around(entity);

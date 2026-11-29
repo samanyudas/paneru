@@ -4133,3 +4133,78 @@ floating = true
         "deminimized window should follow the removed floating rule and tile"
     );
 }
+
+/// `Operation::FloatId` floats only the named window regardless of which window
+/// has focus, is idempotent on already-floating windows, and ignores unknown IDs.
+#[test]
+fn test_float_id_floats_only_target_window_regardless_of_focus() {
+    let mut harness = TestHarness::new()
+        .with_window(0, |w| w.title = "Target".into())
+        .with_window(1, |w| w.title = "Focused".into());
+    harness.run(vec![]);
+    harness.advance(Duration::from_millis(200));
+
+    harness.mock_state.focus_window(1);
+    harness.advance(Duration::from_millis(200));
+    assert_focused!(harness.world(), 1);
+    assert!(!is_floating(harness.world(), 0));
+    assert!(!is_floating(harness.world(), 1));
+
+    // Float window 0 by ID while window 1 holds focus.
+    harness.run(vec![Event::Command {
+        command: Command::Window(Operation::FloatId(0)),
+    }]);
+    harness.advance(Duration::from_millis(200));
+    assert!(is_floating(harness.world(), 0), "target window 0 floats");
+    assert!(
+        !is_floating(harness.world(), 1),
+        "focused window 1 stays tiled"
+    );
+
+    // Repeating FloatId on an already-floating window is idempotent (does not re-tile).
+    harness.run(vec![Event::Command {
+        command: Command::Window(Operation::FloatId(0)),
+    }]);
+    harness.advance(Duration::from_millis(200));
+    assert!(is_floating(harness.world(), 0), "second FloatId is a no-op");
+
+    // Unknown window ID is a clean no-op.
+    harness.run(vec![Event::Command {
+        command: Command::Window(Operation::FloatId(9999)),
+    }]);
+    harness.advance(Duration::from_millis(200));
+    assert!(!is_floating(harness.world(), 1));
+}
+
+/// If macOS minimizes a window in the same frame that `Operation::FloatId`
+/// arrives, `FloatId` (running in `PreUpdate`) must not float it before
+/// `WindowMinimized` (applied in `Update`) runs.
+#[test]
+fn test_float_id_ignores_window_minimized_in_same_frame() {
+    let mut harness = TestHarness::new()
+        .with_window(0, |w| w.title = "Target".into())
+        .with_window(1, |w| w.title = "Other".into());
+    harness.run(vec![]);
+    harness.advance(Duration::from_millis(200));
+    assert!(!is_floating(harness.world(), 0));
+
+    // macOS has already marked window 0 minimized; both notifications arrive in
+    // the same frame.
+    harness.mock_state.update_window(0, |w| w.minimized = true);
+    harness.run(vec![
+        Event::WindowMinimized { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::FloatId(0)),
+        },
+    ]);
+    harness.advance(Duration::from_millis(200));
+
+    // Deminimizing window 0 must restore it as tiled, not floating.
+    harness.mock_state.update_window(0, |w| w.minimized = false);
+    harness.run(vec![Event::WindowDeminimized { window_id: 0 }]);
+    harness.advance(Duration::from_millis(200));
+    assert!(
+        !is_floating(harness.world(), 0),
+        "window minimized in the same frame as FloatId must stay tiled on restore"
+    );
+}

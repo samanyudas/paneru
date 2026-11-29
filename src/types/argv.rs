@@ -105,6 +105,15 @@ fn parse_operation(argv: &[&str]) -> Result<Operation> {
         // `fullwidth` is the older name, which existing configs still bind.
         "maximize" | "fullwidth" => Operation::Maximize,
         "manage" => Operation::Manage,
+        "float" => match argument()? {
+            "id" if argv.len() == 3 => Operation::FloatId(
+                argv.get(2)
+                    .and_then(|id| id.parse::<i32>().ok())
+                    .filter(|id| *id > 0)
+                    .ok_or_else(err)?,
+            ),
+            _ => return Err(err()),
+        },
         "equalize" => Operation::Equalize,
         "balance" => Operation::Balance,
         "stack" => Operation::Stack(side_or(argv.get(1).copied(), Side::West)?),
@@ -264,6 +273,7 @@ impl Operation {
             Operation::Equalize => owned(&["equalize"]),
             Operation::Balance => owned(&["balance"]),
             Operation::Manage => owned(&["manage"]),
+            Operation::FloatId(id) => vec!["float".to_string(), "id".to_string(), id.to_string()],
             Operation::Stack(side) => owned(&["stack", side.token()]),
             Operation::Unstack(side) => owned(&["unstack", side.token()]),
             Operation::Consume => owned(&["consume"]),
@@ -397,6 +407,7 @@ mod tests {
             Operation::Equalize,
             Operation::Balance,
             Operation::Manage,
+            Operation::FloatId(42),
             Operation::Stack(Side::West),
             Operation::Stack(Side::East),
             Operation::Unstack(Side::West),
