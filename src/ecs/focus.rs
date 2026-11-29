@@ -174,6 +174,7 @@ pub(crate) struct PageHapticRequest;
 impl Plugin for FocusEventsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FocusHistory>();
+        app.init_resource::<RetainedStackSelection>();
         app.init_resource::<StackOrderWait>();
         app.add_message::<PageHapticRequest>();
         app.add_systems(
@@ -368,16 +369,28 @@ fn clear_pending_focus_layout(
 }
 
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[allow(clippy::too_many_arguments)]
 fn maintain_focus_singleton(
     trigger: On<Add<FocusedMarker>>,
     windows: Query<(Entity, &Window, Option<&ChildOf>, Has<FocusedMarker>)>,
     applications: Query<&Application>,
+    strips: Query<&LayoutStrip>,
     app_config: Option<Res<Config>>,
+    initializing: Option<Res<super::Initializing>>,
+    mut retained: Option<ResMut<RetainedStackSelection>>,
     mut config: GlobalState,
     mut history: ResMut<FocusHistory>,
     mut commands: Commands,
 ) {
     let focused_entity = trigger.event().entity;
+    if initializing.is_none()
+        && let Some(retained) = retained.as_deref_mut()
+        && let Some(Column::Stack(items)) = strips.iter().flat_map(LayoutStrip::columns).find(
+            |column| matches!(column, Column::Stack(items) if items.iter().any(|item| item.contains(focused_entity))),
+        )
+    {
+        retained.select(focused_entity, items);
+    }
     if let Ok((_, window, child_of, _)) = windows.get(focused_entity) {
         history.record_window_focus(focused_entity);
         if let Some(app_config) = app_config
@@ -1044,11 +1057,72 @@ const STACK_ORDER_WAIT: Duration = Duration::from_millis(500);
 #[derive(Default, Resource)]
 struct StackOrderWait(Option<Duration>);
 
-/// Keeps every top bar of an overlapping stack visible. Each lower window goes
-/// in front of the window above it, and the focused window goes in front of
-/// everything, so it shows its full content. Runs when focus enters or leaves
-/// a stacked window and when a strip's layout changes, so a window that loses
-/// focus returns to its place in the stack.
+/// The window most recently explicitly selected in each stack, kept in front of
+/// its stack mates after focus leaves the stack. Cleared on restart (never
+/// persisted) and whenever the retained member leaves its stack.
+#[derive(Default, Resource)]
+struct RetainedStackSelection {
+    seq: u64,
+    members: EntityHashMap<u64>,
+}
+
+impl RetainedStackSelection {
+    fn select(&mut self, entity: Entity, items: &[StackItem]) {
+        for item in items {
+            for member in item.window_iter() {
+                self.members.remove(&member);
+            }
+        }
+        self.seq += 1;
+        self.members.insert(entity, self.seq);
+    }
+
+    fn front_in(&self, items: &[StackItem]) -> Option<Entity> {
+        items
+            .iter()
+            .flat_map(StackItem::window_iter)
+            .filter_map(|entity| Some((entity, *self.members.get(&entity)?)))
+            .max_by_key(|(_, seq)| *seq)
+            .map(|(entity, _)| entity)
+    }
+
+    fn prune_outside_stacks(
+        &mut self,
+        strips: &Query<(Ref<LayoutStrip>, Has<ActiveWorkspaceMarker>)>,
+    ) {
+        self.members.retain(|entity, _| {
+            strips.iter().any(|(strip, _)| {
+                strip.columns().any(|column| {
+                    matches!(
+                        column,
+                        Column::Stack(items) if items.iter().any(|item| item.contains(*entity))
+                    )
+                })
+            })
+        });
+    }
+}
+
+fn overlapping_stack_order(
+    items: &[StackItem],
+    front: Option<Entity>,
+    shown: impl Fn(&StackItem) -> Option<Entity>,
+) -> Vec<Entity> {
+    let mut order = items.iter().filter_map(shown).collect::<Vec<_>>();
+    if let Some(front_entity) = front
+        && let Some(front_item) = items.iter().find(|item| item.contains(front_entity))
+        && let Some(index) = order.iter().position(|entity| front_item.contains(*entity))
+    {
+        let front_window = order.remove(index);
+        order.push(front_window);
+    }
+    order
+}
+
+/// Orders overlapping stacks so each lower window sits in front of the window
+/// above it, while keeping the focused or last-selected window of each stack in
+/// front of its stack mates after focus leaves the stack. Runs when focus enters
+/// or leaves a stacked window and when a strip's layout changes.
 ///
 /// `AXRaise` puts a window of an app in the background just below the
 /// frontmost app's focused window. macOS shows the focused window in front a
@@ -1066,11 +1140,12 @@ struct StackOrderWait(Option<Duration>);
 #[allow(clippy::too_many_arguments)]
 fn order_overlapping_stacks(
     mut changes: FocusChanges,
-    strips: Query<Ref<LayoutStrip>, With<ActiveWorkspaceMarker>>,
+    strips: Query<(Ref<LayoutStrip>, Has<ActiveWorkspaceMarker>)>,
     windows: Query<(&Window, &LayoutPosition, &Bounds, &ChildOf)>,
     apps: Query<&Application>,
     focused: Query<Entity, With<FocusedMarker>>,
     window_manager: Res<WindowManager>,
+    mut retained: ResMut<RetainedStackSelection>,
     mut wait: ResMut<StackOrderWait>,
     time: Res<Time>,
     mut applied: Local<Vec<Vec<Entity>>>,
@@ -1103,6 +1178,9 @@ fn order_overlapping_stacks(
         }),
     };
     let focus = focused.iter().next();
+    // Prune retained members that are no longer in any stack (closed,
+    // unstacked, dragged out, floated, or maximized).
+    retained.prune_outside_stacks(&strips);
     let front_to_back = window_manager.windows_on_screen().unwrap_or_default();
     let shows_in_front = |entity: Entity, others: &[Entity]| {
         let position = |entity| {
@@ -1118,7 +1196,10 @@ fn order_overlapping_stacks(
     };
 
     let mut back_to_front = vec![];
-    for strip in &strips {
+    for (strip, active) in &strips {
+        if !active {
+            continue;
+        }
         for column in strip.columns() {
             let Column::Stack(items) = column else {
                 continue;
@@ -1131,16 +1212,13 @@ fn order_overlapping_stacks(
             if !affected {
                 continue;
             }
+            let front = focus
+                .filter(|entity| items.iter().any(|item| item.contains(*entity)))
+                .or_else(|| retained.front_in(items));
             let tops = items.iter().filter_map(StackItem::top).collect::<Vec<_>>();
             let tabbed_display = tops.iter().any(|top| strip.is_tabbed_display(*top));
-            let order = (!tabbed_display && stack_overlaps(&tops, &frame)).then(|| {
-                let mut order = items.iter().filter_map(shown).collect::<Vec<_>>();
-                if let Some(index) = order.iter().position(|entity| Some(*entity) == focus) {
-                    let focused = order.remove(index);
-                    order.push(focused);
-                }
-                order
-            });
+            let order = (!tabbed_display && stack_overlaps(&tops, &frame))
+                .then(|| overlapping_stack_order(items, front, shown));
             let waiting = !waited_long_enough
                 && focus
                     .zip(order.as_ref())
