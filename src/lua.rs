@@ -244,6 +244,7 @@ pub fn drain_lua_outbox(
                 // effects a TOML reload does.
                 if let (Some(config), Some(built)) = (config.as_mut(), worker.built_config()) {
                     config.replace_inner_from(&built);
+                    config.mark_reloaded();
                     // The inner swap does not mutably dereference the resource.
                     config.set_changed();
                     apply_config_side_effects(config, &mut displays, &windows, &applications);

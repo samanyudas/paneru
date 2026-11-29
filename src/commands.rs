@@ -1690,17 +1690,27 @@ fn manage_window(
         unmanaged.is_some()
     );
     let was_unmanaged = unmanaged.is_some();
+    let rule_floating =
+        app.is_some_and(|app| WindowProperties::new(app, window, &config).floating());
     // Tiling a window that a floating rule matches overrides the rule for that
-    // window alone, until it floats again or closes.
-    match app {
-        Some(app)
-            if matches!(unmanaged, Some(Unmanaged::Floating))
-                && WindowProperties::new(app, window, &config).floating() =>
+    // window alone, until it floats again or closes. Floating a window that
+    // rules/defaults keep tiled likewise records a manual Float override until
+    // the user tiles it again or closes it.
+    let manual_override = if was_unmanaged {
+        if let Some(app) = app
+            && matches!(unmanaged, Some(Unmanaged::Floating))
+            && rule_floating
         {
             overrides.remember(window, app);
+            Some(crate::ecs::ManualPlacementOverride::Tile)
+        } else {
+            overrides.forget(window.id());
+            None
         }
-        _ => overrides.forget(window.id()),
-    }
+    } else {
+        overrides.forget(window.id());
+        (!rule_floating).then_some(crate::ecs::ManualPlacementOverride::Float)
+    };
     // A maximized window is restored first, so it floats at the size it had
     // before.
     if !was_unmanaged
@@ -1719,6 +1729,11 @@ fn manage_window(
         );
     }
     if let Ok(mut entity_commands) = commands.get_entity(entity) {
+        if let Some(choice) = manual_override {
+            entity_commands.try_insert(choice);
+        } else {
+            entity_commands.try_remove::<crate::ecs::ManualPlacementOverride>();
+        }
         if was_unmanaged {
             entity_commands.try_remove::<Unmanaged>();
         } else {

@@ -412,6 +412,10 @@ pub fn register_triggers(app: &mut bevy::app::App) {
                 .after(triggers::refresh_configuration_trigger)
                 .run_if(resource_changed::<Config>)
                 .run_if(not(resource_exists::<Initializing>)),
+            triggers::refresh_window_placement
+                .after(triggers::refresh_configuration_trigger)
+                .run_if(resource_changed::<Config>)
+                .run_if(not(resource_exists::<Initializing>)),
             triggers::theme_change_trigger,
             triggers::prune_dead_strip_entries,
         )
@@ -1555,6 +1559,15 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
     Ok(app)
 }
 
+/// A user's explicit Float or Tile choice for an open window. It takes priority
+/// over window rules on live config reloads until the user toggles it back or
+/// closes the window.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManualPlacementOverride {
+    Float,
+    Tile,
+}
+
 pub(crate) struct WindowProperties {
     params: Vec<WindowParams>,
     resizable: bool,
@@ -1567,12 +1580,18 @@ impl WindowProperties {
         let bundle_id = app.bundle_id().unwrap_or_default();
         let title = window.title().unwrap_or_default();
         // ponytail: a transient AX failure here yields None, so rules keyed on
-        // role/subrole silently miss this window and are never re-matched.
+        // role/subrole/identifier silently miss this window and are never re-matched.
         // Retry the match once the role becomes readable if this bites.
         let role = window.role().ok();
         let subrole = window.subrole().ok();
-        let params =
-            config.find_window_properties(&title, &bundle_id, role.as_deref(), subrole.as_deref());
+        let identifier = window.identifier().ok().filter(|id| !id.is_empty());
+        let params = config.find_window_properties(
+            &title,
+            &bundle_id,
+            role.as_deref(),
+            subrole.as_deref(),
+            identifier.as_deref(),
+        );
         let has_floating_rule = params.iter().any(|props| props.floating.is_some());
         let mounted_disk_image =
             !has_floating_rule && bundle_id == "com.apple.finder" && window.is_mounted_disk_image();

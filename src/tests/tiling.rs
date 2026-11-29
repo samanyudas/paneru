@@ -3858,3 +3858,278 @@ fn test_closing_window_left_of_focus_clamps_to_secondary_display_origin() {
         })
         .run(commands);
 }
+
+fn reload_toml_config(world: &mut World, toml: &str) {
+    let test = std::thread::current()
+        .name()
+        .unwrap_or_default()
+        .replace("::", "-");
+    let path = std::env::temp_dir().join(format!(
+        "paneru-window-rules-{}-{test}.toml",
+        std::process::id(),
+    ));
+    std::fs::write(&path, toml).expect("writing temp config");
+    let reloaded = world.resource_mut::<Config>().reload_config(&path);
+    std::fs::remove_file(&path).expect("removing temp config");
+    reloaded.expect("reloading temp config");
+}
+
+fn is_floating(world: &mut World, id: crate::platform::WinID) -> bool {
+    let mut query = world.query::<(&Window, Option<&crate::ecs::Unmanaged>)>();
+    query
+        .iter(world)
+        .find(|(w, _)| w.id() == id)
+        .is_some_and(|(_, u)| matches!(u, Some(crate::ecs::Unmanaged::Floating)))
+}
+
+/// Adding, editing, and removing window rules updates already-open matching
+/// windows immediately using the remaining rules and normal defaults.
+#[test]
+fn test_config_reload_updates_open_windows_on_rule_add_edit_remove() {
+    let commands = vec![
+        Event::Command {
+            command: Command::PrintState,
+        }, // 0: initial tiled state
+        Event::Command {
+            command: Command::PrintState,
+        }, // 1: after adding floating rule for preview identifier
+        Event::Command {
+            command: Command::PrintState,
+        }, // 2: after editing rule to floating = false
+        Event::Command {
+            command: Command::PrintState,
+        }, // 3: after floating again
+        Event::Command {
+            command: Command::PrintState,
+        }, // 4: after removing rule (returns to normal tiled default)
+    ];
+
+    TestHarness::new()
+        .with_window(0, |w| {
+            w.title = "Preview A".into();
+            w.identifier = "editor-preview".into();
+        })
+        .with_window(1, |w| {
+            w.title = "Preview B".into();
+            w.identifier = "editor-preview".into();
+        })
+        .with_window(2, |w| {
+            w.title = "Document".into();
+            w.identifier = "editor-doc".into();
+        })
+        .on_iteration(0, |world, _state| {
+            assert!(!is_floating(world, 0));
+            assert!(!is_floating(world, 1));
+            assert!(!is_floating(world, 2));
+            reload_toml_config(
+                world,
+                r#"
+[windows.previews]
+title = ".*"
+identifier = "editor-preview"
+floating = true
+"#,
+            );
+        })
+        .on_iteration(1, |world, _state| {
+            assert!(is_floating(world, 0), "preview 0 should float on rule add");
+            assert!(is_floating(world, 1), "preview 1 should float on rule add");
+            assert!(!is_floating(world, 2), "document should stay tiled");
+            reload_toml_config(
+                world,
+                r#"
+[windows.previews]
+title = ".*"
+identifier = "editor-preview"
+floating = false
+"#,
+            );
+        })
+        .on_iteration(2, |world, _state| {
+            assert!(!is_floating(world, 0), "preview 0 should tile on rule edit");
+            assert!(!is_floating(world, 1), "preview 1 should tile on rule edit");
+            assert!(!is_floating(world, 2));
+            reload_toml_config(
+                world,
+                r#"
+[windows.previews]
+title = ".*"
+identifier = "editor-preview"
+floating = true
+"#,
+            );
+        })
+        .on_iteration(3, |world, _state| {
+            assert!(is_floating(world, 0));
+            assert!(is_floating(world, 1));
+            reload_toml_config(world, "[options]\n");
+        })
+        .on_iteration(4, |world, _state| {
+            assert!(
+                !is_floating(world, 0),
+                "preview 0 should tile on rule removal"
+            );
+            assert!(
+                !is_floating(world, 1),
+                "preview 1 should tile on rule removal"
+            );
+            assert!(!is_floating(world, 2));
+        })
+        .run(commands);
+}
+
+/// Manual Float and manual Tile choices take priority over rule edits and
+/// removals for that open window until the user cancels the override.
+#[test]
+fn test_config_reload_respects_manual_float_and_tile_overrides() {
+    let initial = Config::try_from(
+        r#"
+[windows.previews]
+title = ".*"
+identifier = "editor-preview"
+floating = true
+"#,
+    )
+    .expect("initial config parses");
+
+    let mut harness = TestHarness::new()
+        .with_config(initial)
+        .with_window(0, |w| {
+            w.title = "Preview".into();
+            w.identifier = "editor-preview".into();
+        })
+        .with_window(1, |w| {
+            w.title = "Document".into();
+            w.identifier = "editor-doc".into();
+        });
+    harness.run(vec![]);
+    harness.advance(Duration::from_millis(200));
+
+    assert!(is_floating(harness.world(), 0));
+    assert!(!is_floating(harness.world(), 1));
+
+    // Manually tile window 0 against its floating rule.
+    harness.mock_state.focus_window(0);
+    harness.advance(Duration::from_millis(200));
+    harness.run(vec![Event::Command {
+        command: Command::Window(Operation::Manage),
+    }]);
+    harness.advance(Duration::from_millis(200));
+    assert!(!is_floating(harness.world(), 0), "window 0 manually tiled");
+
+    // Manually float window 1 against tiled default.
+    harness.mock_state.focus_window(1);
+    harness.advance(Duration::from_millis(200));
+    harness.run(vec![Event::Command {
+        command: Command::Window(Operation::Manage),
+    }]);
+    harness.advance(Duration::from_millis(200));
+    assert!(is_floating(harness.world(), 1), "window 1 manually floated");
+
+    // Reload config with rules contradicting both manual overrides.
+    reload_toml_config(
+        harness.world(),
+        r#"
+[windows.previews]
+title = ".*"
+identifier = "editor-preview"
+floating = true
+
+[windows.docs]
+title = ".*"
+identifier = "editor-doc"
+floating = false
+"#,
+    );
+    harness.advance(Duration::from_millis(200));
+    assert!(
+        !is_floating(harness.world(), 0),
+        "manual Tile override must survive config reload"
+    );
+    assert!(
+        is_floating(harness.world(), 1),
+        "manual Float override must survive config reload"
+    );
+
+    // Cancel manual Float on window 1 by tiling it again.
+    harness.mock_state.focus_window(1);
+    harness.advance(Duration::from_millis(200));
+    harness.run(vec![Event::Command {
+        command: Command::Window(Operation::Manage),
+    }]);
+    harness.advance(Duration::from_millis(200));
+    assert!(
+        !is_floating(harness.world(), 1),
+        "manual Float override cancelled"
+    );
+
+    // Reload with a floating rule for window 1: now it follows the rule.
+    reload_toml_config(
+        harness.world(),
+        r#"
+[windows.previews]
+title = ".*"
+identifier = "editor-preview"
+floating = true
+
+[windows.docs]
+title = ".*"
+identifier = "editor-doc"
+floating = true
+"#,
+    );
+    harness.advance(Duration::from_millis(200));
+    assert!(
+        !is_floating(harness.world(), 0),
+        "manual Tile override still holds for window 0"
+    );
+    assert!(
+        is_floating(harness.world(), 1),
+        "window 1 follows new rule after manual Float override was cancelled"
+    );
+}
+
+/// Removing a floating rule while a window is minimized clears its
+/// `FloatsWhenRestored` marker so deminimizing tiles it under the current rules.
+#[test]
+fn test_config_reload_updates_minimized_window_restore_state() {
+    let initial = Config::try_from(
+        r#"
+[windows.previews]
+title = ".*"
+identifier = "editor-preview"
+floating = true
+"#,
+    )
+    .expect("initial config parses");
+
+    let mut harness = TestHarness::new()
+        .with_config(initial)
+        .with_window(0, |w| {
+            w.title = "Preview".into();
+            w.identifier = "editor-preview".into();
+        })
+        .with_window(1, |w| {
+            w.title = "Document".into();
+            w.identifier = "editor-doc".into();
+        });
+    harness.run(vec![]);
+    harness.advance(Duration::from_millis(200));
+    assert!(is_floating(harness.world(), 0));
+
+    // Minimize the floating preview window.
+    harness.run(vec![Event::WindowMinimized { window_id: 0 }]);
+    harness.advance(Duration::from_millis(200));
+
+    // Remove the floating rule while window 0 is minimized.
+    reload_toml_config(harness.world(), "[options]\n");
+    harness.advance(Duration::from_millis(200));
+
+    // Deminimize window 0: it should tile instead of restoring as floating.
+    harness.run(vec![Event::WindowDeminimized { window_id: 0 }]);
+    harness.advance(Duration::from_millis(200));
+    assert!(
+        !is_floating(harness.world(), 0),
+        "deminimized window should follow the removed floating rule and tile"
+    );
+}

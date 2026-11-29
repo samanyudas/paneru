@@ -150,6 +150,130 @@ pub(super) fn refresh_window_padding(
     }
 }
 
+type ReloadPlacementWindows<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Window,
+        &'static ChildOf,
+        Option<&'static Unmanaged>,
+        Option<&'static crate::ecs::ManualPlacementOverride>,
+    ),
+>;
+
+type ReloadPlacementStrips<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut LayoutStrip,
+        &'static ChildOf,
+        Has<ActiveWorkspaceMarker>,
+        Has<crate::ecs::NativeFullscreenMarker>,
+    ),
+>;
+
+/// Re-applies floating/tiled window rules to already-open windows after a live
+/// config reload (TOML or Lua), using the remaining rules and normal defaults.
+///
+/// Manual Float or Tile overrides take priority until the user cancels them or
+/// closes the window. Minimized windows update their `FloatsWhenRestored`
+/// marker so deminimizing honors the current rules; hidden windows re-evaluate
+/// rules when their app shows again, and native-fullscreen windows are left on
+/// their fullscreen strip.
+#[allow(clippy::too_many_arguments)]
+#[instrument(level = Level::DEBUG, skip_all)]
+pub(super) fn refresh_window_placement(
+    windows: ReloadPlacementWindows,
+    apps: Query<&Application>,
+    mut workspaces: ReloadPlacementStrips,
+    displays: Query<(&Display, Option<&DockPosition>)>,
+    overrides: Res<TileOverrides>,
+    config: Res<Config>,
+    mut last_generation: bevy::ecs::system::Local<u64>,
+    mut commands: Commands,
+) {
+    let generation = config.reload_generation();
+    if *last_generation == generation {
+        return;
+    }
+    *last_generation = generation;
+
+    for (entity, window, child_of, unmanaged, manual_override) in &windows {
+        if matches!(unmanaged, Some(Unmanaged::Hidden))
+            || window.is_full_screen()
+            || workspaces
+                .iter()
+                .any(|(strip, _, _, is_fs)| is_fs && strip.contains(entity))
+        {
+            continue;
+        }
+        let Ok(app) = apps.get(child_of.parent()) else {
+            continue;
+        };
+        if manual_override.is_some() || overrides.contains(window, app) {
+            continue;
+        }
+        let desired_floating = WindowProperties::new(app, window, &config).floating();
+        if matches!(unmanaged, Some(Unmanaged::Minimized)) {
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                if desired_floating {
+                    entity_commands.try_insert(FloatsWhenRestored);
+                } else {
+                    entity_commands.try_remove::<FloatsWhenRestored>();
+                }
+            }
+            continue;
+        }
+        let is_floating = matches!(unmanaged, Some(Unmanaged::Floating));
+        if !is_floating && desired_floating {
+            let inactive_strip = workspaces
+                .iter()
+                .find(|(strip, _, active, _)| !active && strip.contains(entity))
+                .and_then(|(strip, _, _, _)| {
+                    strip
+                        .index_of(entity)
+                        .ok()
+                        .map(|index| PreviousManagedStrip {
+                            workspace_id: strip.id(),
+                            virtual_index: strip.virtual_index,
+                            index,
+                            rejoin: Rejoin::AnyRow,
+                        })
+                });
+            if let Some((mut strip, strip_parent, _, _)) = workspaces
+                .iter_mut()
+                .find(|(strip, _, _, _)| strip.maximized(entity).is_some())
+                && let Ok((display, dock)) = displays.get(strip_parent.parent())
+            {
+                let viewport = display.actual_display_bounds(dock, &config);
+                crate::ecs::maximize::restore_tiled(
+                    entity,
+                    &mut strip,
+                    crate::ecs::layout::RestoreTo::Float,
+                    viewport,
+                    &mut commands,
+                );
+            }
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_insert(Unmanaged::Floating);
+                // `window_unmanaged_trigger` records `Rejoin::VisibleRow`; for a
+                // window on an inactive strip, allow a later rule removal to
+                // return it to its original strip instead of pulling it onto the
+                // active one.
+                if let Some(previous) = inactive_strip {
+                    entity_commands.try_insert(previous);
+                }
+            }
+        } else if is_floating
+            && !desired_floating
+            && let Ok(mut entity_commands) = commands.get_entity(entity)
+        {
+            entity_commands.try_remove::<Unmanaged>();
+        }
+    }
+}
+
 /// Computes the passthrough keybinding set for the given window/app and
 /// publishes it to the input thread. Called on focus change and config reload.
 pub(super) fn update_passthrough(window: &Window, app: &Application, config: &Config) {
@@ -162,7 +286,7 @@ pub(super) fn update_passthrough(window: &Window, app: &Application, config: &Co
 /// thread.
 pub(super) fn update_bundle_passthrough(bundle_id: &str, config: &Config) {
     let keys = config
-        .find_window_properties("", bundle_id, None, None)
+        .find_window_properties("", bundle_id, None, None, None)
         .into_iter()
         .flat_map(|p| p.passthrough_keys().to_vec())
         .collect();

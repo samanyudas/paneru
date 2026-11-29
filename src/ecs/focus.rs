@@ -1917,6 +1917,7 @@ bindings_passthrough = ["ctrl-h"]
         win_api
             .expect_subrole()
             .returning(|| Ok("AXStandardWindow".into()));
+        win_api.expect_identifier().returning(|| Ok(String::new()));
         win_api.expect_is_resizable().returning(|| true);
         win_api
             .expect_is_above_ordinary_windows()
@@ -1931,7 +1932,7 @@ bindings_passthrough = ["ctrl-h"]
             .id();
 
         let expected =
-            config.find_window_properties("Ghostty", "com.mitchellh.ghostty", None, None)[0]
+            config.find_window_properties("Ghostty", "com.mitchellh.ghostty", None, None, None)[0]
                 .passthrough_keys()
                 .to_vec();
         assert_eq!(expected.len(), 1);

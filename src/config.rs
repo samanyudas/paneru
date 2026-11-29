@@ -12,7 +12,10 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     ptr::NonNull,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
     time::Duration,
 };
 use stdext::function_name;
@@ -329,6 +332,7 @@ pub fn parse_command(argv: &[&str]) -> Result<Command> {
 #[derive(Clone, Debug, Resource)]
 pub struct Config {
     inner: Arc<ArcSwap<InnerConfig>>,
+    reload_generation: Arc<AtomicU64>,
 }
 
 impl Config {
@@ -345,6 +349,7 @@ impl Config {
         let input = read_to_string(path)?;
         Ok(Config {
             inner: Arc::new(ArcSwap::from_pointee(InnerConfig::new(&input)?)),
+            reload_generation: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -356,6 +361,7 @@ impl Config {
             inner: Arc::new(ArcSwap::from_pointee(InnerConfig::new(
                 DEFAULT_CONFIGURATION,
             )?)),
+            reload_generation: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -380,6 +386,7 @@ impl Config {
         let input = read_to_string(path)?;
         let new = InnerConfig::new(&input)?;
         self.inner.store(Arc::new(new));
+        self.mark_reloaded();
         Ok(())
     }
 
@@ -389,6 +396,17 @@ impl Config {
     #[cfg(feature = "lua")]
     pub(crate) fn replace_inner_from(&self, other: &Config) {
         self.inner.store(other.inner.load_full());
+    }
+
+    /// Records that this config was reloaded after startup so live-reload
+    /// systems distinguish reloads from initial resource insertion.
+    pub(crate) fn mark_reloaded(&self) {
+        self.reload_generation.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    /// Monotonic count of reloads applied to this `Config` since startup.
+    pub(crate) fn reload_generation(&self) -> u64 {
+        self.reload_generation.load(AtomicOrdering::Relaxed)
     }
 
     /// Returns a read guard to the inner `InnerConfig` for read-only access.
@@ -447,10 +465,12 @@ impl Config {
     }
 
     /// Finds window properties for a window.
-    /// It iterates through configured window parameters and returns all matching rules.
-    /// A rule matches when its title regex matches and each of its bundle ID, role
-    /// and subrole (if set) equals the window's. A rule's role or subrole never
-    /// matches a window that reports none.
+    /// It iterates through configured window parameters and returns all matching rules,
+    /// ordered from narrowest (most specific) to broadest, breaking ties by the order
+    /// the rules appear in configuration.
+    /// A rule matches when its title regex matches and each of its bundle ID, role,
+    /// subrole, and accessibility identifier (if set) equals the window's. A rule's
+    /// role, subrole, or identifier never matches a window that reports none.
     ///
     /// # Arguments
     ///
@@ -458,37 +478,49 @@ impl Config {
     /// * `bundle_id` - The bundle identifier of the application owning the window.
     /// * `role` - The window's accessibility role, if it reports one.
     /// * `subrole` - The window's accessibility subrole, if it reports one.
+    /// * `identifier` - The window's accessibility identifier (`AXIdentifier`), if it reports one.
     ///
     /// # Returns
     ///
-    /// A `Vec<WindowParams>` containing all matching window rules.
+    /// A `Vec<WindowParams>` containing all matching window rules in precedence order.
     pub fn find_window_properties(
         &self,
         title: &str,
         bundle_id: &str,
         role: Option<&str>,
         subrole: Option<&str>,
+        identifier: Option<&str>,
     ) -> Vec<WindowParams> {
-        self.inner()
+        let mut matched = self
+            .inner()
             .windows
             .as_ref()
             .map(|windows| {
                 windows
-                    .values()
+                    .iter()
+                    .map(|(_, params)| params)
                     .filter(|params| {
                         let bundle_match =
                             params.bundle_id.as_ref().map(|id| id.as_str() == bundle_id);
                         let role_match = params.role.as_deref().map(|r| Some(r) == role);
                         let subrole_match = params.subrole.as_deref().map(|s| Some(s) == subrole);
+                        let identifier_match = params
+                            .identifier
+                            .as_deref()
+                            .map(|id| Some(id) == identifier);
                         bundle_match.is_none_or(|m| m)
                             && role_match.is_none_or(|m| m)
                             && subrole_match.is_none_or(|m| m)
+                            && identifier_match.is_none_or(|m| m)
                             && params.title.is_match(title)
                     })
                     .cloned()
                     .collect::<Vec<_>>()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Stable sort preserves configuration order for equally specific rules.
+        matched.sort_by_key(|a| std::cmp::Reverse(a.specificity()));
+        matched
     }
 
     /// Returns `true` if any window rule for the given bundle ID requests that the
@@ -498,7 +530,7 @@ impl Config {
             let Some(bundle_id) = process.bundle_id() else {
                 return false;
             };
-            windows.values().any(|params| {
+            windows.iter().any(|(_, params)| {
                 params
                     .bundle_id
                     .as_ref()
@@ -1185,6 +1217,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             inner: Arc::new(ArcSwap::from_pointee(InnerConfig::default())),
+            reload_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -1195,6 +1228,7 @@ impl TryFrom<&str> for Config {
     fn try_from(input: &str) -> std::result::Result<Self, Self::Error> {
         Ok(Config {
             inner: Arc::new(ArcSwap::from_pointee(InnerConfig::new(input)?)),
+            reload_generation: Arc::new(AtomicU64::new(0)),
         })
     }
 }
@@ -1204,13 +1238,16 @@ impl From<(MainOptions, Vec<WindowParams>)> for Config {
         Self {
             inner: Arc::new(ArcSwap::from_pointee(InnerConfig {
                 options,
-                windows: params
-                    .into_iter()
-                    .enumerate()
-                    .map(|(nr, param)| Some((format!("param{nr}"), param)))
-                    .collect(),
+                windows: Some(
+                    params
+                        .into_iter()
+                        .enumerate()
+                        .map(|(nr, param)| (format!("param{nr}"), param))
+                        .collect(),
+                ),
                 ..Default::default()
             })),
+            reload_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -1247,6 +1284,68 @@ impl OneOrMore {
     }
 }
 
+/// Deserializes `[windows]` entries as an ordered list so equally specific rules
+/// break ties deterministically in the order they appear in configuration.
+fn deserialize_ordered_windows<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<(String, WindowParams)>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OrderedWindowsVisitor;
+
+    impl<'de> de::Visitor<'de> for OrderedWindowsVisitor {
+        type Value = Vec<(String, WindowParams)>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a map of window rules")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: de::MapAccess<'de>,
+        {
+            let mut entries = Vec::new();
+            while let Some((key, value)) = map.next_entry()? {
+                entries.push((key, value));
+            }
+            Ok(entries)
+        }
+    }
+
+    struct OptionOrderedWindowsVisitor;
+
+    impl<'de> de::Visitor<'de> for OptionOrderedWindowsVisitor {
+        type Value = Option<Vec<(String, WindowParams)>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an optional map of window rules")
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer
+                .deserialize_map(OrderedWindowsVisitor)
+                .map(Some)
+        }
+
+        fn visit_map<A>(self, map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: de::MapAccess<'de>,
+        {
+            OrderedWindowsVisitor.visit_map(map).map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(OptionOrderedWindowsVisitor)
+}
+
 /// `InnerConfig` holds the actual configuration data parsed from a file, including options, keybindings, and window parameters.
 /// It is typically accessed via an `Arc<RwLock<InnerConfig>>` within the `Config` struct.
 #[derive(Deserialize, Debug, Default)]
@@ -1256,7 +1355,8 @@ struct InnerConfig {
     options: MainOptions,
     #[serde(default)]
     bindings: HashMap<String, OneOrMore>,
-    windows: Option<HashMap<String, WindowParams>>,
+    #[serde(default, deserialize_with = "deserialize_ordered_windows")]
+    windows: Option<Vec<(String, WindowParams)>>,
     decorations: Option<decorations::DecorationsOptions>,
     default_workspaces: Option<u32>,
     swipe: Option<swipe::SwipeOptions>,
@@ -1333,7 +1433,7 @@ impl InnerConfig {
 
         // Resolve passthrough keybinding strings into (keycode, modifiers) pairs.
         if let Some(windows) = &mut config.windows {
-            for params in windows.values_mut() {
+            for (_, params) in windows.iter_mut() {
                 for input in &params.bindings_passthrough {
                     match resolve_keybinding_str(input, virtual_keys) {
                         Ok(pair) => params.parsed_passthrough.push(pair),
@@ -1350,8 +1450,8 @@ impl InnerConfig {
         !self.bindings.is_empty()
             || self.windows.as_ref().is_some_and(|windows| {
                 windows
-                    .values()
-                    .any(|params| !params.bindings_passthrough.is_empty())
+                    .iter()
+                    .any(|(_, params)| !params.bindings_passthrough.is_empty())
             })
     }
 }
@@ -1712,7 +1812,7 @@ width = "complement_focused"
 "#,
     )
     .expect("dynamic width rule parses");
-    let width = config.find_window_properties("Window 1", "", None, None)[0]
+    let width = config.find_window_properties("Window 1", "", None, None, None)[0]
         .width
         .expect("matched width rule");
     assert_eq!(width.ratio(Some(0.25)), 0.75);
@@ -1729,7 +1829,7 @@ width = 0.5
 "#,
     )
     .expect("fixed width rule still parses");
-    let width = config.find_window_properties("Window 1", "", None, None)[0]
+    let width = config.find_window_properties("Window 1", "", None, None, None)[0]
         .width
         .expect("matched width rule");
     assert_eq!(width.ratio(Some(0.25)), 0.5);
@@ -1749,6 +1849,9 @@ pub struct WindowParams {
     /// An optional accessibility subrole (e.g. `AXStandardWindow`, `AXDialog`) the
     /// window must report exactly.
     subrole: Option<String>,
+    /// An optional accessibility identifier (`AXIdentifier`) the window must report
+    /// exactly.
+    identifier: Option<String>,
     /// If `true`, the window will be managed as a floating window (not tiled).
     pub floating: Option<bool>,
     /// If `true`, force the process/window to be managed even if macOS reports it as
@@ -1787,6 +1890,7 @@ impl WindowParams {
             bundle_id,
             role: None,
             subrole: None,
+            identifier: None,
             floating: None,
             manage: None,
             index: None,
@@ -1799,6 +1903,17 @@ impl WindowParams {
             bindings_passthrough: Vec::new(),
             parsed_passthrough: Vec::new(),
         }
+    }
+
+    /// Number of narrowing matcher fields this rule specifies. Higher values
+    /// win when multiple rules match the same window.
+    fn specificity(&self) -> u8 {
+        let has_title_filter = !matches!(self.title.as_str(), ".*" | "^.*$" | "");
+        u8::from(self.bundle_id.is_some())
+            + u8::from(self.identifier.is_some())
+            + u8::from(self.role.is_some())
+            + u8::from(self.subrole.is_some())
+            + u8::from(has_title_filter)
     }
 
     /// Returns the resolved passthrough keybindings for this window rule.
@@ -1903,20 +2018,25 @@ pub(crate) fn config_from_lua(lua: &mlua::Lua, value: mlua::Value) -> mlua::Resu
 
     let mut inner: InnerConfig = lua.from_value(value)?;
     inner.bindings.clear();
+    // Keyed Lua tables have unspecified iteration order; sort by rule key for
+    // deterministic equal-specificity tie-breaking (TOML preserves file order).
+    if let Some(windows) = &mut inner.windows {
+        windows.sort_by(|a, b| a.0.cmp(&b.0));
+    }
 
     // Resolve window passthrough chords into keycodes, mirroring the TOML
     // second pass. `parsed_passthrough` is `#[serde(skip)]`, so it starts empty.
     let needs_keys = inner.windows.as_ref().is_some_and(|windows| {
         windows
-            .values()
-            .any(|params| !params.bindings_passthrough.is_empty())
+            .iter()
+            .any(|(_, params)| !params.bindings_passthrough.is_empty())
     });
     if needs_keys {
         // The primed keymap, not a fresh one: this runs on the Lua worker, and
         // generating it goes through Carbon/TIS. See [`prime_virtual_keymap`].
         let virtual_keys = virtual_keymap();
         if let Some(windows) = &mut inner.windows {
-            for params in windows.values_mut() {
+            for (_, params) in windows.iter_mut() {
                 for chord in &params.bindings_passthrough {
                     match resolve_keybinding_str(chord, virtual_keys) {
                         Ok(pair) => params.parsed_passthrough.push(pair),
@@ -1929,6 +2049,7 @@ pub(crate) fn config_from_lua(lua: &mlua::Lua, value: mlua::Value) -> mlua::Resu
 
     Ok(Config {
         inner: Arc::new(ArcSwap::from_pointee(inner)),
+        reload_generation: Arc::new(AtomicU64::new(0)),
     })
 }
 
@@ -2417,6 +2538,7 @@ index = 1
             InnerConfig::parse_config_with_virtual_keys(input, &virtual_keys)
                 .expect("Failed to parse config"),
         )),
+        reload_generation: Arc::new(AtomicU64::new(0)),
     };
     let find_key = |k| {
         virtual_keycode()
@@ -2506,8 +2628,13 @@ index = 1
         Some(Command::Window(Operation::Resize(ResizeDirection::Shrink)))
     ));
 
-    let props =
-        config.find_window_properties("picture in picture", "com.something.apple", None, None);
+    let props = config.find_window_properties(
+        "picture in picture",
+        "com.something.apple",
+        None,
+        None,
+        None,
+    );
     assert_eq!(props[0].floating, Some(true));
     assert_eq!(props[0].index, Some(1));
 
@@ -2537,6 +2664,7 @@ window_virtualsendnum_3 = "cmd + alt + shift - 3"
             InnerConfig::parse_config_with_virtual_keys(input, &virtual_keys)
                 .expect("Failed to parse config"),
         )),
+        reload_generation: Arc::new(AtomicU64::new(0)),
     };
     let find_key = |k| {
         virtual_keycode()
@@ -2572,6 +2700,7 @@ window_maximize = "ctrl+alt-m"
             InnerConfig::parse_config_with_virtual_keys(input, &virtual_keys)
                 .expect("Failed to parse config"),
         )),
+        reload_generation: Arc::new(AtomicU64::new(0)),
     };
     let bound = |name: &str| {
         let keycode = keycode_for_key_name(name, &virtual_keys).unwrap();
@@ -2596,6 +2725,7 @@ window_focus_east = "ctrl+alt-rigtharrow"
             InnerConfig::parse_config_with_virtual_keys(input, &virtual_keys)
                 .expect("an unknown key must not reject the whole file"),
         )),
+        reload_generation: Arc::new(AtomicU64::new(0)),
     };
     let keycode = |name: &str| keycode_for_key_name(name, &virtual_keys).unwrap();
     let chord = Modifiers::CTRL | Modifiers::ALT;
@@ -2627,6 +2757,7 @@ window_focus_west = "ctrl+alt-h"
             InnerConfig::parse_config_with_virtual_keys(input, &virtual_keys)
                 .expect("an unknown command must not reject the whole file"),
         )),
+        reload_generation: Arc::new(AtomicU64::new(0)),
     };
     let keycode = |name: &str| keycode_for_key_name(name, &virtual_keys).unwrap();
     let chord = Modifiers::LCTRL | Modifiers::LALT;
@@ -2740,6 +2871,7 @@ window_unstack_west = "alt - 6"
             InnerConfig::parse_config_with_virtual_keys(input, &virtual_keys)
                 .expect("Failed to parse config"),
         )),
+        reload_generation: Arc::new(AtomicU64::new(0)),
     };
     let bound = |key: char| {
         let keycode = virtual_keycode()
@@ -2866,6 +2998,7 @@ fn test_grid_ratios() {
         bundle_id: None,
         role: None,
         subrole: None,
+        identifier: None,
         floating: None,
         manage: None,
         index: None,
@@ -3090,13 +3223,19 @@ floating = true
         "com.hegenberg.BetterTouchTool",
         None,
         None,
+        None,
     );
     assert_eq!(props.len(), 1);
     assert_eq!(props[0].manage, Some(true));
 
     // Screenshot window matches the floating rule.
-    let props =
-        config.find_window_properties("Screenshot 1", "com.hegenberg.BetterTouchTool", None, None);
+    let props = config.find_window_properties(
+        "Screenshot 1",
+        "com.hegenberg.BetterTouchTool",
+        None,
+        None,
+        None,
+    );
     assert_eq!(props.len(), 1);
     assert_eq!(props[0].floating, Some(true));
 }
@@ -3133,7 +3272,7 @@ dont_focus = true
     let config = Config::try_from(input).expect("config should parse");
     let matched = |title, bundle_id, role, subrole| {
         let mut names = config
-            .find_window_properties(title, bundle_id, role, subrole)
+            .find_window_properties(title, bundle_id, role, subrole, None)
             .iter()
             .map(|params| {
                 if params.floating == Some(true) {
@@ -3342,7 +3481,7 @@ mod lua_setup_tests {
                 windows = { term = { title = "kitty", bindings_passthrough = { "ctrl+alt-h" } } },
             }"#,
         );
-        let rules = config.find_window_properties("kitty", "", None, None);
+        let rules = config.find_window_properties("kitty", "", None, None, None);
         assert_eq!(rules.len(), 1);
         assert!(
             !rules[0].passthrough_keys().is_empty(),
@@ -3380,17 +3519,24 @@ mod lua_setup_tests {
             }"#,
         );
 
-        let rules = config.find_window_properties("Save", "", Some("AXWindow"), Some("AXDialog"));
+        let rules =
+            config.find_window_properties("Save", "", Some("AXWindow"), Some("AXDialog"), None);
         assert_eq!(rules.len(), 1, "only the subrole rule matches a dialog");
         assert_eq!(rules[0].floating, Some(true));
 
-        let rules = config.find_window_properties("Sheet", "", Some("AXSheet"), None);
+        let rules = config.find_window_properties("Sheet", "", Some("AXSheet"), None, None);
         assert_eq!(rules.len(), 1, "only the role rule matches a sheet");
         assert_eq!(rules[0].index, Some(2));
 
         assert!(
             config
-                .find_window_properties("Main", "", Some("AXWindow"), Some("AXStandardWindow"))
+                .find_window_properties(
+                    "Main",
+                    "",
+                    Some("AXWindow"),
+                    Some("AXStandardWindow"),
+                    None,
+                )
                 .is_empty(),
             "neither rule matches a standard window"
         );
@@ -3401,6 +3547,121 @@ mod lua_setup_tests {
         let lua = Lua::new();
         assert!(config_from_lua(&lua, mlua::Value::Integer(3)).is_err());
     }
+}
+
+#[test]
+fn test_window_rules_match_identifier_and_precedence() {
+    let input = r#"
+[windows.global_gaps]
+title = ".*"
+horizontal_padding = 4
+
+[windows.app_wide]
+bundle_id = "com.example.editor"
+title = ".*"
+floating = true
+dont_focus = true
+
+[windows.preview_kind]
+bundle_id = "com.example.editor"
+identifier = "preview-panel"
+title = ".*"
+floating = false
+"#;
+    let config = Config::try_from(input).expect("config should parse");
+
+    // Narrower identifier rule wins for `floating` (false), while falling back
+    // to the app-wide rule for `dont_focus` (true) and global rule for padding.
+    let preview = config.find_window_properties(
+        "Preview — Draft.md",
+        "com.example.editor",
+        Some("AXWindow"),
+        Some("AXStandardWindow"),
+        Some("preview-panel"),
+    );
+    assert_eq!(preview.len(), 3);
+    assert_eq!(preview.iter().find_map(|p| p.floating), Some(false));
+    assert_eq!(preview.iter().find_map(|p| p.dont_focus), Some(true));
+    assert_eq!(preview.iter().find_map(|p| p.horizontal_padding), Some(4));
+
+    // A document window without the preview identifier misses the narrower rule
+    // and gets the app-wide floating = true rule.
+    let doc = config.find_window_properties(
+        "Draft.md",
+        "com.example.editor",
+        Some("AXWindow"),
+        Some("AXStandardWindow"),
+        Some("document-window"),
+    );
+    assert_eq!(doc.len(), 2);
+    assert_eq!(doc.iter().find_map(|p| p.floating), Some(true));
+
+    // A window with no identifier never matches a rule that requires one.
+    let no_id = config.find_window_properties(
+        "Untitled",
+        "com.example.editor",
+        Some("AXWindow"),
+        Some("AXStandardWindow"),
+        None,
+    );
+    assert_eq!(no_id.len(), 2);
+    assert_eq!(no_id.iter().find_map(|p| p.floating), Some(true));
+}
+
+#[test]
+fn test_window_rules_equal_specificity_uses_config_order() {
+    let input = r#"
+[windows.first_rule]
+bundle_id = "com.example.app"
+title = "Preview"
+floating = true
+
+[windows.second_rule]
+bundle_id = "com.example.app"
+subrole = "AXDialog"
+title = ".*"
+floating = false
+dont_focus = true
+"#;
+    let config = Config::try_from(input).expect("config should parse");
+    // Both rules have specificity 2 (bundle_id + one window-kind matcher).
+    // `first_rule` appears earlier so its `floating = true` wins; `second_rule`
+    // still supplies `dont_focus = true` because `first_rule` left it unset.
+    let props = config.find_window_properties(
+        "Preview",
+        "com.example.app",
+        Some("AXWindow"),
+        Some("AXDialog"),
+        None,
+    );
+    assert_eq!(props.len(), 2);
+    assert_eq!(props.iter().find_map(|p| p.floating), Some(true));
+    assert_eq!(props.iter().find_map(|p| p.dont_focus), Some(true));
+
+    // Reversing their order flips the tie-breaker.
+    let reversed = r#"
+[windows.second_rule]
+bundle_id = "com.example.app"
+subrole = "AXDialog"
+title = ".*"
+floating = false
+dont_focus = true
+
+[windows.first_rule]
+bundle_id = "com.example.app"
+title = "Preview"
+floating = true
+"#;
+    let config = Config::try_from(reversed).expect("config should parse");
+    let props = config.find_window_properties(
+        "Preview",
+        "com.example.app",
+        Some("AXWindow"),
+        Some("AXDialog"),
+        None,
+    );
+    assert_eq!(props.iter().find_map(|p| p.floating), Some(false));
+    assert_eq!(props.iter().find_map(|p| p.dont_focus), Some(true));
 }
 
 #[test]
