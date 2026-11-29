@@ -24,8 +24,8 @@ use std::pin::Pin;
 use tracing::{Level, debug, error, info, instrument, trace, warn};
 
 use super::{
-    FocusedMarker, MouseHeldMarker, PointerFollowsFocus, SystemTheme, Timeout, Unmanaged,
-    VerifyFocus, WindowFocusQuestion,
+    DragReleasedOutsideMarker, FocusedMarker, MouseHeldMarker, PointerFollowsFocus, SystemTheme,
+    Timeout, Unmanaged, VerifyFocus, WindowFocusQuestion,
 };
 use crate::commands::visible_floating_entities;
 use crate::config::Config;
@@ -680,8 +680,9 @@ fn detect_focus_rejection(
 #[allow(clippy::too_many_arguments)]
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn autocenter_window_on_focus(
-    focused: Single<Entity, Added<FocusedMarker>>,
+    focused: Single<(Entity, Has<PointerFollowsFocus>), Added<FocusedMarker>>,
     mouse_held: Query<&MouseHeldMarker>,
+    released_outside: Query<(Entity, &DragReleasedOutsideMarker)>,
     drag: Option<Res<DragState>>,
     restored: Query<&RestoreFocusMarker>,
     strips: Query<(Option<&RepositionMarker>, Option<&Scrolling>), With<LayoutStrip>>,
@@ -689,7 +690,7 @@ fn autocenter_window_on_focus(
     active_display: ActiveDisplay,
     mut ctx: WindowCtx,
 ) {
-    let entity = *focused;
+    let (entity, from_command) = *focused;
 
     // Skip auto-centering when this focus came from a workspace restore, since
     // the strip is already at its saved origin. window_focused_trigger and
@@ -704,6 +705,26 @@ fn autocenter_window_on_focus(
     // A pressed window waits for the release. Another window that gains focus
     // meanwhile, as an app switch during a file drag does, shows now.
     if mouse_held.iter().any(|held| held.0 == entity) {
+        return;
+    }
+    // macOS activates an unfocused window on mouse-up after a content drag out
+    // of it. Leave the strip where the user dropped instead of yanking the
+    // drop target away. Keep the guard alive on match so duplicate focus
+    // acknowledgments in `apply_window_focus` are also absorbed; command focus
+    // or a new `MouseDown` clears it.
+    let mut suppressed_post_drag = false;
+    for (marker_entity, released) in &released_outside {
+        if released.0 == entity {
+            if from_command {
+                if let Ok(mut entity_commands) = ctx.commands.get_entity(marker_entity) {
+                    entity_commands.try_despawn();
+                }
+            } else {
+                suppressed_post_drag = true;
+            }
+        }
+    }
+    if suppressed_post_drag {
         return;
     }
     // Preserve the held window's position and the settling drop's chosen position.

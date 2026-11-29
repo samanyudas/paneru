@@ -19,9 +19,10 @@ use tracing::{Level, debug, error, info, instrument, trace, warn};
 
 use super::{
     AboveOrdinaryCheck, ActiveDisplayMarker, AwaitingHandle, AwaitsTitleMatch, BProcess,
-    DepartureConfirmed, FloatsWhenRestored, FocusedMarker, FrontSwitchQuestion,
-    MissionControlActive, OpenedHidden, PreviousManagedStrip, Rejoin, SelectedVirtualMarker,
-    SpawnWindowTrigger, StrayFocusEvent, SystemTheme, Timeout, Unmanaged, WindowFocusQuestion,
+    DepartureConfirmed, DragReleasedOutsideMarker, FloatsWhenRestored, FocusedMarker,
+    FrontSwitchQuestion, MissionControlActive, MouseHeldMarker, OpenedHidden, PreviousManagedStrip,
+    Rejoin, SelectedVirtualMarker, SpawnWindowTrigger, StrayFocusEvent, SystemTheme, Timeout,
+    Unmanaged, WindowFocusQuestion,
 };
 use crate::config::{Config, FocusOnClose};
 use crate::ecs::display::size_for_arrival;
@@ -483,9 +484,12 @@ const FRONT_SWITCH_ANSWER_SEC: u64 = 2;
 /// Reads the answers to [`FrontSwitchQuestion`]s, and focuses the window each
 /// app named. An app that failed to answer is asked again each frame, until
 /// the question's [`Timeout`] ends.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn answer_front_switch(
     mut questions: Populated<(Entity, &mut FrontSwitchQuestion)>,
     applications: Query<&Application>,
+    released_outside: Query<(Entity, &DragReleasedOutsideMarker)>,
+    windows: Windows,
     window_manager: Res<WindowManager>,
     mut config: GlobalState,
     mut commands: Commands,
@@ -504,6 +508,20 @@ pub(super) fn answer_front_switch(
                 entity_commands.try_despawn();
             }
             continue;
+        }
+        // Keep a post-drag release guard alive while this app's front-switch
+        // focus query is pending and across the focus notification it emits.
+        for (guard_entity, guard) in &released_outside {
+            if windows
+                .get(guard.0)
+                .and_then(|window| windows.find_parent(window.id()))
+                .is_some_and(|(_, _, parent)| parent == question.app)
+            {
+                let refreshed = Timeout::new(Duration::from_millis(250), None, &mut commands);
+                if let Ok(mut entity_commands) = commands.get_entity(guard_entity) {
+                    entity_commands.try_insert(refreshed);
+                }
+            }
         }
         let answer = question
             .answer
@@ -584,7 +602,7 @@ const WINDOW_FOCUS_ANSWER_SEC: u64 = 2;
 
 /// Applies one `WindowFocused` notification once the app's `focused_window_id`
 /// answer has arrived (or failed).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn apply_window_focus(
     window_id: WinID,
     parent: Entity,
@@ -592,6 +610,8 @@ fn apply_window_focus(
     answer: crate::errors::Result<WinID>,
     workspaces: &mut Query<(Entity, &mut LayoutStrip, Has<ActiveWorkspaceMarker>)>,
     restore_guards: &Query<(Entity, &RestoreFocusMarker)>,
+    released_outside: &Query<(Entity, &DragReleasedOutsideMarker)>,
+    mouse_held: &Query<&MouseHeldMarker>,
     focus_history: &mut FocusHistory,
     global_state: &GlobalState,
     ctx: &mut WindowCtx,
@@ -723,8 +743,19 @@ fn apply_window_focus(
         }
     }
 
+    let mut drag_released_focus = false;
+    for (guard_entity, guard) in released_outside {
+        if guard.0 == entity {
+            drag_released_focus = true;
+        } else if let Ok(mut entity_commands) = ctx.commands.get_entity(guard_entity) {
+            entity_commands.try_despawn();
+        }
+    }
+
+    let held_focus = mouse_held.iter().any(|held| held.0 == entity);
+
     if already_focused {
-        if restored_focus {
+        if restored_focus || drag_released_focus || held_focus {
             return;
         }
         // A repeat focus event for the window that already holds focus (a
@@ -762,6 +793,8 @@ pub(super) fn window_focused_trigger(
     questions: Query<(Entity, &WindowFocusQuestion)>,
     mut workspaces: Query<(Entity, &mut LayoutStrip, Has<ActiveWorkspaceMarker>)>,
     restore_guards: Query<(Entity, &RestoreFocusMarker)>,
+    released_outside: Query<(Entity, &DragReleasedOutsideMarker)>,
+    mouse_held: Query<&MouseHeldMarker>,
     mut focus_history: ResMut<FocusHistory>,
     global_state: GlobalState,
     mut ctx: WindowCtx,
@@ -837,6 +870,8 @@ pub(super) fn window_focused_trigger(
                 answer,
                 &mut workspaces,
                 &restore_guards,
+                &released_outside,
+                &mouse_held,
                 &mut focus_history,
                 &global_state,
                 &mut ctx,
@@ -870,6 +905,8 @@ pub(super) fn window_focused_trigger(
                 result,
                 &mut workspaces,
                 &restore_guards,
+                &released_outside,
+                &mouse_held,
                 &mut focus_history,
                 &global_state,
                 &mut ctx,
@@ -880,6 +917,20 @@ pub(super) fn window_focused_trigger(
             // instance 10-50 ms for Chromium, or up to the 250 ms timeout).
             // Wait for its real answer on a later frame instead of skipping
             // stale-focus and native-tab redirection.
+            if let Some((_, target_entity)) = ctx.windows.find(window_id) {
+                for (guard_entity, guard) in &released_outside {
+                    if guard.0 == target_entity {
+                        let extended = Timeout::new(
+                            Duration::from_secs(WINDOW_FOCUS_ANSWER_SEC),
+                            None,
+                            &mut ctx.commands,
+                        );
+                        if let Ok(mut entity_commands) = ctx.commands.get_entity(guard_entity) {
+                            entity_commands.try_insert(extended);
+                        }
+                    }
+                }
+            }
             let timeout = Timeout::new(
                 Duration::from_secs(WINDOW_FOCUS_ANSWER_SEC),
                 None,
