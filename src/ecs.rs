@@ -1139,6 +1139,12 @@ pub struct SkipReshuffle(pub bool);
 #[derive(Component)]
 pub struct MouseHeldMarker(pub Entity);
 
+/// Marks a window whose mouse-down was released outside its shown bounds (such
+/// as dragging content into a neighbor). Suppresses a trailing macOS
+/// focus-on-mouse-up reshuffle for that window until its short timeout expires.
+#[derive(Component)]
+pub struct DragReleasedOutsideMarker(pub Entity);
+
 /// Resource indicating whether Mission Control is currently active.
 #[derive(Resource)]
 pub struct MissionControlActive(pub bool);

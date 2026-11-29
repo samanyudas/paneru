@@ -10,7 +10,9 @@ use bevy::time::Time;
 use std::time::{Duration, Instant};
 use tracing::{debug, trace};
 
-use super::{MouseHeldMarker, Timeout};
+use super::{
+    DragReleasedOutsideMarker, FrontSwitchQuestion, MouseHeldMarker, Timeout, WindowFocusQuestion,
+};
 use crate::config::Config;
 use crate::ecs::drag::DragState;
 use crate::ecs::focus::PendingFocusLayout;
@@ -266,6 +268,7 @@ fn mouse_down_trigger(
     displays: Query<(&Display, Option<&DockPosition>)>,
     window_manager: Res<WindowManager>,
     mouse_held: Query<Entity, With<MouseHeldMarker>>,
+    released_outside: Query<Entity, With<DragReleasedOutsideMarker>>,
     mut ctx: WindowCtx,
 ) {
     for InputEvent(event) in messages.read() {
@@ -308,9 +311,14 @@ fn mouse_down_trigger(
             }
         }
 
-        // Clean up any stale marker from a previous click.
+        // Clean up any stale markers from a previous click or drag release.
         for held in &mouse_held {
             if let Ok(mut entity_commands) = ctx.commands.get_entity(held) {
+                entity_commands.try_despawn();
+            }
+        }
+        for stale in &released_outside {
+            if let Ok(mut entity_commands) = ctx.commands.get_entity(stale) {
                 entity_commands.try_despawn();
             }
         }
@@ -342,27 +350,63 @@ fn mouse_down_trigger(
 
 /// Handles mouse-up events. Triggers the deferred reshuffle so the clicked
 /// window slides into view after the user releases the button. A title-bar
-/// drop that awaits confirmation or just finished owns its placement, and a
-/// window that lost focus while held leaves the strip to the window that has it.
+/// drop that awaits confirmation or just finished owns its placement, a
+/// window that lost focus while held leaves the strip to the window that has
+/// it, and a release outside the pressed window's shown bounds (such as
+/// dragging content into a neighbor) leaves the strip where the user dropped.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn mouse_up_trigger(
     mut messages: MessageReader<InputEvent>,
     mouse_held: Query<(Entity, &MouseHeldMarker)>,
     focused: Query<(), With<FocusedMarker>>,
+    focus_questions: Query<&WindowFocusQuestion>,
+    front_switch_questions: Query<&FrontSwitchQuestion>,
+    windows: Windows,
+    window_manager: Res<WindowManager>,
     drag: Option<Res<DragState>>,
     mut commands: Commands,
 ) {
+    const POST_DRAG_FOCUS_SUPPRESS_MS: u64 = 250;
+    const DEFERRED_FOCUS_SUPPRESS_SEC: u64 = 2;
+
     for InputEvent(event) in messages.read() {
-        if !matches!(event, Event::MouseUp { .. }) {
+        let Event::MouseUp { point, .. } = event else {
             continue;
-        }
+        };
 
         let dropped = drag.as_ref().and_then(|drag| match &**drag {
             DragState::Released { press, .. } => Some(press.window),
             _ => drag.settling_window(),
         });
+        let released_window_id = (!mouse_held.is_empty())
+            .then(|| window_manager.find_window_at_point(point).ok())
+            .flatten();
         for (held_entity, marker) in &mouse_held {
-            if dropped != Some(marker.0) && focused.contains(marker.0) {
-                commands.reshuffle_around(marker.0);
+            let pressed = windows
+                .get(marker.0)
+                .and_then(|window| windows.find_parent(window.id()));
+            let released_inside = released_window_id
+                .is_some_and(|wid| pressed.is_some_and(|(window, _, _)| window.id() == wid));
+            if dropped != Some(marker.0) {
+                if released_inside {
+                    if focused.contains(marker.0) {
+                        commands.reshuffle_around(marker.0);
+                    }
+                } else {
+                    let has_pending_question = pressed.is_some_and(|(window, _, parent)| {
+                        focus_questions
+                            .iter()
+                            .any(|q| q.window_id == window.id() || q.app == parent)
+                            || front_switch_questions.iter().any(|q| q.app == parent)
+                    });
+                    let duration = if has_pending_question {
+                        Duration::from_secs(DEFERRED_FOCUS_SUPPRESS_SEC)
+                    } else {
+                        Duration::from_millis(POST_DRAG_FOCUS_SUPPRESS_MS)
+                    };
+                    let timeout = Timeout::new(duration, None, &mut commands);
+                    commands.spawn((DragReleasedOutsideMarker(marker.0), timeout));
+                }
             }
             if let Ok(mut entity_commands) = commands.get_entity(held_entity) {
                 entity_commands.try_despawn();
