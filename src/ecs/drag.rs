@@ -392,30 +392,31 @@ pub(crate) fn overlay_shape(state: &DragState, snapshot: &LayoutSnapshot) -> Opt
 
 /// Computes the display-edge proximity gradient for `state`.
 ///
-/// Shows only along the left or right side of the display when off-screen
-/// columns actually exist on that side (so you can tell whether you can scroll
-/// or switch further left/right), and ramps continuously from `0.0` (far) to
-/// `1.0` (right at the display edge). Never shows between windows in the
-/// middle of the display or when already at the end of the strip.
+/// Shows only along the left or right physical side of the display when
+/// off-screen columns actually exist on that side (so you can tell whether you
+/// can scroll or switch further left/right), and ramps continuously from `0.0`
+/// (far) to `1.0` (right at the display edge). Never shows between windows in
+/// the middle of the display or when already at the end of the strip.
 #[allow(clippy::cast_precision_loss)]
 pub(crate) fn edge_glow(state: &DragState, snapshot: &LayoutSnapshot) -> Option<EdgeGlow> {
     let DragState::Dragging(drag) = state else {
         return None;
     };
     let display = snapshot.display_under(drag.pointer)?;
-    let viewport = display.viewport;
+    let (bounds, viewport) = (display.bounds, display.viewport);
+    let other_window = |col: &ColumnSnap| !col.holds(drag.window) || col.bands.len() > 1;
     let has_left = display
         .columns
         .iter()
-        .any(|col| !col.holds(drag.window) && col.x.start < viewport.min.x);
+        .any(|col| other_window(col) && col.x.start < viewport.min.x);
     let has_right = display
         .columns
         .iter()
-        .any(|col| !col.holds(drag.window) && col.x.end > viewport.max.x);
+        .any(|col| other_window(col) && col.x.end > viewport.max.x);
 
-    let reach = EDGE_GLOW_REACH.min((viewport.width() / 3).max(1));
+    let reach = EDGE_GLOW_REACH;
     let left_prox = if has_left {
-        let dist = (drag.pointer.x - viewport.min.x).max(0);
+        let dist = (drag.pointer.x - bounds.min.x).max(0);
         if dist < reach {
             1.0 - (dist as f32 / reach as f32)
         } else {
@@ -425,7 +426,7 @@ pub(crate) fn edge_glow(state: &DragState, snapshot: &LayoutSnapshot) -> Option<
         0.0
     };
     let right_prox = if has_right {
-        let dist = (viewport.max.x - drag.pointer.x).max(0);
+        let dist = (bounds.max.x - drag.pointer.x).max(0);
         if dist < reach {
             1.0 - (dist as f32 / reach as f32)
         } else {
@@ -436,13 +437,13 @@ pub(crate) fn edge_glow(state: &DragState, snapshot: &LayoutSnapshot) -> Option<
     };
 
     let (side, intensity, edge_x) = if left_prox >= right_prox && left_prox > 0.0 {
-        (GlowSide::Left, left_prox, viewport.min.x)
+        (GlowSide::Left, left_prox, bounds.min.x)
     } else if right_prox > 0.0 {
-        (GlowSide::Right, right_prox, viewport.max.x)
+        (GlowSide::Right, right_prox, bounds.max.x)
     } else {
         return None;
     };
-    let x = line_across(edge_x, viewport.min.x..viewport.max.x)?;
+    let x = line_across(edge_x, bounds.min.x..bounds.max.x)?;
     let edge = IRect::new(x.start, viewport.min.y, x.end, viewport.max.y);
     let focus_y = drag.pointer.y.clamp(viewport.min.y, viewport.max.y);
     Some(EdgeGlow {
@@ -638,12 +639,10 @@ impl DragState {
 /// [`DragOverlay`](crate::overlay::DragOverlay), and tests record the calls.
 pub(crate) trait DragOverlayApi {
     /// Shows an insertion line in `line`, in absolute screen points, drawn in
-    /// `color`, with an optional display-edge proximity `glow`.
-    fn show_line(&mut self, line: IRect, color: (f64, f64, f64), glow: Option<EdgeGlow>);
-    /// Shows only a display-edge proximity `glow` when no insertion line is
-    /// active (for example while dragging over the window's own column near an
-    /// off-screen strip edge).
-    fn show_glow(&mut self, glow: EdgeGlow, color: (f64, f64, f64));
+    /// `color`.
+    fn show_line(&mut self, line: IRect, color: (f64, f64, f64));
+    /// Updates the independent display-edge proximity aura (`None` fades it out).
+    fn set_glow(&mut self, glow: Option<EdgeGlow>, color: (f64, f64, f64));
     /// Shows the refusal symbol in `square`, in absolute screen points.
     fn show_refusal(&mut self, square: IRect);
     fn hide(&mut self);
@@ -1772,12 +1771,15 @@ fn drag_line_color(
 /// the shape is the same. The windows and the conversion from screen points
 /// both follow the screens, and a resolution change can leave a shape's
 /// screen points as they were.
+type ShownMark = (Option<OverlayShape>, (f64, f64, f64));
+
 fn show_drag_feedback(
     feedback: Res<DragFeedback>,
     mut messages: MessageReader<Event>,
     changed_displays: Query<(), Changed<Display>>,
     mut removed_displays: RemovedComponents<Display>,
     overlay: Option<NonSendMut<DragOverlayHandle>>,
+    mut shown_mark: bevy::ecs::system::Local<Option<ShownMark>>,
 ) {
     let display_event = messages.read().fold(false, |seen, event| {
         seen | matches!(
@@ -1801,20 +1803,25 @@ fn show_drag_feedback(
     let overlay = &mut overlay.0;
     if screens_changed {
         overlay.remove();
+        *shown_mark = None;
     }
-    match feedback.shape {
-        Some(OverlayShape::Line(line)) => {
-            overlay.show_line(line, feedback.line_color, feedback.glow);
+    let mark_key = (
+        feedback.shape,
+        if matches!(feedback.shape, Some(OverlayShape::Line(_))) {
+            feedback.line_color
+        } else {
+            (0.0, 0.0, 0.0)
+        },
+    );
+    if *shown_mark != Some(mark_key) {
+        match feedback.shape {
+            Some(OverlayShape::Line(line)) => overlay.show_line(line, feedback.line_color),
+            Some(OverlayShape::Refusal(square)) => overlay.show_refusal(square),
+            None => overlay.hide(),
         }
-        Some(OverlayShape::Refusal(square)) => overlay.show_refusal(square),
-        None => {
-            if let Some(glow) = feedback.glow {
-                overlay.show_glow(glow, feedback.line_color);
-            } else {
-                overlay.hide();
-            }
-        }
+        *shown_mark = Some(mark_key);
     }
+    overlay.set_glow(feedback.glow, feedback.line_color);
 }
 
 /// The stack limit of display `id`, from the height its layout uses.

@@ -1276,6 +1276,39 @@ fn edge_glow_shows_only_when_offscreen_columns_exist_on_that_side() {
         ),
         None
     );
+
+    // Side Dock inset (80pt on left): aura still anchors to physical bounds (x=0)
+    // and uses 260pt reach from bounds.min.x, not viewport.min.x (80).
+    let mut dock_snap = snap.clone();
+    dock_snap.managed_strip_displays[0].viewport = IRect::new(80, 20, 1024, 768);
+    assert_eq!(
+        edge_glow(
+            &dragging_to(e[1], IVec2::new(280, 300), DropTarget::Home),
+            &dock_snap,
+        ),
+        None
+    );
+    let dock_left = edge_glow(
+        &dragging_to(e[1], IVec2::new(40, 300), DropTarget::Home),
+        &dock_snap,
+    )
+    .expect("side Dock inset should anchor aura to physical edge");
+    assert_eq!(dock_left.edge.min.x, 0);
+
+    // Dragging one window out of a partially off-screen stack that still has
+    // another item keeps the edge aura active on that side.
+    let stack_snap = snapshot(vec![column(
+        0,
+        -200..400,
+        vec![band(&[e[0]], 20..380), band(&[e[1]], 380..768)],
+    )]);
+    assert!(
+        edge_glow(
+            &dragging_to(e[0], IVec2::new(40, 300), DropTarget::Home),
+            &stack_snap,
+        )
+        .is_some()
+    );
 }
 
 // --- Drops in the running engine ---
@@ -2219,16 +2252,11 @@ type OverlayLog = std::rc::Rc<std::cell::RefCell<Vec<OverlayCall>>>;
 struct RecordingOverlay(OverlayLog);
 
 impl DragOverlayApi for RecordingOverlay {
-    fn show_line(
-        &mut self,
-        line: IRect,
-        color: (f64, f64, f64),
-        _glow: Option<crate::ecs::drag::EdgeGlow>,
-    ) {
+    fn show_line(&mut self, line: IRect, color: (f64, f64, f64)) {
         self.0.borrow_mut().push(OverlayCall::Line(line, color));
     }
 
-    fn show_glow(&mut self, _glow: crate::ecs::drag::EdgeGlow, _color: (f64, f64, f64)) {}
+    fn set_glow(&mut self, _glow: Option<crate::ecs::drag::EdgeGlow>, _color: (f64, f64, f64)) {}
 
     fn show_refusal(&mut self, square: IRect) {
         self.0.borrow_mut().push(OverlayCall::Refusal(square));
