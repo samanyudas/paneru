@@ -168,18 +168,14 @@ impl DroppedWindow {
     }
 
     /// Whether `size` on `entity` is a snapping app's tile. While the engine
-    /// resizes the window to `target`, an app that applies the resize in
-    /// steps shows sizes between the size before the drop and `target`, so
-    /// only a size outside them is a tile.
-    fn snaps(&self, entity: Entity, now: Duration, size: IVec2, target: Option<IVec2>) -> bool {
+    /// resizes the window to `target` (or while late AX resize echoes arrive
+    /// after verification clears), an app shows sizes between the size before
+    /// the drop and `target`, so only a size outside them is a tile.
+    fn snaps(&self, entity: Entity, now: Duration, size: IVec2, target: IVec2) -> bool {
         self.0.is_some_and(|(window, before, until)| {
-            window == entity
-                && now <= until
-                && target.is_none_or(|target| {
-                    let low = before.min(target) - RESIZE_STEP_TOLERANCE;
-                    let high = before.max(target) + RESIZE_STEP_TOLERANCE;
-                    size.cmplt(low).any() || size.cmpgt(high).any()
-                })
+            let low = before.min(target) - RESIZE_STEP_TOLERANCE;
+            let high = before.max(target) + RESIZE_STEP_TOLERANCE;
+            window == entity && now <= until && (size.cmplt(low).any() || size.cmpgt(high).any())
         })
     }
 }
@@ -636,8 +632,8 @@ impl TilingRestore<'_, '_> {
         }
         let engine = resize.is_some() || verifying;
         // Right after a drop, a new size is a snapping app's tile, unless
-        // it is the app applying the engine's own resize.
-        let target = engine.then(|| resize.map_or(managed.size(), |resize| resize.0));
+        // it is the app applying (or echoing) the engine's own resize.
+        let target = resize.map_or(managed.size(), |resize| resize.0);
         let tile = self.displays.iter().any(|(display, dock)| {
             is_macos_tile(margins.shown(frame), display.visible_bounds(dock))
         }) || (frame.size() != managed.size()
