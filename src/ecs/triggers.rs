@@ -557,9 +557,6 @@ pub(super) fn answer_front_switch(
 
 pub(super) fn theme_change_trigger(
     mut messages: MessageReader<Event>,
-    windows: Windows,
-    window_manager: Res<WindowManager>,
-    config: Res<Config>,
     mut theme: Option<ResMut<SystemTheme>>,
 ) {
     for event in messages.read() {
@@ -577,22 +574,6 @@ pub(super) fn theme_change_trigger(
         }
         theme.is_dark = is_dark;
         info!("System theme changed: dark_mode={is_dark}");
-
-        let Some(dim_ratio) = config.window_dim_ratio(is_dark) else {
-            continue;
-        };
-
-        // Re-apply dimming to all windows that are NOT focused.
-        let focused_id = windows.focused().map(|(window, _)| window.id());
-        let windows_to_dim: Vec<WinID> = windows
-            .iter()
-            .filter(|(window, _)| Some(window.id()) != focused_id)
-            .map(|(window, _)| window.id())
-            .collect();
-
-        if !windows_to_dim.is_empty() {
-            window_manager.dim_windows(&windows_to_dim, dim_ratio);
-        }
     }
 }
 
@@ -668,6 +649,24 @@ fn apply_window_focus(
     // with the OS WindowFocused event; without this the passthrough keys
     // remain stale from a previously focused window.
     update_passthrough(window, app, &ctx.config);
+    if answer.is_ok() {
+        ctx.commands.queue(|world: &mut bevy::ecs::world::World| {
+            if let Some(mut confirmed) =
+                world.get_resource_mut::<super::focus::ConfirmedTrackedFocus>()
+            {
+                confirmed.0 = confirmed.0.wrapping_add(1);
+            }
+        });
+    } else {
+        ctx.commands
+            .queue(move |world: &mut bevy::ecs::world::World| {
+                if let Some(mut fallback) =
+                    world.get_resource_mut::<super::focus::UnconfirmedFallbackFocus>()
+                {
+                    fallback.0 = Some(window_id);
+                }
+            });
+    }
 
     let already_focused = current_focused.is_some_and(|(_, id)| id == window_id);
 

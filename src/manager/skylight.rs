@@ -148,11 +148,28 @@ unsafe extern "C" {
     ///
     /// `extern AXUIElementRef _AXUIElementCreateWithRemoteToken(CFDataRef data);`
     pub fn _AXUIElementCreateWithRemoteToken(data: &CFMutableData) -> AXUIElementRef;
+}
 
-    pub fn SLSSetWindowListBrightness(
-        cid: ConnID,
-        window_list: *const WinID,
-        brightness_levels: *const c_float,
-        count: isize,
-    ) -> CGError;
+/// Resolves `SLSSetWindowListBrightness` dynamically from `SkyLight` so a
+/// macOS release without this private symbol degrades cleanly instead of
+/// failing to launch.
+pub fn set_window_list_brightness(
+    cid: ConnID,
+    window_list: *const WinID,
+    brightness_levels: *const c_float,
+    count: isize,
+) -> Option<CGError> {
+    type SetBrightnessFn =
+        unsafe extern "C" fn(ConnID, *const WinID, *const c_float, isize) -> CGError;
+    static SYMBOL: std::sync::OnceLock<Option<SetBrightnessFn>> = std::sync::OnceLock::new();
+    let func = *SYMBOL.get_or_init(|| {
+        let ptr =
+            unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"SLSSetWindowListBrightness".as_ptr()) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute::<*mut c_void, SetBrightnessFn>(ptr) })
+        }
+    });
+    func.map(|f| unsafe { f(cid, window_list, brightness_levels, count) })
 }

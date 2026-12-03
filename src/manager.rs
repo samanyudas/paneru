@@ -35,7 +35,6 @@ use tracing::{Level, debug, error, info, instrument, trace, warn};
 use crate::config::Config;
 use crate::errors::{Error, Result};
 use crate::events::{Event, EventSender};
-use crate::manager::skylight::SLSSetWindowListBrightness;
 use crate::platform::slice_tap::{self, SlicePress};
 use crate::platform::{ConnID, Pid, ProcessSerialNumber, WinID, WorkspaceId};
 use crate::util::{AXUIAttributes, AXUIWrapper, MacResult, create_array, round_px, symlink_target};
@@ -151,6 +150,9 @@ pub trait WindowManagerApi: Send + Sync {
     /// server sees it, whatever events the tap did or did not deliver.
     fn left_button_down(&self) -> bool;
     fn dim_windows(&self, windows: &[WinID], level: f32);
+    /// Onscreen floating/PiP overlay windows (such as Chromium or `PIPAgent`
+    /// Picture-in-Picture windows) that may not be tracked as ECS entities.
+    fn floating_overlay_window_ids(&self) -> Vec<WinID>;
     fn windows_on_screen(&self) -> Option<Vec<WinID>>;
     /// Every window that exists right now, on any Space, minimized or not.
     fn all_window_ids(&self) -> Vec<WinID>;
@@ -521,11 +523,20 @@ impl WindowManagerApi for WindowManagerOS {
         };
         let levels = vec![level; windows.len()];
 
-        _ = unsafe {
-            SLSSetWindowListBrightness(self.main_cid, windows.as_ptr(), levels.as_ptr(), count)
+        if let Some(err) = skylight::set_window_list_brightness(
+            self.main_cid,
+            windows.as_ptr(),
+            levels.as_ptr(),
+            count,
+        ) {
+            _ = err
+                .to_result(function_name!())
+                .inspect_err(|err| debug!("{err}"));
         }
-        .to_result(function_name!())
-        .inspect_err(|err| debug!("{err}"));
+    }
+
+    fn floating_overlay_window_ids(&self) -> Vec<WinID> {
+        floating_overlay_window_ids_os()
     }
 
     fn windows_on_screen(&self) -> Option<Vec<WinID>> {
@@ -648,6 +659,67 @@ pub(crate) fn shown_frames(ids: &[WinID]) -> Vec<(WinID, IRect)> {
         frames.push((id, irect_from(bounds)));
     }
     frames
+}
+
+/// Returns onscreen elevated floating/PiP windows owned by other apps
+/// (`NormalWindowLevelKey < level < MainMenuWindowLevelKey`, or owned by
+/// `com.apple.PIPAgent`), excluding macOS system UI chrome, tiny helper badges,
+/// and Miri's own processes.
+fn floating_overlay_window_ids_os() -> Vec<WinID> {
+    let normal_level = CGWindowLevelForKey(CGWindowLevelKey::NormalWindowLevelKey);
+    let main_menu_level = CGWindowLevelForKey(CGWindowLevelKey::MainMenuWindowLevelKey);
+    let pip_pid =
+        crate::platform::pid_for_bundle_id(objc2_foundation::ns_string!("com.apple.PIPAgent"));
+    let self_pid = Pid::try_from(std::process::id()).ok();
+    let parent_pid = std::env::var("PANERU_PARENT_PID")
+        .ok()
+        .and_then(|value| value.parse::<Pid>().ok());
+    let excluded_pids: [Option<Pid>; 7] = [
+        self_pid,
+        parent_pid,
+        crate::platform::pid_for_bundle_id(objc2_foundation::ns_string!("com.apple.dock")),
+        crate::platform::pid_for_bundle_id(objc2_foundation::ns_string!(
+            "com.apple.systemuiserver"
+        )),
+        crate::platform::pid_for_bundle_id(objc2_foundation::ns_string!("com.apple.controlcenter")),
+        crate::platform::pid_for_bundle_id(objc2_foundation::ns_string!(
+            "com.apple.notificationcenterui"
+        )),
+        crate::platform::pid_for_bundle_id(objc2_foundation::ns_string!("com.apple.WindowManager")),
+    ];
+    let Some(window_list_info) = CGWindowListCopyWindowInfo(
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+        kCGNullWindowID,
+    ) else {
+        return Vec::new();
+    };
+    let array = unsafe { window_list_info.cast_unchecked::<CFDictionary<CFString, CFType>>() };
+    array
+        .iter()
+        .filter_map(|dict| {
+            let number = |key: &CFString| dict.get(key)?.downcast::<CFNumber>().ok()?.as_i32();
+            let id = number(unsafe { kCGWindowNumber })?;
+            let owner = number(unsafe { kCGWindowOwnerPID })?;
+            let level = number(unsafe { kCGWindowLayer })?;
+            if excluded_pids.contains(&Some(owner)) {
+                return None;
+            }
+            let is_floating_or_pip =
+                (level > normal_level && level < main_menu_level) || Some(owner) == pip_pid;
+            if !is_floating_or_pip {
+                return None;
+            }
+            let bounds = dict
+                .get(unsafe { kCGWindowBounds })?
+                .downcast::<CFDictionary>()
+                .ok()?;
+            let mut frame = CGRect::default();
+            unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds), &raw mut frame) }
+                .then_some(())?;
+            let rect = irect_from(frame);
+            (rect.width() >= 100 && rect.height() >= 100).then_some(id)
+        })
+        .collect()
 }
 
 /// The IDs of the windows `CGWindowListCopyWindowInfo` lists for `options`.

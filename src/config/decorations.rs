@@ -53,6 +53,9 @@ pub struct GeneralDimOptions {
     /// Hex color for the dim overlay, e.g. "#000000".
     /// Default: "#000000" (black).
     pub color: Option<String>,
+    /// Whether floating and Picture-in-Picture windows dim when unfocused.
+    /// Default: false.
+    pub dim_floating: Option<bool>,
 }
 #[derive(Deserialize, Debug, Clone, Default)]
 #[cfg_attr(test, derive(serde::Serialize))]
