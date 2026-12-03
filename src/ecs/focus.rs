@@ -106,7 +106,7 @@ pub struct VisitHistory {
 
 impl VisitHistory {
     /// Records that `entity` gained focus.
-    fn visit(&mut self, entity: Entity) {
+    pub(crate) fn visit(&mut self, entity: Entity) {
         if self.visits.get(self.cursor) == Some(&entity) {
             self.stepping.clear();
             return;
@@ -142,9 +142,30 @@ impl VisitHistory {
             (self.cursor + 1..self.visits.len()).find(eligible)
         }?;
         self.cursor = index;
-        let entity = self.visits[index];
-        self.stepping.insert(entity);
-        Some(entity)
+        Some(self.visits[index])
+    }
+
+    /// Updates pending step targets after a command batch ends on `target`.
+    /// When `target` is already focused, clears pending step targets; otherwise
+    /// marks `target` as in-flight. Any `batch_visited` windows whose same-frame
+    /// focus notification has not yet run are also marked so they do not
+    /// overwrite the step.
+    pub(crate) fn finish_step_batch(
+        &mut self,
+        target: Entity,
+        focused: Option<Entity>,
+        batch_visited: &[Entity],
+    ) {
+        if Some(target) == focused {
+            self.stepping.clear();
+        } else {
+            self.stepping.insert(target);
+        }
+        for &visited in batch_visited {
+            if visited != target {
+                self.stepping.insert(visited);
+            }
+        }
     }
 
     /// Removes every visit to `entity`, merging the neighbours that become
@@ -1821,12 +1842,49 @@ mod tests {
         for entity in [a, b, c] {
             history.visit(entity);
         }
-        // Two quick Back presses, then both focus changes arrive.
+        // Two quick Back presses in separate frames, then both focus changes arrive.
         assert_eq!(history.step(true, Some(c), |_| true), Some(b));
+        history.finish_step_batch(b, Some(c), &[]);
         assert_eq!(history.step(true, Some(b), |_| true), Some(a));
+        history.finish_step_batch(a, Some(b), &[]);
         history.visit(b);
         history.visit(a);
         assert_eq!(history.entries(), (&[a, b, c][..], 0));
+    }
+
+    #[test]
+    fn visits_back_then_forward_in_one_batch_does_not_ignore_later_click() {
+        let [a, b, c] = visit_entities(3)[..] else {
+            unreachable!()
+        };
+        let mut history = VisitHistory::default();
+        for entity in [a, b, c] {
+            history.visit(entity);
+        }
+        assert_eq!(history.step(true, Some(c), |_| true), Some(b));
+        assert_eq!(history.step(false, Some(b), |_| true), Some(c));
+        history.finish_step_batch(c, Some(c), &[]);
+        // Clicking B later must be recorded, not swallowed as an in-flight step.
+        history.visit(b);
+        assert_eq!(history.entries(), (&[a, b, c, b][..], 3));
+        assert_eq!(history.step(true, Some(b), |_| true), Some(c));
+    }
+
+    #[test]
+    fn visits_focus_then_back_in_one_batch_returns_to_previous_and_ignores_same_frame_echo() {
+        let [a, b, c, d] = visit_entities(4)[..] else {
+            unreachable!()
+        };
+        let mut history = VisitHistory::default();
+        for entity in [a, b, c] {
+            history.visit(entity);
+        }
+        history.visit(d);
+        assert_eq!(history.step(true, Some(d), |_| true), Some(c));
+        history.finish_step_batch(c, Some(c), &[d]);
+        // Same-frame on_focus_gained(d) must not overwrite the step back to c.
+        history.visit(d);
+        assert_eq!(history.entries(), (&[a, b, c, d][..], 2));
     }
 
     #[test]

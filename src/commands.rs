@@ -317,6 +317,27 @@ fn focus_into_view(entity: Entity, focused: Option<Entity>, commands: &mut Comma
     commands.reshuffle_around(entity);
 }
 
+#[derive(Clone, Copy)]
+struct FocusCandidate {
+    id: i32,
+    entity: Entity,
+    tiled: bool,
+}
+
+fn is_focus_window_command(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Command {
+            command: Command::Window(
+                Operation::FocusPrevious
+                    | Operation::FocusBack
+                    | Operation::FocusForward
+                    | Operation::FocusId(_)
+            )
+        }
+    )
+}
+
 /// Direct focus, previous-window focus, and Back/Forward steps share the same
 /// eligibility and reveal path.
 fn command_focus_window(
@@ -327,28 +348,8 @@ fn command_focus_window(
     mut history: ResMut<FocusHistory>,
     mut commands: Commands,
 ) {
-    #[derive(Clone, Copy)]
-    struct FocusCandidate {
-        id: i32,
-        entity: Entity,
-        tiled: bool,
-    }
-
     let events: Vec<&Event> = messages.read().collect();
-    let has_focus_cmd = events.iter().any(|event| {
-        matches!(
-            event,
-            Event::Command {
-                command: Command::Window(
-                    Operation::FocusPrevious
-                        | Operation::FocusBack
-                        | Operation::FocusForward
-                        | Operation::FocusId(_)
-                )
-            }
-        )
-    });
-    if !has_focus_cmd {
+    if !events.iter().copied().any(is_focus_window_command) {
         return;
     }
 
@@ -384,8 +385,10 @@ fn command_focus_window(
         .map(|(_, c)| c);
 
     let mut target = None;
+    let mut stepped_target = None;
+    let mut batch_visited = Vec::new();
     for event in events {
-        let next = match event {
+        let (next, is_step) = match event {
             Event::WindowFocused { window_id } => {
                 if let Some(next) = find_id(*window_id)
                     && app_of(next.entity).is_some_and(|app| app.is_frontmost())
@@ -393,25 +396,30 @@ fn command_focus_window(
                 {
                     previous = current;
                     current = Some(next);
+                    history.visits_mut().visit(next.entity);
+                    batch_visited.push(next.entity);
                 }
                 continue;
             }
             Event::Command {
                 command: Command::Window(Operation::FocusPrevious),
-            } => previous,
+            } => (previous, false),
             Event::Command {
                 command: Command::Window(step @ (Operation::FocusBack | Operation::FocusForward)),
-            } => history
-                .visits_mut()
-                .step(
-                    *step == Operation::FocusBack,
-                    current.map(|c| c.entity),
-                    |entity| find_entity(entity).is_some(),
-                )
-                .and_then(find_entity),
+            } => (
+                history
+                    .visits_mut()
+                    .step(
+                        *step == Operation::FocusBack,
+                        current.map(|c| c.entity),
+                        |entity| find_entity(entity).is_some(),
+                    )
+                    .and_then(find_entity),
+                true,
+            ),
             Event::Command {
                 command: Command::Window(Operation::FocusId(id)),
-            } => find_id(*id),
+            } => (find_id(*id), false),
             _ => continue,
         };
         let Some(next) = next else { continue };
@@ -419,10 +427,16 @@ fn command_focus_window(
             previous = current;
             current = Some(next);
         }
+        stepped_target = is_step.then_some(next.entity);
         target = Some(next);
     }
 
     if let Some(FocusCandidate { entity, tiled, .. }) = target {
+        if stepped_target == Some(entity) {
+            history
+                .visits_mut()
+                .finish_step_batch(entity, focused, &batch_visited);
+        }
         focus_with_verification(entity, focused, None, FocusSource::Command, &mut commands);
         if tiled {
             commands.reshuffle_around(entity);
