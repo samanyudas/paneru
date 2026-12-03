@@ -896,7 +896,7 @@ struct WindowDimState {
 /// Reconciles per-window `WindowServer` brightness (`SLSSetWindowListBrightness`)
 /// across all displays whenever focus, floating state, theme, or dimming
 /// settings change.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn sync_window_dimming(
     windows: Query<(&Window, Option<&Unmanaged>, Has<FocusedMarker>)>,
     mut events: MessageReader<Event>,
