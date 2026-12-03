@@ -7,7 +7,7 @@ use bevy::ecs::change_detection::{DetectChanges, Ref};
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::{Entity, EntityHashMap};
 use bevy::ecs::hierarchy::ChildOf;
-use bevy::ecs::lifecycle::{Add, Remove, RemovedComponents};
+use bevy::ecs::lifecycle::{Add, RemovedComponents};
 use bevy::ecs::message::{Message, MessageCursor, MessageReader, MessageWriter, Messages};
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Added, Changed, Has, With, Without};
@@ -43,6 +43,7 @@ use crate::ecs::{
 };
 use crate::events::Event;
 use crate::manager::{Application, Display, Window, WindowManager};
+use crate::platform::WinID;
 use crate::platform::WorkspaceId;
 
 const REFRESH_WINDOW_CHECK_FREQ_MS: u64 = 1000;
@@ -205,6 +206,7 @@ impl Plugin for FocusEventsPlugin {
                     ),
                 clear_pending_focus_layout.in_set(super::PostUpdateSet::Bookkeeping),
                 mouse_follows_focus.in_set(super::PostUpdateSet::Ui),
+                sync_window_dimming.in_set(super::PostUpdateSet::Ui),
                 clear_pointer_follows_focus
                     .in_set(super::PostUpdateSet::Bookkeeping)
                     .after(mouse_follows_focus),
@@ -215,9 +217,7 @@ impl Plugin for FocusEventsPlugin {
                     ))),
             ),
         );
-        app.add_observer(dim_remove_window_trigger)
-            .add_observer(dim_window_trigger)
-            .add_observer(maintain_focus_singleton)
+        app.add_observer(maintain_focus_singleton)
             .add_observer(maintain_verify_focus_singleton)
             .add_observer(virtual_strip_activated)
             .add_observer(stray_focus_observer)
@@ -864,46 +864,166 @@ fn clear_pointer_follows_focus(
     }
 }
 
-fn dim_window_trigger(
-    trigger: On<Add<FocusedMarker>>,
-    windows: Windows,
+const EXTRA_DIM_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct WindowDimState {
+    applied: std::collections::HashMap<WinID, f32>,
+    extra_applied: std::collections::HashMap<WinID, f32>,
+    cached_extra_ids: Vec<WinID>,
+    last_extra_poll: Option<Instant>,
+    last_focused_id: Option<WinID>,
+    did_startup_reset: bool,
+}
+
+/// Reconciles per-window `WindowServer` brightness (`SLSSetWindowListBrightness`)
+/// across all displays whenever focus, floating state, theme, or dimming
+/// settings change.
+fn sync_window_dimming(
+    windows: Query<(&Window, Option<&Unmanaged>, Has<FocusedMarker>)>,
     window_manager: Res<WindowManager>,
     config: Res<Config>,
     theme: Option<Res<SystemTheme>>,
+    mut state: Local<WindowDimState>,
 ) {
-    let Some(window) = windows.get(trigger.event().entity) else {
-        return;
-    };
-
     let dark = theme.is_some_and(|theme| theme.is_dark);
-    if config.window_dim_ratio(dark).is_some() {
-        window_manager.dim_windows(&[window.id()], 0.0);
+    let active_ratio = config
+        .window_dim_ratio(dark)
+        .filter(|ratio| ratio.is_finite() && *ratio != 0.0)
+        .map(|ratio| ratio.clamp(-1.0, 1.0));
+    let dim_floating = config.dim_floating_windows();
+    let focused_id = windows
+        .iter()
+        .find_map(|(window, _, focused)| focused.then_some(window.id()));
+    let has_focused = focused_id.is_some();
+    let focus_changed = state.last_focused_id != focused_id;
+    state.last_focused_id = focused_id;
+
+    let live_ids: std::collections::HashSet<WinID> =
+        windows.iter().map(|(window, _, _)| window.id()).collect();
+    state.applied.retain(|id, _| live_ids.contains(id));
+
+    if !state.did_startup_reset && !live_ids.is_empty() {
+        state.did_startup_reset = true;
+        if active_ratio.is_none() {
+            let mut ids: Vec<WinID> = live_ids.into_iter().collect();
+            for extra_id in window_manager.floating_overlay_window_ids() {
+                if !ids.contains(&extra_id) {
+                    ids.push(extra_id);
+                }
+            }
+            window_manager.dim_windows(&ids, 0.0);
+            return;
+        }
+    }
+
+    let mut to_dim = Vec::new();
+    let mut to_undim = Vec::new();
+
+    for (window, unmanaged, focused) in &windows {
+        let id = window.id();
+        if matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden)) {
+            state.applied.remove(&id);
+            continue;
+        }
+        let eligible = match unmanaged {
+            None => true,
+            Some(Unmanaged::Floating) => dim_floating,
+            Some(Unmanaged::Minimized | Unmanaged::Hidden) => false,
+        };
+        let desired = match active_ratio {
+            Some(ratio) if has_focused && !focused && eligible && !window.is_full_screen() => ratio,
+            _ => 0.0,
+        };
+        let previous = state.applied.get(&id).copied();
+        if previous == Some(desired) {
+            continue;
+        }
+        if desired == 0.0 && previous.is_none() && active_ratio.is_none() {
+            continue;
+        }
+        if desired == 0.0 {
+            to_undim.push(id);
+            if active_ratio.is_none() {
+                state.applied.remove(&id);
+            } else {
+                state.applied.insert(id, 0.0);
+            }
+        } else {
+            to_dim.push(id);
+            state.applied.insert(id, desired);
+        }
+    }
+
+    reconcile_extra_floating_dimming(
+        &window_manager,
+        active_ratio,
+        dim_floating,
+        focused_id,
+        config.is_changed() || focus_changed,
+        &live_ids,
+        &mut state,
+        &mut to_dim,
+        &mut to_undim,
+    );
+
+    if !to_undim.is_empty() {
+        window_manager.dim_windows(&to_undim, 0.0);
+    }
+    if let Some(ratio) = active_ratio
+        && !to_dim.is_empty()
+    {
+        window_manager.dim_windows(&to_dim, ratio);
     }
 }
 
-fn dim_remove_window_trigger(
-    trigger: On<Remove<FocusedMarker>>,
-    windows: Windows,
-    active_display: ActiveDisplay,
-    window_manager: Res<WindowManager>,
-    config: Res<Config>,
-    theme: Option<Res<SystemTheme>>,
+/// Reconciles untracked floating/PiP overlay windows (such as Chromium or
+/// `PIPAgent` Picture-in-Picture windows) that are not ECS entities.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_extra_floating_dimming(
+    window_manager: &WindowManager,
+    active_ratio: Option<f32>,
+    dim_floating: bool,
+    focused_id: Option<WinID>,
+    force_poll: bool,
+    live_ids: &std::collections::HashSet<WinID>,
+    state: &mut WindowDimState,
+    to_dim: &mut Vec<WinID>,
+    to_undim: &mut Vec<WinID>,
 ) {
-    let Some((window, _, None)) = windows.get_managed(trigger.event().entity) else {
-        return;
-    };
-
-    let same_display = active_display
-        .active_strip()
-        .contains(trigger.event().entity);
-    if !same_display {
-        // Do not dim the window loosing focus on another display.
-        return;
-    }
-
-    let dark = theme.is_some_and(|theme| theme.is_dark);
-    if let Some(dim_ratio) = config.window_dim_ratio(dark) {
-        window_manager.dim_windows(&[window.id()], dim_ratio);
+    if let Some(ratio) = active_ratio
+        && dim_floating
+        && focused_id.is_some()
+    {
+        let should_poll = force_poll
+            || state
+                .last_extra_poll
+                .is_none_or(|t| t.elapsed() >= EXTRA_DIM_POLL_INTERVAL);
+        if should_poll {
+            state.cached_extra_ids = window_manager.floating_overlay_window_ids();
+            state.last_extra_poll = Some(Instant::now());
+        }
+        let extra_set: std::collections::HashSet<WinID> = state
+            .cached_extra_ids
+            .iter()
+            .copied()
+            .filter(|id| !live_ids.contains(id) && Some(*id) != focused_id)
+            .collect();
+        state.extra_applied.retain(|id, _| extra_set.contains(id));
+        for id in extra_set {
+            if state.extra_applied.get(&id) != Some(&ratio) {
+                to_dim.push(id);
+                state.extra_applied.insert(id, ratio);
+            }
+        }
+    } else if !state.extra_applied.is_empty() {
+        for (id, _) in state.extra_applied.drain() {
+            if !live_ids.contains(&id) {
+                to_undim.push(id);
+            }
+        }
+        state.cached_extra_ids.clear();
+        state.last_extra_poll = None;
     }
 }
 
@@ -2078,5 +2198,131 @@ bindings_passthrough = ["ctrl-h"]
             crate::platform::input::focused_passthrough().is_empty(),
             "config reload while Finder is frontmost must not restore stale Ghostty passthrough"
         );
+    }
+
+    #[test]
+    fn sync_window_dimming_reconciles_focus_floating_and_disable() {
+        use std::sync::{Arc, Mutex};
+        type DimCalls = Arc<Mutex<Vec<(Vec<WinID>, f32)>>>;
+
+        let calls: DimCalls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+
+        let mut wm = crate::manager::MockWindowManagerApi::new();
+        wm.expect_floating_overlay_window_ids()
+            .returning(|| vec![99]);
+        wm.expect_dim_windows().returning(move |ids, level| {
+            let mut sorted = ids.to_vec();
+            sorted.sort_unstable();
+            recorded.lock().unwrap().push((sorted, level));
+        });
+
+        let mut world = World::new();
+        world.insert_resource(WindowManager(Box::new(wm)));
+        world.insert_resource(
+            Config::try_from(
+                r"
+                [decorations.inactive.dim]
+                opacity = -0.5
+                dim_floating = false
+                ",
+            )
+            .unwrap(),
+        );
+
+        let make_win = |id: WinID| {
+            let mut api = MockWindowApi::new();
+            api.expect_id().returning(move || id);
+            api.expect_is_full_screen().returning(|| false);
+            Window::new(Box::new(api))
+        };
+
+        let tiled_a = world.spawn((make_win(1), FocusedMarker)).id();
+        let tiled_b = world.spawn(make_win(2)).id();
+        let _floating_c = world.spawn((make_win(3), Unmanaged::Floating)).id();
+
+        let sys = world.register_system(sync_window_dimming);
+
+        // Initial run: tiled_b dims; tiled_a (focused) and floating_c (dim_floating=false) stay bright.
+        world.run_system(sys).unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![(vec![1, 3], 0.0), (vec![2], -0.5)]
+        );
+        calls.lock().unwrap().clear();
+
+        // Idle frame makes zero calls.
+        world.run_system(sys).unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Switch focus to tiled_b: tiled_b undims, tiled_a dims; floating_c unchanged.
+        world.entity_mut(tiled_a).remove::<FocusedMarker>();
+        world.entity_mut(tiled_b).insert(FocusedMarker);
+        world.run_system(sys).unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![(vec![2], 0.0), (vec![1], -0.5)]
+        );
+        calls.lock().unwrap().clear();
+
+        // Enable dim_floating: floating_c (ECS) and untracked PiP window 99 both dim immediately.
+        world.insert_resource(
+            Config::try_from(
+                r"
+                [decorations.inactive.dim]
+                opacity = -0.5
+                dim_floating = true
+                ",
+            )
+            .unwrap(),
+        );
+        world.run_system(sys).unwrap();
+        assert_eq!(*calls.lock().unwrap(), vec![(vec![3, 99], -0.5)]);
+        calls.lock().unwrap().clear();
+
+        // Disable dimming: all dimmed windows (including untracked PiP 99) return to 0.0 immediately.
+        world.insert_resource(Config::default());
+        world.run_system(sys).unwrap();
+        assert_eq!(*calls.lock().unwrap(), vec![(vec![1, 3, 99], 0.0)]);
+    }
+
+    #[test]
+    fn sync_window_dimming_resets_windows_on_startup_when_disabled() {
+        use std::sync::{Arc, Mutex};
+        type DimCalls = Arc<Mutex<Vec<(Vec<WinID>, f32)>>>;
+
+        let calls: DimCalls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+
+        let mut wm = crate::manager::MockWindowManagerApi::new();
+        wm.expect_floating_overlay_window_ids().returning(Vec::new);
+        wm.expect_dim_windows().returning(move |ids, level| {
+            let mut sorted = ids.to_vec();
+            sorted.sort_unstable();
+            recorded.lock().unwrap().push((sorted, level));
+        });
+
+        let mut world = World::new();
+        world.insert_resource(WindowManager(Box::new(wm)));
+        world.insert_resource(Config::default());
+
+        let make_win = |id: WinID| {
+            let mut api = MockWindowApi::new();
+            api.expect_id().returning(move || id);
+            api.expect_is_full_screen().returning(|| false);
+            Window::new(Box::new(api))
+        };
+
+        world.spawn((make_win(10), FocusedMarker));
+        world.spawn(make_win(20));
+
+        let sys = world.register_system(sync_window_dimming);
+        world.run_system(sys).unwrap();
+        assert_eq!(*calls.lock().unwrap(), vec![(vec![10, 20], 0.0)]);
+        calls.lock().unwrap().clear();
+
+        // Subsequent idle frame with dimming off makes zero calls.
+        world.run_system(sys).unwrap();
+        assert!(calls.lock().unwrap().is_empty());
     }
 }

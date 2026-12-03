@@ -902,6 +902,16 @@ impl Config {
         }
     }
 
+    pub fn dim_floating_windows(&self) -> bool {
+        self.inner()
+            .decorations
+            .as_ref()
+            .and_then(|decorations| decorations.inactive.as_ref())
+            .and_then(|inactive| inactive.dim.as_ref())
+            .and_then(|dim| dim.dim_floating)
+            .unwrap_or(false)
+    }
+
     /// Returns the allowed hidden fraction of a window before a focus change
     /// forces it into view. 0.0 = always bring into view (eager),
     /// 1.0 = never move unless fully invisible (lazy). Default: 0.0.
