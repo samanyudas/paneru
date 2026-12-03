@@ -286,15 +286,12 @@ impl OverlayManager {
 
 // ── DragOverlay ─────────────────────────────────────────────────────────
 
-/// Width of the vertical Liquid Glass ribbon for a new-column drop, in points.
-const VERTICAL_GLASS_WIDTH: CGFloat = 18.0;
+/// Thickness of the frosted Liquid Glass insertion line (both vertical new-column
+/// and horizontal stack-insertion filaments), in points.
+const INSERTION_GLASS_THICKNESS: CGFloat = 5.0;
 
-/// Height of the horizontal Liquid Glass bar for a stack-insertion drop, in
-/// points.
-const HORIZONTAL_GLASS_HEIGHT: CGFloat = 14.0;
-
-/// Inset along the long axis of an insertion ribbon/bar so its rounded caps
-/// stay cleanly inside viewport and column edges.
+/// Inset along the long axis of an insertion line so its rounded caps stay
+/// cleanly inside viewport and column edges.
 const GLASS_LENGTH_INSET: CGFloat = 4.0;
 
 /// Diameter of the circular Liquid Glass refusal medallion, in points.
@@ -368,16 +365,16 @@ fn resolved_accent_color(color: (f64, f64, f64)) -> Retained<NSColor> {
     }
 }
 
-/// Expands a 3 pt insertion seam in local flipped coordinates into a Liquid
-/// Glass vertical ribbon (new column) or horizontal bar (stack insertion),
-/// clamped inside `bounds`. Returns `(rect, is_vertical)`.
+/// Expands a 3 pt insertion seam in local flipped coordinates into a slim
+/// frosted Liquid Glass filament (vertical for a new column, horizontal for a
+/// stack insertion), clamped inside `bounds`. Returns `(rect, is_vertical)`.
 fn insertion_glass_rect(seam: NSRect, bounds: NSRect) -> (NSRect, bool) {
     let is_vertical = seam.size.height >= seam.size.width;
     let max_x = bounds.origin.x + bounds.size.width;
     let max_y = bounds.origin.y + bounds.size.height;
 
     if is_vertical {
-        let width = VERTICAL_GLASS_WIDTH.min(bounds.size.width.max(1.0));
+        let width = INSERTION_GLASS_THICKNESS.min(bounds.size.width.max(1.0));
         let center_x = seam.origin.x + seam.size.width / 2.0;
         let x = (center_x - width / 2.0).clamp(bounds.origin.x, max_x - width);
 
@@ -394,7 +391,7 @@ fn insertion_glass_rect(seam: NSRect, bounds: NSRect) -> (NSRect, bool) {
             true,
         )
     } else {
-        let height = HORIZONTAL_GLASS_HEIGHT.min(bounds.size.height.max(1.0));
+        let height = INSERTION_GLASS_THICKNESS.min(bounds.size.height.max(1.0));
         let center_y = seam.origin.y + seam.size.height / 2.0;
         let y = (center_y - height / 2.0).clamp(bounds.origin.y, max_y - height);
 
@@ -551,86 +548,11 @@ impl DragGlassContentView {
     }
 }
 
-/// Draws the specular center spine along the long axis of an insertion glass
-/// ribbon or bar.
-fn draw_specular_spine(
-    bounds: NSRect,
-    is_vertical: bool,
-    accent: &NSColor,
-    is_dark: bool,
-    a11y: AccessibilityDisplay,
-) {
-    let spine_thickness: CGFloat = if a11y.increase_contrast { 2.5 } else { 2.0 };
-    let spine_inset: CGFloat = 8.0;
-    let spine_rect = if is_vertical {
-        let span = (bounds.size.height - spine_inset * 2.0).max(0.0);
-        (span > 4.0).then(|| {
-            NSRect::new(
-                NSPoint::new(
-                    bounds.origin.x + (bounds.size.width - spine_thickness) / 2.0,
-                    bounds.origin.y + spine_inset,
-                ),
-                NSSize::new(spine_thickness, span),
-            )
-        })
-    } else {
-        let span = (bounds.size.width - spine_inset * 2.0).max(0.0);
-        (span > 4.0).then(|| {
-            NSRect::new(
-                NSPoint::new(
-                    bounds.origin.x + spine_inset,
-                    bounds.origin.y + (bounds.size.height - spine_thickness) / 2.0,
-                ),
-                NSSize::new(span, spine_thickness),
-            )
-        })
-    };
-
-    let Some(spine) = spine_rect else {
-        return;
-    };
-    let edge_color = if is_dark {
-        NSColor::whiteColor().colorWithAlphaComponent(0.0)
-    } else {
-        accent.colorWithAlphaComponent(0.0)
-    };
-    let shoulder_alpha: CGFloat = if a11y.increase_contrast { 0.95 } else { 0.74 };
-    let shoulder_color = if is_dark {
-        NSColor::whiteColor().colorWithAlphaComponent(shoulder_alpha)
-    } else {
-        accent.colorWithAlphaComponent(shoulder_alpha)
-    };
-    let core_color = if is_dark {
-        NSColor::whiteColor().colorWithAlphaComponent(0.96)
-    } else if a11y.increase_contrast {
-        accent.colorWithAlphaComponent(1.0)
-    } else {
-        NSColor::whiteColor().colorWithAlphaComponent(0.95)
-    };
-    let stops = NSArray::from_retained_slice(&[
-        edge_color.clone(),
-        shoulder_color.clone(),
-        core_color,
-        shoulder_color,
-        edge_color,
-    ]);
-    if let Some(gradient) = NSGradient::initWithColors(NSGradient::alloc(), &stops) {
-        let spine_radius = spine_thickness / 2.0;
-        let clip = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-            spine,
-            spine_radius,
-            spine_radius,
-        );
-        let angle = if is_vertical { 90.0 } else { 0.0 };
-        gradient.drawInBezierPath_angle(&clip, angle);
-    }
-}
-
-/// Draws the specular spine, adaptive Light/Dark hairline rim, and
-/// accessibility fallbacks inside the insertion `NSGlassEffectView`.
+/// Draws the frosted Liquid Glass filament fill, adaptive Light/Dark specular
+/// rim, and accessibility fallbacks inside the insertion `NSGlassEffectView`.
 fn draw_insertion_glass_details(
     bounds: NSRect,
-    is_vertical: bool,
+    _is_vertical: bool,
     color: (f64, f64, f64),
     is_dark: bool,
     a11y: AccessibilityDisplay,
@@ -640,32 +562,30 @@ fn draw_insertion_glass_details(
 
     if a11y.reduce_transparency {
         let solid = if is_dark {
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.14, 0.16, 0.21, 0.96)
-                .blendedColorWithFraction_ofColor(0.22, &accent)
-                .unwrap_or_else(|| {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.14, 0.16, 0.21, 0.96)
-                })
+            accent
+                .blendedColorWithFraction_ofColor(0.55, &NSColor::whiteColor())
+                .unwrap_or(accent.clone())
+                .colorWithAlphaComponent(0.96)
         } else {
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.97, 1.0, 0.96)
-                .blendedColorWithFraction_ofColor(0.14, &accent)
-                .unwrap_or_else(|| {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.97, 1.0, 0.96)
-                })
+            accent.colorWithAlphaComponent(0.94)
         };
         solid.setFill();
         NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius).fill();
-    } else if !is_dark {
-        // Soft refractive accent wash so Light-mode glass stays clearly visible
-        // over pure #ffffff windows.
-        accent.colorWithAlphaComponent(0.14).setFill();
+    } else {
+        // Frosted inner wash: subtle white frost in Dark mode, accent-tinted
+        // frost in Light mode so the filament stays crisp over #ffffff windows.
+        let wash = if is_dark {
+            NSColor::whiteColor().colorWithAlphaComponent(0.24)
+        } else {
+            accent.colorWithAlphaComponent(0.22)
+        };
+        wash.setFill();
         NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius).fill();
     }
 
-    draw_specular_spine(bounds, is_vertical, &accent, is_dark, a11y);
-
-    // Adaptive rim stroke: accent-tinted in Light mode (never white-on-white),
-    // specular white in Dark mode, bumped to 2 pt under Increase Contrast.
-    let stroke_width: CGFloat = if a11y.increase_contrast { 2.0 } else { 1.0 };
+    // Crisp specular rim: white in Dark mode, accent-tinted in Light mode,
+    // thickened under Increase Contrast.
+    let stroke_width: CGFloat = if a11y.increase_contrast { 1.5 } else { 1.0 };
     let rim_rect = NSRect::new(
         NSPoint::new(
             bounds.origin.x + stroke_width / 2.0,
@@ -682,12 +602,12 @@ fn draw_insertion_glass_details(
     rim_path.setLineWidth(stroke_width);
     let rim_color = if is_dark {
         NSColor::whiteColor().colorWithAlphaComponent(if a11y.increase_contrast {
-            0.92
+            0.96
         } else {
-            0.54
+            0.72
         })
     } else {
-        accent.colorWithAlphaComponent(if a11y.increase_contrast { 0.94 } else { 0.40 })
+        accent.colorWithAlphaComponent(if a11y.increase_contrast { 0.96 } else { 0.56 })
     };
     rim_color.setStroke();
     rim_path.stroke();
@@ -1477,14 +1397,14 @@ mod tests {
     }
 
     #[test]
-    fn vertical_seam_expands_into_centered_18pt_glass_ribbon() {
+    fn vertical_seam_expands_into_centered_5pt_glass_filament() {
         let bounds = rect(0.0, 0.0, 1440.0, 900.0);
         let seam = rect(499.0, 32.0, 3.0, 868.0);
         let (glass, is_vertical) = insertion_glass_rect(seam, bounds);
         assert!(is_vertical);
-        assert_eq!(glass.size.width, VERTICAL_GLASS_WIDTH);
-        // Centered on 499 + 1.5 = 500.5 -> origin 491.5
-        assert!((glass.origin.x - 491.5).abs() < 1e-6);
+        assert_eq!(glass.size.width, INSERTION_GLASS_THICKNESS);
+        // Centered on 499 + 1.5 = 500.5 -> origin 498.0
+        assert!((glass.origin.x - 498.0).abs() < 1e-6);
         assert_eq!(glass.origin.y, 32.0 + GLASS_LENGTH_INSET);
         assert_eq!(glass.size.height, 868.0 - GLASS_LENGTH_INSET * 2.0);
     }
@@ -1495,23 +1415,23 @@ mod tests {
         let (left, is_v_l) = insertion_glass_rect(rect(0.0, 32.0, 3.0, 868.0), bounds);
         assert!(is_v_l);
         assert_eq!(left.origin.x, 0.0);
-        assert_eq!(left.size.width, VERTICAL_GLASS_WIDTH);
+        assert_eq!(left.size.width, INSERTION_GLASS_THICKNESS);
 
         let (right, is_v_r) = insertion_glass_rect(rect(1437.0, 32.0, 3.0, 868.0), bounds);
         assert!(is_v_r);
         assert_eq!(right.origin.x + right.size.width, 1440.0);
-        assert_eq!(right.size.width, VERTICAL_GLASS_WIDTH);
+        assert_eq!(right.size.width, INSERTION_GLASS_THICKNESS);
     }
 
     #[test]
-    fn horizontal_seam_expands_into_centered_14pt_glass_bar() {
+    fn horizontal_seam_expands_into_centered_5pt_glass_filament() {
         let bounds = rect(0.0, 0.0, 1440.0, 900.0);
         let seam = rect(400.0, 450.0, 500.0, 3.0);
         let (glass, is_vertical) = insertion_glass_rect(seam, bounds);
         assert!(!is_vertical);
-        assert_eq!(glass.size.height, HORIZONTAL_GLASS_HEIGHT);
-        // Centered on 450 + 1.5 = 451.5 -> origin 444.5
-        assert!((glass.origin.y - 444.5).abs() < 1e-6);
+        assert_eq!(glass.size.height, INSERTION_GLASS_THICKNESS);
+        // Centered on 450 + 1.5 = 451.5 -> origin 449.0
+        assert!((glass.origin.y - 449.0).abs() < 1e-6);
         assert_eq!(glass.origin.x, 400.0 + GLASS_LENGTH_INSET);
         assert_eq!(glass.size.width, 500.0 - GLASS_LENGTH_INSET * 2.0);
     }
