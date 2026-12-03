@@ -67,6 +67,8 @@ fn parse_operation(argv: &[&str]) -> Result<Operation> {
             "unmanaged" => Operation::FocusUnmanaged,
             "managed" => Operation::FocusManaged,
             "previous" => Operation::FocusPrevious,
+            "back" => Operation::FocusBack,
+            "forward" => Operation::FocusForward,
             "id" => Operation::FocusId(
                 argv.get(2)
                     .and_then(|id| id.parse::<i32>().ok())
@@ -238,6 +240,8 @@ impl Operation {
         match self {
             Operation::Focus(direction) => vec!["focus".to_string(), direction.token()],
             Operation::FocusPrevious => owned(&["focus", "previous"]),
+            Operation::FocusBack => owned(&["focus", "back"]),
+            Operation::FocusForward => owned(&["focus", "forward"]),
             Operation::FocusId(id) => owned(&["focus", "id", &id.to_string()]),
             Operation::Swap(direction) => vec!["swap".to_string(), direction.token()],
             Operation::FocusStep(side, _) => owned(&["focus", side.token()]),
@@ -427,6 +431,8 @@ mod tests {
             Operation::FocusUnmanaged,
             Operation::FocusManaged,
             Operation::FocusPrevious,
+            Operation::FocusBack,
+            Operation::FocusForward,
             Operation::FocusId(42),
             Operation::RaiseFloating,
             Operation::ToggleFloatingLayer,

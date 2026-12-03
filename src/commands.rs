@@ -317,13 +317,14 @@ fn focus_into_view(entity: Entity, focused: Option<Entity>, commands: &mut Comma
     commands.reshuffle_around(entity);
 }
 
-/// Direct focus and previous-window focus share the same eligibility and reveal path.
+/// Direct focus, previous-window focus, and Back/Forward steps share the same
+/// eligibility and reveal path.
 fn command_focus_window(
     mut messages: MessageReader<Event>,
     windows: Windows,
     apps: Query<&Application>,
     workspaces: Query<&LayoutStrip>,
-    history: Res<FocusHistory>,
+    mut history: ResMut<FocusHistory>,
     mut commands: Commands,
 ) {
     #[derive(Clone, Copy)]
@@ -338,7 +339,12 @@ fn command_focus_window(
         matches!(
             event,
             Event::Command {
-                command: Command::Window(Operation::FocusPrevious | Operation::FocusId(_))
+                command: Command::Window(
+                    Operation::FocusPrevious
+                        | Operation::FocusBack
+                        | Operation::FocusForward
+                        | Operation::FocusId(_)
+                )
             }
         )
     });
@@ -367,7 +373,8 @@ fn command_focus_window(
 
     let focused = windows.focused().map(|(_, entity)| entity);
     let find_id = |id| candidates.iter().copied().find(|c| c.id == id);
-    let mut current = focused.and_then(|e| candidates.iter().copied().find(|c| c.entity == e));
+    let find_entity = |entity| candidates.iter().copied().find(|c| c.entity == entity);
+    let mut current = focused.and_then(find_entity);
     let mut previous = candidates
         .iter()
         .copied()
@@ -378,7 +385,7 @@ fn command_focus_window(
 
     let mut target = None;
     for event in events {
-        match event {
+        let next = match event {
             Event::WindowFocused { window_id } => {
                 if let Some(next) = find_id(*window_id)
                     && app_of(next.entity).is_some_and(|app| app.is_frontmost())
@@ -387,42 +394,38 @@ fn command_focus_window(
                     previous = current;
                     current = Some(next);
                 }
+                continue;
             }
             Event::Command {
                 command: Command::Window(Operation::FocusPrevious),
-            } => {
-                if let Some(prev) = previous {
-                    previous = current;
-                    current = Some(prev);
-                    target = Some(prev);
-                }
-            }
+            } => previous,
+            Event::Command {
+                command: Command::Window(step @ (Operation::FocusBack | Operation::FocusForward)),
+            } => history
+                .visits_mut()
+                .step(
+                    *step == Operation::FocusBack,
+                    current.map(|c| c.entity),
+                    |entity| find_entity(entity).is_some(),
+                )
+                .and_then(find_entity),
             Event::Command {
                 command: Command::Window(Operation::FocusId(id)),
-            } => {
-                if let Some(next) = find_id(*id) {
-                    if current.map(|c| c.entity) != Some(next.entity) {
-                        previous = current;
-                        current = Some(next);
-                    }
-                    target = Some(next);
-                }
-            }
-            _ => {}
+            } => find_id(*id),
+            _ => continue,
+        };
+        let Some(next) = next else { continue };
+        if current.map(|c| c.entity) != Some(next.entity) {
+            previous = current;
+            current = Some(next);
         }
+        target = Some(next);
     }
 
-    if let Some(candidate) = target {
-        if candidate.tiled {
-            focus_into_view(candidate.entity, focused, &mut commands);
-        } else {
-            focus_with_verification(
-                candidate.entity,
-                focused,
-                None,
-                FocusSource::Command,
-                &mut commands,
-            );
+    if let Some(FocusCandidate { entity, tiled, .. }) = target {
+        focus_with_verification(entity, focused, None, FocusSource::Command, &mut commands);
+        if tiled {
+            commands.reshuffle_around(entity);
         }
     }
 }

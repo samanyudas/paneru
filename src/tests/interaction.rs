@@ -3599,6 +3599,119 @@ fn previous_window_toggles_between_two_distinct_windows() {
         ]);
 }
 
+fn focus_step(operation: Operation) -> Event {
+    Event::Command {
+        command: Command::Window(operation),
+    }
+}
+
+#[test]
+fn focus_back_and_forward_walk_the_visit_history() {
+    let by_id = |id| focus_step(Operation::FocusId(id));
+    TestHarness::new()
+        .with_windows(3)
+        .on_iteration(3, |world, _state| assert_focused!(world, 2))
+        .on_iteration(4, |world, _state| assert_focused!(world, 1))
+        .on_iteration(5, |world, _state| assert_focused!(world, 0))
+        .on_iteration(6, |world, _state| assert_focused!(world, 0))
+        .on_iteration(7, |world, _state| assert_focused!(world, 1))
+        .on_iteration(8, |world, _state| assert_focused!(world, 2))
+        .on_iteration(9, |world, _state| assert_focused!(world, 2))
+        // Choosing another window after stepping back drops the old Forward.
+        .on_iteration(12, |world, _state| assert_focused!(world, 0))
+        .on_iteration(13, |world, _state| assert_focused!(world, 0))
+        .on_iteration(14, |world, _state| assert_focused!(world, 1))
+        // The two-window toggle still works alongside the visit history.
+        .on_iteration(15, |world, _state| assert_focused!(world, 0))
+        .on_iteration(16, |world, _state| assert_focused!(world, 1))
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
+            by_id(0),
+            by_id(1),
+            by_id(2),
+            focus_step(Operation::FocusBack),
+            focus_step(Operation::FocusBack),
+            focus_step(Operation::FocusBack),
+            focus_step(Operation::FocusForward),
+            focus_step(Operation::FocusForward),
+            focus_step(Operation::FocusForward),
+            focus_step(Operation::FocusBack),
+            by_id(0),
+            focus_step(Operation::FocusForward),
+            focus_step(Operation::FocusForward),
+            focus_step(Operation::FocusBack),
+            focus_step(Operation::FocusPrevious),
+            focus_step(Operation::FocusPrevious),
+        ]);
+}
+
+#[test]
+fn focus_back_skips_closed_and_minimized_windows() {
+    let by_id = |id| focus_step(Operation::FocusId(id));
+    let mut harness = TestHarness::new().with_windows(4);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        by_id(0),
+        by_id(1),
+        by_id(2),
+        by_id(3),
+        Event::WindowMinimized { window_id: 2 },
+    ]);
+    harness.mock_state.os_vanish_window(1);
+    harness.run(vec![Event::WindowDestroyed {
+        window_id: 1,
+        source: crate::events::DestroySource::Accessibility { element: None },
+    }]);
+    harness.advance(Duration::from_secs(1));
+    assert_focused!(harness.world(), 3);
+
+    harness.run(vec![focus_step(Operation::FocusBack)]);
+    assert_focused!(harness.world(), 0);
+    harness.run(vec![focus_step(Operation::FocusForward)]);
+    assert_focused!(harness.world(), 3);
+}
+
+#[test]
+fn focus_back_skips_hidden_apps_floating_window() {
+    const FLOAT_PID: i32 = TEST_PROCESS_ID + 1;
+    let by_id = |id| focus_step(Operation::FocusId(id));
+
+    let mut params = WindowParams::new(".*", Some("float.app".to_string()));
+    params.floating = Some(true);
+    let config: Config = (MainOptions::default(), vec![params]).into();
+
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_windows(2)
+        .with_app(FLOAT_PID, "float.app", "FloatApp", |_| {});
+    harness.advance(Duration::from_secs(1));
+    let state = harness.mock_state.clone();
+    let floating = state.spawn_window(
+        FLOAT_PID,
+        TEST_WORKSPACE_ID,
+        2,
+        IRect::new(40, 40, 340, 240),
+    );
+    harness.world().trigger(SpawnWindowTrigger(vec![floating]));
+    harness.advance(Duration::from_secs(1));
+
+    harness
+        .on_iteration(2, |world, _state| assert_focused!(world, 2))
+        .on_iteration(3, |world, state| {
+            assert_focused!(world, 1);
+            state.update_app(FLOAT_PID, |app| app.is_hidden = true);
+        })
+        .on_iteration(5, |world, _state| assert_focused!(world, 0))
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
+            by_id(0),
+            by_id(2),
+            by_id(1),
+            Event::ApplicationHidden { pid: FLOAT_PID },
+            focus_step(Operation::FocusBack),
+        ]);
+}
+
 #[test]
 fn focus_by_id_selects_the_requested_stack_member() {
     TestHarness::new()

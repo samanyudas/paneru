@@ -293,6 +293,10 @@ pub enum Operation {
     Focus(Direction),
     /// Focuses the most recently focused available window other than the current one.
     FocusPrevious,
+    /// Steps back to the previous available window in the focus visit history.
+    FocusBack,
+    /// Steps forward to the next available window in the focus visit history.
+    FocusForward,
     /// Focuses a tracked window by its native window ID.
     FocusId(i32),
     /// Swaps the current window with another in the specified `Direction`.
