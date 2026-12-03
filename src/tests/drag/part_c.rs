@@ -5266,3 +5266,51 @@ fn a_late_resize_echo_after_a_stack_to_column_drop_does_not_undo_the_drop() {
         "a late resize echo within [before, target] must not undo the drop"
     );
 }
+
+/// A delayed third-party snap (such as Magnet's middle third) after a wider
+/// window joins a narrower stack can land at a size between `before` and
+/// `target`, but at a different origin than the dropped slot. It must still
+/// undo the drop.
+#[test]
+fn a_delayed_third_snap_after_joining_a_narrower_stack_undoes_the_drop() {
+    let mut harness = three_columns();
+    // Widen column 0 to 600 pt and narrow column 1 to 300 pt.
+    for (id, width) in [(0, 600), (1, 300)] {
+        let mut f = frame(harness.world(), id);
+        f.max.x = f.min.x + width;
+        harness.mock_state.update_window(id, |w| w.frame = f);
+        let entity = harness
+            .world()
+            .query::<(Entity, &Window)>()
+            .iter(harness.world())
+            .find_map(|(e, w)| (w.id() == id).then_some(e))
+            .unwrap();
+        harness
+            .world()
+            .get_mut::<crate::ecs::Bounds>(entity)
+            .unwrap()
+            .0
+            .x = width;
+    }
+    harness.advance(SETTLE);
+
+    // Drop the 600 pt window 0 into the 300 pt column 1 (creating a stack).
+    let into_col1 = middle_of(harness.world(), 1, 600);
+    press_and_drag(&mut harness, 0, into_col1);
+    release(&mut harness, into_col1);
+    // Advance past VerifyWindowSize so `engine == false`, still inside TILED_DROP_WINDOW.
+    harness.advance(ms(250));
+    assert_eq!(layout(harness.world()), vec![vec![1, 0], vec![2]]);
+
+    // Magnet snaps window 0 to a full-height 341 pt middle third at x = 341
+    // (size lies inside [300..600, 374..748], but origin differs from column 1).
+    let third = IRect::new(341, 20, 682, 768);
+    macos_tile(&mut harness, 0, third);
+    harness.advance(SETTLE);
+
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![0], vec![1], vec![2]],
+        "a delayed third-party snap at a different origin must still undo the drop"
+    );
+}

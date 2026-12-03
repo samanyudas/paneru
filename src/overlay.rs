@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 
 use bevy::math::IRect;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAffineTransformNSAppKitAdditions, NSAnimatablePropertyContainer, NSAnimationContext,
@@ -365,10 +365,15 @@ fn resolved_accent_color(color: (f64, f64, f64)) -> Retained<NSColor> {
     }
 }
 
+/// Returns whether macOS provides `NSGlassEffectView` (macOS 26+).
+fn glass_effect_available() -> bool {
+    AnyClass::get(c"NSGlassEffectView").is_some()
+}
+
 /// Expands a 3 pt insertion seam in local flipped coordinates into a slim
 /// frosted Liquid Glass filament (vertical for a new column, horizontal for a
-/// stack insertion), clamped inside `bounds`. Returns `(rect, is_vertical)`.
-fn insertion_glass_rect(seam: NSRect, bounds: NSRect) -> (NSRect, bool) {
+/// stack insertion), clamped inside `bounds`.
+fn insertion_glass_rect(seam: NSRect, bounds: NSRect) -> NSRect {
     let is_vertical = seam.size.height >= seam.size.width;
     let max_x = bounds.origin.x + bounds.size.width;
     let max_y = bounds.origin.y + bounds.size.height;
@@ -386,10 +391,7 @@ fn insertion_glass_rect(seam: NSRect, bounds: NSRect) -> (NSRect, bool) {
         let y = (seam.origin.y + inset).clamp(bounds.origin.y, max_y);
         let bottom = (seam.origin.y + seam.size.height - inset).clamp(y, max_y);
         let height = (bottom - y).max(width.min(bounds.size.height));
-        (
-            NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)),
-            true,
-        )
+        NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
     } else {
         let height = INSERTION_GLASS_THICKNESS.min(bounds.size.height.max(1.0));
         let center_y = seam.origin.y + seam.size.height / 2.0;
@@ -403,11 +405,15 @@ fn insertion_glass_rect(seam: NSRect, bounds: NSRect) -> (NSRect, bool) {
         let x = (seam.origin.x + inset).clamp(bounds.origin.x, max_x);
         let right = (seam.origin.x + seam.size.width - inset).clamp(x, max_x);
         let width = (right - x).max(height.min(bounds.size.width));
-        (
-            NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)),
-            false,
-        )
+        NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
     }
+}
+
+/// Returns a 1x1 hit rect at the pointer position corresponding to a refusal
+/// `square`, used to pick the pointer's display before flipping the badge.
+fn refusal_pointer_rect(square: IRect) -> IRect {
+    let pointer = square.min - crate::ecs::drag::REFUSAL_OFFSET;
+    IRect::new(pointer.x, pointer.y, pointer.x + 1, pointer.y + 1)
 }
 
 /// Computes the circular refusal medallion rect in local flipped coordinates
@@ -479,11 +485,11 @@ struct LocalEdgeGlow {
     intensity: f32,
 }
 
-/// Visual parameters drawn inside `NSGlassEffectView`'s `contentView`.
+/// Visual parameters drawn inside `NSGlassEffectView`'s `contentView` (or
+/// directly in the fallback content view on macOS 15).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum GlassMark {
     Insertion {
-        is_vertical: bool,
         color: (f64, f64, f64),
         is_dark: bool,
         a11y: AccessibilityDisplay,
@@ -515,11 +521,10 @@ define_class!(
             let bounds = self.bounds();
             match ivars.mark.get() {
                 Some(GlassMark::Insertion {
-                    is_vertical,
                     color,
                     is_dark,
                     a11y,
-                }) => draw_insertion_glass_details(bounds, is_vertical, color, is_dark, a11y),
+                }) => draw_insertion_glass_details(bounds, color, is_dark, a11y),
                 Some(GlassMark::Refusal { is_dark, a11y }) => {
                     draw_refusal_medallion_details(bounds, ivars.symbol.as_deref(), is_dark, a11y);
                 }
@@ -549,10 +554,9 @@ impl DragGlassContentView {
 }
 
 /// Draws the frosted Liquid Glass filament fill, adaptive Light/Dark specular
-/// rim, and accessibility fallbacks inside the insertion `NSGlassEffectView`.
+/// rim, and accessibility fallbacks inside the insertion view.
 fn draw_insertion_glass_details(
     bounds: NSRect,
-    _is_vertical: bool,
     color: (f64, f64, f64),
     is_dark: bool,
     a11y: AccessibilityDisplay,
@@ -792,6 +796,7 @@ fn draw_ambient_aura(glow: LocalEdgeGlow, color: (f64, f64, f64), a11y: Accessib
         let b2 = aura_color(color, depth * 0.5, 0.0);
         let bloom_colors = NSArray::from_retained_slice(&[b0, b1, b2]);
         if let Some(bloom) = NSGradient::initWithColors(NSGradient::alloc(), &bloom_colors) {
+            ctx.saveGraphicsState();
             let vertical_radius: CGFloat = (glow.edge.size.height * 0.34).clamp(150.0, 320.0);
             let transform = NSAffineTransform::transform();
             transform.translateXBy_yBy(edge_x, glow.focus_y);
@@ -804,6 +809,7 @@ fn draw_ambient_aura(glow: LocalEdgeGlow, color: (f64, f64, f64), a11y: Accessib
                 vertical_radius,
                 NSGradientDrawingOptions::empty(),
             );
+            ctx.restoreGraphicsState();
         }
     }
 
@@ -825,12 +831,20 @@ fn draw_ambient_aura(glow: LocalEdgeGlow, color: (f64, f64, f64), a11y: Accessib
     ctx.restoreGraphicsState();
 }
 
-/// Per-display native Liquid Glass overlay window for insertion/refusal marks.
+/// Per-display overlay window for insertion/refusal marks. Uses
+/// `NSGlassEffectView` on macOS 26+ and falls back to drawing directly in
+/// `content` on macOS 15.
 struct GlassOverlaySlot {
     window: Retained<NSWindow>,
-    glass: Retained<NSGlassEffectView>,
+    glass: Option<Retained<NSGlassEffectView>>,
     content: Retained<DragGlassContentView>,
     showing: bool,
+}
+
+impl GlassOverlaySlot {
+    fn mark_view(&self) -> &NSView {
+        self.glass.as_deref().map_or(&*self.content, |glass| glass)
+    }
 }
 
 /// The feedback drawn while a window is dragged by its title bar: a native
@@ -867,6 +881,7 @@ impl DragOverlay {
 
     fn show_glass(
         &mut self,
+        hit_rect: IRect,
         shape: IRect,
         enter_duration: f64,
         configure: impl Fn(
@@ -882,8 +897,10 @@ impl DragOverlay {
                 slot.window.orderOut(None::<&AnyObject>);
             }
         }
+        let hit_cocoa = cocoa_frame(self.mtm, hit_rect);
         let cocoa = cocoa_frame(self.mtm, shape);
         let a11y = AccessibilityDisplay::current();
+        let has_glass = glass_effect_available();
 
         for (i, screen) in (&screens).into_iter().enumerate() {
             let frame = screen.frame();
@@ -891,18 +908,24 @@ impl DragOverlay {
                 let window = make_overlay_window(self.mtm, frame, OverlayLevel::DimOverlay);
                 let root_bounds = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
                 let root = NSView::initWithFrame(NSView::alloc(self.mtm), root_bounds);
-                let glass = NSGlassEffectView::initWithFrame(
-                    NSGlassEffectView::alloc(self.mtm),
-                    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0)),
-                );
-                glass.setStyle(NSGlassEffectViewStyle::Regular);
                 let content = DragGlassContentView::new(
                     self.mtm,
                     NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0)),
                     self.symbol.clone(),
                 );
-                glass.setContentView(Some(&content));
-                root.addSubview(&glass);
+                let glass = if has_glass {
+                    let glass = NSGlassEffectView::initWithFrame(
+                        NSGlassEffectView::alloc(self.mtm),
+                        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0)),
+                    );
+                    glass.setStyle(NSGlassEffectViewStyle::Regular);
+                    glass.setContentView(Some(&content));
+                    root.addSubview(&glass);
+                    Some(glass)
+                } else {
+                    root.addSubview(&content);
+                    None
+                };
                 window.setContentView(Some(&root));
                 window.setAlphaValue(0.0);
                 self.overlays.push(GlassOverlaySlot {
@@ -916,7 +939,7 @@ impl DragOverlay {
             if slot.window.frame() != frame {
                 slot.window.setFrame_display(frame, false);
             }
-            if !rects_intersect(cocoa, frame) {
+            if !rects_intersect(hit_cocoa, frame) {
                 slot.content.ivars().mark.set(None);
                 slot.window.orderOut(None::<&AnyObject>);
                 slot.showing = false;
@@ -925,35 +948,42 @@ impl DragOverlay {
             let local_flipped = cocoa_to_local_flipped(cocoa, frame);
             let local_bounds = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
             let is_dark = is_dark_appearance(&slot.window);
-            let (glass_flipped, mark, tint) = configure(local_flipped, local_bounds, is_dark, a11y);
+            let draw_a11y = AccessibilityDisplay {
+                reduce_transparency: a11y.reduce_transparency || slot.glass.is_none(),
+                ..a11y
+            };
+            let (glass_flipped, mark, tint) =
+                configure(local_flipped, local_bounds, is_dark, draw_a11y);
             let target_frame = flipped_to_cocoa_local(glass_flipped, frame.size.height);
             let radius = target_frame.size.width.min(target_frame.size.height) / 2.0;
 
-            slot.glass.setCornerRadius(radius);
-            slot.glass.setTintColor(Some(&tint));
+            if let Some(glass) = &slot.glass {
+                glass.setCornerRadius(radius);
+                glass.setTintColor(Some(&tint));
+            }
             slot.content.ivars().mark.set(Some(mark));
             slot.content.setNeedsDisplay(true);
 
             if slot.showing {
-                // Already visible: retarget immediately without restarting entrance.
-                slot.glass.setFrame(target_frame);
-                fade(&slot.window, 0.0, 1.0);
+                // Already visible: retarget the frame without cutting off an
+                // in-flight entrance opacity animation.
+                slot.mark_view().setFrame(target_frame);
                 slot.window.orderFront(None::<&AnyObject>);
             } else {
                 // First appearance on this display: materialize smoothly from
                 // scale(0.95) + opacity 0, or pure opacity fade under Reduce Motion.
                 slot.window.setAlphaValue(0.0);
                 if a11y.reduce_motion {
-                    slot.glass.setFrame(target_frame);
+                    slot.mark_view().setFrame(target_frame);
                     slot.window.orderFront(None::<&AnyObject>);
                     fade_eased(&slot.window, REDUCED_MOTION_FADE, 1.0, None);
                 } else {
-                    slot.glass
+                    slot.mark_view()
                         .setFrame(centered_scaled_rect(target_frame, MATERIALIZE_START_SCALE));
                     slot.window.orderFront(None::<&AnyObject>);
                     animate_glass_materialize(
                         &slot.window,
-                        &slot.glass,
+                        slot.mark_view(),
                         target_frame,
                         enter_duration,
                     );
@@ -979,15 +1009,15 @@ impl DragOverlayApi for DragOverlay {
     fn show_line(&mut self, line: IRect, color: (f64, f64, f64)) {
         self.show_glass(
             line,
+            line,
             INSERTION_MATERIALIZE,
             |local, bounds, is_dark, a11y| {
-                let (rect, is_vertical) = insertion_glass_rect(local, bounds);
+                let rect = insertion_glass_rect(local, bounds);
                 let accent = resolved_accent_color(color);
                 let tint = accent.colorWithAlphaComponent(if is_dark { 0.18 } else { 0.20 });
                 (
                     rect,
                     GlassMark::Insertion {
-                        is_vertical,
                         color,
                         is_dark,
                         a11y,
@@ -1070,15 +1100,21 @@ impl DragOverlayApi for DragOverlay {
     }
 
     fn show_refusal(&mut self, square: IRect) {
-        self.show_glass(square, REFUSAL_ENTER, |local, bounds, is_dark, a11y| {
-            let rect = refusal_medallion_rect(local, bounds);
-            let tint = NSColor::systemRedColor().colorWithAlphaComponent(if is_dark {
-                0.22
-            } else {
-                0.18
-            });
-            (rect, GlassMark::Refusal { is_dark, a11y }, tint)
-        });
+        let pointer = refusal_pointer_rect(square);
+        self.show_glass(
+            pointer,
+            square,
+            REFUSAL_ENTER,
+            |local, bounds, is_dark, a11y| {
+                let rect = refusal_medallion_rect(local, bounds);
+                let tint = NSColor::systemRedColor().colorWithAlphaComponent(if is_dark {
+                    0.22
+                } else {
+                    0.18
+                });
+                (rect, GlassMark::Refusal { is_dark, a11y }, tint)
+            },
+        );
         self.refusing = true;
     }
 
@@ -1113,15 +1149,6 @@ impl DragOverlayApi for DragOverlay {
     }
 }
 
-/// Animates `window`'s opacity to `alpha` over `duration` seconds. A zero
-/// duration replaces any animation in flight.
-fn fade(window: &NSWindow, duration: f64, alpha: f64) {
-    NSAnimationContext::beginGrouping();
-    NSAnimationContext::currentContext().setDuration(duration);
-    window.animator().setAlphaValue(alpha);
-    NSAnimationContext::endGrouping();
-}
-
 /// Animates `window`'s opacity with an optional custom cubic-bezier curve.
 fn fade_eased(window: &NSWindow, duration: f64, alpha: f64, bezier: Option<(f32, f32, f32, f32)>) {
     NSAnimationContext::beginGrouping();
@@ -1137,12 +1164,12 @@ fn fade_eased(window: &NSWindow, duration: f64, alpha: f64, bezier: Option<(f32,
     NSAnimationContext::endGrouping();
 }
 
-/// Animates the Liquid Glass view materializing from its inset `scale(0.95)`
+/// Animates the overlay mark view materializing from its inset `scale(0.95)`
 /// frame to `target_frame` alongside opacity `0 -> 1` using the strong ease-out
 /// curve `cubic-bezier(0.23, 1.0, 0.32, 1.0)`.
 fn animate_glass_materialize(
     window: &NSWindow,
-    glass: &NSGlassEffectView,
+    mark_view: &NSView,
     target_frame: NSRect,
     duration: f64,
 ) {
@@ -1152,7 +1179,7 @@ fn animate_glass_materialize(
     let curve = CAMediaTimingFunction::functionWithControlPoints(0.23, 1.0, 0.32, 1.0);
     ctx.setTimingFunction(Some(&curve));
     window.animator().setAlphaValue(1.0);
-    glass.animator().setFrame(target_frame);
+    mark_view.animator().setFrame(target_frame);
     NSAnimationContext::endGrouping();
 }
 
@@ -1400,8 +1427,7 @@ mod tests {
     fn vertical_seam_expands_into_centered_7pt_glass_filament() {
         let bounds = rect(0.0, 0.0, 1440.0, 900.0);
         let seam = rect(499.0, 32.0, 3.0, 868.0);
-        let (glass, is_vertical) = insertion_glass_rect(seam, bounds);
-        assert!(is_vertical);
+        let glass = insertion_glass_rect(seam, bounds);
         assert_eq!(glass.size.width, INSERTION_GLASS_THICKNESS);
         // Centered on 499 + 1.5 = 500.5 -> origin 497.0
         assert!((glass.origin.x - 497.0).abs() < 1e-6);
@@ -1412,13 +1438,11 @@ mod tests {
     #[test]
     fn vertical_seam_at_left_and_right_edges_clamps_inside_display() {
         let bounds = rect(0.0, 0.0, 1440.0, 900.0);
-        let (left, is_v_l) = insertion_glass_rect(rect(0.0, 32.0, 3.0, 868.0), bounds);
-        assert!(is_v_l);
+        let left = insertion_glass_rect(rect(0.0, 32.0, 3.0, 868.0), bounds);
         assert_eq!(left.origin.x, 0.0);
         assert_eq!(left.size.width, INSERTION_GLASS_THICKNESS);
 
-        let (right, is_v_r) = insertion_glass_rect(rect(1437.0, 32.0, 3.0, 868.0), bounds);
-        assert!(is_v_r);
+        let right = insertion_glass_rect(rect(1437.0, 32.0, 3.0, 868.0), bounds);
         assert_eq!(right.origin.x + right.size.width, 1440.0);
         assert_eq!(right.size.width, INSERTION_GLASS_THICKNESS);
     }
@@ -1427,13 +1451,26 @@ mod tests {
     fn horizontal_seam_expands_into_centered_7pt_glass_filament() {
         let bounds = rect(0.0, 0.0, 1440.0, 900.0);
         let seam = rect(400.0, 450.0, 500.0, 3.0);
-        let (glass, is_vertical) = insertion_glass_rect(seam, bounds);
-        assert!(!is_vertical);
+        let glass = insertion_glass_rect(seam, bounds);
         assert_eq!(glass.size.height, INSERTION_GLASS_THICKNESS);
         // Centered on 450 + 1.5 = 451.5 -> origin 448.0
         assert!((glass.origin.y - 448.0).abs() < 1e-6);
         assert_eq!(glass.origin.x, 400.0 + GLASS_LENGTH_INSET);
         assert_eq!(glass.size.width, 500.0 - GLASS_LENGTH_INSET * 2.0);
+    }
+
+    #[test]
+    fn refusal_pointer_rect_stays_on_pointers_display_within_14pt_of_edge() {
+        let pointer = bevy::math::IVec2::new(1436, 896);
+        let offset = crate::ecs::drag::REFUSAL_OFFSET;
+        let square = IRect::from_corners(
+            pointer + offset,
+            pointer + offset + bevy::math::IVec2::splat(22),
+        );
+        // Offset square lies completely past (1440, 900), while pointer hit rect stays inside.
+        assert!(square.min.x >= 1440 && square.min.y >= 900);
+        let hit = refusal_pointer_rect(square);
+        assert_eq!(hit, IRect::new(1436, 896, 1437, 897));
     }
 
     #[test]
