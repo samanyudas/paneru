@@ -696,8 +696,8 @@ impl TilingRestore<'_, '_> {
             ));
             return NativeFrame::Deferred;
         };
-        // The app caught up with the engine's writes.
-        if start.echo().is_some() && frame == managed {
+        // The app caught up with the engine's writes (or a transient echo cleared).
+        if matches!(start.phase, Phase::Observing { .. }) && frame == managed {
             entity_commands.try_remove::<NativeResizeStart>();
             return NativeFrame::Moved;
         }
@@ -786,8 +786,13 @@ impl TilingRestore<'_, '_> {
                 // A size that came with a move off every edge of the slot is
                 // an app's size while the user drags the window, not a
                 // resize. `managed` follows the app's own moves, so only the
-                // slot still shows the move.
-                if !kept_an_edge(start.slot(), frame) {
+                // slot still shows the move. A persistent post-drop size
+                // mismatch that held through observation is a same-origin
+                // third-party snap rather than a transient echo.
+                if !kept_an_edge(start.slot(), frame)
+                    || (frame.size() != managed.size()
+                        && self.dropped.snaps(entity, now, frame.size(), None))
+                {
                     let hold = start.with_phase(Phase::Holding {
                         until: now + TILE_RESTORE_HOLD,
                     });
