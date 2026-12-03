@@ -35,7 +35,6 @@ use tracing::{Level, debug, error, info, instrument, trace, warn};
 use crate::config::Config;
 use crate::errors::{Error, Result};
 use crate::events::{Event, EventSender};
-use crate::manager::skylight::SLSSetWindowListBrightness;
 use crate::platform::slice_tap::{self, SlicePress};
 use crate::platform::{ConnID, Pid, ProcessSerialNumber, WinID, WorkspaceId};
 use crate::util::{AXUIAttributes, AXUIWrapper, MacResult, create_array, round_px, symlink_target};
@@ -524,11 +523,16 @@ impl WindowManagerApi for WindowManagerOS {
         };
         let levels = vec![level; windows.len()];
 
-        _ = unsafe {
-            SLSSetWindowListBrightness(self.main_cid, windows.as_ptr(), levels.as_ptr(), count)
+        if let Some(err) = skylight::set_window_list_brightness(
+            self.main_cid,
+            windows.as_ptr(),
+            levels.as_ptr(),
+            count,
+        ) {
+            _ = err
+                .to_result(function_name!())
+                .inspect_err(|err| debug!("{err}"));
         }
-        .to_result(function_name!())
-        .inspect_err(|err| debug!("{err}"));
     }
 
     fn floating_overlay_window_ids(&self) -> Vec<WinID> {

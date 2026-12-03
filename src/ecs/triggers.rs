@@ -649,6 +649,24 @@ fn apply_window_focus(
     // with the OS WindowFocused event; without this the passthrough keys
     // remain stale from a previously focused window.
     update_passthrough(window, app, &ctx.config);
+    if answer.is_ok() {
+        ctx.commands.queue(|world: &mut bevy::ecs::world::World| {
+            if let Some(mut confirmed) =
+                world.get_resource_mut::<super::focus::ConfirmedTrackedFocus>()
+            {
+                confirmed.0 = confirmed.0.wrapping_add(1);
+            }
+        });
+    } else {
+        ctx.commands
+            .queue(move |world: &mut bevy::ecs::world::World| {
+                if let Some(mut fallback) =
+                    world.get_resource_mut::<super::focus::UnconfirmedFallbackFocus>()
+                {
+                    fallback.0 = Some(window_id);
+                }
+            });
+    }
 
     let already_focused = current_focused.is_some_and(|(_, id)| id == window_id);
 
