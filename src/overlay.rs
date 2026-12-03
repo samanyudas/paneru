@@ -288,7 +288,7 @@ impl OverlayManager {
 
 /// Thickness of the frosted Liquid Glass insertion line (both vertical new-column
 /// and horizontal stack-insertion filaments), in points.
-const INSERTION_GLASS_THICKNESS: CGFloat = 5.0;
+const INSERTION_GLASS_THICKNESS: CGFloat = 7.0;
 
 /// Inset along the long axis of an insertion line so its rounded caps stay
 /// cleanly inside viewport and column edges.
@@ -1397,14 +1397,14 @@ mod tests {
     }
 
     #[test]
-    fn vertical_seam_expands_into_centered_5pt_glass_filament() {
+    fn vertical_seam_expands_into_centered_7pt_glass_filament() {
         let bounds = rect(0.0, 0.0, 1440.0, 900.0);
         let seam = rect(499.0, 32.0, 3.0, 868.0);
         let (glass, is_vertical) = insertion_glass_rect(seam, bounds);
         assert!(is_vertical);
         assert_eq!(glass.size.width, INSERTION_GLASS_THICKNESS);
-        // Centered on 499 + 1.5 = 500.5 -> origin 498.0
-        assert!((glass.origin.x - 498.0).abs() < 1e-6);
+        // Centered on 499 + 1.5 = 500.5 -> origin 497.0
+        assert!((glass.origin.x - 497.0).abs() < 1e-6);
         assert_eq!(glass.origin.y, 32.0 + GLASS_LENGTH_INSET);
         assert_eq!(glass.size.height, 868.0 - GLASS_LENGTH_INSET * 2.0);
     }
@@ -1424,14 +1424,14 @@ mod tests {
     }
 
     #[test]
-    fn horizontal_seam_expands_into_centered_5pt_glass_filament() {
+    fn horizontal_seam_expands_into_centered_7pt_glass_filament() {
         let bounds = rect(0.0, 0.0, 1440.0, 900.0);
         let seam = rect(400.0, 450.0, 500.0, 3.0);
         let (glass, is_vertical) = insertion_glass_rect(seam, bounds);
         assert!(!is_vertical);
         assert_eq!(glass.size.height, INSERTION_GLASS_THICKNESS);
-        // Centered on 450 + 1.5 = 451.5 -> origin 449.0
-        assert!((glass.origin.y - 449.0).abs() < 1e-6);
+        // Centered on 450 + 1.5 = 451.5 -> origin 448.0
+        assert!((glass.origin.y - 448.0).abs() < 1e-6);
         assert_eq!(glass.origin.x, 400.0 + GLASS_LENGTH_INSET);
         assert_eq!(glass.size.width, 500.0 - GLASS_LENGTH_INSET * 2.0);
     }
