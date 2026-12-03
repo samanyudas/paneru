@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use bevy::app::{App, Plugin, PostUpdate, Update};
 use bevy::ecs::change_detection::{DetectChanges, Ref};
 use bevy::ecs::component::Component;
-use bevy::ecs::entity::{Entity, EntityHashMap};
+use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::{Add, RemovedComponents};
 use bevy::ecs::message::{Message, MessageCursor, MessageReader, MessageWriter, Messages};
@@ -87,6 +87,110 @@ pub struct FocusHistory {
     /// Unlike `managed_recency`, records actual focus changes and includes floating windows.
     window_recency: EntityHashMap<u64>,
     records: u64,
+    visits: VisitHistory,
+}
+
+/// How many focus visits Back and Forward can step through.
+pub const VISIT_HISTORY_CAP: usize = 100;
+
+/// The sequence of focused windows that Focus back and Focus forward step
+/// through, like a browser's history. `cursor` points at the current visit.
+#[derive(Default)]
+pub struct VisitHistory {
+    visits: Vec<Entity>,
+    cursor: usize,
+    /// Windows a Back or Forward step targeted whose focus has not settled
+    /// yet. Their focus arriving is the step landing, not a new visit.
+    stepping: EntityHashSet,
+}
+
+impl VisitHistory {
+    /// Records that `entity` gained focus.
+    pub(crate) fn visit(&mut self, entity: Entity) {
+        if self.visits.get(self.cursor) == Some(&entity) {
+            self.stepping.clear();
+            return;
+        }
+        if self.stepping.contains(&entity) {
+            return;
+        }
+        self.stepping.clear();
+        self.visits.truncate(self.cursor + 1);
+        self.visits.push(entity);
+        if self.visits.len() > VISIT_HISTORY_CAP {
+            self.visits.remove(0);
+        }
+        self.cursor = self.visits.len() - 1;
+    }
+
+    /// Moves the cursor to the nearest earlier (`back`) or later visit that
+    /// `available` accepts and that is not `current`, and returns its window.
+    /// Leaves the history unchanged when there is none.
+    pub fn step(
+        &mut self,
+        back: bool,
+        current: Option<Entity>,
+        available: impl Fn(Entity) -> bool,
+    ) -> Option<Entity> {
+        let eligible = |index: &usize| {
+            let entity = self.visits[*index];
+            Some(entity) != current && available(entity)
+        };
+        let index = if back {
+            (0..self.cursor).rev().find(eligible)
+        } else {
+            (self.cursor + 1..self.visits.len()).find(eligible)
+        }?;
+        self.cursor = index;
+        Some(self.visits[index])
+    }
+
+    /// Updates pending step targets after a command batch ends on `target`.
+    /// When `target` is already focused, clears pending step targets; otherwise
+    /// marks `target` as in-flight. Any `batch_visited` windows whose same-frame
+    /// focus notification has not yet run are also marked so they do not
+    /// overwrite the step.
+    pub(crate) fn finish_step_batch(
+        &mut self,
+        target: Entity,
+        focused: Option<Entity>,
+        batch_visited: &[Entity],
+    ) {
+        if Some(target) == focused {
+            self.stepping.clear();
+        } else {
+            self.stepping.insert(target);
+        }
+        for &visited in batch_visited {
+            if visited != target {
+                self.stepping.insert(visited);
+            }
+        }
+    }
+
+    /// Removes every visit to `entity`, merging the neighbours that become
+    /// consecutive duplicates, and keeps the cursor on the same visit or the
+    /// one before it.
+    fn forget(&mut self, entity: Entity) {
+        self.stepping.remove(&entity);
+        let mut kept: Vec<Entity> = Vec::with_capacity(self.visits.len());
+        let mut cursor = 0;
+        for (index, &visit) in self.visits.iter().enumerate() {
+            if visit != entity && kept.last() != Some(&visit) {
+                kept.push(visit);
+            }
+            if index <= self.cursor {
+                cursor = kept.len().saturating_sub(1);
+            }
+        }
+        self.visits = kept;
+        self.cursor = cursor;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> (&[Entity], usize) {
+        (&self.visits, self.cursor)
+    }
 }
 
 impl FocusHistory {
@@ -139,6 +243,12 @@ impl FocusHistory {
     fn record_window_focus(&mut self, entity: Entity) {
         self.records += 1;
         self.window_recency.insert(entity, self.records);
+        self.visits.visit(entity);
+    }
+
+    /// The visit sequence for Focus back and Focus forward.
+    pub fn visits_mut(&mut self) -> &mut VisitHistory {
+        &mut self.visits
     }
 
     pub fn window_recency(&self, entity: Entity) -> Option<u64> {
@@ -150,6 +260,7 @@ impl FocusHistory {
     }
 
     pub fn forget(&mut self, entity: Entity) {
+        self.visits.forget(entity);
         self.window_recency.remove(&entity);
         self.managed_recency.remove(&entity);
         for slot in self.by_workspace.values_mut() {
@@ -1688,6 +1799,158 @@ mod tests {
 
         assert_eq!(history.last_managed(1), Some(managed));
         assert_eq!(history.last_floating(1), Some(floating));
+    }
+
+    fn visit_entities(count: usize) -> Vec<Entity> {
+        let mut world = World::new();
+        (0..count).map(|_| world.spawn(()).id()).collect()
+    }
+
+    fn landed(history: &mut VisitHistory, back: bool) -> Option<Entity> {
+        let current = history.entries().0.get(history.entries().1).copied();
+        let target = history.step(back, current, |_| true)?;
+        history.visit(target);
+        Some(target)
+    }
+
+    #[test]
+    fn visits_step_back_and_forward() {
+        let [a, b, c] = visit_entities(3)[..] else {
+            unreachable!()
+        };
+        let mut history = VisitHistory::default();
+        for entity in [a, b, b, c] {
+            history.visit(entity);
+        }
+        assert_eq!(history.entries(), (&[a, b, c][..], 2));
+
+        assert_eq!(landed(&mut history, true), Some(b));
+        assert_eq!(landed(&mut history, true), Some(a));
+        assert_eq!(landed(&mut history, true), None, "no-op at the start");
+        assert_eq!(landed(&mut history, false), Some(b));
+        assert_eq!(landed(&mut history, false), Some(c));
+        assert_eq!(landed(&mut history, false), None, "no-op at the end");
+        assert_eq!(history.entries(), (&[a, b, c][..], 2));
+    }
+
+    #[test]
+    fn visits_late_focus_of_an_intermediate_step_keeps_forward() {
+        let [a, b, c] = visit_entities(3)[..] else {
+            unreachable!()
+        };
+        let mut history = VisitHistory::default();
+        for entity in [a, b, c] {
+            history.visit(entity);
+        }
+        // Two quick Back presses in separate frames, then both focus changes arrive.
+        assert_eq!(history.step(true, Some(c), |_| true), Some(b));
+        history.finish_step_batch(b, Some(c), &[]);
+        assert_eq!(history.step(true, Some(b), |_| true), Some(a));
+        history.finish_step_batch(a, Some(b), &[]);
+        history.visit(b);
+        history.visit(a);
+        assert_eq!(history.entries(), (&[a, b, c][..], 0));
+    }
+
+    #[test]
+    fn visits_back_then_forward_in_one_batch_does_not_ignore_later_click() {
+        let [a, b, c] = visit_entities(3)[..] else {
+            unreachable!()
+        };
+        let mut history = VisitHistory::default();
+        for entity in [a, b, c] {
+            history.visit(entity);
+        }
+        assert_eq!(history.step(true, Some(c), |_| true), Some(b));
+        assert_eq!(history.step(false, Some(b), |_| true), Some(c));
+        history.finish_step_batch(c, Some(c), &[]);
+        // Clicking B later must be recorded, not swallowed as an in-flight step.
+        history.visit(b);
+        assert_eq!(history.entries(), (&[a, b, c, b][..], 3));
+        assert_eq!(history.step(true, Some(b), |_| true), Some(c));
+    }
+
+    #[test]
+    fn visits_focus_then_back_in_one_batch_returns_to_previous_and_ignores_same_frame_echo() {
+        let [a, b, c, d] = visit_entities(4)[..] else {
+            unreachable!()
+        };
+        let mut history = VisitHistory::default();
+        for entity in [a, b, c] {
+            history.visit(entity);
+        }
+        history.visit(d);
+        assert_eq!(history.step(true, Some(d), |_| true), Some(c));
+        history.finish_step_batch(c, Some(c), &[d]);
+        // Same-frame on_focus_gained(d) must not overwrite the step back to c.
+        history.visit(d);
+        assert_eq!(history.entries(), (&[a, b, c, d][..], 2));
+    }
+
+    #[test]
+    fn visits_new_focus_after_back_discards_forward() {
+        let [a, b, c, d] = visit_entities(4)[..] else {
+            unreachable!()
+        };
+        let mut history = VisitHistory::default();
+        for entity in [a, b, c] {
+            history.visit(entity);
+        }
+        assert_eq!(landed(&mut history, true), Some(b));
+        history.visit(d);
+        assert_eq!(history.entries(), (&[a, b, d][..], 2));
+        assert_eq!(landed(&mut history, false), None);
+    }
+
+    #[test]
+    fn visits_skip_unavailable_and_current_windows() {
+        let [a, b, c] = visit_entities(3)[..] else {
+            unreachable!()
+        };
+        let mut history = VisitHistory::default();
+        for entity in [a, b, a, c] {
+            history.visit(entity);
+        }
+        // `b` is unavailable, and the `a` behind it is skipped when `a` is current.
+        assert_eq!(history.step(true, Some(c), |e| e != b), Some(a));
+        assert_eq!(history.step(true, Some(a), |e| e != b), None);
+        assert_eq!(history.entries().1, 2);
+    }
+
+    #[test]
+    fn visits_forget_merges_neighbours_and_keeps_cursor() {
+        let [a, b, c] = visit_entities(3)[..] else {
+            unreachable!()
+        };
+        let mut history = VisitHistory::default();
+        for entity in [a, b, a, c] {
+            history.visit(entity);
+        }
+        assert_eq!(landed(&mut history, true), Some(a));
+        history.forget(b);
+        assert_eq!(history.entries(), (&[a, c][..], 0));
+        history.forget(a);
+        assert_eq!(history.entries(), (&[c][..], 0));
+        history.forget(c);
+        assert_eq!(history.entries(), (&[][..], 0));
+        assert_eq!(landed(&mut history, true), None);
+    }
+
+    #[test]
+    fn visits_are_capped() {
+        let entities = visit_entities(VISIT_HISTORY_CAP + 5);
+        let mut history = VisitHistory::default();
+        for &entity in &entities {
+            history.visit(entity);
+        }
+        let (visits, cursor) = history.entries();
+        assert_eq!(visits, &entities[5..]);
+        assert_eq!(cursor, VISIT_HISTORY_CAP - 1);
+        for _ in 1..VISIT_HISTORY_CAP {
+            assert!(landed(&mut history, true).is_some());
+        }
+        assert_eq!(landed(&mut history, true), None);
+        assert_eq!(history.entries().0[0], entities[5]);
     }
 
     #[test]

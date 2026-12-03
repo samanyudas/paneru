@@ -1702,7 +1702,16 @@ impl InputHandler {
                 self.config.find_keybind(keycode, mask)
             })
             .and_then(|command| {
-                if repeat && matches!(command, Command::Window(Operation::FocusPrevious)) {
+                if repeat
+                    && matches!(
+                        command,
+                        Command::Window(
+                            Operation::FocusPrevious
+                                | Operation::FocusBack
+                                | Operation::FocusForward
+                        )
+                    )
+                {
                     return Some(());
                 }
                 events
