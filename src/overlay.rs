@@ -6,10 +6,11 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAffineTransformNSAppKitAdditions, NSAnimatablePropertyContainer, NSAnimationContext,
-    NSBackingStoreType, NSBezierPath, NSColor, NSCompositingOperation, NSFont,
-    NSFontWeightSemibold, NSGradient, NSGradientDrawingOptions, NSGraphicsContext, NSImage,
+    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType, NSBezierPath, NSColor,
+    NSCompositingOperation, NSFont, NSFontWeightSemibold, NSGlassEffectView,
+    NSGlassEffectViewStyle, NSGradient, NSGradientDrawingOptions, NSGraphicsContext, NSImage,
     NSImageSymbolConfiguration, NSParagraphStyle, NSScreen, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::CGFloat;
 use objc2_foundation::{
@@ -285,6 +286,193 @@ impl OverlayManager {
 
 // ── DragOverlay ─────────────────────────────────────────────────────────
 
+/// Width of the vertical Liquid Glass ribbon for a new-column drop, in points.
+const VERTICAL_GLASS_WIDTH: CGFloat = 18.0;
+
+/// Height of the horizontal Liquid Glass bar for a stack-insertion drop, in
+/// points.
+const HORIZONTAL_GLASS_HEIGHT: CGFloat = 14.0;
+
+/// Inset along the long axis of an insertion ribbon/bar so its rounded caps
+/// stay cleanly inside viewport and column edges.
+const GLASS_LENGTH_INSET: CGFloat = 4.0;
+
+/// Diameter of the circular Liquid Glass refusal medallion, in points.
+const REFUSAL_BADGE_DIAMETER: CGFloat = 30.0;
+
+/// Point size of the `nosign` SF Symbol inside the refusal medallion.
+const REFUSAL_GLYPH_SIZE: CGFloat = 17.0;
+
+/// Minimum edge clearance when deciding whether to flip the refusal medallion
+/// above or to the left of the pointer.
+const REFUSAL_EDGE_MARGIN: CGFloat = 4.0;
+
+/// Entrance scale factor for Liquid Glass materialization (`emil-design-eng`:
+/// never animate from `scale(0)`).
+const MATERIALIZE_START_SCALE: CGFloat = 0.95;
+
+/// Insertion glass materialize duration (`160 ms`, ease-out).
+const INSERTION_MATERIALIZE: f64 = 0.16;
+
+/// Refusal medallion enter duration (`120 ms`, ease-out).
+const REFUSAL_ENTER: f64 = 0.12;
+
+/// How long the refusal medallion takes to fade out after the drag ends.
+const REFUSAL_FADE: f64 = 0.15;
+
+/// Reduced-motion opacity cross-fade duration (`140 ms`).
+const REDUCED_MOTION_FADE: f64 = 0.14;
+
+/// Asymmetric aura enter/exit durations (`better-motion`: exit shorter than enter).
+const AURA_FADE_IN: f64 = 0.18;
+const AURA_FADE_OUT: f64 = 0.12;
+
+/// Snapshot of macOS display accessibility preferences that govern glass
+/// translucency, border contrast, and motion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AccessibilityDisplay {
+    reduce_transparency: bool,
+    increase_contrast: bool,
+    reduce_motion: bool,
+}
+
+impl AccessibilityDisplay {
+    fn current() -> Self {
+        let workspace = NSWorkspace::sharedWorkspace();
+        Self {
+            reduce_transparency: workspace.accessibilityDisplayShouldReduceTransparency(),
+            increase_contrast: workspace.accessibilityDisplayShouldIncreaseContrast(),
+            reduce_motion: workspace.accessibilityDisplayShouldReduceMotion(),
+        }
+    }
+}
+
+/// Returns whether `window`'s effective appearance is dark.
+fn is_dark_appearance(window: &NSWindow) -> bool {
+    let appearance = window.effectiveAppearance();
+    // SAFETY: `NSAppearanceNameDarkAqua` is an immutable AppKit constant.
+    let dark = unsafe { NSAppearanceNameDarkAqua };
+    let names = NSArray::from_slice(&[dark]);
+    appearance
+        .bestMatchFromAppearancesWithNames(&names)
+        .is_some()
+}
+
+/// Resolves the configured RGB border color to a concrete `NSColor`, treating
+/// the pure-white default `(1.0, 1.0, 1.0)` as the system accent color.
+fn resolved_accent_color(color: (f64, f64, f64)) -> Retained<NSColor> {
+    if color.0 >= 1.0 && color.1 >= 1.0 && color.2 >= 1.0 {
+        NSColor::controlAccentColor()
+    } else {
+        NSColor::colorWithSRGBRed_green_blue_alpha(color.0, color.1, color.2, 1.0)
+    }
+}
+
+/// Expands a 3 pt insertion seam in local flipped coordinates into a Liquid
+/// Glass vertical ribbon (new column) or horizontal bar (stack insertion),
+/// clamped inside `bounds`. Returns `(rect, is_vertical)`.
+fn insertion_glass_rect(seam: NSRect, bounds: NSRect) -> (NSRect, bool) {
+    let is_vertical = seam.size.height >= seam.size.width;
+    let max_x = bounds.origin.x + bounds.size.width;
+    let max_y = bounds.origin.y + bounds.size.height;
+
+    if is_vertical {
+        let width = VERTICAL_GLASS_WIDTH.min(bounds.size.width.max(1.0));
+        let center_x = seam.origin.x + seam.size.width / 2.0;
+        let x = (center_x - width / 2.0).clamp(bounds.origin.x, max_x - width);
+
+        let inset = if seam.size.height > GLASS_LENGTH_INSET * 4.0 {
+            GLASS_LENGTH_INSET
+        } else {
+            0.0
+        };
+        let y = (seam.origin.y + inset).clamp(bounds.origin.y, max_y);
+        let bottom = (seam.origin.y + seam.size.height - inset).clamp(y, max_y);
+        let height = (bottom - y).max(width.min(bounds.size.height));
+        (
+            NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)),
+            true,
+        )
+    } else {
+        let height = HORIZONTAL_GLASS_HEIGHT.min(bounds.size.height.max(1.0));
+        let center_y = seam.origin.y + seam.size.height / 2.0;
+        let y = (center_y - height / 2.0).clamp(bounds.origin.y, max_y - height);
+
+        let inset = if seam.size.width > GLASS_LENGTH_INSET * 4.0 {
+            GLASS_LENGTH_INSET
+        } else {
+            0.0
+        };
+        let x = (seam.origin.x + inset).clamp(bounds.origin.x, max_x);
+        let right = (seam.origin.x + seam.size.width - inset).clamp(x, max_x);
+        let width = (right - x).max(height.min(bounds.size.width));
+        (
+            NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)),
+            false,
+        )
+    }
+}
+
+/// Computes the circular refusal medallion rect in local flipped coordinates
+/// from the pointer-offset refusal `square`, flipping above or to the left of
+/// the pointer when the default bottom-right placement would crowd the display
+/// edge.
+fn refusal_medallion_rect(square: NSRect, bounds: NSRect) -> NSRect {
+    let diameter = REFUSAL_BADGE_DIAMETER.min(bounds.size.width.min(bounds.size.height).max(1.0));
+    let offset_x = CGFloat::from(crate::ecs::drag::REFUSAL_OFFSET.x);
+    let offset_y = CGFloat::from(crate::ecs::drag::REFUSAL_OFFSET.y);
+    let pointer_x = square.origin.x - offset_x;
+    let pointer_y = square.origin.y - offset_y;
+
+    let max_x = bounds.origin.x + bounds.size.width;
+    let max_y = bounds.origin.y + bounds.size.height;
+
+    let default_x = pointer_x + offset_x;
+    let x = if default_x + diameter + REFUSAL_EDGE_MARGIN > max_x {
+        pointer_x - offset_x - diameter
+    } else {
+        default_x
+    }
+    .clamp(bounds.origin.x, max_x - diameter);
+
+    let default_y = pointer_y + offset_y;
+    let y = if default_y + diameter + REFUSAL_EDGE_MARGIN > max_y {
+        pointer_y - offset_y - diameter
+    } else {
+        default_y
+    }
+    .clamp(bounds.origin.y, max_y - diameter);
+
+    NSRect::new(NSPoint::new(x, y), NSSize::new(diameter, diameter))
+}
+
+/// Converts a rect in local flipped (top-left origin) coordinates into
+/// `AppKit`'s non-flipped (bottom-left origin) coordinates within a container of
+/// `container_height`.
+fn flipped_to_cocoa_local(rect: NSRect, container_height: CGFloat) -> NSRect {
+    NSRect::new(
+        NSPoint::new(
+            rect.origin.x,
+            container_height - rect.origin.y - rect.size.height,
+        ),
+        rect.size,
+    )
+}
+
+/// Scales `rect` around its center by `factor` (e.g. `0.95` for entrance
+/// materialization).
+fn centered_scaled_rect(rect: NSRect, factor: CGFloat) -> NSRect {
+    let w = rect.size.width * factor;
+    let h = rect.size.height * factor;
+    NSRect::new(
+        NSPoint::new(
+            rect.origin.x + (rect.size.width - w) / 2.0,
+            rect.origin.y + (rect.size.height - h) / 2.0,
+        ),
+        NSSize::new(w, h),
+    )
+}
+
 /// Display-edge proximity glow in one display's local, flipped coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct LocalEdgeGlow {
@@ -294,54 +482,49 @@ struct LocalEdgeGlow {
     intensity: f32,
 }
 
-/// What one display's drag overlay draws, in that display's local, flipped
-/// coordinates.
+/// Visual parameters drawn inside `NSGlassEffectView`'s `contentView`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum DragMark {
-    Line {
-        rect: NSRect,
+enum GlassMark {
+    Insertion {
+        is_vertical: bool,
         color: (f64, f64, f64),
+        is_dark: bool,
+        a11y: AccessibilityDisplay,
     },
-    Aura {
-        glow: LocalEdgeGlow,
-        color: (f64, f64, f64),
+    Refusal {
+        is_dark: bool,
+        a11y: AccessibilityDisplay,
     },
-    Refusal(NSRect),
 }
 
 #[derive(Debug)]
-struct DragViewIvars {
-    mark: Cell<Option<DragMark>>,
+struct DragGlassContentIvars {
+    mark: Cell<Option<GlassMark>>,
     symbol: Option<Retained<NSImage>>,
 }
 
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[name = "PaneruDragView"]
-    #[ivars = DragViewIvars]
+    #[name = "PaneruDragGlassContentView"]
+    #[ivars = DragGlassContentIvars]
     #[derive(Debug)]
-    struct DragView;
+    struct DragGlassContentView;
 
-    impl DragView {
+    impl DragGlassContentView {
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
             let ivars = self.ivars();
+            let bounds = self.bounds();
             match ivars.mark.get() {
-                Some(DragMark::Line { rect, color }) => {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(color.0, color.1, color.2, 1.0)
-                        .setFill();
-                    let radius = rect.size.width.min(rect.size.height) / 2.0;
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius)
-                        .fill();
-                }
-                Some(DragMark::Aura { glow, color }) => {
-                    draw_ambient_aura(glow, color);
-                }
-                Some(DragMark::Refusal(rect)) => {
-                    if let Some(symbol) = &ivars.symbol {
-                        symbol.drawInRect(rect);
-                    }
+                Some(GlassMark::Insertion {
+                    is_vertical,
+                    color,
+                    is_dark,
+                    a11y,
+                }) => draw_insertion_glass_details(bounds, is_vertical, color, is_dark, a11y),
+                Some(GlassMark::Refusal { is_dark, a11y }) => {
+                    draw_refusal_medallion_details(bounds, ivars.symbol.as_deref(), is_dark, a11y);
                 }
                 None => {}
             }
@@ -353,6 +536,262 @@ define_class!(
         }
     }
 );
+
+impl DragGlassContentView {
+    fn new(
+        mtm: MainThreadMarker,
+        frame: NSRect,
+        symbol: Option<Retained<NSImage>>,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(DragGlassContentIvars {
+            mark: Cell::new(None),
+            symbol,
+        });
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+}
+
+/// Draws the specular center spine along the long axis of an insertion glass
+/// ribbon or bar.
+fn draw_specular_spine(
+    bounds: NSRect,
+    is_vertical: bool,
+    accent: &NSColor,
+    is_dark: bool,
+    a11y: AccessibilityDisplay,
+) {
+    let spine_thickness: CGFloat = if a11y.increase_contrast { 2.5 } else { 2.0 };
+    let spine_inset: CGFloat = 8.0;
+    let spine_rect = if is_vertical {
+        let span = (bounds.size.height - spine_inset * 2.0).max(0.0);
+        (span > 4.0).then(|| {
+            NSRect::new(
+                NSPoint::new(
+                    bounds.origin.x + (bounds.size.width - spine_thickness) / 2.0,
+                    bounds.origin.y + spine_inset,
+                ),
+                NSSize::new(spine_thickness, span),
+            )
+        })
+    } else {
+        let span = (bounds.size.width - spine_inset * 2.0).max(0.0);
+        (span > 4.0).then(|| {
+            NSRect::new(
+                NSPoint::new(
+                    bounds.origin.x + spine_inset,
+                    bounds.origin.y + (bounds.size.height - spine_thickness) / 2.0,
+                ),
+                NSSize::new(span, spine_thickness),
+            )
+        })
+    };
+
+    let Some(spine) = spine_rect else {
+        return;
+    };
+    let edge_color = if is_dark {
+        NSColor::whiteColor().colorWithAlphaComponent(0.0)
+    } else {
+        accent.colorWithAlphaComponent(0.0)
+    };
+    let shoulder_alpha: CGFloat = if a11y.increase_contrast { 0.95 } else { 0.74 };
+    let shoulder_color = if is_dark {
+        NSColor::whiteColor().colorWithAlphaComponent(shoulder_alpha)
+    } else {
+        accent.colorWithAlphaComponent(shoulder_alpha)
+    };
+    let core_color = if is_dark {
+        NSColor::whiteColor().colorWithAlphaComponent(0.96)
+    } else if a11y.increase_contrast {
+        accent.colorWithAlphaComponent(1.0)
+    } else {
+        NSColor::whiteColor().colorWithAlphaComponent(0.95)
+    };
+    let stops = NSArray::from_retained_slice(&[
+        edge_color.clone(),
+        shoulder_color.clone(),
+        core_color,
+        shoulder_color,
+        edge_color,
+    ]);
+    if let Some(gradient) = NSGradient::initWithColors(NSGradient::alloc(), &stops) {
+        let spine_radius = spine_thickness / 2.0;
+        let clip = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            spine,
+            spine_radius,
+            spine_radius,
+        );
+        let angle = if is_vertical { 90.0 } else { 0.0 };
+        gradient.drawInBezierPath_angle(&clip, angle);
+    }
+}
+
+/// Draws the specular spine, adaptive Light/Dark hairline rim, and
+/// accessibility fallbacks inside the insertion `NSGlassEffectView`.
+fn draw_insertion_glass_details(
+    bounds: NSRect,
+    is_vertical: bool,
+    color: (f64, f64, f64),
+    is_dark: bool,
+    a11y: AccessibilityDisplay,
+) {
+    let accent = resolved_accent_color(color);
+    let radius = bounds.size.width.min(bounds.size.height) / 2.0;
+
+    if a11y.reduce_transparency {
+        let solid = if is_dark {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.14, 0.16, 0.21, 0.96)
+                .blendedColorWithFraction_ofColor(0.22, &accent)
+                .unwrap_or_else(|| {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.14, 0.16, 0.21, 0.96)
+                })
+        } else {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.97, 1.0, 0.96)
+                .blendedColorWithFraction_ofColor(0.14, &accent)
+                .unwrap_or_else(|| {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.97, 1.0, 0.96)
+                })
+        };
+        solid.setFill();
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius).fill();
+    } else if !is_dark {
+        // Soft refractive accent wash so Light-mode glass stays clearly visible
+        // over pure #ffffff windows.
+        accent.colorWithAlphaComponent(0.14).setFill();
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius).fill();
+    }
+
+    draw_specular_spine(bounds, is_vertical, &accent, is_dark, a11y);
+
+    // Adaptive rim stroke: accent-tinted in Light mode (never white-on-white),
+    // specular white in Dark mode, bumped to 2 pt under Increase Contrast.
+    let stroke_width: CGFloat = if a11y.increase_contrast { 2.0 } else { 1.0 };
+    let rim_rect = NSRect::new(
+        NSPoint::new(
+            bounds.origin.x + stroke_width / 2.0,
+            bounds.origin.y + stroke_width / 2.0,
+        ),
+        NSSize::new(
+            (bounds.size.width - stroke_width).max(1.0),
+            (bounds.size.height - stroke_width).max(1.0),
+        ),
+    );
+    let rim_radius = rim_rect.size.width.min(rim_rect.size.height) / 2.0;
+    let rim_path =
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rim_rect, rim_radius, rim_radius);
+    rim_path.setLineWidth(stroke_width);
+    let rim_color = if is_dark {
+        NSColor::whiteColor().colorWithAlphaComponent(if a11y.increase_contrast {
+            0.92
+        } else {
+            0.54
+        })
+    } else {
+        accent.colorWithAlphaComponent(if a11y.increase_contrast { 0.94 } else { 0.40 })
+    };
+    rim_color.setStroke();
+    rim_path.stroke();
+}
+
+/// Draws the circular refusal medallion rim, opaque fallback, and centered
+/// `nosign` SF Symbol inside the refusal `NSGlassEffectView`.
+fn draw_refusal_medallion_details(
+    bounds: NSRect,
+    symbol: Option<&NSImage>,
+    is_dark: bool,
+    a11y: AccessibilityDisplay,
+) {
+    let radius = bounds.size.width.min(bounds.size.height) / 2.0;
+    if a11y.reduce_transparency {
+        let solid = if is_dark {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.14, 0.16, 0.21, 0.96)
+        } else {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.98, 0.96, 0.96, 0.96)
+        };
+        solid.setFill();
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius).fill();
+    }
+
+    let stroke_width: CGFloat = if a11y.increase_contrast { 2.0 } else { 1.0 };
+    let rim_rect = NSRect::new(
+        NSPoint::new(
+            bounds.origin.x + stroke_width / 2.0,
+            bounds.origin.y + stroke_width / 2.0,
+        ),
+        NSSize::new(
+            (bounds.size.width - stroke_width).max(1.0),
+            (bounds.size.height - stroke_width).max(1.0),
+        ),
+    );
+    let rim_radius = rim_rect.size.width.min(rim_rect.size.height) / 2.0;
+    let rim_path =
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rim_rect, rim_radius, rim_radius);
+    rim_path.setLineWidth(stroke_width);
+    NSColor::systemRedColor()
+        .colorWithAlphaComponent(if a11y.increase_contrast { 0.95 } else { 0.72 })
+        .setStroke();
+    rim_path.stroke();
+
+    if let Some(symbol) = symbol {
+        let size = symbol.size();
+        let draw_w = size.width.min(bounds.size.width - 8.0).max(1.0);
+        let draw_h = size.height.min(bounds.size.height - 8.0).max(1.0);
+        let rect = NSRect::new(
+            NSPoint::new(
+                bounds.origin.x + (bounds.size.width - draw_w) / 2.0,
+                bounds.origin.y + (bounds.size.height - draw_h) / 2.0,
+            ),
+            NSSize::new(draw_w, draw_h),
+        );
+        symbol.drawInRect(rect);
+    }
+}
+
+/// What one display's ambient edge-aura overlay draws, in that display's
+/// local, flipped coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DragAuraMark {
+    glow: LocalEdgeGlow,
+    color: (f64, f64, f64),
+    a11y: AccessibilityDisplay,
+}
+
+#[derive(Debug)]
+struct DragAuraViewIvars {
+    mark: Cell<Option<DragAuraMark>>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PaneruDragAuraView"]
+    #[ivars = DragAuraViewIvars]
+    #[derive(Debug)]
+    struct DragAuraView;
+
+    impl DragAuraView {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            if let Some(aura) = self.ivars().mark.get() {
+                draw_ambient_aura(aura.glow, aura.color, aura.a11y);
+            }
+        }
+
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+    }
+);
+
+impl DragAuraView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(DragAuraViewIvars {
+            mark: Cell::new(None),
+        });
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+}
 
 /// Smoothstep easing on `0.0..=1.0` so the proximity aura enters silently from
 /// zero and builds decisively right before the display edge.
@@ -366,11 +805,7 @@ fn smoothstep(t: f64) -> f64 {
 /// default `(1.0, 1.0, 1.0)` exactly so configured near-white colors are kept.
 fn aura_color(color: (f64, f64, f64), depth: f64, alpha: CGFloat) -> Retained<NSColor> {
     let depth = depth.clamp(0.0, 1.0);
-    let base = if color.0 >= 1.0 && color.1 >= 1.0 && color.2 >= 1.0 {
-        NSColor::controlAccentColor()
-    } else {
-        NSColor::colorWithSRGBRed_green_blue_alpha(color.0, color.1, color.2, 1.0)
-    };
+    let base = resolved_accent_color(color);
     let tinted = if depth < 0.40 {
         let lift = (1.0 - depth / 0.40) * 0.36;
         base.blendedColorWithFraction_ofColor(lift, &NSColor::whiteColor())
@@ -385,10 +820,14 @@ fn aura_color(color: (f64, f64, f64), depth: f64, alpha: CGFloat) -> Retained<NS
 
 /// Draws a tall, silky edge aura feathering inward from the left or right side
 /// of the display, lighter when far and darker/deeper as the drag nears the edge.
-fn draw_ambient_aura(glow: LocalEdgeGlow, color: (f64, f64, f64)) {
+fn draw_ambient_aura(glow: LocalEdgeGlow, color: (f64, f64, f64), a11y: AccessibilityDisplay) {
     let depth = smoothstep(f64::from(glow.intensity));
     let spread: CGFloat = 22.0 + 74.0 * depth;
-    let peak_alpha: CGFloat = 0.38 * depth;
+    let peak_alpha: CGFloat = if a11y.reduce_transparency {
+        0.56 * depth
+    } else {
+        0.38 * depth
+    };
     if peak_alpha <= 0.002 {
         return;
     }
@@ -426,66 +865,72 @@ fn draw_ambient_aura(glow: LocalEdgeGlow, color: (f64, f64, f64)) {
     }
 
     // Subtle pointer-centered bloom so the aura stays anchored to cursor height.
-    let bloom_alpha = peak_alpha * 0.24;
-    let b0 = aura_color(color, depth, bloom_alpha);
-    let b1 = aura_color(color, depth * 0.8, bloom_alpha * 0.30);
-    let b2 = aura_color(color, depth * 0.5, 0.0);
-    let bloom_colors = NSArray::from_retained_slice(&[b0, b1, b2]);
-    if let Some(bloom) = NSGradient::initWithColors(NSGradient::alloc(), &bloom_colors) {
-        let vertical_radius: CGFloat = (glow.edge.size.height * 0.34).clamp(150.0, 320.0);
-        let transform = NSAffineTransform::transform();
-        transform.translateXBy_yBy(edge_x, glow.focus_y);
-        transform.scaleXBy_yBy(rx / vertical_radius, 1.0);
-        transform.concat();
-        bloom.drawFromCenter_radius_toCenter_radius_options(
-            NSPoint::new(0.0, 0.0),
-            0.0,
-            NSPoint::new(0.0, 0.0),
-            vertical_radius,
-            NSGradientDrawingOptions::empty(),
-        );
+    if !a11y.reduce_transparency {
+        let bloom_alpha = peak_alpha * 0.24;
+        let b0 = aura_color(color, depth, bloom_alpha);
+        let b1 = aura_color(color, depth * 0.8, bloom_alpha * 0.30);
+        let b2 = aura_color(color, depth * 0.5, 0.0);
+        let bloom_colors = NSArray::from_retained_slice(&[b0, b1, b2]);
+        if let Some(bloom) = NSGradient::initWithColors(NSGradient::alloc(), &bloom_colors) {
+            let vertical_radius: CGFloat = (glow.edge.size.height * 0.34).clamp(150.0, 320.0);
+            let transform = NSAffineTransform::transform();
+            transform.translateXBy_yBy(edge_x, glow.focus_y);
+            transform.scaleXBy_yBy(rx / vertical_radius, 1.0);
+            transform.concat();
+            bloom.drawFromCenter_radius_toCenter_radius_options(
+                NSPoint::new(0.0, 0.0),
+                0.0,
+                NSPoint::new(0.0, 0.0),
+                vertical_radius,
+                NSGradientDrawingOptions::empty(),
+            );
+        }
     }
+
+    // Crisp edge hairline when Reduce Transparency or Increase Contrast is on.
+    if a11y.reduce_transparency || a11y.increase_contrast {
+        let bar_w: CGFloat = 3.0;
+        let bar_x = match glow.side {
+            GlowSide::Left => glow.edge.origin.x,
+            GlowSide::Right => glow.edge.origin.x + glow.edge.size.width - bar_w,
+        };
+        let bar = NSRect::new(
+            NSPoint::new(bar_x, glow.edge.origin.y),
+            NSSize::new(bar_w, glow.edge.size.height),
+        );
+        aura_color(color, depth, (0.85 * depth).clamp(0.0, 1.0)).setFill();
+        NSBezierPath::fillRect(bar);
+    }
+
     ctx.restoreGraphicsState();
 }
 
-impl DragView {
-    fn new(
-        mtm: MainThreadMarker,
-        frame: NSRect,
-        symbol: Option<Retained<NSImage>>,
-    ) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(DragViewIvars {
-            mark: Cell::new(None),
-            symbol,
-        });
-        unsafe { msg_send![super(this), initWithFrame: frame] }
-    }
+/// Per-display native Liquid Glass overlay window for insertion/refusal marks.
+struct GlassOverlaySlot {
+    window: Retained<NSWindow>,
+    glass: Retained<NSGlassEffectView>,
+    content: Retained<DragGlassContentView>,
+    showing: bool,
 }
 
-/// How long the refusal symbol takes to fade out after the drag ends.
-const REFUSAL_FADE: f64 = 0.15;
-
-/// Asymmetric aura enter/exit durations (`better-motion`: exit shorter than enter).
-const AURA_FADE_IN: f64 = 0.18;
-const AURA_FADE_OUT: f64 = 0.12;
-
-/// The feedback drawn while a window is dragged by its title bar: an
-/// insertion line where a release would put it, a display-edge proximity aura
-/// when off-screen columns exist on that side, or the `nosign` symbol beside
-/// the pointer where a release would be refused.
+/// The feedback drawn while a window is dragged by its title bar: a native
+/// Liquid Glass vertical ribbon (new column) or horizontal bar (stack
+/// insertion), a display-edge proximity aura when off-screen columns exist on
+/// that side, or a circular Liquid Glass `nosign` medallion beside the pointer
+/// where a release would be refused.
 ///
-/// Keeps separate click-through windows per display for the line/refusal and
-/// for the display-edge aura, so the aura fades in and out smoothly even while
-/// an insertion line or refusal symbol remains visible.
+/// Keeps separate click-through windows per display for the glass mark and for
+/// the display-edge aura, so the aura fades in and out smoothly even while an
+/// insertion ribbon/bar or refusal medallion remains visible.
 pub struct DragOverlay {
     mtm: MainThreadMarker,
     symbol: Option<Retained<NSImage>>,
     /// Indexed in lockstep with `NSScreen::screens`.
-    overlays: Vec<(Retained<NSWindow>, Retained<DragView>)>,
+    overlays: Vec<GlassOverlaySlot>,
     /// Independent per-display windows for the display-edge proximity aura:
     /// `(window, view, showing)`.
-    auras: Vec<(Retained<NSWindow>, Retained<DragView>, bool)>,
-    /// Whether the refusal symbol shows, so hiding fades it out.
+    auras: Vec<(Retained<NSWindow>, Retained<DragAuraView>, bool)>,
+    /// Whether the refusal medallion shows, so hiding fades it out.
     refusing: bool,
 }
 
@@ -500,38 +945,101 @@ impl DragOverlay {
         }
     }
 
-    fn show(&mut self, shape: IRect, mark: impl Fn(NSRect) -> DragMark) {
+    fn show_glass(
+        &mut self,
+        shape: IRect,
+        enter_duration: f64,
+        configure: impl Fn(
+            NSRect,
+            NSRect,
+            bool,
+            AccessibilityDisplay,
+        ) -> (NSRect, GlassMark, Retained<NSColor>),
+    ) {
         let screens = NSScreen::screens(self.mtm);
         if self.overlays.len() != screens.len() {
-            for (window, _) in self.overlays.drain(..) {
-                window.orderOut(None::<&AnyObject>);
+            for slot in self.overlays.drain(..) {
+                slot.window.orderOut(None::<&AnyObject>);
             }
         }
         let cocoa = cocoa_frame(self.mtm, shape);
+        let a11y = AccessibilityDisplay::current();
 
         for (i, screen) in (&screens).into_iter().enumerate() {
             let frame = screen.frame();
             if i == self.overlays.len() {
                 let window = make_overlay_window(self.mtm, frame, OverlayLevel::DimOverlay);
-                let view = DragView::new(self.mtm, frame, self.symbol.clone());
-                window.setContentView(Some(&view));
-                self.overlays.push((window, view));
+                let root_bounds = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
+                let root = NSView::initWithFrame(NSView::alloc(self.mtm), root_bounds);
+                let glass = NSGlassEffectView::initWithFrame(
+                    NSGlassEffectView::alloc(self.mtm),
+                    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0)),
+                );
+                glass.setStyle(NSGlassEffectViewStyle::Regular);
+                let content = DragGlassContentView::new(
+                    self.mtm,
+                    NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0)),
+                    self.symbol.clone(),
+                );
+                glass.setContentView(Some(&content));
+                root.addSubview(&glass);
+                window.setContentView(Some(&root));
+                window.setAlphaValue(0.0);
+                self.overlays.push(GlassOverlaySlot {
+                    window,
+                    glass,
+                    content,
+                    showing: false,
+                });
             }
-            let (window, view) = &self.overlays[i];
-            if window.frame() != frame {
-                window.setFrame_display(frame, false);
+            let slot = &mut self.overlays[i];
+            if slot.window.frame() != frame {
+                slot.window.setFrame_display(frame, false);
             }
             if !rects_intersect(cocoa, frame) {
-                view.ivars().mark.set(None);
-                window.orderOut(None::<&AnyObject>);
+                slot.content.ivars().mark.set(None);
+                slot.window.orderOut(None::<&AnyObject>);
+                slot.showing = false;
                 continue;
             }
-            let local = cocoa_to_local_flipped(cocoa, frame);
-            view.ivars().mark.set(Some(mark(local)));
-            view.setNeedsDisplay(true);
-            // Stops a fade still running from the last refusal.
-            fade(window, 0.0, 1.0);
-            window.orderFront(None::<&AnyObject>);
+            let local_flipped = cocoa_to_local_flipped(cocoa, frame);
+            let local_bounds = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
+            let is_dark = is_dark_appearance(&slot.window);
+            let (glass_flipped, mark, tint) = configure(local_flipped, local_bounds, is_dark, a11y);
+            let target_frame = flipped_to_cocoa_local(glass_flipped, frame.size.height);
+            let radius = target_frame.size.width.min(target_frame.size.height) / 2.0;
+
+            slot.glass.setCornerRadius(radius);
+            slot.glass.setTintColor(Some(&tint));
+            slot.content.ivars().mark.set(Some(mark));
+            slot.content.setNeedsDisplay(true);
+
+            if slot.showing {
+                // Already visible: retarget immediately without restarting entrance.
+                slot.glass.setFrame(target_frame);
+                fade(&slot.window, 0.0, 1.0);
+                slot.window.orderFront(None::<&AnyObject>);
+            } else {
+                // First appearance on this display: materialize smoothly from
+                // scale(0.95) + opacity 0, or pure opacity fade under Reduce Motion.
+                slot.window.setAlphaValue(0.0);
+                if a11y.reduce_motion {
+                    slot.glass.setFrame(target_frame);
+                    slot.window.orderFront(None::<&AnyObject>);
+                    fade_eased(&slot.window, REDUCED_MOTION_FADE, 1.0, None);
+                } else {
+                    slot.glass
+                        .setFrame(centered_scaled_rect(target_frame, MATERIALIZE_START_SCALE));
+                    slot.window.orderFront(None::<&AnyObject>);
+                    animate_glass_materialize(
+                        &slot.window,
+                        &slot.glass,
+                        target_frame,
+                        enter_duration,
+                    );
+                }
+                slot.showing = true;
+            }
         }
     }
 
@@ -549,7 +1057,25 @@ impl DragOverlay {
 
 impl DragOverlayApi for DragOverlay {
     fn show_line(&mut self, line: IRect, color: (f64, f64, f64)) {
-        self.show(line, |rect| DragMark::Line { rect, color });
+        self.show_glass(
+            line,
+            INSERTION_MATERIALIZE,
+            |local, bounds, is_dark, a11y| {
+                let (rect, is_vertical) = insertion_glass_rect(local, bounds);
+                let accent = resolved_accent_color(color);
+                let tint = accent.colorWithAlphaComponent(if is_dark { 0.18 } else { 0.20 });
+                (
+                    rect,
+                    GlassMark::Insertion {
+                        is_vertical,
+                        color,
+                        is_dark,
+                        a11y,
+                    },
+                    tint,
+                )
+            },
+        );
         self.refusing = false;
     }
 
@@ -574,12 +1100,13 @@ impl DragOverlayApi for DragOverlay {
                 glow.focus_y + 1,
             ),
         );
+        let a11y = AccessibilityDisplay::current();
 
         for (i, screen) in (&screens).into_iter().enumerate() {
             let frame = screen.frame();
             if i == self.auras.len() {
                 let window = make_overlay_window(self.mtm, frame, OverlayLevel::DimOverlay);
-                let view = DragView::new(self.mtm, frame, None);
+                let view = DragAuraView::new(self.mtm, frame);
                 window.setContentView(Some(&view));
                 window.setAlphaValue(0.0);
                 self.auras.push((window, view, false));
@@ -597,7 +1124,7 @@ impl DragOverlayApi for DragOverlay {
             }
             let edge = cocoa_to_local_flipped(edge_cocoa, frame);
             let focus = cocoa_to_local_flipped(focus_cocoa, frame);
-            view.ivars().mark.set(Some(DragMark::Aura {
+            view.ivars().mark.set(Some(DragAuraMark {
                 glow: LocalEdgeGlow {
                     edge,
                     focus_y: focus.origin.y,
@@ -605,15 +1132,16 @@ impl DragOverlayApi for DragOverlay {
                     intensity: glow.intensity,
                 },
                 color,
+                a11y,
             }));
             view.setNeedsDisplay(true);
             if !*showing {
                 window.orderFront(None::<&AnyObject>);
-                // Keep any visible insertion line or refusal symbol above the aura.
-                if let Some((mark_window, _)) = self.overlays.get(i)
-                    && mark_window.isVisible()
+                // Keep any visible insertion ribbon or refusal medallion above the aura.
+                if let Some(slot) = self.overlays.get(i)
+                    && slot.window.isVisible()
                 {
-                    mark_window.orderFront(None::<&AnyObject>);
+                    slot.window.orderFront(None::<&AnyObject>);
                 }
                 fade_aura(window, AURA_FADE_IN, 1.0);
                 *showing = true;
@@ -622,27 +1150,41 @@ impl DragOverlayApi for DragOverlay {
     }
 
     fn show_refusal(&mut self, square: IRect) {
-        self.show(square, DragMark::Refusal);
+        self.show_glass(square, REFUSAL_ENTER, |local, bounds, is_dark, a11y| {
+            let rect = refusal_medallion_rect(local, bounds);
+            let tint = NSColor::systemRedColor().colorWithAlphaComponent(if is_dark {
+                0.22
+            } else {
+                0.18
+            });
+            (rect, GlassMark::Refusal { is_dark, a11y }, tint)
+        });
         self.refusing = true;
     }
 
-    /// The refusal symbol fades out while the window returns; a line goes
-    /// at once.
+    /// The refusal medallion fades out while the window returns; an insertion
+    /// ribbon/bar goes at once.
     fn hide(&mut self) {
-        for (window, view) in &self.overlays {
-            if self.refusing && window.isVisible() {
-                fade(window, REFUSAL_FADE, 0.0);
+        for slot in &mut self.overlays {
+            if self.refusing && slot.window.isVisible() {
+                fade_eased(
+                    &slot.window,
+                    REFUSAL_FADE,
+                    0.0,
+                    Some((0.23, 1.0, 0.32, 1.0)),
+                );
             } else {
-                view.ivars().mark.set(None);
-                window.orderOut(None::<&AnyObject>);
+                slot.content.ivars().mark.set(None);
+                slot.window.orderOut(None::<&AnyObject>);
             }
+            slot.showing = false;
         }
         self.refusing = false;
     }
 
     fn remove(&mut self) {
-        for (window, _) in self.overlays.drain(..) {
-            window.orderOut(None::<&AnyObject>);
+        for slot in self.overlays.drain(..) {
+            slot.window.orderOut(None::<&AnyObject>);
         }
         for (window, _, _) in self.auras.drain(..) {
             window.orderOut(None::<&AnyObject>);
@@ -660,21 +1202,48 @@ fn fade(window: &NSWindow, duration: f64, alpha: f64) {
     NSAnimationContext::endGrouping();
 }
 
-/// Animates an aura window's opacity over `duration` seconds using the
-/// `cubic-bezier(0.2, 0, 0, 1)` ease-out curve.
-fn fade_aura(window: &NSWindow, duration: f64, alpha: f64) {
+/// Animates `window`'s opacity with an optional custom cubic-bezier curve.
+fn fade_eased(window: &NSWindow, duration: f64, alpha: f64, bezier: Option<(f32, f32, f32, f32)>) {
     NSAnimationContext::beginGrouping();
     let ctx = NSAnimationContext::currentContext();
     ctx.setDuration(duration);
-    if duration > 0.0 {
-        let curve = CAMediaTimingFunction::functionWithControlPoints(0.2, 0.0, 0.0, 1.0);
+    if duration > 0.0
+        && let Some((c1x, c1y, c2x, c2y)) = bezier
+    {
+        let curve = CAMediaTimingFunction::functionWithControlPoints(c1x, c1y, c2x, c2y);
         ctx.setTimingFunction(Some(&curve));
     }
     window.animator().setAlphaValue(alpha);
     NSAnimationContext::endGrouping();
 }
 
-/// The `nosign` SF Symbol at 22 points, in the system red.
+/// Animates the Liquid Glass view materializing from its inset `scale(0.95)`
+/// frame to `target_frame` alongside opacity `0 -> 1` using the strong ease-out
+/// curve `cubic-bezier(0.23, 1.0, 0.32, 1.0)`.
+fn animate_glass_materialize(
+    window: &NSWindow,
+    glass: &NSGlassEffectView,
+    target_frame: NSRect,
+    duration: f64,
+) {
+    NSAnimationContext::beginGrouping();
+    let ctx = NSAnimationContext::currentContext();
+    ctx.setDuration(duration);
+    let curve = CAMediaTimingFunction::functionWithControlPoints(0.23, 1.0, 0.32, 1.0);
+    ctx.setTimingFunction(Some(&curve));
+    window.animator().setAlphaValue(1.0);
+    glass.animator().setFrame(target_frame);
+    NSAnimationContext::endGrouping();
+}
+
+/// Animates an aura window's opacity over `duration` seconds using the
+/// `cubic-bezier(0.23, 1.0, 0.32, 1.0)` ease-out curve.
+fn fade_aura(window: &NSWindow, duration: f64, alpha: f64) {
+    fade_eased(window, duration, alpha, Some((0.23, 1.0, 0.32, 1.0)));
+}
+
+/// The `nosign` SF Symbol sized for the circular Liquid Glass refusal
+/// medallion, in system red.
 fn refusal_symbol() -> Option<Retained<NSImage>> {
     let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str("nosign"),
@@ -682,13 +1251,13 @@ fn refusal_symbol() -> Option<Retained<NSImage>> {
     )?;
     // SAFETY: an AppKit constant, read-only for the life of the process.
     let weight = unsafe { NSFontWeightSemibold };
-    let configuration = NSImageSymbolConfiguration::configurationWithPointSize_weight(
-        f64::from(crate::ecs::drag::REFUSAL_SYMBOL),
-        weight,
-    )
-    .configurationByApplyingConfiguration(
-        &NSImageSymbolConfiguration::configurationWithHierarchicalColor(&NSColor::systemRedColor()),
-    );
+    let configuration =
+        NSImageSymbolConfiguration::configurationWithPointSize_weight(REFUSAL_GLYPH_SIZE, weight)
+            .configurationByApplyingConfiguration(
+                &NSImageSymbolConfiguration::configurationWithHierarchicalColor(
+                    &NSColor::systemRedColor(),
+                ),
+            );
     symbol.imageWithSymbolConfiguration(&configuration)
 }
 
@@ -896,5 +1465,97 @@ impl FlashMessageManager {
         if let Some((window, _)) = self.window.take() {
             window.orderOut(None::<&AnyObject>);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat) -> NSRect {
+        NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+    }
+
+    #[test]
+    fn vertical_seam_expands_into_centered_18pt_glass_ribbon() {
+        let bounds = rect(0.0, 0.0, 1440.0, 900.0);
+        let seam = rect(499.0, 32.0, 3.0, 868.0);
+        let (glass, is_vertical) = insertion_glass_rect(seam, bounds);
+        assert!(is_vertical);
+        assert_eq!(glass.size.width, VERTICAL_GLASS_WIDTH);
+        // Centered on 499 + 1.5 = 500.5 -> origin 491.5
+        assert!((glass.origin.x - 491.5).abs() < 1e-6);
+        assert_eq!(glass.origin.y, 32.0 + GLASS_LENGTH_INSET);
+        assert_eq!(glass.size.height, 868.0 - GLASS_LENGTH_INSET * 2.0);
+    }
+
+    #[test]
+    fn vertical_seam_at_left_and_right_edges_clamps_inside_display() {
+        let bounds = rect(0.0, 0.0, 1440.0, 900.0);
+        let (left, is_v_l) = insertion_glass_rect(rect(0.0, 32.0, 3.0, 868.0), bounds);
+        assert!(is_v_l);
+        assert_eq!(left.origin.x, 0.0);
+        assert_eq!(left.size.width, VERTICAL_GLASS_WIDTH);
+
+        let (right, is_v_r) = insertion_glass_rect(rect(1437.0, 32.0, 3.0, 868.0), bounds);
+        assert!(is_v_r);
+        assert_eq!(right.origin.x + right.size.width, 1440.0);
+        assert_eq!(right.size.width, VERTICAL_GLASS_WIDTH);
+    }
+
+    #[test]
+    fn horizontal_seam_expands_into_centered_14pt_glass_bar() {
+        let bounds = rect(0.0, 0.0, 1440.0, 900.0);
+        let seam = rect(400.0, 450.0, 500.0, 3.0);
+        let (glass, is_vertical) = insertion_glass_rect(seam, bounds);
+        assert!(!is_vertical);
+        assert_eq!(glass.size.height, HORIZONTAL_GLASS_HEIGHT);
+        // Centered on 450 + 1.5 = 451.5 -> origin 444.5
+        assert!((glass.origin.y - 444.5).abs() < 1e-6);
+        assert_eq!(glass.origin.x, 400.0 + GLASS_LENGTH_INSET);
+        assert_eq!(glass.size.width, 500.0 - GLASS_LENGTH_INSET * 2.0);
+    }
+
+    #[test]
+    fn refusal_medallion_flips_above_left_at_bottom_right_corner() {
+        let bounds = rect(0.0, 0.0, 1440.0, 900.0);
+        let offset_x = CGFloat::from(crate::ecs::drag::REFUSAL_OFFSET.x);
+        let offset_y = CGFloat::from(crate::ecs::drag::REFUSAL_OFFSET.y);
+
+        // Interior pointer at (500, 400): stays at (+14, +14).
+        let interior =
+            refusal_medallion_rect(rect(500.0 + offset_x, 400.0 + offset_y, 22.0, 22.0), bounds);
+        assert_eq!(interior.origin.x, 500.0 + offset_x);
+        assert_eq!(interior.origin.y, 400.0 + offset_y);
+        assert_eq!(interior.size.width, REFUSAL_BADGE_DIAMETER);
+        assert_eq!(interior.size.height, REFUSAL_BADGE_DIAMETER);
+
+        // Corner pointer at (1436, 896): flips above and to the left of pointer.
+        let corner = refusal_medallion_rect(
+            rect(1436.0 + offset_x, 896.0 + offset_y, 22.0, 22.0),
+            bounds,
+        );
+        assert_eq!(corner.origin.x, 1436.0 - offset_x - REFUSAL_BADGE_DIAMETER);
+        assert_eq!(corner.origin.y, 896.0 - offset_y - REFUSAL_BADGE_DIAMETER);
+        assert!(corner.origin.x + corner.size.width <= 1440.0);
+        assert!(corner.origin.y + corner.size.height <= 900.0);
+    }
+
+    #[test]
+    fn flipped_to_cocoa_local_and_centered_scale_preserve_geometry() {
+        let flipped = rect(100.0, 40.0, 18.0, 800.0);
+        let cocoa = flipped_to_cocoa_local(flipped, 900.0);
+        assert_eq!(cocoa.origin.x, 100.0);
+        assert_eq!(cocoa.origin.y, 60.0);
+        assert_eq!(cocoa.size, flipped.size);
+
+        let scaled = centered_scaled_rect(cocoa, MATERIALIZE_START_SCALE);
+        let orig_mid_x = cocoa.origin.x + cocoa.size.width / 2.0;
+        let orig_mid_y = cocoa.origin.y + cocoa.size.height / 2.0;
+        let scaled_mid_x = scaled.origin.x + scaled.size.width / 2.0;
+        let scaled_mid_y = scaled.origin.y + scaled.size.height / 2.0;
+        assert!((orig_mid_x - scaled_mid_x).abs() < 1e-6);
+        assert!((orig_mid_y - scaled_mid_y).abs() < 1e-6);
+        assert!((scaled.size.width - 18.0 * MATERIALIZE_START_SCALE).abs() < 1e-6);
     }
 }
