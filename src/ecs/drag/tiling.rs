@@ -168,9 +168,11 @@ impl DroppedWindow {
     }
 
     /// Whether `size` on `entity` is a snapping app's tile. While the engine
-    /// resizes the window to `target`, an app that applies the resize in
-    /// steps shows sizes between the size before the drop and `target`, so
-    /// only a size outside them is a tile.
+    /// resizes the window to `target` (or while late AX resize echoes arrive
+    /// at the landed slot after verification clears), an app shows sizes
+    /// between the size before the drop and `target`, so only a size outside
+    /// them is a tile. When `target` is `None`, the window moved away from the
+    /// slot after verification cleared, so any new size counts as a tile.
     fn snaps(&self, entity: Entity, now: Duration, size: IVec2, target: Option<IVec2>) -> bool {
         self.0.is_some_and(|(window, before, until)| {
             window == entity
@@ -204,6 +206,26 @@ pub(crate) fn is_macos_tile(frame: IRect, visible: IRect) -> bool {
             (frame.min - expected.min).abs().max_element() <= TILE_TOLERANCE
                 && (frame.max - expected.max).abs().max_element() <= TILE_TOLERANCE
         })
+    })
+}
+
+/// Horizontal thirds and two-thirds rectangles in the visible frame (the
+/// layouts Magnet and Rectangle snap to that macOS native tiling does not).
+fn is_third_tile(frame: IRect, visible: IRect) -> bool {
+    let width = visible.width();
+    let third = width / 3;
+    let two_thirds = (width * 2) / 3;
+    let xs = [
+        (visible.min.x, visible.min.x + third),
+        (visible.min.x + third, visible.min.x + two_thirds),
+        (visible.min.x + two_thirds, visible.max.x),
+        (visible.min.x, visible.min.x + two_thirds),
+        (visible.min.x + third, visible.max.x),
+    ];
+    xs.into_iter().any(|(left, right)| {
+        let expected = IRect::new(left, visible.min.y, right, visible.max.y);
+        (frame.min - expected.min).abs().max_element() <= TILE_TOLERANCE
+            && (frame.max - expected.max).abs().max_element() <= TILE_TOLERANCE
     })
 }
 
@@ -242,6 +264,10 @@ pub(crate) struct NativeResizeStart {
     /// Whether the engine wrote its frame again after the app kept another
     /// one while the engine was done writing.
     reasserted: bool,
+    /// Whether this observation started on an ambiguous same-origin thirds
+    /// rectangle inside `TILED_DROP_WINDOW` that should undo the drop if it
+    /// persists past `NATIVE_RESIZE_SETTLE`.
+    snap_candidate: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -288,7 +314,16 @@ impl NativeResizeStart {
             written: None,
             beside: None,
             reasserted: false,
+            snap_candidate: false,
         }
+    }
+
+    pub(crate) fn snap_candidate(&self) -> bool {
+        self.snap_candidate
+    }
+
+    pub(crate) fn observing_snap_candidate(&self) -> bool {
+        self.snap_candidate && matches!(self.phase, Phase::Observing { .. })
     }
 
     fn with_phase(self, phase: Phase) -> Self {
@@ -636,8 +671,19 @@ impl TilingRestore<'_, '_> {
         }
         let engine = resize.is_some() || verifying;
         // Right after a drop, a new size is a snapping app's tile, unless
-        // it is the app applying the engine's own resize.
-        let target = engine.then(|| resize.map_or(managed.size(), |resize| resize.0));
+        // it is the app applying the engine's own resize or emitting a late
+        // resize echo at the landed slot's origin (not matching a third-party
+        // thirds snap rectangle).
+        let echo_at_slot =
+            !engine && (frame.min - managed.min).abs().max_element() <= RESIZE_STEP_TOLERANCE;
+        let third_tile = echo_at_slot
+            && frame.size() != managed.size()
+            && self.dropped.snaps(entity, now, frame.size(), None)
+            && self.displays.iter().any(|(display, dock)| {
+                is_third_tile(margins.shown(frame), display.visible_bounds(dock))
+            });
+        let target =
+            (engine || echo_at_slot).then(|| resize.map_or(managed.size(), |resize| resize.0));
         let tile = self.displays.iter().any(|(display, dock)| {
             is_macos_tile(margins.shown(frame), display.visible_bounds(dock))
         }) || (frame.size() != managed.size()
@@ -678,7 +724,7 @@ impl TilingRestore<'_, '_> {
             if frame.size() == managed.size() {
                 return NativeFrame::Moved;
             }
-            entity_commands.try_insert(NativeResizeStart::new(
+            let mut observing = NativeResizeStart::new(
                 origin.0,
                 managed.size(),
                 strip_x,
@@ -687,11 +733,13 @@ impl TilingRestore<'_, '_> {
                     changed: now,
                     echo: moving.then_some(now),
                 },
-            ));
+            );
+            observing.snap_candidate = third_tile;
+            entity_commands.try_insert(observing);
             return NativeFrame::Deferred;
         };
-        // The app caught up with the engine's writes.
-        if start.echo().is_some() && frame == managed {
+        // The app caught up with the engine's writes (or a transient echo cleared).
+        if matches!(start.phase, Phase::Observing { .. }) && frame == managed {
             entity_commands.try_remove::<NativeResizeStart>();
             return NativeFrame::Moved;
         }
@@ -780,8 +828,11 @@ impl TilingRestore<'_, '_> {
                 // A size that came with a move off every edge of the slot is
                 // an app's size while the user drags the window, not a
                 // resize. `managed` follows the app's own moves, so only the
-                // slot still shows the move.
-                if !kept_an_edge(start.slot(), frame) {
+                // slot still shows the move. A same-origin thirds snap
+                // candidate that persisted past observation also restores.
+                if !kept_an_edge(start.slot(), frame)
+                    || (start.snap_candidate && frame.size() != managed.size())
+                {
                     let hold = start.with_phase(Phase::Holding {
                         until: now + TILE_RESTORE_HOLD,
                     });
@@ -799,6 +850,7 @@ impl TilingRestore<'_, '_> {
                     changed: now,
                     echo: start.echo().or(moving.then_some(now)),
                 },
+                snap_candidate: third_tile,
                 ..start
             });
         }

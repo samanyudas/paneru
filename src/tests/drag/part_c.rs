@@ -5219,3 +5219,184 @@ fn a_parked_window_an_app_moves_onto_the_display_stays_there() {
         assert_eq!(harness.mock_state.ax_frame(id).min, place, "moved to x={x}");
     }
 }
+
+/// Dropping a stacked (half-height) window into a new full-height column must
+/// not be undone by `undo_tiled_drop` when the app emits a late resize echo
+/// between its pre-drop size and the new column's size after verification
+/// finishes.
+#[test]
+fn a_late_resize_echo_after_a_stack_to_column_drop_does_not_undo_the_drop() {
+    let mut harness = three_columns();
+    // Stack window 0 onto column 1 so column 1 has [1, 0] (half-height).
+    let target_stack = middle_of(harness.world(), 1, 600);
+    press_and_drag(&mut harness, 0, target_stack);
+    release(&mut harness, target_stack);
+    harness.advance(SETTLE);
+    assert_eq!(layout(harness.world()), vec![vec![1, 0], vec![2]]);
+
+    let stacked_size = frame(harness.world(), 0).size();
+    // Drag window 0 out of the stack into a new column after column 1 (right of window 2).
+    let right_of_two = {
+        let f2 = frame(harness.world(), 2);
+        Origin::new(f2.max.x - 10, f2.center().y)
+    };
+    press_and_drag(&mut harness, 0, right_of_two);
+    release(&mut harness, right_of_two);
+    // Advance past VerifyWindowSize so `engine == false`, still inside the 1 s TILED_DROP_WINDOW.
+    harness.advance(ms(250));
+    assert_eq!(layout(harness.world()), vec![vec![1], vec![2], vec![0]]);
+
+    // App emits a late resize echo at 250 ms that holds for 250 ms (past the
+    // 200 ms observation pause) before reporting the landed frame at 500 ms.
+    let dropped_frame = frame(harness.world(), 0);
+    let mid_height = i32::midpoint(stacked_size.y, dropped_frame.size().y);
+    let echo = IRect::from_corners(
+        dropped_frame.min,
+        dropped_frame.min + IVec2::new(dropped_frame.size().x, mid_height),
+    );
+    harness.mock_state.update_window(0, |w| w.frame = echo);
+    harness
+        .world()
+        .write_message(Event::WindowResized { window_id: 0 });
+    harness.advance(ms(250));
+    harness
+        .mock_state
+        .update_window(0, |w| w.frame = dropped_frame);
+    harness
+        .world()
+        .write_message(Event::WindowResized { window_id: 0 });
+    harness.advance(SETTLE);
+
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![1], vec![2], vec![0]],
+        "a late resize echo within [before, target] that clears after 250 ms must not undo the drop"
+    );
+}
+
+/// A delayed third-party snap (such as Magnet's middle third or a same-origin
+/// left third arriving as late as 850 ms after the drop) after a wider window
+/// joins a narrower stack can land at a size between `before` and `target`.
+/// Both different-origin and same-origin third snaps must still undo the drop.
+#[test]
+fn a_delayed_third_snap_after_joining_a_narrower_stack_undoes_the_drop() {
+    for (label, third, target_y, delay_ms) in [
+        (
+            "different-origin middle third",
+            IRect::new(341, 20, 682, 768),
+            600,
+            250,
+        ),
+        (
+            "same-origin left third at 250 ms",
+            IRect::new(0, 20, 341, 768),
+            30,
+            250,
+        ),
+        (
+            "same-origin left third at 850 ms",
+            IRect::new(0, 20, 341, 768),
+            30,
+            850,
+        ),
+    ] {
+        let mut harness = three_columns();
+        // Widen column 1 to 600 pt and narrow column 0 to 300 pt (so column 0
+        // sits at the leftmost origin (0, 20) for the same-origin cases).
+        for (id, width) in [(0, 300), (1, 600)] {
+            let mut f = frame(harness.world(), id);
+            f.max.x = f.min.x + width;
+            harness.mock_state.update_window(id, |w| w.frame = f);
+            let entity = harness
+                .world()
+                .query::<(Entity, &Window)>()
+                .iter(harness.world())
+                .find_map(|(e, w)| (w.id() == id).then_some(e))
+                .unwrap();
+            harness
+                .world()
+                .get_mut::<crate::ecs::Bounds>(entity)
+                .unwrap()
+                .0
+                .x = width;
+        }
+        harness.advance(SETTLE);
+
+        // Drop the 600 pt window 1 into the 300 pt leftmost column 0.
+        let into_col0 = middle_of(harness.world(), 0, target_y);
+        press_and_drag(&mut harness, 1, into_col0);
+        release(&mut harness, into_col0);
+        // Advance past VerifyWindowSize so `engine == false`, still inside TILED_DROP_WINDOW.
+        harness.advance(ms(delay_ms));
+        assert_eq!(
+            layout(harness.world()).len(),
+            2,
+            "{label}: window 1 joined column 0"
+        );
+
+        // Magnet snaps window 1 to a persistent 341 x 748 third.
+        macos_tile(&mut harness, 1, third);
+        harness.advance(SETTLE);
+
+        assert_eq!(
+            layout(harness.world()),
+            vec![vec![0], vec![1], vec![2]],
+            "{label}: a delayed third-party snap must still undo the drop"
+        );
+    }
+}
+
+/// Paneru's own width presets include 1/3 columns. When a wider window (e.g.
+/// 600 pt) joins the top of a narrower leftmost stack (300 pt), a transient AX
+/// echo matching a 1/3 display rectangle (`341 x 748`) that clears back to the
+/// landed frame during observation must not undo the drop.
+#[test]
+fn an_in_range_one_third_echo_that_clears_to_landed_does_not_undo_the_drop() {
+    let mut harness = three_columns();
+    for (id, width) in [(0, 300), (1, 600)] {
+        let mut f = frame(harness.world(), id);
+        f.max.x = f.min.x + width;
+        harness.mock_state.update_window(id, |w| w.frame = f);
+        let entity = harness
+            .world()
+            .query::<(Entity, &Window)>()
+            .iter(harness.world())
+            .find_map(|(e, w)| (w.id() == id).then_some(e))
+            .unwrap();
+        harness
+            .world()
+            .get_mut::<crate::ecs::Bounds>(entity)
+            .unwrap()
+            .0
+            .x = width;
+    }
+    harness.advance(SETTLE);
+
+    let into_col0_top = middle_of(harness.world(), 0, 30);
+    press_and_drag(&mut harness, 1, into_col0_top);
+    release(&mut harness, into_col0_top);
+    harness.advance(ms(250));
+    let expected = layout(harness.world());
+    assert_eq!(expected.len(), 2, "window 1 joined column 0");
+    let landed = frame(harness.world(), 1);
+
+    // Transient echo matching a left-third rectangle at the landed origin,
+    // clearing back to the landed frame before observation finishes.
+    let echo = IRect::new(0, 20, 341, 768);
+    harness.mock_state.update_window(1, |w| w.frame = echo);
+    harness
+        .world()
+        .write_message(Event::WindowResized { window_id: 1 });
+    harness.advance(ms(80));
+    harness.mock_state.update_window(1, |w| w.frame = landed);
+    harness
+        .world()
+        .write_message(Event::WindowResized { window_id: 1 });
+    harness.advance(SETTLE);
+
+    assert_eq!(
+        layout(harness.world()),
+        expected,
+        "a transient 1/3-width echo that clears back to landed must not undo the drop"
+    );
+}

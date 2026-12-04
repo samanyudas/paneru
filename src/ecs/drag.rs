@@ -1979,15 +1979,18 @@ pub(super) fn undo_tiled_drop(
     let Some(pending) = undo.0.as_ref() else {
         return;
     };
-    if time.elapsed() > pending.until {
-        undo.0 = None;
+    let start = tiles.get(pending.window).ok().copied();
+    let restoring = start.is_some_and(|start| {
+        start.restores_tile() && (time.elapsed() <= pending.until || start.snap_candidate())
+    });
+    if !restoring {
+        let observing_candidate = start.is_some_and(|start| start.observing_snap_candidate());
+        if time.elapsed() > pending.until && !observing_candidate {
+            undo.0 = None;
+        }
         return;
     }
-    let Some(&start) = tiles
-        .get(pending.window)
-        .ok()
-        .filter(|start| start.restores_tile())
-    else {
+    let Some(start) = start else {
         return;
     };
     let Some(Undo {
