@@ -1894,183 +1894,188 @@ impl LayoutStrip {
         L: Fn(Entity) -> WidthLimits,
     {
         let layout_strip_height = viewport.y;
-        self.column_positions(get_window_frame, viewport.x)
-            .filter_map(move |(column, position)| {
-                // Zero-allocation fast path for single-window columns (~95% of columns).
-                if let Column::Single(entity) | Column::Fullscreen(entity) = column {
-                    let mut frame = get_window_frame(*entity)?;
-                    let limits = get_width_limits(*entity);
-                    let width = limits
-                        .max
-                        .map_or(frame.width(), |max| max.min(frame.width()))
-                        .max(limits.min.unwrap_or(0));
-                    let max_h = get_maximum_height(*entity);
-                    let min_h = get_minimum_height(*entity).unwrap_or(0);
-                    let height = max_h
-                        .map_or(layout_strip_height, |max| layout_strip_height.min(max))
-                        .max(min_h);
-                    frame.min.x = position;
-                    frame.max.x = position + width;
-                    frame.min.y = 0;
-                    frame.max.y = height;
-                    return Some(vec![(*entity, frame)]);
+        let mut output = Vec::with_capacity(self.columns.len());
+        for (column, position) in self.column_positions(get_window_frame, viewport.x) {
+            // Zero-allocation fast path for single-window columns when the height floor fits
+            // the viewport (falls back to the general row solver for extreme short viewports
+            // without eagerly reading the window's top bar).
+            if let Column::Single(entity) | Column::Fullscreen(entity) = column {
+                let min_h = get_minimum_height(*entity).unwrap_or(0);
+                let max_h = get_maximum_height(*entity);
+                let floor = min_h.max(MIN_WINDOW_HEIGHT);
+                let effective_floor = max_h.map_or(floor, |max| floor.min(max));
+                if effective_floor <= layout_strip_height {
+                    if let Some(mut frame) = get_window_frame(*entity) {
+                        let limits = get_width_limits(*entity);
+                        // Apply minimum first (matching `column_width`), then maximum cap.
+                        let col_w = frame.width().max(limits.min.unwrap_or(0));
+                        let width = limits.max.map_or(col_w, |max| max.min(col_w));
+                        let height = max_h
+                            .map_or(layout_strip_height, |max| layout_strip_height.min(max))
+                            .max(min_h);
+                        frame.min.x = position;
+                        frame.max.x = position + width;
+                        frame.min.y = 0;
+                        frame.max.y = height;
+                        output.push((*entity, frame));
+                    }
+                    continue;
                 }
-                let items: Vec<StackItem> = match column {
-                    Column::Single(entity) | Column::Fullscreen(entity) => {
-                        vec![StackItem::Single(*entity)]
-                    }
-                    Column::Stack(stack) => stack.clone(),
-                    Column::Tabs(tabs) => vec![StackItem::Tabs(tabs.clone())],
-                    Column::Maximized(maximized) => {
-                        let frame = IRect::new(position, 0, position + viewport.x, viewport.y);
-                        return Some(maximized.item.window_iter().map(|e| (e, frame)).collect());
-                    }
-                };
+            }
+            let items: Vec<StackItem> = match column {
+                Column::Single(entity) | Column::Fullscreen(entity) => {
+                    vec![StackItem::Single(*entity)]
+                }
+                Column::Stack(stack) => stack.clone(),
+                Column::Tabs(tabs) => vec![StackItem::Tabs(tabs.clone())],
+                Column::Maximized(maximized) => {
+                    let frame = IRect::new(position, 0, position + viewport.x, viewport.y);
+                    output.extend(maximized.item.window_iter().map(|e| (e, frame)));
+                    continue;
+                }
+            };
 
-                // A tabbed display shares one frame across every member,
-                // sized to the whole column — the same "shared frame" idiom
-                // this function already uses for native-tab `StackItem::Tabs`
-                // members, just applied to the whole outer Stack. This also
-                // sidesteps `binpack_heights`'s `MIN_WINDOW_HEIGHT` capacity
-                // limit entirely, since it isn't called for this branch.
-                let is_tabbed_column = matches!(column, Column::Stack(_))
-                    && items
-                        .iter()
-                        .flat_map(StackItem::window_iter)
-                        .any(|e| self.tabbed_stacks.contains(&e));
+            // A tabbed display shares one frame across every member,
+            // sized to the whole column — the same "shared frame" idiom
+            // this function already uses for native-tab `StackItem::Tabs`
+            // members, just applied to the whole outer Stack. This also
+            // sidesteps `binpack_heights`'s `MIN_WINDOW_HEIGHT` capacity
+            // limit entirely, since it isn't called for this branch.
+            let is_tabbed_column = matches!(column, Column::Stack(_))
+                && items
+                    .iter()
+                    .flat_map(StackItem::window_iter)
+                    .any(|e| self.tabbed_stacks.contains(&e));
 
-                let minimums = items
+            let minimums = items
+                .iter()
+                .map(|item| item.top().and_then(get_minimum_height).unwrap_or(0))
+                .collect::<Vec<_>>();
+            let maximums = items
+                .iter()
+                .map(|item| item.top().and_then(get_maximum_height))
+                .collect::<Vec<_>>();
+            // A window that cannot be resized needs only its own height,
+            // even below the minimum window height.
+            let floors = minimums
+                .iter()
+                .zip(&maximums)
+                .map(|(minimum, maximum)| {
+                    let floor = (*minimum).max(MIN_WINDOW_HEIGHT);
+                    maximum.map_or(floor, |maximum| floor.min(maximum))
+                })
+                .collect::<Vec<_>>();
+
+            let rows = if is_tabbed_column {
+                vec![
+                    Row {
+                        y: 0,
+                        height: layout_strip_height
+                    };
+                    items.len()
+                ]
+            } else if floors.iter().sum::<i32>() > layout_strip_height {
+                let top_bars = items
                     .iter()
-                    .map(|item| item.top().and_then(get_minimum_height).unwrap_or(0))
+                    .map(|item| {
+                        item.top()
+                            .map_or(FALLBACK_TOP_BAR_HEIGHT, get_top_bar_height)
+                    })
                     .collect::<Vec<_>>();
-                let maximums = items
-                    .iter()
-                    .map(|item| item.top().and_then(get_maximum_height))
-                    .collect::<Vec<_>>();
-                // A window that cannot be resized needs only its own height,
-                // even below the minimum window height.
-                let floors = minimums
+                // A window with no known minimum may shrink below the
+                // minimum window height to its top bar. One that refuses
+                // records its minimum, and the next layout decides again.
+                let real_floors = minimums
                     .iter()
                     .zip(&maximums)
-                    .map(|(minimum, maximum)| {
-                        let floor = (*minimum).max(MIN_WINDOW_HEIGHT);
+                    .zip(&top_bars)
+                    .map(|((minimum, maximum), top_bar)| {
+                        let floor = (*minimum).max(*top_bar);
                         maximum.map_or(floor, |maximum| floor.min(maximum))
                     })
                     .collect::<Vec<_>>();
-
-                let rows = if is_tabbed_column {
-                    vec![
-                        Row {
-                            y: 0,
-                            height: layout_strip_height
-                        };
-                        items.len()
-                    ]
-                } else if floors.iter().sum::<i32>() > layout_strip_height {
-                    let top_bars = items
-                        .iter()
-                        .map(|item| {
-                            item.top()
-                                .map_or(FALLBACK_TOP_BAR_HEIGHT, get_top_bar_height)
-                        })
-                        .collect::<Vec<_>>();
-                    // A window with no known minimum may shrink below the
-                    // minimum window height to its top bar. One that refuses
-                    // records its minimum, and the next layout decides again.
-                    let real_floors = minimums
-                        .iter()
-                        .zip(&maximums)
-                        .zip(&top_bars)
-                        .map(|((minimum, maximum), top_bar)| {
-                            let floor = (*minimum).max(*top_bar);
-                            maximum.map_or(floor, |maximum| floor.min(maximum))
-                        })
-                        .collect::<Vec<_>>();
-                    if real_floors.iter().sum::<i32>() > layout_strip_height {
-                        overlapping_rows(layout_strip_height, &floors, &top_bars)
-                    } else {
-                        let mut heights = even_heights(items.len(), layout_strip_height);
-                        hold_maximum_heights(&mut heights, &maximums);
-                        hold_minimum_heights(&mut heights, &real_floors, 0, layout_strip_height);
-                        stacked_rows(&heights)
-                    }
+                if real_floors.iter().sum::<i32>() > layout_strip_height {
+                    overlapping_rows(layout_strip_height, &floors, &top_bars)
                 } else {
-                    // A column a stack item joined or left starts from full
-                    // height for every item, which binpack splits evenly.
-                    let splits_evenly = items
-                        .iter()
-                        .flat_map(StackItem::window_iter)
-                        .any(|entity| self.even_splits.contains(&entity));
-                    let current_heights = items
-                        .iter()
-                        .filter_map(|item| item.top().and_then(get_window_frame))
-                        .map(|frame| {
-                            if splits_evenly {
-                                layout_strip_height
-                            } else {
-                                frame.height()
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    // A refused height arrives as a current height above its
-                    // share. Taking the extra evenly from the others first
-                    // keeps binpack from taking it all from the last window.
-                    let mut current_heights = current_heights;
-                    if !splits_evenly && minimums.iter().any(|minimum| *minimum > 0) {
-                        hold_minimum_heights(
-                            &mut current_heights,
-                            &minimums,
-                            MIN_WINDOW_HEIGHT,
-                            layout_strip_height,
-                        );
-                    }
-                    // Binpack gives up when the heights it keeps leave too
-                    // little for the rest, though every floor fits an even split.
-                    let mut heights =
-                        binpack_heights(&current_heights, MIN_WINDOW_HEIGHT, layout_strip_height)
-                            .unwrap_or_else(|| {
-                                even_heights(current_heights.len(), layout_strip_height)
-                            });
-                    // Capped first, so the spare height reaches the windows
-                    // that can use it before any minimum takes its share.
+                    let mut heights = even_heights(items.len(), layout_strip_height);
                     hold_maximum_heights(&mut heights, &maximums);
+                    hold_minimum_heights(&mut heights, &real_floors, 0, layout_strip_height);
+                    stacked_rows(&heights)
+                }
+            } else {
+                // A column a stack item joined or left starts from full
+                // height for every item, which binpack splits evenly.
+                let splits_evenly = items
+                    .iter()
+                    .flat_map(StackItem::window_iter)
+                    .any(|entity| self.even_splits.contains(&entity));
+                let current_heights = items
+                    .iter()
+                    .filter_map(|item| item.top().and_then(get_window_frame))
+                    .map(|frame| {
+                        if splits_evenly {
+                            layout_strip_height
+                        } else {
+                            frame.height()
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                // A refused height arrives as a current height above its
+                // share. Taking the extra evenly from the others first
+                // keeps binpack from taking it all from the last window.
+                let mut current_heights = current_heights;
+                if !splits_evenly && minimums.iter().any(|minimum| *minimum > 0) {
                     hold_minimum_heights(
-                        &mut heights,
+                        &mut current_heights,
                         &minimums,
                         MIN_WINDOW_HEIGHT,
                         layout_strip_height,
                     );
-                    stacked_rows(&heights)
+                }
+                // Binpack gives up when the heights it keeps leave too
+                // little for the rest, though every floor fits an even split.
+                let mut heights =
+                    binpack_heights(&current_heights, MIN_WINDOW_HEIGHT, layout_strip_height)
+                        .unwrap_or_else(|| {
+                            even_heights(current_heights.len(), layout_strip_height)
+                        });
+                // Capped first, so the spare height reaches the windows
+                // that can use it before any minimum takes its share.
+                hold_maximum_heights(&mut heights, &maximums);
+                hold_minimum_heights(
+                    &mut heights,
+                    &minimums,
+                    MIN_WINDOW_HEIGHT,
+                    layout_strip_height,
+                );
+                stacked_rows(&heights)
+            };
+
+            let Some(column_width) = column_width(&items, get_window_frame, get_width_limits)
+            else {
+                continue;
+            };
+
+            for (item, row) in items.into_iter().zip(rows) {
+                let Some(entity) = item.top() else {
+                    continue;
                 };
+                let Some(mut frame) = get_window_frame(entity) else {
+                    continue;
+                };
+                frame.min.x = position;
+                frame.max.x = frame.min.x
+                    + get_width_limits(entity)
+                        .max
+                        .map_or(column_width, |max| max.min(column_width));
 
-                let column_width = column_width(&items, get_window_frame, get_width_limits)?;
+                frame.min.y = row.y;
+                frame.max.y = row.y + row.height;
 
-                let frames = items
-                    .into_iter()
-                    .zip(rows)
-                    .filter_map(|(item, row)| {
-                        let entity = item.top()?;
-                        let mut frame = get_window_frame(entity)?;
-                        frame.min.x = position;
-                        frame.max.x = frame.min.x
-                            + get_width_limits(entity)
-                                .max
-                                .map_or(column_width, |max| max.min(column_width));
-
-                        frame.min.y = row.y;
-                        frame.max.y = row.y + row.height;
-
-                        // Return ALL windows in the item with the same frame
-                        let results = item.window_iter().map(|e| (e, frame)).collect::<Vec<_>>();
-                        Some(results)
-                    })
-                    .flatten()
-                    .collect::<Vec<_>>();
-
-                Some(frames)
-            })
-            .flatten()
-            .collect()
+                output.extend(item.window_iter().map(|e| (e, frame)));
+            }
+        }
+        output
     }
 
     /// Each column with its left edge, the columns laid edge to edge. A

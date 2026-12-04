@@ -149,8 +149,7 @@ impl Plugin for WorkspaceEventsPlugin {
                     .run_if(reap_workspaces)
                     .run_if(not(resource_exists::<Initializing>))
                     .run_if(not(resource_exists::<super::restore::SessionRestore>)),
-                workspace_change_handler
-                    .run_if(bevy::ecs::schedule::common_conditions::on_message::<Event>),
+                workspace_change_handler,
                 workspace_created_handler
                     .run_if(bevy::ecs::schedule::common_conditions::on_message::<Event>),
             )
