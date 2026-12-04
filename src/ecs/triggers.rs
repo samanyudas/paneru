@@ -8,7 +8,7 @@ use bevy::ecs::query::{Added, Has, With, Without};
 use bevy::ecs::system::{
     Commands, NonSendMut, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
 };
-use bevy::ecs::world::EntityWorldMut;
+use bevy::ecs::world::{EntityWorldMut, World};
 use bevy::math::IRect;
 use bevy::time::{Time, Timer, TimerMode};
 use notify::event::{DataChange, MetadataKind, ModifyKind};
@@ -26,6 +26,7 @@ use super::{
 };
 use crate::config::{Config, FocusOnClose};
 use crate::ecs::display::size_for_arrival;
+use crate::ecs::display_rules::RuleScope;
 use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{
     Column, DisplayViewports, ExposeFocusedSurvivorAfterRemoval, LayoutStrip, RemovableStrips,
@@ -175,7 +176,8 @@ type ReloadPlacementStrips<'w, 's> = Query<
 >;
 
 /// Re-applies floating/tiled window rules to already-open windows after a live
-/// config reload (TOML or Lua), using the remaining rules and normal defaults.
+/// config reload (TOML or Lua), using the remaining rules and normal defaults,
+/// and moves each window to the display its rule names.
 ///
 /// Manual Float or Tile overrides take priority until the user cancels them or
 /// closes the window. Minimized windows update their `FloatsWhenRestored`
@@ -199,10 +201,57 @@ pub(super) fn refresh_window_placement(
         return;
     }
     *last_generation = generation;
+    apply_window_rules(
+        &windows,
+        &apps,
+        &mut workspaces,
+        &displays,
+        &overrides,
+        &config,
+        RuleScope::Display,
+        &mut commands,
+    );
+}
 
-    for (entity, window, child_of, unmanaged, manual_override) in &windows {
-        if matches!(unmanaged, Some(Unmanaged::Hidden))
-            || window.is_full_screen()
+/// Applies every `[windows]` rule to the open windows, as the `rules` display
+/// layout policy does after a display change: floating or tiled, the display,
+/// the width, and the column index.
+pub(crate) fn reapply_window_rules(
+    windows: ReloadPlacementWindows,
+    apps: Query<&Application>,
+    mut workspaces: ReloadPlacementStrips,
+    displays: Query<(&Display, Option<&DockPosition>)>,
+    overrides: Res<TileOverrides>,
+    config: Res<Config>,
+    mut commands: Commands,
+) {
+    apply_window_rules(
+        &windows,
+        &apps,
+        &mut workspaces,
+        &displays,
+        &overrides,
+        &config,
+        RuleScope::All,
+        &mut commands,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_window_rules(
+    windows: &ReloadPlacementWindows,
+    apps: &Query<&Application>,
+    workspaces: &mut ReloadPlacementStrips,
+    displays: &Query<(&Display, Option<&DockPosition>)>,
+    overrides: &TileOverrides,
+    config: &Config,
+    scope: RuleScope,
+    commands: &mut Commands,
+) {
+    let mut ordered = windows.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|(entity, ..)| *entity);
+    for (entity, window, child_of, unmanaged, manual_override) in ordered {
+        if window.is_full_screen()
             || workspaces
                 .iter()
                 .any(|(strip, _, _, is_fs)| is_fs && strip.contains(entity))
@@ -212,66 +261,112 @@ pub(super) fn refresh_window_placement(
         let Ok(app) = apps.get(child_of.parent()) else {
             continue;
         };
-        if manual_override.is_some() || overrides.contains(window, app) {
-            continue;
-        }
-        let desired_floating = WindowProperties::new(app, window, &config).floating();
-        if matches!(unmanaged, Some(Unmanaged::Minimized)) {
-            if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                if desired_floating {
-                    entity_commands.try_insert(FloatsWhenRestored);
-                } else {
-                    entity_commands.try_remove::<FloatsWhenRestored>();
-                }
-            }
-            continue;
-        }
-        let is_floating = matches!(unmanaged, Some(Unmanaged::Floating));
-        if !is_floating && desired_floating {
-            let inactive_strip = workspaces
-                .iter()
-                .find(|(strip, _, active, _)| !active && strip.contains(entity))
-                .and_then(|(strip, _, _, _)| {
-                    strip
-                        .index_of(entity)
-                        .ok()
-                        .map(|index| PreviousManagedStrip {
-                            workspace_id: strip.id(),
-                            virtual_index: strip.virtual_index,
-                            index,
-                            rejoin: Rejoin::AnyRow,
-                        })
+        let properties = WindowProperties::new(app, window, config);
+        if matches!(unmanaged, Some(Unmanaged::Hidden)) {
+            if scope == RuleScope::All || properties.display_target().is_some() {
+                commands.queue(move |world: &mut World| {
+                    crate::ecs::display_rules::defer(world, entity, scope);
                 });
-            if let Some((mut strip, strip_parent, _, _)) = workspaces
-                .iter_mut()
-                .find(|(strip, _, _, _)| strip.maximized(entity).is_some())
-                && let Ok((display, dock)) = displays.get(strip_parent.parent())
-            {
-                let viewport = display.actual_display_bounds(dock, &config);
-                crate::ecs::maximize::restore_tiled(
-                    entity,
-                    &mut strip,
-                    crate::ecs::layout::RestoreTo::Float,
-                    viewport,
-                    &mut commands,
-                );
             }
-            if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                entity_commands.try_insert(Unmanaged::Floating);
-                // `window_unmanaged_trigger` records `Rejoin::VisibleRow`; for a
-                // window on an inactive strip, allow a later rule removal to
-                // return it to its original strip instead of pulling it onto the
-                // active one.
-                if let Some(previous) = inactive_strip {
-                    entity_commands.try_insert(previous);
-                }
-            }
-        } else if is_floating
-            && !desired_floating
-            && let Ok(mut entity_commands) = commands.get_entity(entity)
-        {
-            entity_commands.try_remove::<Unmanaged>();
+            continue;
         }
+        if manual_override.is_none() && !overrides.contains(window, app) {
+            let desired_floating = properties.floating();
+            if matches!(unmanaged, Some(Unmanaged::Minimized)) {
+                if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                    if desired_floating {
+                        entity_commands.try_insert(FloatsWhenRestored);
+                    } else {
+                        entity_commands.try_remove::<FloatsWhenRestored>();
+                    }
+                }
+                if scope == RuleScope::All || properties.display_target().is_some() {
+                    commands.queue(move |world: &mut World| {
+                        crate::ecs::display_rules::defer(world, entity, scope);
+                    });
+                }
+                continue;
+            }
+            set_floating(
+                entity,
+                matches!(unmanaged, Some(Unmanaged::Floating)),
+                desired_floating,
+                workspaces,
+                displays,
+                config,
+                commands,
+            );
+        }
+        if matches!(unmanaged, Some(Unmanaged::Minimized)) {
+            if scope == RuleScope::All || properties.display_target().is_some() {
+                commands.queue(move |world: &mut World| {
+                    crate::ecs::display_rules::defer(world, entity, scope);
+                });
+            }
+            continue;
+        }
+        if scope == RuleScope::All || properties.display_target().is_some() {
+            commands.queue(move |world: &mut World| {
+                crate::ecs::display_rules::place(world, entity, &properties, scope);
+            });
+        }
+    }
+}
+
+/// Floats tiled `entity` when `desired` and tiles floating `entity` when not.
+fn set_floating(
+    entity: Entity,
+    is_floating: bool,
+    desired: bool,
+    workspaces: &mut ReloadPlacementStrips,
+    displays: &Query<(&Display, Option<&DockPosition>)>,
+    config: &Config,
+    commands: &mut Commands,
+) {
+    if !is_floating && desired {
+        let inactive_strip = workspaces
+            .iter()
+            .find(|(strip, _, active, _)| !active && strip.contains(entity))
+            .and_then(|(strip, _, _, _)| {
+                strip
+                    .index_of(entity)
+                    .ok()
+                    .map(|index| PreviousManagedStrip {
+                        workspace_id: strip.id(),
+                        virtual_index: strip.virtual_index,
+                        index,
+                        rejoin: Rejoin::AnyRow,
+                    })
+            });
+        if let Some((mut strip, strip_parent, _, _)) = workspaces
+            .iter_mut()
+            .find(|(strip, _, _, _)| strip.maximized(entity).is_some())
+            && let Ok((display, dock)) = displays.get(strip_parent.parent())
+        {
+            let viewport = display.actual_display_bounds(dock, config);
+            crate::ecs::maximize::restore_tiled(
+                entity,
+                &mut strip,
+                crate::ecs::layout::RestoreTo::Float,
+                viewport,
+                commands,
+            );
+        }
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_insert(Unmanaged::Floating);
+            // `window_unmanaged_trigger` records `Rejoin::VisibleRow`; for a
+            // window on an inactive strip, allow a later rule removal to
+            // return it to its original strip instead of pulling it onto the
+            // active one.
+            if let Some(previous) = inactive_strip {
+                entity_commands.try_insert(previous);
+            }
+        }
+    } else if is_floating
+        && !desired
+        && let Ok(mut entity_commands) = commands.get_entity(entity)
+    {
+        entity_commands.try_remove::<Unmanaged>();
     }
 }
 
@@ -1132,6 +1227,9 @@ pub(super) fn dispatch_application_messages(
                     } else {
                         entity_commands.try_remove::<Unmanaged>();
                     }
+                    commands.queue(move |world: &mut World| {
+                        crate::ecs::display_rules::apply_deferred(world, entity);
+                    });
                 }
             }
 
@@ -1185,8 +1283,16 @@ pub(super) fn dispatch_application_messages(
                         }
                     } else if floating {
                         entity_commands.try_insert(Unmanaged::Floating);
+                        let target = *entity;
+                        commands.queue(move |world: &mut World| {
+                            crate::ecs::display_rules::apply_deferred(world, target);
+                        });
                     } else {
                         entity_commands.try_remove::<Unmanaged>();
+                        let target = *entity;
+                        commands.queue(move |world: &mut World| {
+                            crate::ecs::display_rules::apply_deferred(world, target);
+                        });
                     }
                 }
             }
@@ -2111,7 +2217,10 @@ pub(super) fn spawn_window_trigger(
         if hidden {
             spawned.insert(Unmanaged::Hidden);
             if initializing.is_none() {
-                spawned.insert(OpenedHidden);
+                spawned.insert((
+                    OpenedHidden,
+                    crate::ecs::display_rules::DeferredDisplayRule(RuleScope::Display),
+                ));
             }
         }
 
@@ -2277,7 +2386,10 @@ pub(super) fn recheck_window_level(
             .parent_of(entity)
             .and_then(|parent| apps.get(parent).ok());
         let properties = app.map(|app| WindowProperties::new(app, window, &config));
-        let Some(properties) = properties.filter(|properties| raised && properties.floating())
+        let Some(properties) = properties
+            .as_ref()
+            .filter(|properties| raised && properties.floating())
+            .cloned()
         else {
             // Session restore may have placed the window while it waited, at
             // its saved width, and that placement stands.
@@ -2306,6 +2418,18 @@ pub(super) fn recheck_window_level(
                     );
                 }
                 commands.reshuffle_around(entity);
+                if let Some(properties) = properties
+                    && properties.display_target().is_some()
+                {
+                    commands.queue(move |world: &mut World| {
+                        crate::ecs::display_rules::place(
+                            world,
+                            entity,
+                            &properties,
+                            RuleScope::Display,
+                        );
+                    });
+                }
             }
             continue;
         };
@@ -2320,6 +2444,12 @@ pub(super) fn recheck_window_level(
         if let Some(opened) = check.tiled_from {
             commands.reposition_entity(entity, opened.min);
             commands.resize_entity(entity, opened.size());
+        }
+        if properties.display_target().is_some() {
+            let properties = properties.clone();
+            commands.queue(move |world: &mut World| {
+                crate::ecs::display_rules::place(world, entity, &properties, RuleScope::Display);
+            });
         }
         // As in `focus_opened_window`, a background app's window does not
         // take focus.
@@ -2596,6 +2726,11 @@ pub(super) fn apply_window_positions(
                 // floats once it is restored.
                 if minimized {
                     entity_commands.try_insert((Unmanaged::Minimized, FloatsWhenRestored));
+                    if initializing.is_none() && properties.display_target().is_some() {
+                        entity_commands.try_insert(crate::ecs::display_rules::DeferredDisplayRule(
+                            RuleScope::Display,
+                        ));
+                    }
                 } else {
                     entity_commands.try_insert(Unmanaged::Floating);
                 }
@@ -2604,6 +2739,16 @@ pub(super) fn apply_window_positions(
             // it takes focus here, as a tiled window does below.
             if initializing.is_none() && !minimized && !properties.dont_focus() {
                 focus_opened_window(entity, window, app, &properties, &mut ctx.commands);
+            }
+            if initializing.is_none() && !minimized && properties.display_target().is_some() {
+                ctx.commands.queue(move |world: &mut World| {
+                    crate::ecs::display_rules::place(
+                        world,
+                        entity,
+                        &properties,
+                        RuleScope::Display,
+                    );
+                });
             }
             continue;
         }
@@ -2686,43 +2831,15 @@ pub(super) fn apply_window_positions(
                                 ctx.windows.moving_frame(entity).map(|frame| frame.width())
                             })
                         {
-                            strip_position.0.x -= width;
-                            if let Some(mut target) = strip_reposition {
-                                target.0.x -= width;
-                            }
-                            if let Some(mut scrolling) = strip_scrolling {
-                                let delta = -f64::from(width);
-                                let old_pos = scrolling.position;
-                                let old_settle = scrolling.settle;
-                                scrolling.position += delta;
-                                scrolling.anchor += delta;
-                                scrolling.origin += delta;
-                                // A pending settle whose destination column sits
-                                // before `insertion` did not shift in slot
-                                // coordinates; keep its target and retarget the
-                                // ease from the compensated position.
-                                let dest_shifted = scrolling
-                                    .landing_focus
-                                    .and_then(|dest| strip.index_of(dest).ok())
-                                    .is_none_or(|dest_idx| dest_idx > insertion);
-                                if dest_shifted && let Some(settle) = &mut scrolling.settle {
-                                    *settle += delta;
-                                }
-                                let new_pos = scrolling.position;
-                                let new_settle = scrolling.settle;
-                                if let (Some(ease), Some(old_target), Some(new_target)) =
-                                    (&mut scrolling.ease, old_settle, new_settle)
-                                {
-                                    crate::ecs::scroll::retarget_settle_ease(
-                                        ease,
-                                        old_pos,
-                                        old_target,
-                                        new_pos,
-                                        new_target,
-                                        &ctx.config,
-                                    );
-                                }
-                            }
+                            crate::ecs::scroll::absorb_inserted_column(
+                                &strip,
+                                insertion,
+                                width,
+                                &mut strip_position,
+                                strip_reposition.map(Mut::into_inner),
+                                strip_scrolling.map(Mut::into_inner),
+                                &ctx.config,
+                            );
                         }
                     }
                     None => strip.append(entity),
@@ -2738,6 +2855,17 @@ pub(super) fn apply_window_positions(
         // During init, skip per-window reshuffles. finish_setup does a single
         // reshuffle after all windows are added.
         if initializing.is_none() {
+            if properties.display_target().is_some() {
+                let properties = properties.clone();
+                ctx.commands.queue(move |world: &mut World| {
+                    crate::ecs::display_rules::place(
+                        world,
+                        entity,
+                        &properties,
+                        RuleScope::Display,
+                    );
+                });
+            }
             if properties.dont_focus() {
                 if let Some((focus, prev)) = ctx.windows.focused() {
                     debug!(

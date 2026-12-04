@@ -133,6 +133,7 @@ fn test_startup_restore_rebuilds_a_saved_virtual_row_as_the_spaces_strip() {
             },
             active: true,
             workspace_ids: vec![TEST_WORKSPACE_ID],
+            display_uuid: None,
         }],
         workspaces: vec![SavedWorkspace {
             workspace_id: TEST_WORKSPACE_ID,
@@ -1564,6 +1565,7 @@ fn saved_display(display_id: u32, active: bool) -> SavedDisplay {
         },
         active,
         workspace_ids: vec![TEST_WORKSPACE_ID],
+        display_uuid: None,
     }
 }
 

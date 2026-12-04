@@ -36,6 +36,11 @@ pub struct Display {
     menubar_height: i32,
     menubar_height_override: Option<i32>,
     notch_height: i32,
+    /// The display's UUID, which outlives a reconnect that changes `id`.
+    uuid: Option<String>,
+    is_builtin: bool,
+    /// The localized name macOS shows for the display, read on the main thread.
+    name: Option<String>,
 }
 
 impl Display {
@@ -46,7 +51,50 @@ impl Display {
             menubar_height,
             menubar_height_override: None,
             notch_height: 0,
+            uuid: None,
+            is_builtin: false,
+            name: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_uuid(mut self, uuid: Option<String>) -> Self {
+        self.uuid = uuid;
+        self
+    }
+
+    #[must_use]
+    pub fn with_builtin(mut self, is_builtin: bool) -> Self {
+        self.is_builtin = is_builtin;
+        self
+    }
+
+    #[must_use]
+    pub fn with_name(mut self, name: Option<String>) -> Self {
+        self.name = name;
+        self
+    }
+
+    pub fn set_name(&mut self, name: Option<String>) {
+        self.name = name;
+    }
+
+    pub fn uuid(&self) -> Option<&str> {
+        self.uuid.as_deref()
+    }
+
+    /// Whether this is the computer's own screen, as a laptop's.
+    pub fn is_builtin(&self) -> bool {
+        self.is_builtin
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Whether this is the main display, the one holding the global origin.
+    pub fn is_main(&self) -> bool {
+        self.bounds.min == bevy::math::IVec2::ZERO
     }
 
     pub fn uuid_from_id(id: CGDirectDisplayID) -> Result<CFRetained<CFString>> {

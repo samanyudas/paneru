@@ -7,8 +7,18 @@
 //! burst on which its display is present, after the restore put its windows
 //! back. A home whose display is absent at that final pass waits, untouched,
 //! for its display.
+//!
+//! A display is the same display when it has the same UUID, so a reconnect
+//! that changes its id still finds its home. With `portable_display_transfer`,
+//! a waiting home goes to a display that arrived in its place instead, as
+//! when one desk monitor is swapped for another. A display's own home always
+//! wins over a transferred one.
+//!
+//! Only the `restore` display layout policy keeps homes. `keep` leaves
+//! windows where macOS put them, and `rules` applies the `[windows]` rules.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 
 use bevy::ecs::entity::{Entity, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
@@ -19,21 +29,23 @@ use bevy::math::IRect;
 use objc2_core_graphics::CGDirectDisplayID;
 use tracing::{debug, warn};
 
-use super::display::{compact_workspace_strips, size_for_arrival};
+use super::display::{
+    compact_workspace_strips, forget_orphaned_widths, pending_size, size_for_arrival,
+};
 use super::layout::{DetachedColumn, LayoutStrip, ViewportShare};
 use super::native_membership::NativeMembership;
 use super::shown_space::ShownSpaceCheck;
 use super::{
-    Bounds, DockPosition, FocusedMarker, Initializing, NativeFullscreenMarker,
+    Bounds, DockPosition, FocusedMarker, Initializing, NativeFullscreenMarker, ResizeMarker,
     SelectedVirtualMarker, SpawnCommandsExt, Unmanaged,
 };
-use crate::config::Config;
+use crate::config::{Config, DisplayLayoutPolicy};
 use crate::manager::{Display, Size, Window, WindowManager};
 use crate::platform::WorkspaceId;
 
 /// How far a window's width may be from its remembered width before the
 /// restore resizes it.
-const WIDTH_TOLERANCE: i32 = 2;
+pub(crate) const WIDTH_TOLERANCE: i32 = 2;
 
 /// Which pass of a display reconciliation burst just applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,24 +60,81 @@ pub(crate) enum Pass {
 ///
 /// A window is in at most one home. A home of an absent display is never
 /// rewritten, so reordering done while its display is gone cannot reach it.
-/// Keyed by display id, because `remove_display` despawns the display entity.
+/// Each home names its display by identity, because `remove_display`
+/// despawns the display entity and a reconnect can change its id.
 #[derive(Default, Resource)]
 pub(crate) struct DisplayHomes {
-    homes: BTreeMap<CGDirectDisplayID, Home>,
+    homes: Vec<Home>,
+    /// Displays that were already connected when the current burst began, even
+    /// if they held no windows. Captured once at burst start and cleared on the
+    /// final pass so a mid-burst orphaning freeze cannot mark a newly arrived
+    /// replacement monitor as pre-existing.
+    present_at_freeze: Option<Vec<DisplayIdentity>>,
     /// Native Spaces macOS destroyed while their strips may still be retained
     /// as orphans. Kept until no remembered home references them.
     destroyed_spaces: HashSet<WorkspaceId>,
+    /// Counts final passes, so the home displaced most recently transfers
+    /// first.
+    burst_seq: u64,
+}
+
+/// Which physical display a home belongs to, as it was when the burst began.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DisplayIdentity {
+    id: CGDirectDisplayID,
+    uuid: Option<String>,
+    is_builtin: bool,
+    /// Global bounds, which order displays from left to right.
+    bounds: IRect,
+}
+
+impl DisplayIdentity {
+    fn of(display: &Display) -> Self {
+        Self {
+            id: display.id(),
+            uuid: display.uuid().map(str::to_owned),
+            is_builtin: display.is_builtin(),
+            bounds: display.physical_bounds(),
+        }
+    }
+
+    /// Whether `other` is the same display: the same UUID, ignoring case,
+    /// when both have one, and otherwise the same id.
+    fn matches(&self, other: &Self) -> bool {
+        match (&self.uuid, &other.uuid) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => self.id == other.id,
+        }
+    }
+
+    /// Left to right, then top to bottom.
+    fn order(&self) -> (i32, i32, CGDirectDisplayID) {
+        (self.bounds.min.x, self.bounds.min.y, self.id)
+    }
 }
 
 /// What one display held when the burst began.
-#[derive(Default)]
 pub(crate) struct Home {
+    identity: DisplayIdentity,
     /// In the order their columns go back, when several land in one strip.
     strips: Vec<RememberedStrip>,
     /// A final pass found the display absent. A returning display gets its
     /// windows' widths back. A display that never left keeps the widths its
     /// windows have now.
     returning: bool,
+    /// The final pass that first found the display absent.
+    displaced_burst: Option<u64>,
+}
+
+impl Home {
+    /// Whether any window the home holds is still managed.
+    fn has_live_windows(&self, now: &Topology) -> bool {
+        self.strips
+            .iter()
+            .flat_map(|strip| &strip.columns)
+            .flat_map(|remembered| remembered.column.windows())
+            .any(|window| now.windows.contains_key(&window))
+    }
 }
 
 /// One strip, one virtual row of one Space, as it was.
@@ -90,7 +159,7 @@ impl DisplayHomes {
     pub(crate) fn space_destroyed(&mut self, space: WorkspaceId) {
         if self
             .homes
-            .values()
+            .iter()
             .any(|home| home.strips.iter().any(|strip| strip.space == space))
         {
             self.destroyed_spaces.insert(space);
@@ -106,59 +175,150 @@ impl DisplayHomes {
     /// windows another home holds. Runs on the first display event of a
     /// burst, before macOS has moved or destroyed any Space.
     pub(crate) fn freeze(world: &mut World) {
-        if world.contains_resource::<Initializing>() {
-            // Startup session restore still owns the strips.
+        if !Self::can_freeze(world) {
             return;
         }
+        let present = world
+            .query::<(Entity, &Display)>()
+            .iter(world)
+            .map(|(entity, display)| (entity, DisplayIdentity::of(display)))
+            .collect::<Vec<_>>();
+        {
+            let mut resource = world.resource_mut::<Self>();
+            if resource.present_at_freeze.is_none() {
+                resource.present_at_freeze = Some(
+                    present
+                        .iter()
+                        .map(|(_, identity)| identity.clone())
+                        .collect(),
+                );
+            }
+        }
+        Self::remember_displays(world, present);
+    }
+
+    /// Remembers only `target` when it is about to lose a strip during a
+    /// burst, without altering the burst-start baseline or creating homes for
+    /// newly arrived replacement displays.
+    pub(crate) fn freeze_display(world: &mut World, target: Entity) {
+        if !Self::can_freeze(world) {
+            return;
+        }
+        let Some(identity) = world.get::<Display>(target).map(DisplayIdentity::of) else {
+            return;
+        };
+        Self::remember_displays(world, vec![(target, identity)]);
+    }
+
+    fn can_freeze(world: &mut World) -> bool {
+        if world.contains_resource::<Initializing>() {
+            // Startup session restore still owns the strips.
+            return false;
+        }
+        if world.resource::<Config>().display_layout_policy() != DisplayLayoutPolicy::Restore {
+            world.resource_mut::<Self>().forget();
+            return false;
+        }
+        true
+    }
+
+    fn remember_displays(world: &mut World, candidates: Vec<(Entity, DisplayIdentity)>) {
         let homes = &world.resource::<Self>().homes;
-        let remembered = homes.keys().copied().collect::<HashSet<_>>();
-        let strips = homes.values().flat_map(|home| &home.strips);
+        let strips = homes.iter().flat_map(|home| &home.strips);
         let held = strips
             .clone()
             .flat_map(|strip| &strip.columns)
             .flat_map(|remembered| remembered.column.windows())
             .collect::<EntityHashSet>();
         let borrowed = strips.map(|strip| strip.space).collect::<HashSet<_>>();
-        let unremembered = world
-            .query::<(Entity, &Display)>()
-            .iter(world)
-            .filter(|(_, display)| !remembered.contains(&display.id()))
-            .map(|(entity, display)| (entity, display.id()))
+        let identities = homes
+            .iter()
+            .map(|home| home.identity.clone())
             .collect::<Vec<_>>();
-        for (entity, id) in unremembered {
-            let home = remember(world, entity, id, &held, &borrowed);
-            if !home.strips.is_empty() {
-                debug!(display = id, "Remembering the display's layout");
-                world.resource_mut::<Self>().homes.insert(id, home);
+        let unremembered = candidates
+            .into_iter()
+            .filter(|(_, identity)| !identities.iter().any(|home| home.matches(identity)))
+            .collect::<Vec<_>>();
+        for (entity, identity) in unremembered {
+            let strips = remember(world, entity, identity.id, &held, &borrowed);
+            if !strips.is_empty() {
+                debug!(display = identity.id, "Remembering the display's layout");
+                world.resource_mut::<Self>().homes.push(Home {
+                    identity,
+                    strips,
+                    returning: false,
+                    displaced_burst: None,
+                });
             }
         }
+    }
+
+    /// Drops every home, for a policy that keeps none.
+    fn forget(&mut self) {
+        self.homes.clear();
+        self.present_at_freeze = None;
+        self.destroyed_spaces.clear();
     }
 
     /// Puts windows back on their displays after a reconcile pass applied.
     /// Running it again changes nothing the first run did not, because the
     /// plan reads where windows are now and leaves columns in place alone.
+    ///
+    /// Each home goes to its own display first, on every pass. A home whose
+    /// display is present but holds no live window anymore is dropped, so it
+    /// does not keep a newly arrived display from a transfer. At the final
+    /// pass only, with `portable_display_transfer`, homes still waiting go to
+    /// present displays no home claimed: first to a display of the same kind,
+    /// built-in or external, then to any. Waiting for the final pass keeps a
+    /// display that enumerates late in a burst from losing its own home.
     pub(crate) fn settle(world: &mut World, pass: Pass) {
-        let homes = std::mem::take(&mut world.resource_mut::<Self>().homes);
+        let config = world.resource::<Config>();
+        let policy = config.display_layout_policy();
+        let transfers = pass == Pass::Final && config.portable_display_transfer();
+        if policy != DisplayLayoutPolicy::Restore {
+            world.resource_mut::<Self>().forget();
+            return;
+        }
+        let mut resource = world.resource_mut::<Self>();
+        if pass == Pass::Final {
+            resource.burst_seq += 1;
+        }
+        let burst = resource.burst_seq;
+        let present_at_freeze = if pass == Pass::Final {
+            resource.present_at_freeze.take().unwrap_or_default()
+        } else {
+            resource.present_at_freeze.clone().unwrap_or_default()
+        };
+        let homes = std::mem::take(&mut resource.homes);
         if homes.is_empty() {
             return;
         }
         let now = Topology::read(world);
-        let mut kept = BTreeMap::new();
+        let mut kept = Vec::new();
+        let mut waiting = Vec::new();
+        let mut claimed = HashSet::new();
         let mut emptied = HashSet::new();
         let mut check = Vec::new();
-        for (id, mut home) in homes {
-            if pass == Pass::Final && now.displays.contains_key(&id) && reshuffled(id, &home, &now)
-            {
+        for mut home in homes {
+            let Some(id) = now.present(&home.identity) else {
+                if pass == Pass::Final {
+                    home.returning = true;
+                    home.displaced_burst.get_or_insert(burst);
+                }
+                waiting.push(home);
+                continue;
+            };
+            if !home.has_live_windows(&now) {
+                debug!(display = id, "The display's home holds no live window");
+                continue;
+            }
+            claimed.insert(id);
+            if pass == Pass::Final && reshuffled(id, &home, &now) {
                 check.push(id);
             }
             match plan(id, &home, &now) {
-                Plan::Away => {
-                    home.returning |= pass == Pass::Final;
-                    kept.insert(id, home);
-                }
-                Plan::Wait if pass == Pass::First => {
-                    kept.insert(id, home);
-                }
+                Plan::Away => kept.push(home),
+                Plan::Wait if pass == Pass::First => kept.push(home),
                 Plan::Wait => {
                     warn!(
                         display = id,
@@ -168,16 +328,30 @@ impl DisplayHomes {
                 Plan::Apply(arrivals) => {
                     emptied.extend(apply(world, arrivals));
                     if pass == Pass::First {
-                        kept.insert(id, home);
+                        kept.push(home);
                     }
                 }
             }
+        }
+        if transfers {
+            let stay = transfer(
+                world,
+                &now,
+                waiting,
+                &claimed,
+                &present_at_freeze,
+                &mut emptied,
+                &mut check,
+            );
+            kept.extend(stay);
+        } else {
+            kept.extend(waiting);
         }
         for space in emptied {
             compact_workspace_strips(world, space);
         }
         let retained_spaces = kept
-            .values()
+            .iter()
             .flat_map(|home| &home.strips)
             .map(|strip| strip.space)
             .collect::<HashSet<_>>();
@@ -195,6 +369,90 @@ impl DisplayHomes {
         world.resource_mut::<ShownSpaceCheck>().arm(check, focused);
         world.flush();
     }
+}
+
+/// Gives the `waiting` homes that still hold a live window to newly arrived
+/// present displays that no home `claimed` and that were not already present
+/// when the burst began, as [`pair`] pairs them. Each target display gets the
+/// widths the home's columns had as shares of its own display. Records the
+/// Spaces that lost a window in `emptied` and the target displays in `check`.
+/// Returns the homes that keep waiting.
+fn transfer(
+    world: &mut World,
+    now: &Topology,
+    waiting: Vec<Home>,
+    claimed: &HashSet<CGDirectDisplayID>,
+    present_at_freeze: &[DisplayIdentity],
+    emptied: &mut HashSet<WorkspaceId>,
+    check: &mut Vec<CGDirectDisplayID>,
+) -> Vec<Home> {
+    let (candidates, mut stay) = waiting
+        .into_iter()
+        .partition::<Vec<_>, _>(|home| home.has_live_windows(now));
+    let free = now
+        .displays
+        .iter()
+        .filter(|(id, display)| {
+            !claimed.contains(*id)
+                && !present_at_freeze
+                    .iter()
+                    .any(|prior| prior.matches(&display.identity))
+        })
+        .map(|(id, display)| (*id, &display.identity))
+        .collect::<Vec<_>>();
+    let (pairs, unpaired) = pair(free, candidates);
+    stay.extend(unpaired);
+    for (id, mut home) in pairs {
+        debug!(
+            from = home.identity.id,
+            to = id,
+            "Transferring the layout to a display that took its place"
+        );
+        home.returning = true;
+        match plan(id, &home, now) {
+            Plan::Apply(arrivals) => {
+                emptied.extend(apply(world, arrivals));
+                check.push(id);
+            }
+            Plan::Away | Plan::Wait => stay.push(home),
+        }
+    }
+    stay
+}
+
+/// Pairs waiting `homes` with `free` displays: the home displaced most
+/// recently first, then left to right, each to the leftmost free display of
+/// its kind, built-in or external. Homes left over then take any free
+/// display. Returns the pairs and the homes that found no display.
+fn pair(
+    mut free: Vec<(CGDirectDisplayID, &DisplayIdentity)>,
+    mut homes: Vec<Home>,
+) -> (Vec<(CGDirectDisplayID, Home)>, Vec<Home>) {
+    free.sort_by_key(|(_, identity)| identity.order());
+    homes.sort_by_key(|home| {
+        (
+            Reverse(home.displaced_burst.unwrap_or(0)),
+            home.identity.order(),
+        )
+    });
+    let mut homes = homes.into_iter().map(Some).collect::<Vec<_>>();
+    let mut pairs = Vec::new();
+    for same_kind in [true, false] {
+        for slot in &mut homes {
+            let Some(home) = slot.as_ref() else {
+                continue;
+            };
+            let builtin = home.identity.is_builtin;
+            if let Some(index) = free
+                .iter()
+                .position(|(_, display)| !same_kind || display.is_builtin == builtin)
+                && let Some(home) = slot.take()
+            {
+                pairs.push((free.remove(index).0, home));
+            }
+        }
+    }
+    (pairs, homes.into_iter().flatten().collect())
 }
 
 /// Whether macOS moved Spaces of display `id` during the burst: the display
@@ -218,9 +476,9 @@ fn remember(
     id: CGDirectDisplayID,
     held: &EntityHashSet,
     borrowed: &HashSet<WorkspaceId>,
-) -> Home {
+) -> Vec<RememberedStrip> {
     let Some(viewport) = viewport(world, display) else {
-        return Home::default();
+        return Vec::new();
     };
     let shown_space = world
         .resource::<WindowManager>()
@@ -245,7 +503,7 @@ fn remember(
                 .filter_map(|index| strip.copy_column(index))
                 .filter_map(|column| column.retain(|window| managed(world, window)))
                 .filter_map(|column| {
-                    let width = world.get::<Bounds>(column.top()?)?.0.x;
+                    let width = pending_size(world, column.top()?)?.x;
                     Some(RememberedColumn {
                         column,
                         width: ViewportShare::of(width, viewport.width()),
@@ -271,10 +529,7 @@ fn remember(
         .filter(|(_, strip)| !strip.columns.is_empty())
         .collect::<Vec<_>>();
     strips.sort_by_key(|(order, _)| *order);
-    Home {
-        strips: strips.into_iter().map(|(_, strip)| strip).collect(),
-        returning: false,
-    }
+    strips.into_iter().map(|(_, strip)| strip).collect()
 }
 
 fn viewport(world: &World, display: Entity) -> Option<IRect> {
@@ -301,6 +556,7 @@ pub(crate) struct Topology {
 }
 
 struct DisplayNow {
+    identity: DisplayIdentity,
     viewport: IRect,
     /// The selected strip of the Space the display shows. A frame write
     /// moves a window into this Space and no other Space of the display.
@@ -318,15 +574,21 @@ struct WindowNow {
     /// `None` for a window whose Space macOS destroyed, before a native
     /// read placed it.
     strip: Option<Entity>,
+    /// The width the window is taking: the target of a resize still under
+    /// way, else its width now. A resize the restore leaves alone runs on.
     width: i32,
 }
 
 impl Topology {
     fn read(world: &mut World) -> Self {
-        let display_ids = world
+        let identities = world
             .query::<(Entity, &Display)>()
             .iter(world)
-            .map(|(entity, display)| (entity, display.id()))
+            .map(|(entity, display)| (entity, DisplayIdentity::of(display)))
+            .collect::<HashMap<_, _>>();
+        let display_ids = identities
+            .iter()
+            .map(|(entity, identity)| (*entity, identity.id))
             .collect::<HashMap<_, _>>();
         let mut strips = HashMap::new();
         let mut strip_of = HashMap::new();
@@ -379,17 +641,25 @@ impl Topology {
                         *display == Some(id) && Some(*strip_space) == space
                     })
                     .map(|(strip, _, _)| *strip);
-                Some((id, DisplayNow { viewport, shown }))
+                let identity = identities[&entity].clone();
+                Some((
+                    id,
+                    DisplayNow {
+                        identity,
+                        viewport,
+                        shown,
+                    },
+                ))
             })
             .collect();
         let windows = world
-            .query_filtered::<(Entity, &Bounds), (With<Window>, Without<Unmanaged>)>()
+            .query_filtered::<(Entity, &Bounds, Option<&ResizeMarker>), (With<Window>, Without<Unmanaged>)>()
             .iter(world)
-            .filter(|(window, _)| !fullscreen.contains(window))
-            .map(|(window, bounds)| {
+            .filter(|(window, _, _)| !fullscreen.contains(window))
+            .map(|(window, bounds, resize)| {
                 let now = WindowNow {
                     strip: strip_of.get(&window).copied(),
-                    width: bounds.0.x,
+                    width: resize.map_or(bounds.0, |resize| resize.0).x,
                 };
                 (window, now)
             })
@@ -401,6 +671,14 @@ impl Topology {
             windows,
             destroyed_spaces,
         }
+    }
+
+    /// The present display that is the display of `identity`.
+    fn present(&self, identity: &DisplayIdentity) -> Option<CGDirectDisplayID> {
+        self.displays
+            .iter()
+            .find(|(_, display)| display.identity.matches(identity))
+            .map(|(id, _)| *id)
     }
 
     /// Whether `window` is still managed, and in `space`, in no strip, or
@@ -465,6 +743,9 @@ pub(crate) struct Arrival {
     /// A window is on another display or in no strip, so only a frame write
     /// can carry it home.
     crosses: bool,
+    /// The home gives the column its width, even one the column already
+    /// has, so no share from another display may rescale it.
+    owns_width: bool,
 }
 
 /// Where the remembered columns of `home` go now.
@@ -505,7 +786,8 @@ pub(crate) fn plan(home: CGDirectDisplayID, remembered: &Home, now: &Topology) -
                 return Plan::Wait;
             };
             let width = width.of_viewport(display.viewport.width());
-            let resize = (crosses || remembered.returning)
+            let owns_width = crosses || remembered.returning;
+            let resize = owns_width
                 && windows
                     .iter()
                     .any(|window| (now.windows[window].width - width).abs() > WIDTH_TOLERANCE);
@@ -518,15 +800,31 @@ pub(crate) fn plan(home: CGDirectDisplayID, remembered: &Home, now: &Topology) -
                 column,
                 size: resize.then(|| Size::new(width, display.viewport.height())),
                 crosses,
+                owns_width,
             });
         }
     }
     Plan::Apply(arrivals)
 }
 
+impl Arrival {
+    /// `column` crossing from another display into `target` at gap `gap`,
+    /// each window sized to `size`.
+    pub(crate) fn crossing(target: Entity, gap: usize, column: DetachedColumn, size: Size) -> Self {
+        Self {
+            target,
+            gap,
+            column,
+            size: Some(size),
+            crosses: true,
+            owns_width: true,
+        }
+    }
+}
+
 /// Splices `arrivals` into their strips, in order. Returns the Spaces that
 /// lost a window.
-fn apply(world: &mut World, arrivals: Vec<Arrival>) -> HashSet<WorkspaceId> {
+pub(crate) fn apply(world: &mut World, arrivals: Vec<Arrival>) -> HashSet<WorkspaceId> {
     let mut emptied = HashSet::new();
     for Arrival {
         target,
@@ -534,6 +832,7 @@ fn apply(world: &mut World, arrivals: Vec<Arrival>) -> HashSet<WorkspaceId> {
         column,
         size,
         crosses,
+        owns_width,
     } in arrivals
     {
         let members = column.windows();
@@ -571,6 +870,11 @@ fn apply(world: &mut World, arrivals: Vec<Arrival>) -> HashSet<WorkspaceId> {
             for member in &members {
                 size_for_arrival(*member, size, &mut world.commands());
             }
+        }
+        if owns_width {
+            // The layout refresh after this pass would otherwise give the
+            // windows the shares of the display they left.
+            forget_orphaned_widths(world, &members);
         }
         if crosses || size.is_some() {
             // Holds the windows against the topology read this pass queues,
@@ -617,12 +921,28 @@ mod tests {
         strip.copy_column(0).unwrap()
     }
 
+    fn identity(id: CGDirectDisplayID) -> DisplayIdentity {
+        DisplayIdentity {
+            id,
+            uuid: None,
+            is_builtin: false,
+            bounds: viewport(),
+        }
+    }
+
+    /// A home of `strips` for display `HOME`.
+    fn home_of(strips: Vec<RememberedStrip>) -> Home {
+        Home {
+            identity: identity(HOME),
+            strips,
+            returning: false,
+            displaced_burst: None,
+        }
+    }
+
     /// A home of `columns` in `SPACE`, each half the viewport wide.
     fn home(columns: &[&[Entity]]) -> Home {
-        Home {
-            strips: vec![remembered(SPACE, columns)],
-            returning: false,
-        }
+        home_of(vec![remembered(SPACE, columns)])
     }
 
     fn remembered(space: WorkspaceId, columns: &[&[Entity]]) -> RememberedStrip {
@@ -640,9 +960,21 @@ mod tests {
     }
 
     impl Topology {
-        fn display(mut self, id: CGDirectDisplayID, shown: Option<Entity>) -> Self {
+        fn display(self, id: CGDirectDisplayID, shown: Option<Entity>) -> Self {
+            self.identified(identity(id), shown)
+        }
+
+        fn identified(mut self, identity: DisplayIdentity, shown: Option<Entity>) -> Self {
             let viewport = viewport();
-            self.displays.insert(id, DisplayNow { viewport, shown });
+            let id = identity.id;
+            self.displays.insert(
+                id,
+                DisplayNow {
+                    identity,
+                    viewport,
+                    shown,
+                },
+            );
             self
         }
 
@@ -675,6 +1007,7 @@ mod tests {
             column: column(windows),
             size: None,
             crosses,
+            owns_width: crosses,
         }
     }
 
@@ -720,13 +1053,10 @@ mod tests {
         let [a, b, c, d, moved, borrowed, shown] = entities(7)[..] else {
             panic!()
         };
-        let remembered = Home {
-            strips: vec![
-                remembered(SPACE, &[&[a], &[b, c]]),
-                remembered(OTHER_SPACE, &[&[d]]),
-            ],
-            returning: false,
-        };
+        let remembered = home_of(vec![
+            remembered(SPACE, &[&[a], &[b, c]]),
+            remembered(OTHER_SPACE, &[&[d]]),
+        ]);
         let now = Topology::default()
             .display(HOME, Some(shown))
             .display(OTHER, Some(moved))
@@ -845,7 +1175,13 @@ mod tests {
         remembered.returning = true;
         assert_eq!(
             plan(HOME, &remembered, &now),
-            Plan::Apply(vec![resized(arrival(strip, 0, &[a], false), HALF)])
+            Plan::Apply(vec![resized(
+                Arrival {
+                    owns_width: true,
+                    ..arrival(strip, 0, &[a], false)
+                },
+                HALF
+            )])
         );
     }
 
@@ -888,10 +1224,146 @@ mod tests {
             homes.destroyed_spaces.is_empty(),
             "unrelated destroyed spaces (e.g. native fullscreen exit) must not accumulate"
         );
-        homes.homes.insert(HOME, home(&[&[a]]));
+        homes.homes.push(home(&[&[a]]));
         homes.space_destroyed(OTHER_SPACE);
         assert!(homes.destroyed_spaces.is_empty());
         homes.space_destroyed(SPACE);
         assert!(homes.destroyed_spaces.contains(&SPACE));
+    }
+
+    fn identity_of(
+        id: CGDirectDisplayID,
+        uuid: Option<&str>,
+        is_builtin: bool,
+        x: i32,
+    ) -> DisplayIdentity {
+        DisplayIdentity {
+            id,
+            uuid: uuid.map(str::to_owned),
+            is_builtin,
+            bounds: IRect::new(x, 0, x + 1000, 800),
+        }
+    }
+
+    fn waiting(identity: DisplayIdentity, displaced_burst: u64) -> Home {
+        Home {
+            identity,
+            strips: Vec::new(),
+            returning: true,
+            displaced_burst: Some(displaced_burst),
+        }
+    }
+
+    /// Which displays `pair` gives the homes, by the homes' display ids.
+    fn paired(
+        free: &[DisplayIdentity],
+        homes: Vec<Home>,
+    ) -> (
+        Vec<(CGDirectDisplayID, CGDirectDisplayID)>,
+        Vec<CGDirectDisplayID>,
+    ) {
+        let free = free
+            .iter()
+            .map(|identity| (identity.id, identity))
+            .collect();
+        let (pairs, unpaired) = pair(free, homes);
+        (
+            pairs
+                .into_iter()
+                .map(|(id, home)| (home.identity.id, id))
+                .collect(),
+            unpaired.into_iter().map(|home| home.identity.id).collect(),
+        )
+    }
+
+    #[test]
+    fn a_display_whose_id_changed_is_found_by_its_uuid() {
+        let now = Topology::default()
+            .identified(identity_of(7, Some("monitor-a"), false, 0), None)
+            .identified(identity_of(HOME, Some("MONITOR-B"), false, 1000), None);
+        assert_eq!(
+            now.present(&identity_of(HOME, Some("MONITOR-A"), false, 0)),
+            Some(7),
+            "the same UUID, ignoring case, is the same display"
+        );
+        assert_eq!(
+            now.present(&identity_of(9, Some("MONITOR-C"), false, 0)),
+            None
+        );
+        assert_eq!(
+            now.present(&identity_of(HOME, None, false, 0)),
+            Some(HOME),
+            "without a UUID, the id decides"
+        );
+    }
+
+    #[test]
+    fn a_waiting_home_goes_to_a_display_of_its_kind_first() {
+        let laptop = identity_of(1, Some("L"), true, 0);
+        let monitor = identity_of(2, Some("B"), false, 1000);
+        let (pairs, unpaired) = paired(
+            &[laptop, monitor],
+            vec![
+                waiting(identity_of(5, Some("A"), false, 0), 1),
+                waiting(identity_of(6, Some("OLD-L"), true, 0), 1),
+            ],
+        );
+        assert_eq!(pairs, vec![(5, 2), (6, 1)]);
+        assert_eq!(unpaired, Vec::<CGDirectDisplayID>::new());
+    }
+
+    #[test]
+    fn a_home_takes_a_display_of_another_kind_when_none_of_its_kind_is_free() {
+        let laptop = identity_of(1, Some("L"), true, 0);
+        let (pairs, unpaired) = paired(
+            &[laptop],
+            vec![
+                waiting(identity_of(5, Some("A"), false, 0), 1),
+                waiting(identity_of(6, Some("C"), false, 1000), 1),
+            ],
+        );
+        assert_eq!(pairs, vec![(5, 1)], "the leftmost home goes first");
+        assert_eq!(unpaired, vec![6], "a home with no display left waits");
+    }
+
+    #[test]
+    fn the_home_displaced_most_recently_goes_first() {
+        let monitor = identity_of(2, Some("B"), false, 0);
+        let (pairs, unpaired) = paired(
+            &[monitor],
+            vec![
+                waiting(identity_of(5, Some("A"), false, 0), 1),
+                waiting(identity_of(6, Some("C"), false, 1000), 3),
+            ],
+        );
+        assert_eq!(pairs, vec![(6, 2)]);
+        assert_eq!(unpaired, vec![5]);
+    }
+
+    #[test]
+    fn displays_take_homes_left_to_right() {
+        let left = identity_of(3, Some("B"), false, 0);
+        let right = identity_of(2, Some("C"), false, 2000);
+        let (pairs, _) = paired(
+            &[right, left],
+            vec![
+                waiting(identity_of(6, Some("Y"), false, 1000), 1),
+                waiting(identity_of(5, Some("X"), false, 0), 1),
+            ],
+        );
+        assert_eq!(pairs, vec![(5, 3), (6, 2)]);
+    }
+
+    #[test]
+    fn a_home_without_live_windows_is_empty() {
+        let [a, b, strip] = entities(3)[..] else {
+            panic!()
+        };
+        let now = Topology::default()
+            .display(HOME, Some(strip))
+            .strip(strip, HOME, SPACE)
+            .windows(Some(strip), &[b], HALF);
+        assert!(!home(&[&[a]]).has_live_windows(&now));
+        assert!(home(&[&[a], &[b]]).has_live_windows(&now));
     }
 }

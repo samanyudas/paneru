@@ -64,6 +64,7 @@ fn test_state_serialization() {
             },
             active: true,
             workspace_ids: vec![TEST_WORKSPACE_ID],
+            display_uuid: None,
         }],
         workspaces: vec![SavedWorkspace {
             workspace_id: TEST_WORKSPACE_ID,
@@ -199,6 +200,7 @@ fn test_state_serializes_display_and_active_virtual_workspace() {
             },
             active: true,
             workspace_ids: vec![TEST_WORKSPACE_ID],
+            display_uuid: None,
         }]
     );
     assert_eq!(state.workspaces.len(), 1);
@@ -284,6 +286,7 @@ fn test_state_save_is_loadable_from_path() {
             },
             active: true,
             workspace_ids: vec![TEST_WORKSPACE_ID],
+            display_uuid: None,
         }],
         workspaces: vec![SavedWorkspace {
             workspace_id: TEST_WORKSPACE_ID,

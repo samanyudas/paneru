@@ -45,6 +45,7 @@ use crate::platform::{Modifiers, PlatformCallbacks, WinID, WorkspaceId};
 
 pub mod display;
 mod display_homes;
+mod display_rules;
 pub mod drag;
 pub(crate) mod ease;
 pub mod focus;
@@ -1574,6 +1575,7 @@ pub(crate) enum ManualPlacementOverride {
     Tile,
 }
 
+#[derive(Clone)]
 pub(crate) struct WindowProperties {
     params: Vec<WindowParams>,
     resizable: bool,
@@ -1628,6 +1630,10 @@ impl WindowProperties {
 
     pub fn insertion(&self) -> Option<usize> {
         self.params.iter().find_map(|props| props.index)
+    }
+
+    pub fn display_target(&self) -> Option<&crate::config::DisplayTarget> {
+        self.params.iter().find_map(|props| props.display.as_ref())
     }
 
     pub fn dont_focus(&self) -> bool {

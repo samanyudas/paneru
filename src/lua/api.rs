@@ -681,6 +681,8 @@ fn config_to_lua_table(lua: &Lua, config: &Config) -> mlua::Result<Table> {
         create_virtual_workspace_automatically: _,
         shared_edge_slices: _,
         slide_window_pictures: _,
+        display_layout_policy: _,
+        portable_display_transfer: _,
     } = &raw_opts;
 
     options.set("focus_follows_mouse", config.focus_follows_mouse())?;
@@ -740,6 +742,16 @@ fn config_to_lua_table(lua: &Lua, config: &Config) -> mlua::Result<Table> {
     )?;
     options.set("shared_edge_slices", config.shared_edge_slices())?;
     options.set("slide_window_pictures", config.slide_window_pictures())?;
+    let display_layout_policy = match config.display_layout_policy() {
+        crate::config::DisplayLayoutPolicy::Restore => "restore",
+        crate::config::DisplayLayoutPolicy::Keep => "keep",
+        crate::config::DisplayLayoutPolicy::Rules => "rules",
+    };
+    options.set("display_layout_policy", display_layout_policy)?;
+    options.set(
+        "portable_display_transfer",
+        config.portable_display_transfer(),
+    )?;
     root.set("options", options)?;
 
     let PaddingOptions {
