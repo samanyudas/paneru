@@ -2154,8 +2154,19 @@ fn late_removal_in_same_burst_still_transfers_home_to_replacement_monitor() {
     harness.world().write_message(Event::DisplayAdded {
         display_id: MONITOR_B,
     });
-    // Advance past Pass::First (350 ms) while still before Pass::Final.
+    // Advance past Pass::First (350 ms) while still before Pass::Final, and
+    // place a window on monitor B before monitor A disappears.
     harness.advance(Duration::from_millis(500));
+    let extra = harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        B_SPACE,
+        80,
+        IRect::new(0, TEST_MENUBAR_HEIGHT, WIDTH, TEST_MENUBAR_HEIGHT + HEIGHT),
+    );
+    harness
+        .world()
+        .trigger(crate::ecs::SpawnWindowTrigger(vec![extra]));
+    harness.advance(Duration::from_millis(50));
 
     // Now monitor A drops before Pass::Final and macOS moves its Space to BUILTIN.
     harness.mock_state.remove_display(EXT);
@@ -2167,8 +2178,8 @@ fn late_removal_in_same_burst_still_transfers_home_to_replacement_monitor() {
 
     assert_eq!(
         layout_on(harness.world(), B_SPACE),
-        (MONITOR_B, vec![vec![50], vec![51, 52], vec![53]]),
-        "a mid-burst orphaning freeze must not mark newly added monitor B as pre-existing"
+        (MONITOR_B, vec![vec![50], vec![51, 52], vec![53], vec![80]]),
+        "orphaning monitor A must not freeze newly arrived monitor B into an exact-match home"
     );
     assert_reachable(harness.world());
 }
@@ -2254,13 +2265,68 @@ fn minimized_window_moves_to_its_rule_display_when_deminimized() {
 }
 
 #[test]
+fn minimized_floating_spawn_honors_display_rule_when_restored() {
+    let mut harness = two_displays();
+    harness.world().insert_resource(config(
+        r#"
+[options]
+[bindings]
+[windows.w61]
+title = "^Window 61$"
+floating = true
+display = "built-in"
+"#,
+    ));
+    let origin = ext_bounds().min + IVec2::new(100, TEST_MENUBAR_HEIGHT);
+    let window = harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        EXT_SPACE,
+        61,
+        IRect::from_corners(origin, origin + IVec2::new(WIDTH, HEIGHT)),
+    );
+    harness
+        .mock_state
+        .update_window(61, |win| win.minimized = true);
+    harness
+        .world()
+        .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
+    harness.advance(Duration::from_millis(200));
+
+    harness
+        .mock_state
+        .update_window(61, |win| win.minimized = false);
+    harness
+        .world()
+        .write_message(Event::WindowDeminimized { window_id: 61 });
+    harness.advance(SETTLE);
+
+    let world = harness.world();
+    assert!(is_floating(world, 61));
+    let center = window_frame(world, 61).center();
+    assert!(
+        builtin_bounds().contains(center),
+        "restored floating window 61 should move to built-in display, got {center:?}"
+    );
+}
+
+#[test]
 fn rules_width_is_not_overwritten_when_a_space_changes_display_on_final_pass() {
     let mut harness = two_displays_with_rules();
     unplug_external(&mut harness, BuiltinSpace::Survives);
-    // Replug external where BUILTIN_SPACE moves from BUILTIN to EXT during the
-    // burst; window 12 has width = 0.5 and must keep half of EXT's width.
+    // Size window 12 on the narrower built-in display to 1280 px (exact half
+    // of EXT's 2560 px viewport). When BUILTIN_SPACE moves onto EXT, refresh
+    // queues a scaled ResizeMarker (~1600 px) while Bounds.x is already 1280.
+    // The width = 0.5 rule must inspect the pending ResizeMarker and override it.
+    let target_half = ext_bounds().width() / 2;
+    let entity = find_window_entity(12, harness.world());
+    harness.mock_state.update_window(12, |window| {
+        window.frame.max.x = window.frame.min.x + target_half;
+    });
+    if let Some(mut bounds) = harness.world().get_mut::<crate::ecs::Bounds>(entity) {
+        bounds.0.x = target_half;
+    }
     replug_external(&mut harness, BuiltinSpace::Survives, &ALL);
-    assert_widths_near(&harness, &[12], ext_bounds().width() / 2);
+    assert_widths_near(&harness, &[12], target_half);
 }
 
 #[test]

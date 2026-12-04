@@ -1133,7 +1133,7 @@ pub(crate) fn orphan_strip(
     // Queue display-home and width snapshots before detaching ChildOf or
     // despawning the source Display.
     commands.queue(move |world: &mut World| {
-        DisplayHomes::freeze(world);
+        DisplayHomes::freeze_display(world, display_entity);
         remember_strip_widths(world, entity, display_entity);
     });
     let timeout = Timeout::new(

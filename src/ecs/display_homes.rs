@@ -173,26 +173,9 @@ impl DisplayHomes {
     /// windows another home holds. Runs on the first display event of a
     /// burst, before macOS has moved or destroyed any Space.
     pub(crate) fn freeze(world: &mut World) {
-        if world.contains_resource::<Initializing>() {
-            // Startup session restore still owns the strips.
+        if !Self::can_freeze(world) {
             return;
         }
-        if world.resource::<Config>().display_layout_policy() != DisplayLayoutPolicy::Restore {
-            world.resource_mut::<Self>().forget();
-            return;
-        }
-        let homes = &world.resource::<Self>().homes;
-        let strips = homes.iter().flat_map(|home| &home.strips);
-        let held = strips
-            .clone()
-            .flat_map(|strip| &strip.columns)
-            .flat_map(|remembered| remembered.column.windows())
-            .collect::<EntityHashSet>();
-        let borrowed = strips.map(|strip| strip.space).collect::<HashSet<_>>();
-        let identities = homes
-            .iter()
-            .map(|home| home.identity.clone())
-            .collect::<Vec<_>>();
         let present = world
             .query::<(Entity, &Display)>()
             .iter(world)
@@ -209,7 +192,48 @@ impl DisplayHomes {
                 );
             }
         }
-        let unremembered = present
+        Self::remember_displays(world, present);
+    }
+
+    /// Remembers only `target` when it is about to lose a strip during a
+    /// burst, without altering the burst-start baseline or creating homes for
+    /// newly arrived replacement displays.
+    pub(crate) fn freeze_display(world: &mut World, target: Entity) {
+        if !Self::can_freeze(world) {
+            return;
+        }
+        let Some(identity) = world.get::<Display>(target).map(DisplayIdentity::of) else {
+            return;
+        };
+        Self::remember_displays(world, vec![(target, identity)]);
+    }
+
+    fn can_freeze(world: &mut World) -> bool {
+        if world.contains_resource::<Initializing>() {
+            // Startup session restore still owns the strips.
+            return false;
+        }
+        if world.resource::<Config>().display_layout_policy() != DisplayLayoutPolicy::Restore {
+            world.resource_mut::<Self>().forget();
+            return false;
+        }
+        true
+    }
+
+    fn remember_displays(world: &mut World, candidates: Vec<(Entity, DisplayIdentity)>) {
+        let homes = &world.resource::<Self>().homes;
+        let strips = homes.iter().flat_map(|home| &home.strips);
+        let held = strips
+            .clone()
+            .flat_map(|strip| &strip.columns)
+            .flat_map(|remembered| remembered.column.windows())
+            .collect::<EntityHashSet>();
+        let borrowed = strips.map(|strip| strip.space).collect::<HashSet<_>>();
+        let identities = homes
+            .iter()
+            .map(|home| home.identity.clone())
+            .collect::<Vec<_>>();
+        let unremembered = candidates
             .into_iter()
             .filter(|(_, identity)| !identities.iter().any(|home| home.matches(identity)))
             .collect::<Vec<_>>();

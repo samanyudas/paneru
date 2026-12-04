@@ -2726,6 +2726,11 @@ pub(super) fn apply_window_positions(
                 // floats once it is restored.
                 if minimized {
                     entity_commands.try_insert((Unmanaged::Minimized, FloatsWhenRestored));
+                    if initializing.is_none() && properties.display_target().is_some() {
+                        entity_commands.try_insert(crate::ecs::display_rules::DeferredDisplayRule(
+                            RuleScope::Display,
+                        ));
+                    }
                 } else {
                     entity_commands.try_insert(Unmanaged::Floating);
                 }

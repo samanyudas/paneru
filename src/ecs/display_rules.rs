@@ -306,11 +306,14 @@ fn fit(world: &mut World, entity: Entity, properties: &WindowProperties) {
     if let Some(ratio) = properties.fixed_width_ratio()
         && let Some(display) = world.get::<ChildOf>(strip_entity).map(ChildOf::parent)
         && let Some(viewport) = viewport(world, display)
-        && let Some(bounds) = world.get::<Bounds>(entity).map(|bounds| bounds.0)
     {
-        let width = round_px(ratio * f64::from(viewport.width()));
-        if (bounds.x - width).abs() > WIDTH_TOLERANCE {
-            world.commands().resize_entity(entity, bounds.with_x(width));
+        let pending = world.get::<ResizeMarker>(entity).map(|marker| marker.0);
+        if let Some(bounds) = pending.or_else(|| world.get::<Bounds>(entity).map(|bounds| bounds.0))
+        {
+            let width = round_px(ratio * f64::from(viewport.width()));
+            if (bounds.x - width).abs() > WIDTH_TOLERANCE {
+                world.commands().resize_entity(entity, bounds.with_x(width));
+            }
         }
     }
     if let Some(index) = properties.insertion()
