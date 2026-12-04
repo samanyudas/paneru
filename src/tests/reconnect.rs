@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{SelectedVirtualMarker, Unmanaged};
 use crate::events::Event;
-use crate::manager::{Display, Window};
+use crate::manager::{Display, Size, Window};
 use crate::platform::{WinID, WorkspaceId};
 
 use super::*;
@@ -2929,4 +2929,176 @@ fn a_space_that_leaves_the_builtin_display_as_it_changes_scaling_keeps_its_share
     );
     assert_widths_near(&harness, &[10], 960);
     assert_reachable(harness.world());
+}
+
+// A window that opens again, after its app quit or the window closed, goes to
+// the display its rule names while the displays stay as they are.
+
+const OPEN_ON_EXTERNAL: &str = r#"
+[options]
+[bindings]
+[windows.reopened]
+title = '^Window 6[0-9]$'
+display = "external"
+"#;
+
+/// `half_and_half`, with `OPEN_ON_EXTERNAL` and `active` the active display.
+fn reopen_harness(active: u32) -> TestHarness {
+    let mut harness = half_and_half(config(OPEN_ON_EXTERNAL));
+    harness.mock_state.activate_display(active);
+    harness.advance(Duration::from_secs(1));
+    harness
+}
+
+/// The app opens window `id` on the built-in display, at the frame it had
+/// before, in `space`.
+fn open_on_builtin(harness: &mut TestHarness, id: WinID, space: WorkspaceId, size: Size) {
+    let origin = builtin_below_zeb().min + IVec2::new(100, TEST_MENUBAR_HEIGHT);
+    let window = harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        space,
+        id,
+        IRect::from_corners(origin, origin + size),
+    );
+    harness
+        .world()
+        .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
+}
+
+/// Window `id` is in a strip of the 27-inch monitor, in its Space, and fully
+/// on screen there.
+#[track_caller]
+fn assert_shown_on_zeb(harness: &mut TestHarness, id: WinID) {
+    assert_eq!(display_of(harness.world(), id), EXT, "window {id}'s strip");
+    assert_eq!(
+        harness.mock_state.space_of(id),
+        EXT_SPACE,
+        "window {id}'s Space"
+    );
+    let frame = harness.mock_state.ax_frame(id);
+    let display = zeb_bounds();
+    assert!(
+        frame.min.x >= display.min.x && frame.max.x <= display.max.x,
+        "window {id} at {frame:?} is not fully on the 27-inch monitor"
+    );
+    assert!(
+        display.contains(frame.center()),
+        "window {id} at {frame:?} is not on the 27-inch monitor"
+    );
+}
+
+#[test]
+fn a_reopened_window_goes_to_its_full_inactive_display_and_stays_there() {
+    let mut harness = reopen_harness(BUILTIN);
+    open_on_builtin(&mut harness, 60, BUILTIN_SPACE, Size::new(800, 900));
+    harness.advance(Duration::from_secs(2));
+    assert_shown_on_zeb(&mut harness, 60);
+
+    // T3 Code closes and opens its window again, then puts it back on the
+    // display it opened on 200 ms after the engine moved it.
+    harness.mock_state.os_close_window(60);
+    harness.advance(Duration::from_secs(1));
+    open_on_builtin(&mut harness, 61, BUILTIN_SPACE, Size::new(800, 900));
+    harness.advance(Duration::from_millis(200));
+    let snapped = builtin_below_zeb().min + IVec2::new(100, TEST_MENUBAR_HEIGHT);
+    harness
+        .mock_state
+        .update_window(61, |window| window.workspace_id = BUILTIN_SPACE);
+    harness.mock_state.os_move_window(61, snapped);
+    harness.advance(SETTLE);
+
+    assert_shown_on_zeb(&mut harness, 61);
+    assert_eq!(
+        layout_on(harness.world(), EXT_SPACE),
+        (EXT, vec![vec![50], vec![51, 52], vec![61]])
+    );
+    assert_reachable(harness.world());
+}
+
+#[test]
+fn a_window_put_in_the_active_strip_moves_onto_its_rule_display() {
+    let mut harness = TestHarness::new().with_config(config(OPEN_ON_EXTERNAL));
+    harness
+        .mock_state
+        .add_display(BUILTIN, builtin_below_zeb(), vec![BUILTIN_SPACE]);
+    harness
+        .mock_state
+        .add_display(EXT, zeb_bounds(), vec![EXT_SPACE]);
+    identify_displays(&harness);
+    harness.mock_state.activate_display(EXT);
+    harness.mock_state.set_spaces_follow_frames(true);
+    spawn_columns(&harness, BUILTIN_SPACE, &[10], builtin_below_zeb(), 1024);
+    harness.advance(Duration::from_secs(2));
+
+    // macOS has yet to list the new window in a Space, so the engine puts
+    // it in the active strip, on the empty 27-inch monitor, while its frame
+    // is still on the built-in display.
+    open_on_builtin(&mut harness, 62, 0, Size::new(800, 900));
+    harness.advance(Duration::from_millis(100));
+    // macOS then lists the window in the Space of the display its frame is
+    // on, unless a frame write already moved it to the 27-inch monitor.
+    harness.mock_state.update_window(62, |window| {
+        if window.workspace_id == 0 {
+            window.workspace_id = BUILTIN_SPACE;
+        }
+    });
+    harness.advance(Duration::from_millis(100));
+    // The app puts the window back on the display it opened on.
+    let snapped = builtin_below_zeb().min + IVec2::new(100, TEST_MENUBAR_HEIGHT);
+    harness
+        .mock_state
+        .update_window(62, |window| window.workspace_id = BUILTIN_SPACE);
+    harness.mock_state.os_move_window(62, snapped);
+    harness.advance(SETTLE);
+
+    assert_shown_on_zeb(&mut harness, 62);
+    assert_eq!(
+        layout_on(harness.world(), BUILTIN_SPACE),
+        (BUILTIN, vec![vec![10]])
+    );
+    assert_reachable(harness.world());
+}
+
+#[test]
+fn a_window_waiting_for_its_level_check_goes_to_its_rule_display() {
+    for (id, sized) in [(63, true), (64, false)] {
+        let mut harness = reopen_harness(BUILTIN);
+        if sized {
+            // A window without a full-screen button can be a
+            // Picture-in-Picture window, so it waits for its level check.
+            open_on_builtin(&mut harness, id, BUILTIN_SPACE, Size::new(800, 900));
+            harness
+                .mock_state
+                .update_window(id, |window| window.no_full_screen_button = true);
+        } else {
+            // A window that opens without a size waits for its level check.
+            open_on_builtin(&mut harness, id, BUILTIN_SPACE, Size::ZERO);
+        }
+        harness.advance(Duration::from_millis(100));
+        if !sized {
+            harness.mock_state.update_window(id, |window| {
+                window.frame.max = window.frame.min + Size::new(800, 900);
+            });
+        }
+        // A native read during the wait finds the window in the built-in
+        // display's Space.
+        harness
+            .world()
+            .resource_mut::<crate::ecs::native_membership::NativeMembership>()
+            .request(crate::ecs::native_membership::NativeScope::EverySpace);
+        harness.advance(Duration::from_millis(300));
+        let entity = find_window_entity(id, harness.world());
+        let world = harness.world();
+        assert!(
+            !world
+                .query::<&LayoutStrip>()
+                .iter(world)
+                .any(|strip| strip.contains(entity)),
+            "window {id} waits for its level check outside every strip"
+        );
+        harness.advance(SETTLE);
+
+        assert_shown_on_zeb(&mut harness, id);
+        assert_reachable(harness.world());
+    }
 }

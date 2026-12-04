@@ -74,9 +74,9 @@ use super::layout::{Before, DetachedColumn, LayoutStrip};
 use super::pacing::ShownFrames;
 use super::workspace::PreviousStripPosition;
 use super::{
-    ActiveWorkspaceMarker, AwaitingHandle, Bounds, Initializing, NativeFullscreenMarker, Position,
-    PresentedOrigin, RepositionMarker, ResizeMarker, SelectedVirtualMarker, SpawnWindowTrigger,
-    Unmanaged, VerifyWindowPosition, VerifyWindowSize,
+    AboveOrdinaryCheck, ActiveWorkspaceMarker, AwaitingHandle, Bounds, Initializing,
+    NativeFullscreenMarker, Position, PresentedOrigin, RepositionMarker, ResizeMarker,
+    SelectedVirtualMarker, SpawnWindowTrigger, Unmanaged, VerifyWindowPosition, VerifyWindowSize,
 };
 use crate::config::Config;
 use crate::manager::{Application, Display, Window, WindowManager};
@@ -863,6 +863,22 @@ fn window_display(world: &mut World, member: Entity) -> Option<Shown> {
     }
 }
 
+/// Whether the frame `member` has is on a display other than `display`, at an
+/// origin the engine did not write: where its app opened or put it, rather
+/// than a column the engine parked past an edge.
+pub(crate) fn shown_on_another_display(world: &mut World, member: Entity, display: Entity) -> bool {
+    let Some(frame) = world.get::<Window>(member).map(|window| window.frame()) else {
+        return false;
+    };
+    if at_written_origin(world, member, frame) {
+        return false;
+    }
+    world
+        .query::<(Entity, &Display)>()
+        .iter(world)
+        .any(|(other, shown)| other != display && shown.bounds().contains(frame.center()))
+}
+
 /// Whether `frame` is at an origin the engine wrote for `member`.
 /// `PresentedOrigin` is where the engine is taking the window. While a
 /// `RepositionMarker` animates it, `Position` is the last frame the engine
@@ -904,10 +920,15 @@ fn reconcile_space(
     ids: &[WinID],
     topology: bool,
 ) -> bool {
+    // A window that waits for its level check before it tiles joins a strip
+    // when the check ends, where its rules place it.
     let managed: HashMap<_, _> = world
-        .query::<(Entity, &Window, Has<Unmanaged>)>()
+        .query::<(Entity, &Window, Has<Unmanaged>, Option<&AboveOrdinaryCheck>)>()
         .iter(world)
-        .filter_map(|(entity, window, unmanaged)| (!unmanaged).then_some((window.id(), entity)))
+        .filter(|(_, _, unmanaged, check)| {
+            !unmanaged && check.is_none_or(|check| check.tiled_from.is_some())
+        })
+        .map(|(entity, window, _, _)| (window.id(), entity))
         .collect();
     let mut held = false;
     let mut admitted = Vec::new();
