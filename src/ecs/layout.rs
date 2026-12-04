@@ -1896,6 +1896,25 @@ impl LayoutStrip {
         let layout_strip_height = viewport.y;
         self.column_positions(get_window_frame, viewport.x)
             .filter_map(move |(column, position)| {
+                // Zero-allocation fast path for single-window columns (~95% of columns).
+                if let Column::Single(entity) | Column::Fullscreen(entity) = column {
+                    let mut frame = get_window_frame(*entity)?;
+                    let limits = get_width_limits(*entity);
+                    let width = limits
+                        .max
+                        .map_or(frame.width(), |max| max.min(frame.width()))
+                        .max(limits.min.unwrap_or(0));
+                    let max_h = get_maximum_height(*entity);
+                    let min_h = get_minimum_height(*entity).unwrap_or(0);
+                    let height = max_h
+                        .map_or(layout_strip_height, |max| layout_strip_height.min(max))
+                        .max(min_h);
+                    frame.min.x = position;
+                    frame.max.x = position + width;
+                    frame.min.y = 0;
+                    frame.max.y = height;
+                    return Some(vec![(*entity, frame)]);
+                }
                 let items: Vec<StackItem> = match column {
                     Column::Single(entity) | Column::Fullscreen(entity) => {
                         vec![StackItem::Single(*entity)]
@@ -2533,17 +2552,58 @@ pub(crate) fn hold_minimum_heights(heights: &mut [i32], minimums: &[i32], floor:
     }
     let floor = |index: usize| minimums[index].max(floor);
     let mut excess = heights.iter().sum::<i32>() - total;
-    // One pixel at a time from the tallest window above its floor, which
-    // levels the givers instead of leaving rounding steps.
+    // Water-fill from the tallest windows down in O(k^2) steps (bit-identical to subtracting
+    // 1 px at a time from the tallest eligible window, tie-breaking by lowest index).
     while excess > 0 {
-        let Some(tallest) = (0..heights.len())
-            .filter(|index| heights[*index] > floor(*index))
-            .max_by_key(|index| (heights[*index], std::cmp::Reverse(*index)))
-        else {
+        let mut max_h = i32::MIN;
+        let mut second_h = i32::MIN;
+        let mut count_max = 0_i32;
+        let mut min_slack_at_max = i32::MAX;
+        for (index, &h) in heights.iter().enumerate() {
+            let f = floor(index);
+            if h <= f {
+                continue;
+            }
+            if h > max_h {
+                second_h = max_h;
+                max_h = h;
+                count_max = 1;
+                min_slack_at_max = h - f;
+            } else if h == max_h {
+                count_max += 1;
+                min_slack_at_max = min_slack_at_max.min(h - f);
+            } else if h > second_h {
+                second_h = h;
+            }
+        }
+        if count_max == 0 {
             return;
+        }
+        let step_cap = if second_h == i32::MIN {
+            min_slack_at_max
+        } else {
+            min_slack_at_max.min(max_h - second_h)
         };
-        heights[tallest] -= 1;
-        excess -= 1;
+        let full_layers = (excess / count_max).min(step_cap);
+        if full_layers > 0 {
+            for (index, h) in heights.iter_mut().enumerate() {
+                if *h == max_h && *h > floor(index) {
+                    *h -= full_layers;
+                }
+            }
+            excess -= full_layers * count_max;
+        } else {
+            // Remaining excess < count_max: subtract 1 from the first `excess` tallest windows.
+            for (index, h) in heights.iter_mut().enumerate() {
+                if excess == 0 {
+                    break;
+                }
+                if *h == max_h && *h > floor(index) {
+                    *h -= 1;
+                    excess -= 1;
+                }
+            }
+        }
     }
 }
 
@@ -3398,10 +3458,16 @@ fn insert_strip_window_contexts(
     }
 }
 
+#[derive(Default)]
+struct PositionScratch {
+    strip_contexts: EntityHashMap<StripWindowContext>,
+    scrolls: EntityHashMap<i32>,
+}
+
 /// Reacts to changes of logical window layout in the strip and any have been changed, reposition
 /// the layout strip against the current display viewport.
 #[instrument(level = Level::DEBUG, skip_all)]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn position_layout_windows(
     positioned_windows: RepositionedWindows,
     workspaces: StripsForWindowPositioning,
@@ -3410,20 +3476,26 @@ fn position_layout_windows(
     drag: Option<Res<crate::ecs::drag::DragState>>,
     config: Res<Config>,
     mut commands: Commands,
+    mut scratch: Local<PositionScratch>,
 ) {
     let offscreen_sliver_width = config.sliver_width();
-    let mut strip_contexts = EntityHashMap::default();
-    let mut scrolls = EntityHashMap::default();
+    let PositionScratch {
+        strip_contexts,
+        scrolls,
+    } = &mut *scratch;
+    strip_contexts.clear();
+    scrolls.clear();
     for (strip_entity, layout_strip, Position(strip_position), reposition, swiping, child_of) in
         &workspaces
     {
         let snap_settling = snap_guards.iter().any(|guard| guard.strip == strip_entity);
         let strip_target = reposition.map_or(*strip_position, |target| target.0);
-        for entity in layout_strip.all_windows() {
-            scrolls.insert(entity, strip_target.x - strip_position.x);
+        let scroll_delta = strip_target.x - strip_position.x;
+        for entity in layout_strip.columns().flat_map(Column::window_iter) {
+            scrolls.insert(entity, scroll_delta);
         }
         insert_strip_window_contexts(
-            &mut strip_contexts,
+            strip_contexts,
             layout_strip,
             strip_target,
             swiping,

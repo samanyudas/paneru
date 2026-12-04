@@ -2004,50 +2004,37 @@ pub(super) fn commit_window_frame(
     mut windows: ChangedWindowFrames,
 ) {
     let fallback_width = active_display.map(|display| display.bounds().width());
-    let widths: bevy::ecs::entity::EntityHashMap<i32> = windows
-        .iter()
-        .filter_map(|(entity, _, _, bounds, width_ratio, _)| {
-            (bounds.as_ref().is_some_and(DetectChanges::is_changed) && width_ratio.is_some())
-                .then(|| {
-                    let width = strips
+    for (entity, mut window, position, bounds, width_ratio, covered) in &mut windows {
+        let size = match (bounds, width_ratio) {
+            (Some(bounds), Some(mut width_ratio)) => {
+                if bounds.is_changed()
+                    && let Some(display_width) = strips
                         .iter()
                         .find(|(strip, _)| strip.contains(entity))
                         .and_then(|(_, parent)| displays.get(parent.parent()).ok())
                         .map(|display| display.bounds().width())
-                        .or(fallback_width)?;
-                    Some((entity, width))
-                })
-                .flatten()
-        })
-        .collect();
-    windows.par_iter_mut().for_each(
-        |(entity, mut window, position, bounds, width_ratio, covered)| {
-            let size = match (bounds, width_ratio) {
-                (Some(bounds), Some(mut width_ratio)) => {
-                    if bounds.is_changed()
-                        && let Some(&display_width) = widths.get(&entity)
-                    {
-                        width_ratio.0 = f64::from(bounds.0.x) / f64::from(display_width);
-                    }
-                    Some(bounds.0)
+                        .or(fallback_width)
+                {
+                    width_ratio.0 = f64::from(bounds.0.x) / f64::from(display_width);
                 }
-                _ => None,
-            };
-            objc2::rc::autoreleasepool(|_| match (position, size) {
-                (Some(position), Some(size)) => {
-                    let frame = IRect::from_corners(position.0, position.0 + size);
-                    if covered {
-                        window.place_moved_first(frame);
-                    } else {
-                        window.place(frame);
-                    }
+                Some(bounds.0)
+            }
+            _ => None,
+        };
+        objc2::rc::autoreleasepool(|_| match (position, size) {
+            (Some(position), Some(size)) => {
+                let frame = IRect::from_corners(position.0, position.0 + size);
+                if covered {
+                    window.place_moved_first(frame);
+                } else {
+                    window.place(frame);
                 }
-                (Some(position), None) => window.reposition(position.0),
-                (None, Some(size)) => window.resize(size),
-                (None, None) => {}
-            });
-        },
-    );
+            }
+            (Some(position), None) => window.reposition(position.0),
+            (None, Some(size)) => window.resize(size),
+            (None, None) => {}
+        });
+    }
 }
 
 /// Ends each window's [`PlacedUnderCover`] once its frame is written.

@@ -149,8 +149,10 @@ impl Plugin for WorkspaceEventsPlugin {
                     .run_if(reap_workspaces)
                     .run_if(not(resource_exists::<Initializing>))
                     .run_if(not(resource_exists::<super::restore::SessionRestore>)),
-                workspace_change_handler,
-                workspace_created_handler,
+                workspace_change_handler
+                    .run_if(bevy::ecs::schedule::common_conditions::on_message::<Event>),
+                workspace_created_handler
+                    .run_if(bevy::ecs::schedule::common_conditions::on_message::<Event>),
             )
                 .in_set(super::UpdateSet::Events),
         );
@@ -161,7 +163,9 @@ impl Plugin for WorkspaceEventsPlugin {
         app.add_systems(
             PostUpdate,
             (
-                workspace_destroyed_handler.in_set(super::PostUpdateSet::Bookkeeping),
+                workspace_destroyed_handler
+                    .run_if(bevy::ecs::schedule::common_conditions::on_message::<Event>)
+                    .in_set(super::PostUpdateSet::Bookkeeping),
                 flash_workspace_on_activation
                     .in_set(super::PostUpdateSet::Ui)
                     .run_if(workspace_or_display_activated)

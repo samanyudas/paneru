@@ -272,7 +272,9 @@ pub fn register_systems(app: &mut bevy::app::App) {
             // Read creation notifications in the same frame that pumps them.
             // Otherwise an idle pump can wait up to its next timeout before
             // the first resize of a newly visible window.
-            systems::window_creation_event.in_set(PreUpdateSet::Dispatch),
+            systems::window_creation_event
+                .run_if(on_message::<Event>)
+                .in_set(PreUpdateSet::Dispatch),
         ),
     );
     app.add_systems(
@@ -290,7 +292,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
                 .run_if(native_tabs_enabled)
                 .run_if(not(resource_exists::<Initializing>))
                 .run_if(on_timer(CLOSED_WINDOW_CHECK_FREQ)),
-            systems::auto_discover_unmanaged_focused_windows,
+            systems::auto_discover_unmanaged_focused_windows.run_if(on_message::<Event>),
             triggers::answer_front_switch.after(triggers::front_switched_trigger),
         )
             .in_set(UpdateSet::Events),
@@ -396,18 +398,18 @@ pub fn register_triggers(app: &mut bevy::app::App) {
     app.add_systems(
         Update,
         (
-            triggers::front_switched_trigger,
-            triggers::mission_control_trigger,
-            triggers::application_event_trigger,
-            triggers::dispatch_application_messages,
+            triggers::front_switched_trigger.run_if(on_message::<Event>),
+            triggers::mission_control_trigger.run_if(on_message::<Event>),
+            triggers::application_event_trigger.run_if(on_message::<Event>),
+            triggers::dispatch_application_messages.run_if(on_message::<Event>),
             (
                 triggers::confirm_space_departures.run_if(on_message::<Event>),
                 triggers::recover_window_handles,
                 triggers::window_destroyed_trigger,
             )
                 .chain(),
-            triggers::invalidate_window_title,
-            triggers::refresh_configuration_trigger,
+            triggers::invalidate_window_title.run_if(on_message::<Event>),
+            triggers::refresh_configuration_trigger.run_if(on_message::<Event>),
             triggers::refresh_window_padding
                 .after(triggers::refresh_configuration_trigger)
                 .run_if(resource_changed::<Config>)
@@ -416,7 +418,7 @@ pub fn register_triggers(app: &mut bevy::app::App) {
                 .after(triggers::refresh_configuration_trigger)
                 .run_if(resource_changed::<Config>)
                 .run_if(not(resource_exists::<Initializing>)),
-            triggers::theme_change_trigger,
+            triggers::theme_change_trigger.run_if(on_message::<Event>),
             triggers::prune_dead_strip_entries,
         )
             .in_set(UpdateSet::Events),
