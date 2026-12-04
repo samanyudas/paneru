@@ -3289,3 +3289,42 @@ display = "external"
         assert_reachable(harness.world());
     }
 }
+
+#[test]
+fn a_reloaded_rule_that_moves_a_maximized_window_first_keeps_the_focused_window_in_view() {
+    let mut harness = focused_full_width_on_zeb(config("[options]\n[bindings]\n"));
+    harness.mock_state.activate_display(BUILTIN);
+    harness.mock_state.focus_window(10);
+    harness.advance(Duration::from_secs(1));
+    harness.run(vec![Event::Command {
+        command: crate::commands::Command::Window(crate::commands::Operation::Maximize),
+    }]);
+    harness.advance(Duration::from_secs(1));
+    harness.mock_state.activate_display(EXT);
+    harness.mock_state.focus_window(50);
+    harness.advance(Duration::from_secs(1));
+    assert_focused!(harness.world(), 50);
+
+    let rules = config(
+        r#"
+[options]
+[bindings]
+[windows.w10]
+title = '^Window 10$'
+display = "external"
+index = 0
+width = 0.5
+"#,
+    );
+    rules.mark_reloaded();
+    harness.world().insert_resource(rules);
+    harness.advance(SETTLE);
+
+    assert_eq!(
+        layout_on(harness.world(), EXT_SPACE),
+        (EXT, vec![vec![10], vec![50]])
+    );
+    assert_focused!(harness.world(), 50);
+    assert_shown_on_zeb(&mut harness, 50);
+    assert_reachable(harness.world());
+}

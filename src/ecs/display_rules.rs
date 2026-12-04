@@ -229,6 +229,7 @@ fn tiled_to_display(
         return;
     };
     let members = strip.tab_group(entity).unwrap_or_else(|| vec![entity]);
+    let maximized = strip.maximized(entity).is_some();
     let Some(column) = strip
         .index_of(entity)
         .ok()
@@ -260,7 +261,12 @@ fn tiled_to_display(
         compact_workspace_strips(world, space);
     }
     if focused_index.is_some_and(|index| gap <= index) {
-        keep_focus_in_place(world, target, gap, width);
+        let slot_width = if maximized {
+            target_viewport.width()
+        } else {
+            width
+        };
+        keep_focus_in_place(world, target, gap, slot_width);
     }
     hold_on_display(world, entity, members, target);
 }
