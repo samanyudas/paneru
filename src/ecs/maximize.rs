@@ -238,23 +238,34 @@ type TopBarWindows<'w, 's> = Query<
 /// Publishes the screen-space top-bar rectangles of every tiled window and
 /// command-maximized floating window to [`double_click_tap`] so the event tap
 /// can hold title-bar double-clicks without calling Accessibility IPC.
-fn publish_top_bars(windows: TopBarWindows) {
-    let bars = windows
-        .iter()
-        .filter(|(_, _, unmanaged, maximized)| unmanaged.is_none() || *maximized)
-        .map(|(window, top_bar, _, _)| {
-            let frame = window.shown_frame();
-            let height = top_bar.map_or(UNMEASURED_TOP_BAR_HEIGHT, |bar| bar.0);
-            let bar = IRect::new(
-                frame.min.x,
-                frame.min.y,
-                frame.max.x,
-                (frame.min.y + height).min(frame.max.y),
-            );
-            (window.id(), bar)
-        })
-        .collect();
-    double_click_tap::set_top_bars(bars);
+fn publish_top_bars(
+    windows: TopBarWindows,
+    mut last_published: Local<Vec<(crate::platform::WinID, IRect)>>,
+    mut scratch: Local<Vec<(crate::platform::WinID, IRect)>>,
+) {
+    scratch.clear();
+    scratch.extend(
+        windows
+            .iter()
+            .filter(|(_, _, unmanaged, maximized)| unmanaged.is_none() || *maximized)
+            .map(|(window, top_bar, _, _)| {
+                let frame = window.shown_frame();
+                let height = top_bar.map_or(UNMEASURED_TOP_BAR_HEIGHT, |bar| bar.0);
+                let bar = IRect::new(
+                    frame.min.x,
+                    frame.min.y,
+                    frame.max.x,
+                    (frame.min.y + height).min(frame.max.y),
+                );
+                (window.id(), bar)
+            }),
+    );
+    if *scratch == *last_published {
+        return;
+    }
+    last_published.clear();
+    last_published.extend_from_slice(&scratch);
+    double_click_tap::set_top_bars(scratch.clone());
 }
 
 /// Toggles a window when its title bar is double-clicked. A double-click on

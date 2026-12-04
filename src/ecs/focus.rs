@@ -1017,6 +1017,7 @@ fn sync_window_dimming(
     config: Res<Config>,
     theme: Option<Res<SystemTheme>>,
     mut state: Local<WindowDimState>,
+    mut live_ids: Local<std::collections::HashSet<WinID>>,
 ) {
     let dark = theme.is_some_and(|theme| theme.is_dark);
     let active_ratio = config
@@ -1025,16 +1026,20 @@ fn sync_window_dimming(
         .map(|ratio| ratio.clamp(-1.0, 1.0));
     let dim_floating = config.dim_floating_windows();
 
-    let live_ids: std::collections::HashSet<WinID> =
-        windows.iter().map(|(window, _, _)| window.id()).collect();
+    live_ids.clear();
+    live_ids.extend(windows.iter().map(|(window, _, _)| window.id()));
     // Transfer any brightness record for a window that just transitioned from
     // untracked floating/PiP into ECS tracking before reconciling tracked windows.
-    for &id in &live_ids {
-        if let Some(level) = state.extra_applied.remove(&id) {
-            state.applied.entry(id).or_insert(level);
+    if !state.extra_applied.is_empty() {
+        for &id in &*live_ids {
+            if let Some(level) = state.extra_applied.remove(&id) {
+                state.applied.entry(id).or_insert(level);
+            }
         }
     }
-    state.applied.retain(|id, _| live_ids.contains(id));
+    if !state.applied.is_empty() {
+        state.applied.retain(|id, _| live_ids.contains(id));
+    }
 
     for event in events.read() {
         if let Event::WindowFocused { window_id } = *event
@@ -1082,6 +1087,12 @@ fn sync_window_dimming(
         }
     }
 
+    // Fast path: dimming is off and all tracked/extra brightness state is already clean,
+    // while focus state above stays up to date if dimming turns on later (e.g. theme change).
+    if active_ratio.is_none() && state.applied.is_empty() && state.extra_applied.is_empty() {
+        return;
+    }
+
     let mut to_dim = Vec::new();
     let mut to_undim = Vec::new();
 
@@ -1106,6 +1117,9 @@ fn sync_window_dimming(
         };
         let previous = state.applied.get(&id).copied();
         if previous == Some(desired) {
+            if active_ratio.is_none() && desired == 0.0 {
+                state.applied.remove(&id);
+            }
             continue;
         }
         if desired == 0.0 && previous.is_none() && active_ratio.is_none() {
@@ -1454,6 +1468,7 @@ fn overlapping_stack_order(
 /// ordered stack again on each of them would never settle.
 #[instrument(level = Level::DEBUG, skip_all)]
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 fn order_overlapping_stacks(
     mut changes: FocusChanges,
     strips: Query<(Ref<LayoutStrip>, Has<ActiveWorkspaceMarker>)>,
@@ -1497,17 +1512,21 @@ fn order_overlapping_stacks(
     // Prune retained members that are no longer in any stack (closed,
     // unstacked, dragged out, floated, or maximized).
     retained.prune_outside_stacks(&strips);
-    let front_to_back = window_manager.windows_on_screen().unwrap_or_default();
+    let front_to_back = std::cell::OnceCell::new();
     let shows_in_front = |entity: Entity, others: &[Entity]| {
-        let position = |entity| {
-            let (window, _, _, _) = windows.get(entity).ok()?;
-            front_to_back.iter().position(|id| *id == window.id())
+        let z =
+            front_to_back.get_or_init(|| window_manager.windows_on_screen().unwrap_or_default());
+        let pos = |e| {
+            windows
+                .get(e)
+                .ok()
+                .and_then(|(w, ..)| z.iter().position(|id| *id == w.id()))
         };
-        position(entity).is_none_or(|own| {
+        pos(entity).is_none_or(|own| {
             others
                 .iter()
-                .filter(|other| **other != entity)
-                .all(|other| position(*other).is_none_or(|other| own < other))
+                .filter(|o| **o != entity)
+                .all(|o| pos(*o).is_none_or(|p| own < p))
         })
     };
 
