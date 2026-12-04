@@ -2831,43 +2831,15 @@ pub(super) fn apply_window_positions(
                                 ctx.windows.moving_frame(entity).map(|frame| frame.width())
                             })
                         {
-                            strip_position.0.x -= width;
-                            if let Some(mut target) = strip_reposition {
-                                target.0.x -= width;
-                            }
-                            if let Some(mut scrolling) = strip_scrolling {
-                                let delta = -f64::from(width);
-                                let old_pos = scrolling.position;
-                                let old_settle = scrolling.settle;
-                                scrolling.position += delta;
-                                scrolling.anchor += delta;
-                                scrolling.origin += delta;
-                                // A pending settle whose destination column sits
-                                // before `insertion` did not shift in slot
-                                // coordinates; keep its target and retarget the
-                                // ease from the compensated position.
-                                let dest_shifted = scrolling
-                                    .landing_focus
-                                    .and_then(|dest| strip.index_of(dest).ok())
-                                    .is_none_or(|dest_idx| dest_idx > insertion);
-                                if dest_shifted && let Some(settle) = &mut scrolling.settle {
-                                    *settle += delta;
-                                }
-                                let new_pos = scrolling.position;
-                                let new_settle = scrolling.settle;
-                                if let (Some(ease), Some(old_target), Some(new_target)) =
-                                    (&mut scrolling.ease, old_settle, new_settle)
-                                {
-                                    crate::ecs::scroll::retarget_settle_ease(
-                                        ease,
-                                        old_pos,
-                                        old_target,
-                                        new_pos,
-                                        new_target,
-                                        &ctx.config,
-                                    );
-                                }
-                            }
+                            crate::ecs::scroll::absorb_inserted_column(
+                                &strip,
+                                insertion,
+                                width,
+                                &mut strip_position,
+                                strip_reposition.map(Mut::into_inner),
+                                strip_scrolling.map(Mut::into_inner),
+                                &ctx.config,
+                            );
                         }
                     }
                     None => strip.append(entity),

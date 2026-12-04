@@ -2999,8 +2999,8 @@ fn reopen_harness(active: u32) -> TestHarness {
     harness
 }
 
-/// The app opens window `id` on the built-in display, at the frame it had
-/// before, in `space`.
+/// The frontmost app opens window `id` on the built-in display, at the frame
+/// it had before, in `space`, and focuses it.
 fn open_on_builtin(harness: &mut TestHarness, id: WinID, space: WorkspaceId, size: Size) {
     let origin = builtin_below_zeb().min + IVec2::new(100, TEST_MENUBAR_HEIGHT);
     let window = harness.mock_state.spawn_window(
@@ -3009,6 +3009,7 @@ fn open_on_builtin(harness: &mut TestHarness, id: WinID, space: WorkspaceId, siz
         id,
         IRect::from_corners(origin, origin + size),
     );
+    harness.mock_state.focus_window_unreported(id);
     harness
         .world()
         .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
@@ -3160,9 +3161,11 @@ title = '^Window 65$'
 display = "external"
 "#;
 
-#[test]
-fn a_window_a_rule_routes_to_the_active_display_keeps_the_focused_window_in_view() {
-    let mut harness = TestHarness::new().with_config(config(BACKGROUND_TO_EXTERNAL));
+/// The 27-inch monitor, the active display, shows the focused full-width
+/// window 50 of the frontmost app. The built-in display below it shows that
+/// app's window 10.
+fn focused_full_width_on_zeb(config: Config) -> TestHarness {
+    let mut harness = TestHarness::new().with_config(config);
     harness
         .mock_state
         .add_display(BUILTIN, builtin_below_zeb(), vec![BUILTIN_SPACE]);
@@ -3179,9 +3182,12 @@ fn a_window_a_rule_routes_to_the_active_display_keeps_the_focused_window_in_view
     harness.advance(Duration::from_secs(1));
     assert_focused!(harness.world(), 50);
     assert_shown_on_zeb(&mut harness, 50);
+    harness
+}
 
-    // An app in the background opens a full-width window on the built-in
-    // display.
+/// An app in the background opens the full-width window `id` on the
+/// built-in display. Returns the app's process id.
+fn open_in_background(harness: &mut TestHarness, id: WinID) -> i32 {
     let pid = TEST_PROCESS_ID + 1;
     harness
         .mock_state
@@ -3195,13 +3201,20 @@ fn a_window_a_rule_routes_to_the_active_display_keeps_the_focused_window_in_view
     let window = harness.mock_state.spawn_window(
         pid,
         BUILTIN_SPACE,
-        65,
+        id,
         IRect::from_corners(origin, builtin_below_zeb().max),
     );
     harness
         .world()
         .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
     harness.advance(SETTLE);
+    pid
+}
+
+#[test]
+fn a_window_a_rule_routes_to_the_active_display_keeps_the_focused_window_in_view() {
+    let mut harness = focused_full_width_on_zeb(config(BACKGROUND_TO_EXTERNAL));
+    let pid = open_in_background(&mut harness, 65);
 
     assert_eq!(
         layout_on(harness.world(), EXT_SPACE),
@@ -3219,4 +3232,60 @@ fn a_window_a_rule_routes_to_the_active_display_keeps_the_focused_window_in_view
     assert_focused!(harness.world(), 65);
     assert_shown_on_zeb(&mut harness, 65);
     assert_reachable(harness.world());
+}
+
+#[test]
+fn a_window_a_rule_puts_first_on_the_active_display_keeps_the_focused_window_in_view() {
+    let mut harness = focused_full_width_on_zeb(config(
+        r#"
+[options]
+[bindings]
+[windows.background]
+title = '^Window 66$'
+display = "external"
+index = 0
+"#,
+    ));
+    open_in_background(&mut harness, 66);
+
+    assert_eq!(
+        layout_on(harness.world(), EXT_SPACE),
+        (EXT, vec![vec![66], vec![50]]),
+        "window 66 takes the first column of the 27-inch monitor"
+    );
+    assert_focused!(harness.world(), 50);
+    assert_shown_on_zeb(&mut harness, 50);
+    assert_reachable(harness.world());
+}
+
+#[test]
+fn a_reloaded_rule_that_moves_another_window_of_the_focused_app_keeps_the_focused_window_in_view() {
+    for (index, expected) in [
+        ("", vec![vec![50], vec![10]]),
+        ("index = 0", vec![vec![10], vec![50]]),
+    ] {
+        let mut harness = focused_full_width_on_zeb(config("[options]\n[bindings]\n"));
+        let rules = config(&format!(
+            r#"
+[options]
+[bindings]
+[windows.w10]
+title = '^Window 10$'
+display = "external"
+{index}
+"#
+        ));
+        rules.mark_reloaded();
+        harness.world().insert_resource(rules);
+        harness.advance(SETTLE);
+
+        assert_eq!(
+            layout_on(harness.world(), EXT_SPACE),
+            (EXT, expected),
+            "window 10 joins the strip of the 27-inch monitor ({index:?})"
+        );
+        assert_focused!(harness.world(), 50);
+        assert_shown_on_zeb(&mut harness, 50);
+        assert_reachable(harness.world());
+    }
 }

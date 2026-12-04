@@ -4,7 +4,7 @@
 //! A window goes to the display its rule names only when that display is
 //! present. Otherwise it stays where it is, so a rule never strands a window.
 
-use bevy::ecs::change_detection::DetectChangesMut;
+use bevy::ecs::change_detection::{DetectChangesMut, Mut};
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
@@ -18,9 +18,10 @@ use super::display::{compact_workspace_strips, new_column_width, pending_size, s
 use super::display_homes::{Arrival, WIDTH_TOLERANCE, apply};
 use super::layout::LayoutStrip;
 use super::native_membership::{NativeMembership, shown_on_another_display};
+use super::scroll::absorb_inserted_column;
 use super::{
     Bounds, DockPosition, FocusedMarker, LayoutPosition, NativeFullscreenMarker, Position,
-    RepositionMarker, ResizeMarker, SelectedVirtualMarker, SpawnCommandsExt, Unmanaged,
+    RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt, Unmanaged,
     VerifyWindowPosition, WindowProperties,
 };
 use crate::config::{Config, DisplayTarget};
@@ -205,7 +206,7 @@ fn tiled_to_display(
         return;
     };
     if source_display == display {
-        hold_if_shown_elsewhere(world, entity, source, display, properties);
+        hold_if_shown_elsewhere(world, entity, source, display);
         return;
     }
     let Some(id) = world.get::<Display>(display).map(Display::id) else {
@@ -248,24 +249,52 @@ fn tiled_to_display(
         },
         |ratio| round_px(ratio * f64::from(target_viewport.width())),
     );
+    // A column that lands at or before the focused column of `target` would
+    // push it right, past the display's edge when it is full width.
+    let focused_index = focused_in(world, target)
+        .filter(|focused| !members.contains(focused))
+        .and_then(|focused| world.get::<LayoutStrip>(target)?.index_of(focused).ok());
     debug!("moving window {entity} to display {id}, as its rule says");
     let size = Size::new(width, target_viewport.height());
     for space in apply(world, vec![Arrival::crossing(target, gap, column, size)]) {
         compact_workspace_strips(world, space);
     }
-    hold_on_display(world, entity, members, target, properties);
+    if focused_index.is_some_and(|index| gap <= index) {
+        keep_focus_in_place(world, target, gap, width);
+    }
+    hold_on_display(world, entity, members, target);
+}
+
+/// Shifts the strip `target` left by the `width` of the column it just took
+/// at `gap`, so its focused column stays where it is on screen.
+fn keep_focus_in_place(world: &mut World, target: Entity, gap: usize, width: i32) {
+    world.resource_scope(|world, config: Mut<Config>| {
+        if let Ok((strip, mut position, reposition, scrolling)) = world
+            .query::<(
+                &LayoutStrip,
+                &mut Position,
+                Option<&mut RepositionMarker>,
+                Option<&mut Scrolling>,
+            )>()
+            .get_mut(world, target)
+        {
+            absorb_inserted_column(
+                strip,
+                gap,
+                width,
+                &mut position,
+                reposition.map(Mut::into_inner),
+                scrolling.map(Mut::into_inner),
+                &config,
+            );
+        }
+    });
 }
 
 /// Moves `entity`, already in a strip of `display`, onto it when its frame is
 /// still on another display: a new window whose Space macOS had yet to list
 /// joins the active strip, which can be on another display than its frame.
-fn hold_if_shown_elsewhere(
-    world: &mut World,
-    entity: Entity,
-    strip: Entity,
-    display: Entity,
-    properties: &WindowProperties,
-) {
+fn hold_if_shown_elsewhere(world: &mut World, entity: Entity, strip: Entity, display: Entity) {
     let members = world
         .get::<LayoutStrip>(strip)
         .and_then(|strip| strip.tab_group(entity))
@@ -283,7 +312,7 @@ fn hold_if_shown_elsewhere(
             layout.set_changed();
         }
     }
-    hold_on_display(world, entity, members, strip, properties);
+    hold_on_display(world, entity, members, strip);
 }
 
 /// Keeps `members`, which a rule just put in a strip of another display, on
@@ -292,23 +321,17 @@ fn hold_if_shown_elsewhere(
 /// opened on for about a second, so the write is checked and the window is
 /// sent back while the placement holds. The strip `target` scrolls the
 /// window into view, as a display that is already full would otherwise tuck
-/// it past its edge, unless that would scroll away the focused window, which
-/// keeps focus. The window then waits past the edge, and macOS files it in
-/// the display's Space once it scrolls into view.
-fn hold_on_display(
-    world: &mut World,
-    entity: Entity,
-    members: Vec<Entity>,
-    target: Entity,
-    properties: &WindowProperties,
-) {
+/// it past its edge, unless `target` holds another focused window. The
+/// window then waits past the edge, the focus handler scrolls it into view
+/// if it takes focus, and macOS files it in the display's Space once it is
+/// in view.
+fn hold_on_display(world: &mut World, entity: Entity, members: Vec<Entity>, target: Entity) {
     for &member in &members {
         world
             .entity_mut(member)
             .insert(VerifyWindowPosition::default());
     }
-    let shown = takes_focus(world, entity, properties)
-        || focused_in(world, target).is_none_or(|focused| members.contains(&focused));
+    let shown = focused_in(world, target).is_none_or(|focused| members.contains(&focused));
     world
         .resource_mut::<NativeMembership>()
         .placed(members, None, true);
@@ -327,16 +350,6 @@ fn focused_in(world: &mut World, strip: Entity) -> Option<Entity> {
         .get::<LayoutStrip>(strip)
         .is_some_and(|strip| strip.contains(focused))
         .then_some(focused)
-}
-
-/// Whether the window `entity` takes focus as it opens: its app is frontmost,
-/// and its rule lets it.
-fn takes_focus(world: &World, entity: Entity, properties: &WindowProperties) -> bool {
-    !properties.dont_focus()
-        && world
-            .get::<ChildOf>(entity)
-            .and_then(|app| world.get::<Application>(app.parent()))
-            .is_some_and(|app| app.is_frontmost())
 }
 
 /// Moves floating `entity` inside the usable area of `display`: into the

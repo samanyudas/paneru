@@ -1337,6 +1337,50 @@ pub(crate) fn ease_speed(ease: &SettleEase, target: f64, config: &Config) -> f64
     }
 }
 
+/// Shifts a strip, and any animation or scroll under way, `width` points
+/// left, so the columns after the column of `width` that `strip` just took at
+/// `insertion` keep their place on screen.
+pub(crate) fn absorb_inserted_column(
+    strip: &LayoutStrip,
+    insertion: usize,
+    width: i32,
+    position: &mut Position,
+    reposition: Option<&mut RepositionMarker>,
+    scrolling: Option<&mut Scrolling>,
+    config: &Config,
+) {
+    position.0.x -= width;
+    if let Some(target) = reposition {
+        target.0.x -= width;
+    }
+    let Some(scrolling) = scrolling else {
+        return;
+    };
+    let delta = -f64::from(width);
+    let old_pos = scrolling.position;
+    let old_settle = scrolling.settle;
+    scrolling.position += delta;
+    scrolling.anchor += delta;
+    scrolling.origin += delta;
+    // A pending settle whose destination column sits before `insertion` did
+    // not shift in slot coordinates. It keeps its target, and the ease
+    // retargets from the shifted position.
+    let dest_shifted = scrolling
+        .landing_focus
+        .and_then(|dest| strip.index_of(dest).ok())
+        .is_none_or(|dest_idx| dest_idx > insertion);
+    if dest_shifted && let Some(settle) = &mut scrolling.settle {
+        *settle += delta;
+    }
+    let new_pos = scrolling.position;
+    let new_settle = scrolling.settle;
+    if let (Some(ease), Some(old_target), Some(new_target)) =
+        (&mut scrolling.ease, old_settle, new_settle)
+    {
+        retarget_settle_ease(ease, old_pos, old_target, new_pos, new_target, config);
+    }
+}
+
 /// Updates a running settle ease after the strip's position and/or target moved.
 ///
 /// - When position and target shift by the same delta, translates `from` in
