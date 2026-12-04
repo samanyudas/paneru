@@ -2133,3 +2133,161 @@ fn a_new_window_opens_on_the_display_its_rule_names() {
     assert_eq!(harness.mock_state.space_of(60), BUILTIN_SPACE);
     assert_reachable(harness.world());
 }
+
+#[test]
+fn late_removal_in_same_burst_still_transfers_home_to_replacement_monitor() {
+    let mut harness = two_displays_with(config(
+        "[options]\nportable_display_transfer = true\n[bindings]\n",
+    ));
+    // First scan of the burst sees monitor B arrive while monitor A is still
+    // reported; monitor A disappears before the final pass of the same burst.
+    harness.world().write_message(Event::DisplayConfigured {
+        display_id: MONITOR_B,
+    });
+    harness.advance(Duration::from_millis(20));
+    harness
+        .mock_state
+        .add_display(MONITOR_B, monitor_b_bounds(), vec![B_SPACE]);
+    harness
+        .world()
+        .write_message(Event::SpaceCreated { space_id: B_SPACE });
+    harness.world().write_message(Event::DisplayAdded {
+        display_id: MONITOR_B,
+    });
+    // Advance past Pass::First (350 ms) while still before Pass::Final.
+    harness.advance(Duration::from_millis(500));
+
+    // Now monitor A drops before Pass::Final and macOS moves its Space to BUILTIN.
+    harness.mock_state.remove_display(EXT);
+    carry(&harness, &[50, 51, 52, 53], ext_bounds(), builtin_bounds());
+    harness
+        .mock_state
+        .add_display(BUILTIN, builtin_bounds(), vec![EXT_SPACE, BUILTIN_SPACE]);
+    harness.advance(SETTLE);
+
+    assert_eq!(
+        layout_on(harness.world(), B_SPACE),
+        (MONITOR_B, vec![vec![50], vec![51, 52], vec![53]]),
+        "a mid-burst orphaning freeze must not mark newly added monitor B as pre-existing"
+    );
+    assert_reachable(harness.world());
+}
+
+#[test]
+fn a_window_without_a_fullscreen_button_still_honors_its_display_rule() {
+    let mut harness = two_displays();
+    harness.world().insert_resource(config(TO_BUILTIN));
+    let origin = ext_bounds().min + IVec2::new(100, TEST_MENUBAR_HEIGHT);
+    let window = harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        EXT_SPACE,
+        60,
+        IRect::from_corners(origin, origin + IVec2::new(WIDTH, HEIGHT)),
+    );
+    harness
+        .mock_state
+        .update_window(60, |win| win.no_full_screen_button = true);
+    harness
+        .world()
+        .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
+    harness.advance(SETTLE);
+
+    let world = harness.world();
+    assert_eq!(display_of(world, 60), BUILTIN);
+    assert_eq!(harness.mock_state.space_of(60), BUILTIN_SPACE);
+    assert_reachable(harness.world());
+}
+
+#[test]
+fn reloaded_floating_grid_rule_on_inactive_named_display_stays_on_that_display() {
+    let mut harness = two_displays();
+    let rules = config(
+        r#"
+[options]
+[bindings]
+[windows.w10]
+title = "^Window 10$"
+floating = true
+grid = "2:2:0:0:1:1"
+display = "built-in"
+"#,
+    );
+    rules.mark_reloaded();
+    harness.world().insert_resource(rules);
+    harness.advance(SETTLE);
+
+    let world = harness.world();
+    assert!(is_floating(world, 10));
+    let center = window_frame(world, 10).center();
+    assert!(
+        builtin_bounds().contains(center),
+        "floating window 10 should stay on built-in display, got {center:?}"
+    );
+}
+
+#[test]
+fn minimized_window_moves_to_its_rule_display_when_deminimized() {
+    let mut harness = two_displays_with_rules();
+    unplug_external(&mut harness, BuiltinSpace::Survives);
+    harness
+        .mock_state
+        .update_window(53, |window| window.minimized = true);
+    harness
+        .world()
+        .write_message(Event::WindowMinimized { window_id: 53 });
+    harness.advance(Duration::from_millis(200));
+
+    // External display returns while window 53 is minimized.
+    plug_monitor_b(&mut harness, vec![EXT_SPACE, BUILTIN_SPACE], &ALL);
+
+    // Deminimize window 53: its deferred external display rule must apply now.
+    harness
+        .mock_state
+        .update_window(53, |window| window.minimized = false);
+    harness
+        .world()
+        .write_message(Event::WindowDeminimized { window_id: 53 });
+    harness.advance(SETTLE);
+
+    assert_eq!(display_of(harness.world(), 53), MONITOR_B);
+    assert_reachable(harness.world());
+}
+
+#[test]
+fn rules_width_is_not_overwritten_when_a_space_changes_display_on_final_pass() {
+    let mut harness = two_displays_with_rules();
+    unplug_external(&mut harness, BuiltinSpace::Survives);
+    // Replug external where BUILTIN_SPACE moves from BUILTIN to EXT during the
+    // burst; window 12 has width = 0.5 and must keep half of EXT's width.
+    replug_external(&mut harness, BuiltinSpace::Survives, &ALL);
+    assert_widths_near(&harness, &[12], ext_bounds().width() / 2);
+}
+
+#[test]
+fn display_rule_does_not_insert_into_a_native_fullscreen_strip() {
+    let mut harness = two_displays();
+    let entity = find_window_entity(10, harness.world());
+    let strip = harness
+        .world()
+        .query::<(Entity, &LayoutStrip)>()
+        .iter(harness.world())
+        .find(|(_, strip)| strip.contains(entity))
+        .map(|(e, _)| e)
+        .expect("builtin strip");
+    harness
+        .world()
+        .entity_mut(strip)
+        .insert(crate::ecs::NativeFullscreenMarker {
+            layout_strip: strip,
+            workspace_id: BUILTIN_SPACE,
+            index: 0,
+        });
+
+    let rules = config(TO_BUILTIN);
+    rules.mark_reloaded();
+    harness.world().insert_resource(rules);
+    harness.advance(SETTLE);
+
+    // Window 50 must remain on EXT rather than corrupting the fullscreen strip.
+    assert_eq!(display_of(harness.world(), 50), EXT);
+}

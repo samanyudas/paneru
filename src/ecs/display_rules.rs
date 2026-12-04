@@ -4,9 +4,10 @@
 //! A window goes to the display its rule names only when that display is
 //! present. Otherwise it stays where it is, so a rule never strands a window.
 
+use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
-use bevy::ecs::query::Has;
+use bevy::ecs::query::{Has, Without};
 use bevy::ecs::system::RunSystemOnce;
 use bevy::ecs::world::World;
 use bevy::math::IRect;
@@ -16,11 +17,11 @@ use super::display::{compact_workspace_strips, new_column_width, shown_strip};
 use super::display_homes::{Arrival, WIDTH_TOLERANCE, apply};
 use super::layout::LayoutStrip;
 use super::{
-    Bounds, DockPosition, NativeFullscreenMarker, Position, SelectedVirtualMarker,
-    SpawnCommandsExt, Unmanaged, WindowProperties,
+    Bounds, DockPosition, NativeFullscreenMarker, Position, RepositionMarker, ResizeMarker,
+    SelectedVirtualMarker, SpawnCommandsExt, Unmanaged, WindowProperties,
 };
 use crate::config::{Config, DisplayTarget};
-use crate::manager::{Display, Origin, Size, WindowManager};
+use crate::manager::{Application, Display, Origin, Size, Window, WindowManager};
 use crate::util::round_px;
 
 /// Applies the `[windows]` rules to every open window after a display
@@ -34,12 +35,62 @@ pub(crate) fn apply_after_display_change(world: &mut World) {
 }
 
 /// What a rule asks of a window's place, once it is floating or tiled.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RuleScope {
     /// Only the display.
     Display,
     /// The display, the width, and the column index.
     All,
+}
+
+impl RuleScope {
+    pub(crate) fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::All, _) | (_, Self::All) => Self::All,
+            (Self::Display, Self::Display) => Self::Display,
+        }
+    }
+}
+
+/// Remembers a display-rule placement that was skipped while a window was
+/// minimized or hidden, so it runs once the window becomes visible.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeferredDisplayRule(pub(crate) RuleScope);
+
+/// Records deferred rule placement for `entity`, upgrading `Display` to `All`
+/// if a wider scope was already queued.
+pub(crate) fn defer(world: &mut World, entity: Entity, scope: RuleScope) {
+    let Ok(mut entry) = world.get_entity_mut(entity) else {
+        return;
+    };
+    let merged = entry
+        .get::<DeferredDisplayRule>()
+        .map_or(scope, |existing| existing.0.merge(scope));
+    entry.insert(DeferredDisplayRule(merged));
+}
+
+/// Runs any deferred display-rule placement once `entity` becomes visible.
+pub(crate) fn apply_deferred(world: &mut World, entity: Entity) {
+    let Some(DeferredDisplayRule(scope)) = world
+        .get_entity_mut(entity)
+        .ok()
+        .and_then(|mut entry| entry.take::<DeferredDisplayRule>())
+    else {
+        return;
+    };
+    let Some(app_entity) = world.get::<ChildOf>(entity).map(ChildOf::parent) else {
+        return;
+    };
+    let (Some(window), Some(app)) = (
+        world.get::<Window>(entity),
+        world.get::<Application>(app_entity),
+    ) else {
+        return;
+    };
+    let properties = WindowProperties::new(app, window, world.resource::<Config>());
+    if scope == RuleScope::All || properties.display_target().is_some() {
+        place(world, entity, &properties, scope);
+    }
 }
 
 /// Applies the place `properties` give the window `entity`, as `scope` says.
@@ -157,7 +208,7 @@ fn tiled_to_display(
         return;
     };
     let strips = world
-        .query::<(Entity, &LayoutStrip, Has<SelectedVirtualMarker>)>()
+        .query_filtered::<(Entity, &LayoutStrip, Has<SelectedVirtualMarker>), Without<NativeFullscreenMarker>>()
         .iter(world)
         .collect::<Vec<_>>();
     let Some(target) = shown_strip(world.resource::<WindowManager>(), id, strips) else {
@@ -206,9 +257,11 @@ fn floating_to_display(
     display: Entity,
     properties: &WindowProperties,
 ) {
+    let pending_position = world.get::<RepositionMarker>(entity).map(|marker| marker.0);
+    let pending_size = world.get::<ResizeMarker>(entity).map(|marker| marker.0);
     let (Some(position), Some(bounds), Some(area)) = (
-        world.get::<Position>(entity).map(|position| position.0),
-        world.get::<Bounds>(entity).map(|bounds| bounds.0),
+        pending_position.or_else(|| world.get::<Position>(entity).map(|position| position.0)),
+        pending_size.or_else(|| world.get::<Bounds>(entity).map(|bounds| bounds.0)),
         viewport(world, display),
     ) else {
         return;
@@ -237,7 +290,7 @@ fn floating_to_display(
     debug!("moving floating window {entity} to {frame:?}, as its rule says");
     let mut commands = world.commands();
     commands.reposition_entity(entity, frame.min);
-    if frame.size() != bounds {
+    if frame.size() != bounds || pending_size.is_some() {
         commands.resize_entity(entity, frame.size());
     }
 }

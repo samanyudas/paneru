@@ -64,9 +64,10 @@ pub(crate) enum Pass {
 pub(crate) struct DisplayHomes {
     homes: Vec<Home>,
     /// Displays that were already connected when the current burst began, even
-    /// if they held no windows. A surviving display does not steal a displaced
-    /// display's home via portable transfer.
-    present_at_freeze: Vec<DisplayIdentity>,
+    /// if they held no windows. Captured once at burst start and cleared on the
+    /// final pass so a mid-burst orphaning freeze cannot mark a newly arrived
+    /// replacement monitor as pre-existing.
+    present_at_freeze: Option<Vec<DisplayIdentity>>,
     /// Native Spaces macOS destroyed while their strips may still be retained
     /// as orphans. Kept until no remembered home references them.
     destroyed_spaces: HashSet<WorkspaceId>,
@@ -197,10 +198,17 @@ impl DisplayHomes {
             .iter(world)
             .map(|(entity, display)| (entity, DisplayIdentity::of(display)))
             .collect::<Vec<_>>();
-        world.resource_mut::<Self>().present_at_freeze = present
-            .iter()
-            .map(|(_, identity)| identity.clone())
-            .collect();
+        {
+            let mut resource = world.resource_mut::<Self>();
+            if resource.present_at_freeze.is_none() {
+                resource.present_at_freeze = Some(
+                    present
+                        .iter()
+                        .map(|(_, identity)| identity.clone())
+                        .collect(),
+                );
+            }
+        }
         let unremembered = present
             .into_iter()
             .filter(|(_, identity)| !identities.iter().any(|home| home.matches(identity)))
@@ -222,7 +230,7 @@ impl DisplayHomes {
     /// Drops every home, for a policy that keeps none.
     fn forget(&mut self) {
         self.homes.clear();
-        self.present_at_freeze.clear();
+        self.present_at_freeze = None;
         self.destroyed_spaces.clear();
     }
 
@@ -243,9 +251,6 @@ impl DisplayHomes {
         let transfers = pass == Pass::Final && config.portable_display_transfer();
         if policy != DisplayLayoutPolicy::Restore {
             world.resource_mut::<Self>().forget();
-            if policy == DisplayLayoutPolicy::Rules && pass == Pass::Final {
-                super::display_rules::apply_after_display_change(world);
-            }
             return;
         }
         let mut resource = world.resource_mut::<Self>();
@@ -254,9 +259,9 @@ impl DisplayHomes {
         }
         let burst = resource.burst_seq;
         let present_at_freeze = if pass == Pass::Final {
-            std::mem::take(&mut resource.present_at_freeze)
+            resource.present_at_freeze.take().unwrap_or_default()
         } else {
-            resource.present_at_freeze.clone()
+            resource.present_at_freeze.clone().unwrap_or_default()
         };
         let homes = std::mem::take(&mut resource.homes);
         if homes.is_empty() {

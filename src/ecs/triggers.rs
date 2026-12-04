@@ -251,8 +251,7 @@ fn apply_window_rules(
     let mut ordered = windows.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|(entity, ..)| *entity);
     for (entity, window, child_of, unmanaged, manual_override) in ordered {
-        if matches!(unmanaged, Some(Unmanaged::Hidden))
-            || window.is_full_screen()
+        if window.is_full_screen()
             || workspaces
                 .iter()
                 .any(|(strip, _, _, is_fs)| is_fs && strip.contains(entity))
@@ -263,6 +262,14 @@ fn apply_window_rules(
             continue;
         };
         let properties = WindowProperties::new(app, window, config);
+        if matches!(unmanaged, Some(Unmanaged::Hidden)) {
+            if scope == RuleScope::All || properties.display_target().is_some() {
+                commands.queue(move |world: &mut World| {
+                    crate::ecs::display_rules::defer(world, entity, scope);
+                });
+            }
+            continue;
+        }
         if manual_override.is_none() && !overrides.contains(window, app) {
             let desired_floating = properties.floating();
             if matches!(unmanaged, Some(Unmanaged::Minimized)) {
@@ -272,6 +279,11 @@ fn apply_window_rules(
                     } else {
                         entity_commands.try_remove::<FloatsWhenRestored>();
                     }
+                }
+                if scope == RuleScope::All || properties.display_target().is_some() {
+                    commands.queue(move |world: &mut World| {
+                        crate::ecs::display_rules::defer(world, entity, scope);
+                    });
                 }
                 continue;
             }
@@ -286,6 +298,11 @@ fn apply_window_rules(
             );
         }
         if matches!(unmanaged, Some(Unmanaged::Minimized)) {
+            if scope == RuleScope::All || properties.display_target().is_some() {
+                commands.queue(move |world: &mut World| {
+                    crate::ecs::display_rules::defer(world, entity, scope);
+                });
+            }
             continue;
         }
         if scope == RuleScope::All || properties.display_target().is_some() {
@@ -1210,6 +1227,9 @@ pub(super) fn dispatch_application_messages(
                     } else {
                         entity_commands.try_remove::<Unmanaged>();
                     }
+                    commands.queue(move |world: &mut World| {
+                        crate::ecs::display_rules::apply_deferred(world, entity);
+                    });
                 }
             }
 
@@ -1263,8 +1283,16 @@ pub(super) fn dispatch_application_messages(
                         }
                     } else if floating {
                         entity_commands.try_insert(Unmanaged::Floating);
+                        let target = *entity;
+                        commands.queue(move |world: &mut World| {
+                            crate::ecs::display_rules::apply_deferred(world, target);
+                        });
                     } else {
                         entity_commands.try_remove::<Unmanaged>();
+                        let target = *entity;
+                        commands.queue(move |world: &mut World| {
+                            crate::ecs::display_rules::apply_deferred(world, target);
+                        });
                     }
                 }
             }
@@ -2189,7 +2217,10 @@ pub(super) fn spawn_window_trigger(
         if hidden {
             spawned.insert(Unmanaged::Hidden);
             if initializing.is_none() {
-                spawned.insert(OpenedHidden);
+                spawned.insert((
+                    OpenedHidden,
+                    crate::ecs::display_rules::DeferredDisplayRule(RuleScope::Display),
+                ));
             }
         }
 
@@ -2355,7 +2386,10 @@ pub(super) fn recheck_window_level(
             .parent_of(entity)
             .and_then(|parent| apps.get(parent).ok());
         let properties = app.map(|app| WindowProperties::new(app, window, &config));
-        let Some(properties) = properties.filter(|properties| raised && properties.floating())
+        let Some(properties) = properties
+            .as_ref()
+            .filter(|properties| raised && properties.floating())
+            .cloned()
         else {
             // Session restore may have placed the window while it waited, at
             // its saved width, and that placement stands.
@@ -2384,6 +2418,18 @@ pub(super) fn recheck_window_level(
                     );
                 }
                 commands.reshuffle_around(entity);
+                if let Some(properties) = properties
+                    && properties.display_target().is_some()
+                {
+                    commands.queue(move |world: &mut World| {
+                        crate::ecs::display_rules::place(
+                            world,
+                            entity,
+                            &properties,
+                            RuleScope::Display,
+                        );
+                    });
+                }
             }
             continue;
         };
@@ -2398,6 +2444,12 @@ pub(super) fn recheck_window_level(
         if let Some(opened) = check.tiled_from {
             commands.reposition_entity(entity, opened.min);
             commands.resize_entity(entity, opened.size());
+        }
+        if properties.display_target().is_some() {
+            let properties = properties.clone();
+            commands.queue(move |world: &mut World| {
+                crate::ecs::display_rules::place(world, entity, &properties, RuleScope::Display);
+            });
         }
         // As in `focus_opened_window`, a background app's window does not
         // take focus.

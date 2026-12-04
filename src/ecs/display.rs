@@ -747,9 +747,7 @@ pub(crate) fn reconcile_displays(
 
     let pass = state.pass();
     commands.queue(move |world: &mut World| {
-        DisplayHomes::settle(world, pass);
-        super::native_membership::NativeMembership::display_pass(world);
-        refresh_display_layout(world, &previous_parents);
+        finish_display_reconcile(world, pass, &previous_parents);
     });
     commands.trigger(SendMessageTrigger(Event::DisplayChanged));
     if state.verify_again {
@@ -758,6 +756,22 @@ pub(crate) fn reconcile_displays(
         // requiring a second notification from Core Graphics.
         state.verify_again = false;
         state.pending = Some(Timer::new(DISPLAY_VERIFY_DELAY, TimerMode::Once));
+    }
+}
+
+fn finish_display_reconcile(
+    world: &mut World,
+    pass: Pass,
+    previous_parents: &HashMap<Entity, IRect>,
+) {
+    DisplayHomes::settle(world, pass);
+    super::native_membership::NativeMembership::display_pass(world);
+    refresh_display_layout(world, previous_parents);
+    if pass == Pass::Final
+        && world.resource::<Config>().display_layout_policy()
+            == crate::config::DisplayLayoutPolicy::Rules
+    {
+        super::display_rules::apply_after_display_change(world);
     }
 }
 
