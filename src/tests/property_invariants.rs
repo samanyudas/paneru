@@ -13,11 +13,13 @@ use bevy::prelude::*;
 use crate::assert_focused;
 use crate::commands::{Command, Direction, MouseMove, Operation, ResizeDirection, Side};
 use crate::config::{Config, FocusOnClose, MainOptions};
-use crate::ecs::drag::{DragInput, DragState, DropTarget, PressedWindow, step as drag_step};
+use crate::ecs::drag::{
+    DragEffect, DragInput, DragState, DropTarget, PressedWindow, step as drag_step,
+};
 use crate::ecs::layout::{Column, FALLBACK_TOP_BAR_HEIGHT, LayoutStrip};
 use crate::ecs::{
-    ActiveWorkspaceMarker, FocusedMarker, RepositionMarker, Scrolling, SpawnWindowTrigger,
-    Unmanaged, WidthLimits,
+    ActiveWorkspaceMarker, FocusedMarker, ManualStripOffset, RepositionMarker, Scrolling,
+    SpawnWindowTrigger, Unmanaged, WidthLimits,
 };
 use crate::events::MouseButton;
 use crate::manager::{Display, Size, Window};
@@ -104,6 +106,7 @@ enum StripOp {
     MoveColumn(usize, usize),
 }
 
+#[allow(clippy::too_many_lines)]
 fn check_strip_invariants(
     strip: &LayoutStrip,
     widths: &HashMap<Entity, i32>,
@@ -165,13 +168,26 @@ fn check_strip_invariants(
         &|_| FALLBACK_TOP_BAR_HEIGHT,
         &|_| WidthLimits::default(),
     );
-    let frame_map: HashMap<Entity, IRect> = frames.iter().copied().collect();
-    if frame_map.len() != all.len() {
+    if frames.len() != all.len() {
         return Err(format!(
-            "geometry count {} != strip window count {}",
-            frame_map.len(),
+            "geometry entry count {} != strip window count {} (possible duplicate or missing frame)",
+            frames.len(),
             all.len()
         ));
+    }
+    let mut frame_map: HashMap<Entity, IRect> = HashMap::with_capacity(frames.len());
+    for &(entity, frame) in &frames {
+        if !unique.contains(&entity) {
+            return Err(format!("geometry returned unknown entity {entity:?}"));
+        }
+        if frame.width() <= 0 || frame.height() <= 0 {
+            return Err(format!(
+                "non-positive frame {frame:?} returned for entity {entity:?}"
+            ));
+        }
+        if frame_map.insert(entity, frame).is_some() {
+            return Err(format!("duplicate geometry frame for entity {entity:?}"));
+        }
     }
 
     // Note: `relative_positions_with_minimums` uses `column_positions` (`Column::width` = max width)
@@ -230,27 +246,28 @@ fn run_strip_ops(
     widths: &HashMap<Entity, i32>,
 ) -> Option<String> {
     let mut strip = LayoutStrip::new(TEST_WORKSPACE_ID, 0);
+    let mut expected_members: HashSet<Entity> = HashSet::new();
     let stack_limit = 4;
 
     for (step_idx, op) in ops.iter().enumerate() {
-        let before_set: HashSet<Entity> = strip.all_windows().into_iter().collect();
-        let mut must_conserve = false;
-
         match *op {
-            StripOp::Append(i) => strip.append(pool[i]),
-            StripOp::Remove(i) => strip.remove(pool[i]),
+            StripOp::Append(i) => {
+                strip.append(pool[i]);
+                expected_members.insert(pool[i]);
+            }
+            StripOp::Remove(i) => {
+                strip.remove(pool[i]);
+                expected_members.remove(&pool[i]);
+            }
             StripOp::Swap(a, b) => {
-                must_conserve = true;
                 if a < strip.len() && b < strip.len() {
                     strip.swap(a, b);
                 }
             }
             StripOp::Stack(i, side) => {
-                must_conserve = true;
                 let _ = strip.stack_within_limit(pool[i], side, stack_limit);
             }
             StripOp::Unstack(i, side) => {
-                must_conserve = true;
                 let _ = strip.unstack(pool[i], side);
             }
             StripOp::InsertIntoColumn(i, col_idx, slot) => {
@@ -261,7 +278,6 @@ fn run_strip_ops(
                         .nth(col_idx)
                         .map_or(0, |c| c.window_iter().count());
                     if target_len < stack_limit {
-                        must_conserve = true;
                         let _ = strip.insert_into_column(entity, col_idx, slot);
                     }
                 }
@@ -269,31 +285,26 @@ fn run_strip_ops(
             StripOp::InsertAsColumn(i, col_idx) => {
                 let entity = pool[i];
                 if strip.contains(entity) {
-                    must_conserve = true;
                     let _ = strip.insert_as_column(entity, col_idx.min(strip.len()));
                 }
             }
             StripOp::ToggleTabbed(i) => {
-                must_conserve = true;
                 let _ = strip.toggle_tabbed_display(pool[i]);
             }
             StripOp::MoveColumn(from, to) => {
-                if from < strip.len() && strip.len() > 0 {
-                    must_conserve = true;
-                    if let Some(detached) = strip.take_column(from) {
-                        strip.insert_column(to.min(strip.len()), detached);
-                    }
+                if from < strip.len()
+                    && let Some(detached) = strip.take_column(from)
+                {
+                    strip.insert_column(to.min(strip.len()), detached);
                 }
             }
         }
 
-        if must_conserve {
-            let after_set: HashSet<Entity> = strip.all_windows().into_iter().collect();
-            if before_set != after_set {
-                return Some(format!(
-                    "step {step_idx} ({op:?}) violated window conservation: before={before_set:?}, after={after_set:?}"
-                ));
-            }
+        let after_set: HashSet<Entity> = strip.all_windows().into_iter().collect();
+        if expected_members != after_set {
+            return Some(format!(
+                "step {step_idx} ({op:?}) membership mismatch: expected={expected_members:?}, actual={after_set:?}"
+            ));
         }
         if let Err(err) = check_strip_invariants(&strip, widths, stack_limit) {
             return Some(format!("step {step_idx} ({op:?}): {err}"));
@@ -343,6 +354,7 @@ fn prop_layout_strip_structural_and_geometry_invariants() {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_drag_fsm_seed(seed: u64, window: Entity, hit: &impl Fn(Entity, IVec2) -> DropTarget) {
     let base_frame = IRect::new(100, 40, 500, 740);
     let mut rng = SplitMix64::new(0x4452_4147_0000 ^ seed);
@@ -370,6 +382,7 @@ fn run_drag_fsm_seed(seed: u64, window: Entity, hit: &impl Fn(Entity, IVec2) -> 
     let eligible = !no_window && tiled && !right_button && !outside_top_bar;
     let mut now = Duration::ZERO;
     let mut only_edge_resizes = on_resize_edge;
+    let mut entered_dragging = false;
     let (mut state, _) = drag_step(
         DragState::Idle,
         DragInput::Down {
@@ -385,7 +398,39 @@ fn run_drag_fsm_seed(seed: u64, window: Entity, hit: &impl Fn(Entity, IVec2) -> 
         hit,
     );
 
-    for _ in 0..15 {
+    if eligible && !on_resize_edge {
+        // Drive matched pointer + window motion past the drag threshold so a trivial
+        // always-Idle FSM cannot pass this property.
+        let delta = IVec2::new(40 + rng.range_i32(0, 120), rng.range_i32(-10, 10));
+        now += Duration::from_millis(20);
+        let (next, _) = drag_step(
+            state,
+            DragInput::Dragged {
+                point: press_point + delta,
+            },
+            now,
+            hit,
+        );
+        state = next;
+        now += Duration::from_millis(20);
+        let (next, _) = drag_step(
+            state,
+            DragInput::WindowMoved {
+                window,
+                frame: IRect::from_corners(base_frame.min + delta, base_frame.max + delta),
+            },
+            now,
+            hit,
+        );
+        state = next;
+        assert!(
+            matches!(state, DragState::Dragging(_)),
+            "seed {seed}: eligible matched drag did not enter Dragging: {state:?}"
+        );
+        entered_dragging = true;
+    }
+
+    for _ in 0..12 {
         now += Duration::from_millis(20);
         let dx = rng.range_i32(-120, 120);
         let dy = rng.range_i32(-60, 60);
@@ -427,16 +472,29 @@ fn run_drag_fsm_seed(seed: u64, window: Entity, hit: &impl Fn(Entity, IVec2) -> 
         }
     }
 
+    let release_point = press_point + IVec2::new(60, 10);
+    let expected_target = hit(window, release_point);
     now += Duration::from_millis(20);
-    let (next, _) = drag_step(
+    let (next, release_effects) = drag_step(
         state,
         DragInput::Up {
-            point: press_point + IVec2::new(30, 10),
+            point: release_point,
         },
         now,
         hit,
     );
     state = next;
+    if entered_dragging {
+        let drop_targets: Vec<DropTarget> = release_effects
+            .iter()
+            .map(|DragEffect::Drop { target, .. }| *target)
+            .collect();
+        assert_eq!(
+            drop_targets,
+            vec![expected_target],
+            "seed {seed}: confirmed drag did not emit expected single Drop at release target"
+        );
+    }
     for _ in 0..40 {
         now += Duration::from_millis(50);
         let (next, _) = drag_step(state, DragInput::Tick { button_down: false }, now, hit);
@@ -516,18 +574,47 @@ fn prop_argv_round_trip_and_unknown_binding_tolerance() {
         assert_eq!(reparsed, cmd, "case {i}: round-trip mismatch for {argv:?}");
     }
 
-    // Unknown `[bindings]` commands must be skipped without failing config load (miri#555).
+    // Unknown `[bindings]` commands must be skipped without failing config load (miri#555),
+    // while varied valid bindings resolve to their exact command and the unknown chord stays unbound.
+    let valid_cases: [(&str, &str, u8, Command); 3] = [
+        (
+            "window_focus_west",
+            "ctrl+alt-h",
+            0x04,
+            Command::Window(Operation::Focus(Direction::West)),
+        ),
+        (
+            "window_focus_east",
+            "ctrl+alt-l",
+            0x25,
+            Command::Window(Operation::Focus(Direction::East)),
+        ),
+        (
+            "window_maximize",
+            "ctrl+alt-f",
+            0x03,
+            Command::Window(Operation::Maximize),
+        ),
+    ];
     for i in 0..60 {
+        let (valid_cmd, valid_chord, valid_code, expected_cmd) =
+            &valid_cases[i % valid_cases.len()];
         let unknown_cmd = format!("window_future_action_{}_{}", i, rng.usize(999));
         let toml_text = format!(
-            "[bindings]\nwindow_focus_west = \"ctrl+alt-h\"\n{unknown_cmd} = \"ctrl+alt-9\"\n"
+            "[bindings]\n{valid_cmd} = \"{valid_chord}\"\n{unknown_cmd} = \"ctrl+alt-9\"\n"
         );
         let cfg = Config::try_from(toml_text.as_str())
             .unwrap_or_else(|e| panic!("case {i}: unknown binding failed startup: {e}"));
+        let resolved = cfg.find_keybind(*valid_code, Modifiers::CTRL | Modifiers::ALT);
+        assert_eq!(
+            resolved,
+            Some(expected_cmd.clone()),
+            "case {i}: valid binding {valid_cmd} mismatched"
+        );
         assert!(
-            cfg.find_keybind(0x04, Modifiers::CTRL | Modifiers::ALT)
-                .is_some(),
-            "case {i}: valid binding dropped alongside unknown binding"
+            cfg.find_keybind(0x19, Modifiers::CTRL | Modifiers::ALT)
+                .is_none(),
+            "case {i}: unknown binding chord ctrl+alt-9 must not be registered"
         );
     }
 }
@@ -567,21 +654,48 @@ struct Shadow {
     next_id: i32,
 }
 
+#[allow(clippy::too_many_lines)]
 fn check_world_invariants(
     harness: &mut TestHarness,
+    shadow: Option<&Shadow>,
     check_focused_viewport: bool,
 ) -> Result<(), String> {
     let world = harness.world();
 
-    let mut live_windows: HashMap<Entity, (i32, IRect, bool, bool)> = HashMap::new();
+    let mut live_windows: HashMap<Entity, (i32, IRect, bool, bool, bool)> = HashMap::new();
     let mut focused_entities: Vec<Entity> = Vec::new();
     {
-        let mut q = world.query::<(Entity, &Window, Has<FocusedMarker>, Has<Unmanaged>)>();
+        let mut q = world.query::<(Entity, &Window, Has<FocusedMarker>, Option<&Unmanaged>)>();
         for (entity, win, focused, unmanaged) in q.iter(world) {
-            live_windows.insert(entity, (win.id(), win.frame(), focused, unmanaged));
+            let is_unmanaged = unmanaged.is_some();
+            let is_minimized = matches!(unmanaged, Some(Unmanaged::Minimized));
+            live_windows.insert(
+                entity,
+                (win.id(), win.frame(), focused, is_unmanaged, is_minimized),
+            );
             if focused {
                 focused_entities.push(entity);
             }
+        }
+    }
+
+    if let Some(shadow) = shadow {
+        let actual_live: HashSet<i32> = live_windows.values().map(|(id, ..)| *id).collect();
+        let expected_live: HashSet<i32> = shadow.live.iter().copied().collect();
+        if actual_live != expected_live {
+            return Err(format!(
+                "tracked window IDs {actual_live:?} != shadow live {expected_live:?}"
+            ));
+        }
+        let actual_min: HashSet<i32> = live_windows
+            .values()
+            .filter_map(|(id, _, _, _, is_min)| is_min.then_some(*id))
+            .collect();
+        if actual_min != shadow.minimized {
+            return Err(format!(
+                "minimized window IDs {actual_min:?} != shadow minimized {:?}",
+                shadow.minimized
+            ));
         }
     }
 
@@ -617,13 +731,13 @@ fn check_world_invariants(
                     if !seen_across_strips.insert(*entity) {
                         return Err(format!("entity {entity:?} present in multiple strips"));
                     }
-                    let Some((_, _, _, unmanaged)) = live_windows.get(entity) else {
+                    let Some((_, _, _, is_unmanaged, _)) = live_windows.get(entity) else {
                         return Err(format!(
                             "dead entity {entity:?} left in strip {}",
                             strip.id()
                         ));
                     };
-                    if *unmanaged {
+                    if *is_unmanaged {
                         return Err(format!(
                             "Unmanaged entity {entity:?} still inside strip {}",
                             strip.id()
@@ -663,7 +777,7 @@ fn check_world_invariants(
                 dq.iter(world).next().map(|d| d.visible_bounds(None))
             };
             if let Some(usable) = usable
-                && let Some((id, frame, _, _)) = live_windows.get(&focused)
+                && let Some((id, frame, ..)) = live_windows.get(&focused)
                 && frame.width() <= usable.width()
                 && (frame.min.x < usable.min.x - 1 || frame.max.x > usable.max.x + 1)
             {
@@ -677,7 +791,11 @@ fn check_world_invariants(
     Ok(())
 }
 
-fn apply_world_action(harness: &mut TestHarness, shadow: &mut Shadow, action: &WorldAction) {
+fn apply_world_action(
+    harness: &mut TestHarness,
+    shadow: &mut Shadow,
+    action: &WorldAction,
+) -> bool {
     let op = match action {
         WorldAction::Focus(dir) => Some(Operation::Focus(dir.clone())),
         WorldAction::FocusBack => Some(Operation::FocusBack),
@@ -699,7 +817,7 @@ fn apply_world_action(harness: &mut TestHarness, shadow: &mut Shadow, action: &W
     };
     if let Some(op) = op {
         harness.world().write_message(window_command(op));
-        return;
+        return false;
     }
     match action {
         WorldAction::Spawn if shadow.live.len() < 7 => {
@@ -713,11 +831,13 @@ fn apply_world_action(harness: &mut TestHarness, shadow: &mut Shadow, action: &W
             );
             harness.world().trigger(SpawnWindowTrigger(vec![win]));
             shadow.live.push(id);
+            false
         }
         WorldAction::Close(pick) if shadow.live.len() > 1 => {
             let id = shadow.live.remove(*pick % shadow.live.len());
             shadow.minimized.remove(&id);
             harness.mock_state.os_close_window(id);
+            false
         }
         WorldAction::Minimize(pick) => {
             let visible: Vec<i32> = shadow
@@ -731,14 +851,23 @@ fn apply_world_action(harness: &mut TestHarness, shadow: &mut Shadow, action: &W
                 shadow.minimized.insert(id);
                 harness.mock_state.os_minimize_window(id, true);
             }
+            false
         }
         WorldAction::Deminimize(pick) => {
-            let hidden: Vec<i32> = shadow.minimized.iter().copied().collect();
+            // Iterate in deterministic `shadow.live` order so shrinking replays identically.
+            let hidden: Vec<i32> = shadow
+                .live
+                .iter()
+                .copied()
+                .filter(|id| shadow.minimized.contains(id))
+                .collect();
             if !hidden.is_empty() {
                 let id = hidden[*pick % hidden.len()];
                 shadow.minimized.remove(&id);
                 harness.mock_state.os_minimize_window(id, false);
+                return true;
             }
+            false
         }
         WorldAction::ExternalFocus(pick) => {
             let visible: Vec<i32> = shadow
@@ -752,9 +881,26 @@ fn apply_world_action(harness: &mut TestHarness, shadow: &mut Shadow, action: &W
                     .mock_state
                     .focus_window(visible[*pick % visible.len()]);
             }
+            false
         }
-        _ => {}
+        _ => false,
     }
+}
+
+fn known_deminimize_defect_active(harness: &mut TestHarness) -> bool {
+    let world = harness.world();
+    let focused = {
+        let mut q = world.query_filtered::<Entity, With<FocusedMarker>>();
+        q.iter(world).next()
+    };
+    let mut strips = world.query::<(
+        &LayoutStrip,
+        Has<ActiveWorkspaceMarker>,
+        Has<ManualStripOffset>,
+    )>();
+    strips.iter(world).any(|(strip, active, manual_offset)| {
+        active && (manual_offset || focused.is_some_and(|e| strip.maximized(e).is_some()))
+    })
 }
 
 fn run_world_actions(actions: &[WorldAction]) -> Option<String> {
@@ -778,17 +924,19 @@ fn run_world_actions(actions: &[WorldAction]) -> Option<String> {
         next_id: 3,
     };
 
-    if let Err(err) = check_world_invariants(&mut harness, true) {
+    if let Err(err) = check_world_invariants(&mut harness, Some(&shadow), true) {
         return Some(format!("initial state: {err}"));
     }
 
     for (idx, action) in actions.iter().enumerate() {
-        apply_world_action(&mut harness, &mut shadow, action);
+        let defect_precondition = matches!(action, WorldAction::Deminimize(_))
+            && known_deminimize_defect_active(&mut harness);
+        let restored_any = apply_world_action(&mut harness, &mut shadow, action);
         harness.settle();
-        // Known bug discovered by this fuzzer: deminimizing can push a focused window off-screen
-        // (pinned in `bug_repro_deminimize_pushes_focused_maximized_window_offscreen`).
-        let check_viewport = !matches!(action, WorldAction::Deminimize(_));
-        if let Err(err) = check_world_invariants(&mut harness, check_viewport) {
+        // Limit viewport exemption strictly to actual deminimize restores hitting the known
+        // focused-maximized / manual-strip-offset defect (#597).
+        let check_viewport = !(restored_any && defect_precondition);
+        if let Err(err) = check_world_invariants(&mut harness, Some(&shadow), check_viewport) {
             return Some(format!("step {idx} ({action:?}): {err}"));
         }
     }
@@ -1110,7 +1258,7 @@ fn bug_repro_deminimize_pushes_focused_maximized_window_offscreen() {
     harness.settle();
 
     assert_eq!(
-        check_world_invariants(&mut harness, true),
+        check_world_invariants(&mut harness, None, true),
         Ok(()),
         "deminimize pushed focused maximized window out of viewport"
     );
