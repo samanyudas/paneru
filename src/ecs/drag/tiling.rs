@@ -264,6 +264,10 @@ pub(crate) struct NativeResizeStart {
     /// Whether the engine wrote its frame again after the app kept another
     /// one while the engine was done writing.
     reasserted: bool,
+    /// Whether this observation started on an ambiguous same-origin thirds
+    /// rectangle inside `TILED_DROP_WINDOW` that should undo the drop if it
+    /// persists past `NATIVE_RESIZE_SETTLE`.
+    snap_candidate: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -310,7 +314,16 @@ impl NativeResizeStart {
             written: None,
             beside: None,
             reasserted: false,
+            snap_candidate: false,
         }
+    }
+
+    pub(crate) fn snap_candidate(&self) -> bool {
+        self.snap_candidate
+    }
+
+    pub(crate) fn observing_snap_candidate(&self) -> bool {
+        self.snap_candidate && matches!(self.phase, Phase::Observing { .. })
     }
 
     fn with_phase(self, phase: Phase) -> Self {
@@ -669,8 +682,8 @@ impl TilingRestore<'_, '_> {
             && self.displays.iter().any(|(display, dock)| {
                 is_third_tile(margins.shown(frame), display.visible_bounds(dock))
             });
-        let target = (engine || (echo_at_slot && !third_tile))
-            .then(|| resize.map_or(managed.size(), |resize| resize.0));
+        let target =
+            (engine || echo_at_slot).then(|| resize.map_or(managed.size(), |resize| resize.0));
         let tile = self.displays.iter().any(|(display, dock)| {
             is_macos_tile(margins.shown(frame), display.visible_bounds(dock))
         }) || (frame.size() != managed.size()
@@ -711,7 +724,7 @@ impl TilingRestore<'_, '_> {
             if frame.size() == managed.size() {
                 return NativeFrame::Moved;
             }
-            entity_commands.try_insert(NativeResizeStart::new(
+            let mut observing = NativeResizeStart::new(
                 origin.0,
                 managed.size(),
                 strip_x,
@@ -720,7 +733,9 @@ impl TilingRestore<'_, '_> {
                     changed: now,
                     echo: moving.then_some(now),
                 },
-            ));
+            );
+            observing.snap_candidate = third_tile;
+            entity_commands.try_insert(observing);
             return NativeFrame::Deferred;
         };
         // The app caught up with the engine's writes (or a transient echo cleared).
@@ -813,8 +828,11 @@ impl TilingRestore<'_, '_> {
                 // A size that came with a move off every edge of the slot is
                 // an app's size while the user drags the window, not a
                 // resize. `managed` follows the app's own moves, so only the
-                // slot still shows the move.
-                if !kept_an_edge(start.slot(), frame) {
+                // slot still shows the move. A same-origin thirds snap
+                // candidate that persisted past observation also restores.
+                if !kept_an_edge(start.slot(), frame)
+                    || (start.snap_candidate && frame.size() != managed.size())
+                {
                     let hold = start.with_phase(Phase::Holding {
                         until: now + TILE_RESTORE_HOLD,
                     });
@@ -832,6 +850,7 @@ impl TilingRestore<'_, '_> {
                     changed: now,
                     echo: start.echo().or(moving.then_some(now)),
                 },
+                snap_candidate: third_tile,
                 ..start
             });
         }

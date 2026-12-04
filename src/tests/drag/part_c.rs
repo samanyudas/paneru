@@ -5345,3 +5345,58 @@ fn a_delayed_third_snap_after_joining_a_narrower_stack_undoes_the_drop() {
         );
     }
 }
+
+/// Paneru's own width presets include 1/3 columns. When a wider window (e.g.
+/// 600 pt) joins the top of a narrower leftmost stack (300 pt), a transient AX
+/// echo matching a 1/3 display rectangle (`341 x 748`) that clears back to the
+/// landed frame during observation must not undo the drop.
+#[test]
+fn an_in_range_one_third_echo_that_clears_to_landed_does_not_undo_the_drop() {
+    let mut harness = three_columns();
+    for (id, width) in [(0, 300), (1, 600)] {
+        let mut f = frame(harness.world(), id);
+        f.max.x = f.min.x + width;
+        harness.mock_state.update_window(id, |w| w.frame = f);
+        let entity = harness
+            .world()
+            .query::<(Entity, &Window)>()
+            .iter(harness.world())
+            .find_map(|(e, w)| (w.id() == id).then_some(e))
+            .unwrap();
+        harness
+            .world()
+            .get_mut::<crate::ecs::Bounds>(entity)
+            .unwrap()
+            .0
+            .x = width;
+    }
+    harness.advance(SETTLE);
+
+    let into_col0_top = middle_of(harness.world(), 0, 30);
+    press_and_drag(&mut harness, 1, into_col0_top);
+    release(&mut harness, into_col0_top);
+    harness.advance(ms(250));
+    let expected = layout(harness.world());
+    assert_eq!(expected.len(), 2, "window 1 joined column 0");
+    let landed = frame(harness.world(), 1);
+
+    // Transient echo matching a left-third rectangle at the landed origin,
+    // clearing back to the landed frame before observation finishes.
+    let echo = IRect::new(0, 20, 341, 768);
+    harness.mock_state.update_window(1, |w| w.frame = echo);
+    harness
+        .world()
+        .write_message(Event::WindowResized { window_id: 1 });
+    harness.advance(ms(80));
+    harness.mock_state.update_window(1, |w| w.frame = landed);
+    harness
+        .world()
+        .write_message(Event::WindowResized { window_id: 1 });
+    harness.advance(SETTLE);
+
+    assert_eq!(
+        layout(harness.world()),
+        expected,
+        "a transient 1/3-width echo that clears back to landed must not undo the drop"
+    );
+}
