@@ -743,6 +743,9 @@ pub(crate) struct Arrival {
     /// A window is on another display or in no strip, so only a frame write
     /// can carry it home.
     crosses: bool,
+    /// The home gives the column its width, even one the column already
+    /// has, so no share from another display may rescale it.
+    owns_width: bool,
 }
 
 /// Where the remembered columns of `home` go now.
@@ -783,7 +786,8 @@ pub(crate) fn plan(home: CGDirectDisplayID, remembered: &Home, now: &Topology) -
                 return Plan::Wait;
             };
             let width = width.of_viewport(display.viewport.width());
-            let resize = (crosses || remembered.returning)
+            let owns_width = crosses || remembered.returning;
+            let resize = owns_width
                 && windows
                     .iter()
                     .any(|window| (now.windows[window].width - width).abs() > WIDTH_TOLERANCE);
@@ -796,6 +800,7 @@ pub(crate) fn plan(home: CGDirectDisplayID, remembered: &Home, now: &Topology) -
                 column,
                 size: resize.then(|| Size::new(width, display.viewport.height())),
                 crosses,
+                owns_width,
             });
         }
     }
@@ -812,6 +817,7 @@ impl Arrival {
             column,
             size: Some(size),
             crosses: true,
+            owns_width: true,
         }
     }
 }
@@ -826,6 +832,7 @@ pub(crate) fn apply(world: &mut World, arrivals: Vec<Arrival>) -> HashSet<Worksp
         column,
         size,
         crosses,
+        owns_width,
     } in arrivals
     {
         let members = column.windows();
@@ -864,10 +871,12 @@ pub(crate) fn apply(world: &mut World, arrivals: Vec<Arrival>) -> HashSet<Worksp
                 size_for_arrival(*member, size, &mut world.commands());
             }
         }
-        if crosses || size.is_some() {
+        if owns_width {
             // The layout refresh after this pass would otherwise give the
             // windows the shares of the display they left.
             forget_orphaned_widths(world, &members);
+        }
+        if crosses || size.is_some() {
             // Holds the windows against the topology read this pass queues,
             // which still lists them in the Space they are leaving.
             world
@@ -998,6 +1007,7 @@ mod tests {
             column: column(windows),
             size: None,
             crosses,
+            owns_width: crosses,
         }
     }
 
@@ -1165,7 +1175,13 @@ mod tests {
         remembered.returning = true;
         assert_eq!(
             plan(HOME, &remembered, &now),
-            Plan::Apply(vec![resized(arrival(strip, 0, &[a], false), HALF)])
+            Plan::Apply(vec![resized(
+                Arrival {
+                    owns_width: true,
+                    ..arrival(strip, 0, &[a], false)
+                },
+                HALF
+            )])
         );
     }
 

@@ -8,7 +8,7 @@ use bevy::ecs::change_detection::DetectChangesMut;
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
-use bevy::ecs::query::{Has, Without};
+use bevy::ecs::query::{Has, With, Without};
 use bevy::ecs::system::RunSystemOnce;
 use bevy::ecs::world::World;
 use bevy::math::IRect;
@@ -19,9 +19,9 @@ use super::display_homes::{Arrival, WIDTH_TOLERANCE, apply};
 use super::layout::LayoutStrip;
 use super::native_membership::{NativeMembership, shown_on_another_display};
 use super::{
-    Bounds, DockPosition, LayoutPosition, NativeFullscreenMarker, Position, RepositionMarker,
-    ResizeMarker, SelectedVirtualMarker, SpawnCommandsExt, Unmanaged, VerifyWindowPosition,
-    WindowProperties,
+    Bounds, DockPosition, FocusedMarker, LayoutPosition, NativeFullscreenMarker, Position,
+    RepositionMarker, ResizeMarker, SelectedVirtualMarker, SpawnCommandsExt, Unmanaged,
+    VerifyWindowPosition, WindowProperties,
 };
 use crate::config::{Config, DisplayTarget};
 use crate::manager::{Application, Display, Origin, Size, Window, WindowManager};
@@ -205,7 +205,7 @@ fn tiled_to_display(
         return;
     };
     if source_display == display {
-        hold_if_shown_elsewhere(world, entity, source, display);
+        hold_if_shown_elsewhere(world, entity, source, display, properties);
         return;
     }
     let Some(id) = world.get::<Display>(display).map(Display::id) else {
@@ -253,13 +253,19 @@ fn tiled_to_display(
     for space in apply(world, vec![Arrival::crossing(target, gap, column, size)]) {
         compact_workspace_strips(world, space);
     }
-    hold_on_display(world, entity, members);
+    hold_on_display(world, entity, members, target, properties);
 }
 
 /// Moves `entity`, already in a strip of `display`, onto it when its frame is
 /// still on another display: a new window whose Space macOS had yet to list
 /// joins the active strip, which can be on another display than its frame.
-fn hold_if_shown_elsewhere(world: &mut World, entity: Entity, strip: Entity, display: Entity) {
+fn hold_if_shown_elsewhere(
+    world: &mut World,
+    entity: Entity,
+    strip: Entity,
+    display: Entity,
+    properties: &WindowProperties,
+) {
     let members = world
         .get::<LayoutStrip>(strip)
         .and_then(|strip| strip.tab_group(entity))
@@ -277,26 +283,60 @@ fn hold_if_shown_elsewhere(world: &mut World, entity: Entity, strip: Entity, dis
             layout.set_changed();
         }
     }
-    hold_on_display(world, entity, members);
+    hold_on_display(world, entity, members, strip, properties);
 }
 
 /// Keeps `members`, which a rule just put in a strip of another display, on
 /// that display. A newly launched app can drop the first frame write, and an
 /// app such as T3 Code or Notion puts its window back on the display it
 /// opened on for about a second, so the write is checked and the window is
-/// sent back while the placement holds. The strip scrolls the window into
-/// view, as a display that is already full would otherwise tuck it past its
-/// edge.
-fn hold_on_display(world: &mut World, entity: Entity, members: Vec<Entity>) {
+/// sent back while the placement holds. The strip `target` scrolls the
+/// window into view, as a display that is already full would otherwise tuck
+/// it past its edge, unless that would scroll away the focused window, which
+/// keeps focus. The window then waits past the edge, and macOS files it in
+/// the display's Space once it scrolls into view.
+fn hold_on_display(
+    world: &mut World,
+    entity: Entity,
+    members: Vec<Entity>,
+    target: Entity,
+    properties: &WindowProperties,
+) {
     for &member in &members {
         world
             .entity_mut(member)
             .insert(VerifyWindowPosition::default());
     }
+    let shown = takes_focus(world, entity, properties)
+        || focused_in(world, target).is_none_or(|focused| members.contains(&focused));
     world
         .resource_mut::<NativeMembership>()
         .placed(members, None, true);
-    world.commands().ensure_visible(entity);
+    if shown {
+        world.commands().ensure_visible(entity);
+    }
+}
+
+/// The focused window, when the strip `strip` holds it.
+fn focused_in(world: &mut World, strip: Entity) -> Option<Entity> {
+    let focused = world
+        .query_filtered::<Entity, With<FocusedMarker>>()
+        .single(world)
+        .ok()?;
+    world
+        .get::<LayoutStrip>(strip)
+        .is_some_and(|strip| strip.contains(focused))
+        .then_some(focused)
+}
+
+/// Whether the window `entity` takes focus as it opens: its app is frontmost,
+/// and its rule lets it.
+fn takes_focus(world: &World, entity: Entity, properties: &WindowProperties) -> bool {
+    !properties.dont_focus()
+        && world
+            .get::<ChildOf>(entity)
+            .and_then(|app| world.get::<Application>(app.parent()))
+            .is_some_and(|app| app.is_frontmost())
 }
 
 /// Moves floating `entity` inside the usable area of `display`: into the

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use bevy::prelude::*;
 
+use crate::assert_focused;
 use crate::commands::Side;
 use crate::config::Config;
 use crate::ecs::layout::LayoutStrip;
@@ -2867,6 +2868,54 @@ fn a_width_set_while_unplugged_gives_way_to_the_width_the_monitor_had() {
 }
 
 #[test]
+fn a_width_that_already_matches_stays_when_the_monitor_returns_on_the_final_pass() {
+    let mut harness = half_and_half(Config::default());
+    unplug_zeb(
+        &mut harness,
+        EXT,
+        zeb_bounds(),
+        vec![EXT_SPACE, BUILTIN_SPACE],
+        &[50, 51, 52],
+    );
+    // A width command sets window 50 to the width it had on the monitor.
+    let entity = find_window_entity(50, harness.world());
+    let world = harness.world();
+    let size = world.get::<crate::ecs::Bounds>(entity).expect("bounds").0;
+    crate::ecs::SpawnCommandsExt::resize_entity(&mut world.commands(), entity, size.with_x(960));
+    harness.advance(SETTLE);
+    assert_widths_near(&harness, &[50], 960);
+
+    // The first pass of the burst still finds the monitor absent.
+    harness
+        .world()
+        .write_message(Event::DisplayConfigured { display_id: EXT });
+    harness.advance(Duration::from_millis(500));
+    // macOS lists the monitor before the final pass, and gives it back its
+    // own Space, with the windows.
+    harness
+        .mock_state
+        .add_display(EXT, zeb_bounds(), vec![EXT_SPACE]);
+    harness
+        .mock_state
+        .add_display(BUILTIN, builtin_below_zeb(), vec![BUILTIN_SPACE]);
+    carry(
+        &harness,
+        &[50, 51, 52],
+        builtin_alone_bounds(),
+        zeb_bounds(),
+    );
+    carry(&harness, &[10], builtin_alone_bounds(), builtin_below_zeb());
+    harness.advance(SETTLE);
+
+    assert_eq!(
+        layout_on(harness.world(), EXT_SPACE),
+        (EXT, vec![vec![50], vec![51, 52]])
+    );
+    assert_columns_fit(&mut harness, EXT_SPACE, &[50, 51, 52], 960, 1920);
+    assert_reachable(harness.world());
+}
+
+#[test]
 fn a_monitor_that_goes_during_a_resize_comes_back_with_the_new_width() {
     let mut harness = half_and_half(Config::default());
     // A width command asked for a third of the monitor, and the app is still
@@ -3101,4 +3150,73 @@ fn a_window_waiting_for_its_level_check_goes_to_its_rule_display() {
         assert_shown_on_zeb(&mut harness, id);
         assert_reachable(harness.world());
     }
+}
+
+const BACKGROUND_TO_EXTERNAL: &str = r#"
+[options]
+[bindings]
+[windows.background]
+title = '^Window 65$'
+display = "external"
+"#;
+
+#[test]
+fn a_window_a_rule_routes_to_the_active_display_keeps_the_focused_window_in_view() {
+    let mut harness = TestHarness::new().with_config(config(BACKGROUND_TO_EXTERNAL));
+    harness
+        .mock_state
+        .add_display(BUILTIN, builtin_below_zeb(), vec![BUILTIN_SPACE]);
+    harness
+        .mock_state
+        .add_display(EXT, zeb_bounds(), vec![EXT_SPACE]);
+    identify_displays(&harness);
+    harness.mock_state.activate_display(EXT);
+    harness.mock_state.set_spaces_follow_frames(true);
+    spawn_columns(&harness, BUILTIN_SPACE, &[10], builtin_below_zeb(), 1024);
+    spawn_columns(&harness, EXT_SPACE, &[50], zeb_bounds(), 1920);
+    harness.advance(Duration::from_secs(2));
+    harness.mock_state.focus_window(50);
+    harness.advance(Duration::from_secs(1));
+    assert_focused!(harness.world(), 50);
+    assert_shown_on_zeb(&mut harness, 50);
+
+    // An app in the background opens a full-width window on the built-in
+    // display.
+    let pid = TEST_PROCESS_ID + 1;
+    harness
+        .mock_state
+        .spawn_app(pid, "com.test.background", "Background");
+    harness
+        .mock_state
+        .update_app(pid, |app| app.is_frontmost = false);
+    let app = harness.mock_state.create_application(pid);
+    harness.world().spawn(app);
+    let origin = builtin_below_zeb().min + IVec2::new(0, TEST_MENUBAR_HEIGHT);
+    let window = harness.mock_state.spawn_window(
+        pid,
+        BUILTIN_SPACE,
+        65,
+        IRect::from_corners(origin, builtin_below_zeb().max),
+    );
+    harness
+        .world()
+        .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
+    harness.advance(SETTLE);
+
+    assert_eq!(
+        layout_on(harness.world(), EXT_SPACE),
+        (EXT, vec![vec![50], vec![65]]),
+        "window 65 joins the strip of the 27-inch monitor"
+    );
+    assert_focused!(harness.world(), 50);
+    assert_shown_on_zeb(&mut harness, 50);
+
+    // Window 65 waits past the monitor's edge, and comes into view there, in
+    // the monitor's Space, once it takes focus.
+    harness.mock_state.activate_app(pid);
+    harness.mock_state.focus_window(65);
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), 65);
+    assert_shown_on_zeb(&mut harness, 65);
+    assert_reachable(harness.world());
 }
