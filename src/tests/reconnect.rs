@@ -2314,9 +2314,11 @@ fn rules_width_is_not_overwritten_when_a_space_changes_display_on_final_pass() {
     let mut harness = two_displays_with_rules();
     unplug_external(&mut harness, BuiltinSpace::Survives);
     // Size window 12 on the narrower built-in display to 1280 px (exact half
-    // of EXT's 2560 px viewport). When BUILTIN_SPACE moves onto EXT, refresh
-    // queues a scaled ResizeMarker (~1600 px) while Bounds.x is already 1280.
-    // The width = 0.5 rule must inspect the pending ResizeMarker and override it.
+    // of EXT's 2560 px viewport). Keep BUILTIN_SPACE on BUILTIN through
+    // Pass::First, then move BUILTIN_SPACE onto EXT before Pass::Final so
+    // refresh_display_layout queues a scaled ResizeMarker (~1600 px) in the
+    // exact same frame that apply_after_display_change runs while Bounds.x is
+    // still 1280.
     let target_half = ext_bounds().width() / 2;
     let entity = find_window_entity(12, harness.world());
     harness.mock_state.update_window(12, |window| {
@@ -2325,7 +2327,45 @@ fn rules_width_is_not_overwritten_when_a_space_changes_display_on_final_pass() {
     if let Some(mut bounds) = harness.world().get_mut::<crate::ecs::Bounds>(entity) {
         bounds.0.x = target_half;
     }
-    replug_external(&mut harness, BuiltinSpace::Survives, &ALL);
+
+    harness
+        .world()
+        .write_message(Event::DisplayConfigured { display_id: EXT });
+    harness.advance(Duration::from_millis(20));
+    harness
+        .mock_state
+        .add_display(EXT, ext_bounds(), vec![EXT_SPACE]);
+    harness
+        .mock_state
+        .add_display(BUILTIN, builtin_bounds(), vec![BUILTIN_SPACE]);
+    carry(
+        &harness,
+        &[50, 51, 52, 53],
+        builtin_alone_bounds(),
+        ext_bounds(),
+    );
+    carry(
+        &harness,
+        &[10, 11, 12],
+        builtin_alone_bounds(),
+        builtin_bounds(),
+    );
+    harness
+        .world()
+        .write_message(Event::DisplayAdded { display_id: EXT });
+    // Advance past Pass::First (350 ms) while still before Pass::Final.
+    harness.advance(Duration::from_millis(500));
+
+    // Move BUILTIN_SPACE onto EXT right before Pass::Final runs.
+    harness
+        .mock_state
+        .add_display(EXT, ext_bounds(), vec![EXT_SPACE, BUILTIN_SPACE]);
+    harness
+        .mock_state
+        .add_display(BUILTIN, builtin_bounds(), vec![NEW_BUILTIN_SPACE]);
+    carry(&harness, &[10, 11, 12], builtin_bounds(), ext_bounds());
+    harness.advance(SETTLE);
+
     assert_widths_near(&harness, &[12], target_half);
 }
 
