@@ -1451,6 +1451,7 @@ fn on_monitor_b(width: i32) -> i32 {
     width * monitor_b_bounds().width() / ext_bounds().width()
 }
 
+#[track_caller]
 fn assert_widths_near(harness: &TestHarness, ids: &[WinID], expected: i32) {
     for (id, width) in ids.iter().zip(widths(harness, ids)) {
         assert!(
@@ -2396,4 +2397,536 @@ fn display_rule_does_not_insert_into_a_native_fullscreen_strip() {
 
     // Window 50 must remain on EXT rather than corrupting the fullscreen strip.
     assert_eq!(display_of(harness.world(), 50), EXT);
+}
+
+// Columns that keep their share of the display when it changes width: the
+// 50% and 50% layout of two columns, one of them a stack, must still fill the
+// display exactly, never more.
+
+/// A 27-inch monitor at 1920 points, as Sam's `ZEB-S27A` is.
+fn zeb_bounds() -> IRect {
+    IRect::new(0, 0, 1920, 1080)
+}
+
+/// The built-in display below the 27-inch monitor.
+fn builtin_below_zeb() -> IRect {
+    IRect::new(0, 1080, 2048, 2412)
+}
+
+/// A 24-inch monitor at a scaling of 1728 points.
+fn monitor_c_scaled() -> IRect {
+    IRect::new(0, 0, 1728, 972)
+}
+
+/// Built-in display below a monitor of `above`.
+fn builtin_below(above: IRect) -> IRect {
+    IRect::new(0, above.max.y, 2048, above.max.y + 1332)
+}
+
+fn spawn_columns(
+    harness: &TestHarness,
+    space: WorkspaceId,
+    ids: &[WinID],
+    bounds: IRect,
+    width: i32,
+) {
+    for (i, &id) in (0..).zip(ids) {
+        let x = bounds.min.x + i * width;
+        let y = bounds.min.y + TEST_MENUBAR_HEIGHT;
+        harness.mock_state.spawn_window(
+            TEST_PROCESS_ID,
+            space,
+            id,
+            IRect::new(x, y, x + width, bounds.max.y),
+        );
+    }
+}
+
+/// The 27-inch monitor, the main display, shows `[50] [51 52]` at 50% each.
+/// The built-in display below it shows `[10]`.
+fn half_and_half(config: Config) -> TestHarness {
+    let mut harness = TestHarness::new().with_config(config);
+    harness
+        .mock_state
+        .add_display(BUILTIN, builtin_below_zeb(), vec![BUILTIN_SPACE]);
+    harness
+        .mock_state
+        .add_display(EXT, zeb_bounds(), vec![EXT_SPACE]);
+    identify_displays(&harness);
+    harness.mock_state.activate_display(EXT);
+    harness.mock_state.set_spaces_follow_frames(true);
+    spawn_columns(&harness, BUILTIN_SPACE, &[10], builtin_below_zeb(), 1024);
+    spawn_columns(&harness, EXT_SPACE, &[50, 51, 52], zeb_bounds(), 960);
+    harness.advance(Duration::from_secs(2));
+    stack_onto_left(&mut harness, 52);
+    harness.advance(Duration::from_secs(2));
+    assert_eq!(
+        layout_on(harness.world(), EXT_SPACE),
+        (EXT, vec![vec![50], vec![51, 52]])
+    );
+    assert_widths_near(&harness, &[50, 51, 52], 960);
+    harness
+}
+
+/// The width each column of `space`'s shown strip is taking, the target of
+/// a resize still under way included.
+fn column_widths(world: &mut World, space: WorkspaceId) -> Vec<i32> {
+    let strip = world
+        .query_filtered::<&LayoutStrip, With<SelectedVirtualMarker>>()
+        .iter(world)
+        .find(|strip| strip.id() == space)
+        .unwrap_or_else(|| panic!("no shown strip for Space {space}"))
+        .clone();
+    strip
+        .columns()
+        .filter_map(|column| column.window_iter().next())
+        .map(|top| {
+            world
+                .get::<crate::ecs::ResizeMarker>(top)
+                .map(|resize| resize.0.x)
+                .or_else(|| world.get::<crate::ecs::Bounds>(top).map(|b| b.0.x))
+                .expect("a sized window")
+        })
+        .collect()
+}
+
+/// Every column of `space` is `expected` wide, and the columns together fit
+/// the `viewport` width, both as the engine has them and as the app shows them.
+#[track_caller]
+fn assert_columns_fit(
+    harness: &mut TestHarness,
+    space: WorkspaceId,
+    ids: &[WinID],
+    expected: i32,
+    viewport: i32,
+) {
+    let columns = column_widths(harness.world(), space);
+    for width in &columns {
+        assert!(
+            (width - expected).abs() <= 2,
+            "columns {columns:?} are not {expected} wide"
+        );
+    }
+    let total: i32 = columns.iter().sum();
+    assert!(
+        total <= viewport,
+        "columns {columns:?} take {total} of a {viewport} point display"
+    );
+    assert_widths_near(harness, ids, expected);
+}
+
+/// Starts each window of `ids` resizing to `target` from `from`, and keeps
+/// the resize in flight, as when the app is too busy to take the write: the
+/// engine has asked for `target`, and the window is still `from` wide.
+fn resize_in_flight(harness: &mut TestHarness, ids: &[WinID], from: i32, target: i32) {
+    for &id in ids {
+        let world = harness.world();
+        let entity = find_window_entity(id, world);
+        let size = world.get::<crate::ecs::Bounds>(entity).expect("bounds").0;
+        world
+            .entity_mut(entity)
+            .insert((
+                crate::ecs::Bounds(size.with_x(from)),
+                crate::ecs::ResizeMarker(size.with_x(target)),
+            ))
+            .remove::<crate::ecs::ease::SizeEase>();
+        harness.mock_state.update_window(id, |window| {
+            window.frame.max.x = window.frame.min.x + from;
+        });
+    }
+}
+
+/// Lets every resize held by [`resize_in_flight`] go on.
+fn release_resizes(harness: &mut TestHarness) {
+    let world = harness.world();
+    let held = world
+        .query_filtered::<Entity, (
+            With<crate::ecs::ResizeMarker>,
+            Without<crate::ecs::ease::SizeEase>,
+        )>()
+        .iter(world)
+        .collect::<Vec<_>>();
+    for entity in held {
+        world
+            .entity_mut(entity)
+            .insert(crate::ecs::ease::SizeEase::default());
+    }
+    harness.advance(SETTLE);
+}
+
+/// `monitor` goes, and macOS moves its Space to the built-in display, which
+/// becomes the main display at the origin with `spaces`.
+fn unplug_zeb(
+    harness: &mut TestHarness,
+    monitor: u32,
+    bounds: IRect,
+    spaces: Vec<WorkspaceId>,
+    carried: &[WinID],
+) {
+    harness.world().write_message(Event::DisplayConfigured {
+        display_id: monitor,
+    });
+    harness.advance(Duration::from_millis(20));
+    harness.mock_state.remove_display(monitor);
+    carry(harness, carried, bounds, builtin_alone_bounds());
+    carry(
+        harness,
+        &[10],
+        builtin_below(bounds),
+        builtin_alone_bounds(),
+    );
+    harness
+        .mock_state
+        .add_display(BUILTIN, builtin_alone_bounds(), spaces);
+    harness.world().write_message(Event::DisplayRemoved {
+        display_id: monitor,
+    });
+    harness.advance(SETTLE);
+}
+
+/// `monitor` arrives as the main display with a new empty Space `space`, and
+/// the built-in display moves below it with `builtin_spaces`.
+fn plug_monitor(
+    harness: &mut TestHarness,
+    monitor: u32,
+    bounds: IRect,
+    space: WorkspaceId,
+    builtin_spaces: Vec<WorkspaceId>,
+) {
+    harness.world().write_message(Event::DisplayConfigured {
+        display_id: monitor,
+    });
+    harness.advance(Duration::from_millis(20));
+    harness.mock_state.add_display(monitor, bounds, vec![space]);
+    harness
+        .mock_state
+        .add_display(BUILTIN, builtin_below(bounds), builtin_spaces);
+    carry(
+        harness,
+        &[10, 50, 51, 52],
+        builtin_alone_bounds(),
+        builtin_below(bounds),
+    );
+    harness
+        .world()
+        .write_message(Event::SpaceCreated { space_id: space });
+    harness.world().write_message(Event::DisplayAdded {
+        display_id: monitor,
+    });
+    harness.advance(Duration::from_millis(100));
+    harness.mock_state.os_activate_display(monitor);
+    harness.advance(SETTLE);
+}
+
+#[test]
+fn half_and_half_columns_fit_each_monitor_a_transfer_gives_them_to() {
+    let mut harness = half_and_half(config(
+        "[options]\nportable_display_transfer = true\n[bindings]\n",
+    ));
+    unplug_zeb(
+        &mut harness,
+        EXT,
+        zeb_bounds(),
+        vec![EXT_SPACE, BUILTIN_SPACE],
+        &[50, 51, 52],
+    );
+    assert_eq!(
+        layout_on(harness.world(), EXT_SPACE),
+        (BUILTIN, vec![vec![50], vec![51, 52]])
+    );
+    assert_columns_fit(&mut harness, EXT_SPACE, &[50, 51, 52], 1024, 2048);
+
+    // The app is still 960 wide when a 27-inch monitor of the same width
+    // takes the place of the first one.
+    resize_in_flight(&mut harness, &[50, 51, 52], 960, 1024);
+    harness.mock_state.set_display_metadata(
+        MONITOR_B,
+        Some("MONITOR-B-UUID"),
+        Some("Monitor B"),
+        false,
+    );
+    plug_monitor(
+        &mut harness,
+        MONITOR_B,
+        zeb_bounds(),
+        B_SPACE,
+        vec![EXT_SPACE, BUILTIN_SPACE],
+    );
+    release_resizes(&mut harness);
+    assert_eq!(
+        layout_on(harness.world(), B_SPACE),
+        (MONITOR_B, vec![vec![50], vec![51, 52]])
+    );
+    assert_columns_fit(&mut harness, B_SPACE, &[50, 51, 52], 960, 1920);
+
+    // The 24-inch monitor at another scaling takes its place in turn.
+    unplug_zeb(
+        &mut harness,
+        MONITOR_B,
+        zeb_bounds(),
+        vec![B_SPACE, EXT_SPACE, BUILTIN_SPACE],
+        &[50, 51, 52],
+    );
+    assert_columns_fit(&mut harness, B_SPACE, &[50, 51, 52], 1024, 2048);
+    harness.mock_state.set_display_metadata(
+        MONITOR_C,
+        Some("MONITOR-C-UUID"),
+        Some("Monitor C"),
+        false,
+    );
+    plug_monitor(
+        &mut harness,
+        MONITOR_C,
+        monitor_c_scaled(),
+        C_SPACE,
+        vec![B_SPACE, EXT_SPACE, BUILTIN_SPACE],
+    );
+    assert_eq!(
+        layout_on(harness.world(), C_SPACE),
+        (MONITOR_C, vec![vec![50], vec![51, 52]])
+    );
+    assert_columns_fit(&mut harness, C_SPACE, &[50, 51, 52], 864, 1728);
+    assert_reachable(harness.world());
+}
+
+#[test]
+fn half_and_half_columns_fit_their_monitor_when_it_returns_during_a_resize() {
+    let mut harness = half_and_half(Config::default());
+    unplug_zeb(
+        &mut harness,
+        EXT,
+        zeb_bounds(),
+        vec![EXT_SPACE, BUILTIN_SPACE],
+        &[50, 51, 52],
+    );
+    assert_columns_fit(&mut harness, EXT_SPACE, &[50, 51, 52], 1024, 2048);
+
+    // The app is still 960 wide when the monitor returns. macOS leaves its
+    // Space on the built-in display and gives it a new one.
+    resize_in_flight(&mut harness, &[50, 51, 52], 960, 1024);
+    plug_monitor(
+        &mut harness,
+        EXT,
+        zeb_bounds(),
+        NEW_BUILTIN_SPACE,
+        vec![EXT_SPACE, BUILTIN_SPACE],
+    );
+    release_resizes(&mut harness);
+
+    assert_eq!(
+        layout_on(harness.world(), NEW_BUILTIN_SPACE),
+        (EXT, vec![vec![50], vec![51, 52]])
+    );
+    assert_columns_fit(&mut harness, NEW_BUILTIN_SPACE, &[50, 51, 52], 960, 1920);
+    assert_reachable(harness.world());
+}
+
+/// macOS gives the 27-inch monitor a new resolution or scaling in place: the
+/// display keeps its id and Space, and only its size changes.
+fn rescale_zeb(harness: &mut TestHarness, bounds: IRect) {
+    harness.mock_state.set_display_bounds(EXT, bounds);
+    harness
+        .mock_state
+        .set_display_bounds(BUILTIN, builtin_below(bounds));
+    carry(harness, &[10], builtin_below_zeb(), builtin_below(bounds));
+    harness
+        .world()
+        .write_message(Event::DisplayResized { display_id: EXT });
+    harness.advance(SETTLE);
+}
+
+#[test]
+fn half_and_half_columns_rescale_once_when_their_display_changes_scaling() {
+    let mut harness = half_and_half(Config::default());
+
+    rescale_zeb(&mut harness, monitor_c_scaled());
+    assert_eq!(
+        layout_on(harness.world(), EXT_SPACE),
+        (EXT, vec![vec![50], vec![51, 52]])
+    );
+    assert_columns_fit(&mut harness, EXT_SPACE, &[50, 51, 52], 864, 1728);
+    assert_widths_near(&harness, &[10], 1024);
+
+    rescale_zeb(&mut harness, zeb_bounds());
+    assert_columns_fit(&mut harness, EXT_SPACE, &[50, 51, 52], 960, 1920);
+    assert_widths_near(&harness, &[10], 1024);
+    assert_reachable(harness.world());
+}
+
+const SWAP_DISPLAYS: &str = r#"
+[options]
+display_layout_policy = "rules"
+[bindings]
+[windows.w10]
+title = "^Window 10$"
+display = "external"
+[windows.w50]
+title = "^Window 50$"
+display = "built-in"
+"#;
+
+#[test]
+fn a_rule_moves_a_window_at_the_width_it_is_resizing_to() {
+    let mut harness = two_displays();
+    harness.world().insert_resource(config(SWAP_DISPLAYS));
+    // Window 10 is resizing to half the built-in display, and window 50 to
+    // half the external display, when a display change applies the rules.
+    resize_in_flight(&mut harness, &[10], 956, builtin_bounds().width() / 2);
+    resize_in_flight(&mut harness, &[50], 1024, ext_bounds().width() / 2);
+    harness
+        .world()
+        .write_message(Event::DisplayConfigured { display_id: EXT });
+    harness.advance(SETTLE);
+    release_resizes(&mut harness);
+
+    let world = harness.world();
+    assert_eq!(display_of(world, 10), EXT);
+    assert_eq!(display_of(world, 50), BUILTIN);
+    assert_widths_near(&harness, &[10], ext_bounds().width() / 2);
+    assert_widths_near(&harness, &[50], builtin_bounds().width() / 2);
+    assert_reachable(harness.world());
+}
+
+#[test]
+fn a_window_macos_moves_to_a_wider_display_keeps_its_share_of_the_display() {
+    let mut harness = half_and_half(Config::default());
+    // The window menu's "Move to Built-in Retina Display" moves window 50
+    // into the built-in display's Space, at the width it had.
+    harness
+        .mock_state
+        .update_window(50, |window| window.workspace_id = BUILTIN_SPACE);
+    let origin = builtin_below_zeb().min + IVec2::new(200, TEST_MENUBAR_HEIGHT);
+    harness.mock_state.os_move_window(50, origin);
+    harness.advance(SETTLE);
+
+    assert_eq!(
+        layout_on(harness.world(), BUILTIN_SPACE),
+        (BUILTIN, vec![vec![10], vec![50]])
+    );
+    assert_widths_near(&harness, &[50], 1024);
+    assert_eq!(
+        layout_on(harness.world(), EXT_SPACE),
+        (EXT, vec![vec![51, 52]])
+    );
+    assert_widths_near(&harness, &[51, 52], 960);
+    assert_reachable(harness.world());
+}
+
+#[test]
+fn a_width_set_while_unplugged_gives_way_to_the_width_the_monitor_had() {
+    let mut harness = half_and_half(Config::default());
+    unplug_zeb(
+        &mut harness,
+        EXT,
+        zeb_bounds(),
+        vec![EXT_SPACE, BUILTIN_SPACE],
+        &[50, 51, 52],
+    );
+    let entity = find_window_entity(50, harness.world());
+    let world = harness.world();
+    let size = world.get::<crate::ecs::Bounds>(entity).expect("bounds").0;
+    crate::ecs::SpawnCommandsExt::resize_entity(&mut world.commands(), entity, size.with_x(614));
+    harness.advance(SETTLE);
+    assert_widths_near(&harness, &[50], 614);
+
+    // macOS gives the monitor back its own Space, with the windows.
+    harness
+        .world()
+        .write_message(Event::DisplayConfigured { display_id: EXT });
+    harness.advance(Duration::from_millis(20));
+    harness
+        .mock_state
+        .add_display(EXT, zeb_bounds(), vec![EXT_SPACE]);
+    harness
+        .mock_state
+        .add_display(BUILTIN, builtin_below_zeb(), vec![BUILTIN_SPACE]);
+    carry(
+        &harness,
+        &[50, 51, 52],
+        builtin_alone_bounds(),
+        zeb_bounds(),
+    );
+    carry(&harness, &[10], builtin_alone_bounds(), builtin_below_zeb());
+    harness
+        .world()
+        .write_message(Event::DisplayAdded { display_id: EXT });
+    harness.advance(Duration::from_millis(100));
+    harness.mock_state.os_activate_display(EXT);
+    // The first pass of the burst already gives the windows their widths,
+    // with no detour through the share window 50 had while unplugged.
+    harness.advance(Duration::from_millis(500));
+    assert_columns_fit(&mut harness, EXT_SPACE, &[50, 51, 52], 960, 1920);
+    harness.advance(SETTLE);
+
+    assert_eq!(
+        layout_on(harness.world(), EXT_SPACE),
+        (EXT, vec![vec![50], vec![51, 52]])
+    );
+    assert_columns_fit(&mut harness, EXT_SPACE, &[50, 51, 52], 960, 1920);
+    assert_reachable(harness.world());
+}
+
+#[test]
+fn a_monitor_that_goes_during_a_resize_comes_back_with_the_new_width() {
+    let mut harness = half_and_half(Config::default());
+    // A width command asked for a third of the monitor, and the app is still
+    // 960 wide when the monitor goes.
+    resize_in_flight(&mut harness, &[50], 960, 640);
+    unplug_zeb(
+        &mut harness,
+        EXT,
+        zeb_bounds(),
+        vec![EXT_SPACE, BUILTIN_SPACE],
+        &[50, 51, 52],
+    );
+    release_resizes(&mut harness);
+    assert_widths_near(&harness, &[50], 683);
+
+    plug_monitor(
+        &mut harness,
+        EXT,
+        zeb_bounds(),
+        NEW_BUILTIN_SPACE,
+        vec![EXT_SPACE, BUILTIN_SPACE],
+    );
+    assert_eq!(
+        layout_on(harness.world(), NEW_BUILTIN_SPACE),
+        (EXT, vec![vec![50], vec![51, 52]])
+    );
+    assert_widths_near(&harness, &[50], 640);
+    assert_widths_near(&harness, &[51, 52], 960);
+    assert_reachable(harness.world());
+}
+
+#[test]
+fn a_space_that_leaves_the_builtin_display_as_it_changes_scaling_keeps_its_share() {
+    let mut harness = half_and_half(config(KEEP));
+    // In one scan, the built-in display takes a scaling with less space, and
+    // macOS moves its Space to the 27-inch monitor.
+    let scaled = IRect::new(0, 1080, 1800, 2250);
+    harness.world().write_message(Event::DisplayConfigured {
+        display_id: BUILTIN,
+    });
+    harness.advance(Duration::from_millis(20));
+    harness
+        .mock_state
+        .add_display(BUILTIN, scaled, vec![NEW_BUILTIN_SPACE]);
+    harness
+        .mock_state
+        .add_display(EXT, zeb_bounds(), vec![EXT_SPACE, BUILTIN_SPACE]);
+    carry(&harness, &[10], builtin_below_zeb(), zeb_bounds());
+    harness.world().write_message(Event::SpaceCreated {
+        space_id: NEW_BUILTIN_SPACE,
+    });
+    harness.world().write_message(Event::DisplayResized {
+        display_id: BUILTIN,
+    });
+    harness.advance(SETTLE);
+
+    assert_eq!(
+        layout_on(harness.world(), BUILTIN_SPACE),
+        (EXT, vec![vec![10]])
+    );
+    assert_widths_near(&harness, &[10], 960);
+    assert_reachable(harness.world());
 }

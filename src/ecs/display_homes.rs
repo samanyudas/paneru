@@ -29,12 +29,14 @@ use bevy::math::IRect;
 use objc2_core_graphics::CGDirectDisplayID;
 use tracing::{debug, warn};
 
-use super::display::{compact_workspace_strips, size_for_arrival};
+use super::display::{
+    compact_workspace_strips, forget_orphaned_widths, pending_size, size_for_arrival,
+};
 use super::layout::{DetachedColumn, LayoutStrip, ViewportShare};
 use super::native_membership::NativeMembership;
 use super::shown_space::ShownSpaceCheck;
 use super::{
-    Bounds, DockPosition, FocusedMarker, Initializing, NativeFullscreenMarker,
+    Bounds, DockPosition, FocusedMarker, Initializing, NativeFullscreenMarker, ResizeMarker,
     SelectedVirtualMarker, SpawnCommandsExt, Unmanaged,
 };
 use crate::config::{Config, DisplayLayoutPolicy};
@@ -501,7 +503,7 @@ fn remember(
                 .filter_map(|index| strip.copy_column(index))
                 .filter_map(|column| column.retain(|window| managed(world, window)))
                 .filter_map(|column| {
-                    let width = world.get::<Bounds>(column.top()?)?.0.x;
+                    let width = pending_size(world, column.top()?)?.x;
                     Some(RememberedColumn {
                         column,
                         width: ViewportShare::of(width, viewport.width()),
@@ -572,6 +574,8 @@ struct WindowNow {
     /// `None` for a window whose Space macOS destroyed, before a native
     /// read placed it.
     strip: Option<Entity>,
+    /// The width the window is taking: the target of a resize still under
+    /// way, else its width now. A resize the restore leaves alone runs on.
     width: i32,
 }
 
@@ -649,13 +653,13 @@ impl Topology {
             })
             .collect();
         let windows = world
-            .query_filtered::<(Entity, &Bounds), (With<Window>, Without<Unmanaged>)>()
+            .query_filtered::<(Entity, &Bounds, Option<&ResizeMarker>), (With<Window>, Without<Unmanaged>)>()
             .iter(world)
-            .filter(|(window, _)| !fullscreen.contains(window))
-            .map(|(window, bounds)| {
+            .filter(|(window, _, _)| !fullscreen.contains(window))
+            .map(|(window, bounds, resize)| {
                 let now = WindowNow {
                     strip: strip_of.get(&window).copied(),
-                    width: bounds.0.x,
+                    width: resize.map_or(bounds.0, |resize| resize.0).x,
                 };
                 (window, now)
             })
@@ -861,6 +865,9 @@ pub(crate) fn apply(world: &mut World, arrivals: Vec<Arrival>) -> HashSet<Worksp
             }
         }
         if crosses || size.is_some() {
+            // The layout refresh after this pass would otherwise give the
+            // windows the shares of the display they left.
+            forget_orphaned_widths(world, &members);
             // Holds the windows against the topology read this pass queues,
             // which still lists them in the Space they are leaving.
             world

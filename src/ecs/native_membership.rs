@@ -63,12 +63,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use bevy::ecs::entity::{Entity, EntityHashSet};
+use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
 use bevy::prelude::*;
 use objc2_core_foundation::CFRetained;
 use tracing::{debug, warn};
 
-use super::display::migrate_windows_to_space;
+use super::display::{apply_width_ratios, migrate_windows_to_space, take_migrating_widths};
 use super::drag::DragState;
 use super::layout::{Before, DetachedColumn, LayoutStrip};
 use super::pacing::ShownFrames;
@@ -1104,6 +1104,26 @@ fn append_native_group(world: &mut World, space: WorkspaceId, members: &[Entity]
     let Some(target) = target else {
         return;
     };
+    // A group that changes display keeps the share of the display each
+    // window had, as a display move by command does.
+    let display = world.get::<ChildOf>(target).map(ChildOf::parent);
+    let moving: EntityHashSet = members.iter().copied().collect();
+    let sources: Vec<Entity> = world
+        .query::<(Entity, &LayoutStrip)>()
+        .iter(world)
+        .filter(|(entity, strip)| {
+            *entity != target && members.iter().any(|member| strip.contains(*member))
+        })
+        .map(|(entity, _)| entity)
+        .collect();
+    let ratios: EntityHashMap<f64> = display
+        .map(|display| {
+            sources
+                .iter()
+                .flat_map(|source| take_migrating_widths(world, *source, display, &moving))
+                .collect()
+        })
+        .unwrap_or_default();
     for (entity, mut strip) in world.query::<(Entity, &mut LayoutStrip)>().iter_mut(world) {
         if entity == target {
             strip.append_tab_group(members);
@@ -1112,6 +1132,9 @@ fn append_native_group(world: &mut World, space: WorkspaceId, members: &[Entity]
                 strip.remove(*member);
             }
         }
+    }
+    if let Some(display) = display {
+        apply_width_ratios(world, display, ratios);
     }
 }
 

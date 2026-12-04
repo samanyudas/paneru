@@ -13,7 +13,7 @@ use bevy::ecs::world::World;
 use bevy::math::IRect;
 use tracing::{debug, warn};
 
-use super::display::{compact_workspace_strips, new_column_width, shown_strip};
+use super::display::{compact_workspace_strips, new_column_width, pending_size, shown_strip};
 use super::display_homes::{Arrival, WIDTH_TOLERANCE, apply};
 use super::layout::LayoutStrip;
 use super::{
@@ -237,7 +237,9 @@ fn tiled_to_display(
         .unwrap_or_else(|| world.get::<LayoutStrip>(target).map_or(0, LayoutStrip::len));
     let width = properties.fixed_width_ratio().map_or_else(
         || {
-            let width = world.get::<Bounds>(entity).map_or(0, |bounds| bounds.0.x);
+            // A resize still under way, such as the one a display change just
+            // queued, is the width the window has on its source display.
+            let width = pending_size(world, entity).map_or(0, |size| size.x);
             new_column_width(width, source_viewport, target_viewport)
         },
         |ratio| round_px(ratio * f64::from(target_viewport.width())),

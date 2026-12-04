@@ -371,20 +371,33 @@ const DISPLAY_RETRIES: u8 = 3;
 #[derive(Component)]
 pub(crate) struct OrphanedWindowWidths(EntityHashMap<f64>);
 
-fn strip_width_ratios(
-    world: &World,
-    strip: &LayoutStrip,
-    display_entity: Entity,
-) -> EntityHashMap<f64> {
-    let Some(display) = world.get::<Display>(display_entity) else {
-        return EntityHashMap::default();
-    };
-    let width = display
-        .actual_display_bounds(
-            world.get::<DockPosition>(display_entity),
-            world.resource::<Config>(),
-        )
-        .width();
+/// The size `entity` is taking: the target of a resize still under way, else
+/// its size now. A resize the engine queued is the width the window has for
+/// every layout decision, even while the app has yet to apply it.
+pub(crate) fn pending_size(world: &World, entity: Entity) -> Option<Size> {
+    world
+        .get::<ResizeMarker>(entity)
+        .map(|resize| resize.0)
+        .or_else(|| world.get::<Bounds>(entity).map(|bounds| bounds.0))
+}
+
+/// The width of the strip viewport of `display_entity`.
+fn viewport_width(world: &World, display_entity: Entity) -> Option<i32> {
+    let display = world.get::<Display>(display_entity)?;
+    Some(
+        display
+            .actual_display_bounds(
+                world.get::<DockPosition>(display_entity),
+                world.resource::<Config>(),
+            )
+            .width(),
+    )
+}
+
+/// Each tiled window's width in `strip` as a share of a viewport `width`
+/// wide. Full-screen and maximized columns fill any display, so they have
+/// no share.
+fn strip_width_ratios(world: &World, strip: &LayoutStrip, width: i32) -> EntityHashMap<f64> {
     if width <= 0 || strip.is_fullscreen() {
         return EntityHashMap::default();
     }
@@ -394,16 +407,23 @@ fn strip_width_ratios(
         .flat_map(Column::window_iter)
         .filter(|entity| world.get::<Unmanaged>(*entity).is_none())
         .filter_map(|entity| {
-            let size = world
-                .get::<ResizeMarker>(entity)
-                .map(|resize| resize.0)
-                .or_else(|| world.get::<Bounds>(entity).map(|bounds| bounds.0))?;
+            let size = pending_size(world, entity)?;
             Some((entity, f64::from(size.x) / f64::from(width)))
         })
         .collect()
 }
 
 fn remember_strip_widths(world: &mut World, strip_entity: Entity, display_entity: Entity) {
+    if let Some(width) = viewport_width(world, display_entity) {
+        remember_strip_widths_for_width(world, strip_entity, width);
+    }
+}
+
+/// Remembers the width shares the windows of `strip_entity` have of a
+/// viewport `width` wide, which the strip's display had before a reconcile
+/// pass changed it. The next layout refresh gives the windows the same
+/// shares of the viewport the strip then has.
+fn remember_strip_widths_for_width(world: &mut World, strip_entity: Entity, width: i32) {
     // SpaceDestroyed and DisplayRemoved can both orphan a strip in one frame.
     if world.get::<OrphanedWindowWidths>(strip_entity).is_some() {
         return;
@@ -411,7 +431,7 @@ fn remember_strip_widths(world: &mut World, strip_entity: Entity, display_entity
     let Some(strip) = world.get::<LayoutStrip>(strip_entity) else {
         return;
     };
-    let ratios = strip_width_ratios(world, strip, display_entity);
+    let ratios = strip_width_ratios(world, strip, width);
     if !ratios.is_empty() {
         world
             .entity_mut(strip_entity)
@@ -419,7 +439,32 @@ fn remember_strip_widths(world: &mut World, strip_entity: Entity, display_entity
     }
 }
 
-fn take_migrating_widths(
+/// Forgets the remembered width shares of `members`, which a placement just
+/// sized for their display, so the next layout refresh keeps those sizes.
+pub(crate) fn forget_orphaned_widths(world: &mut World, members: &[Entity]) {
+    let mut emptied = Vec::new();
+    for (strip, mut saved) in world
+        .query::<(Entity, &mut OrphanedWindowWidths)>()
+        .iter_mut(world)
+    {
+        if !members.iter().any(|member| saved.0.contains_key(member)) {
+            continue;
+        }
+        saved.0.retain(|window, _| !members.contains(window));
+        if saved.0.is_empty() {
+            emptied.push(strip);
+        }
+    }
+    for strip in emptied {
+        world.entity_mut(strip).remove::<OrphanedWindowWidths>();
+    }
+}
+
+/// The width shares of `windows`, which leave the strip `source` for the
+/// display `target`: the shares the strip remembered when it lost its
+/// display, else their shares of the display it is on, when that is another
+/// display. A strip on `target` gives none, as its windows keep their width.
+pub(crate) fn take_migrating_widths(
     world: &mut World,
     source: Entity,
     target: Entity,
@@ -435,11 +480,13 @@ fn take_migrating_widths(
             if parent == target {
                 return EntityHashMap::default();
             }
-            world
-                .get::<LayoutStrip>(source)
-                .map_or_else(EntityHashMap::default, |strip| {
-                    strip_width_ratios(world, strip, parent)
-                })
+            match (
+                world.get::<LayoutStrip>(source),
+                viewport_width(world, parent),
+            ) {
+                (Some(strip), Some(width)) => strip_width_ratios(world, strip, width),
+                _ => EntityHashMap::default(),
+            }
         },
         |saved| saved.0,
     );
@@ -455,16 +502,16 @@ fn take_migrating_widths(
     moved
 }
 
-fn apply_width_ratios(world: &mut World, display_entity: Entity, ratios: EntityHashMap<f64>) {
-    let Some(display) = world.get::<Display>(display_entity) else {
+/// Gives each window of `ratios` its share of the viewport of
+/// `display_entity`, at most the whole viewport.
+pub(crate) fn apply_width_ratios(
+    world: &mut World,
+    display_entity: Entity,
+    ratios: EntityHashMap<f64>,
+) {
+    let Some(width) = viewport_width(world, display_entity) else {
         return;
     };
-    let width = display
-        .actual_display_bounds(
-            world.get::<DockPosition>(display_entity),
-            world.resource::<Config>(),
-        )
-        .width();
     if width <= 0 {
         return;
     }
@@ -472,12 +519,9 @@ fn apply_width_ratios(world: &mut World, display_entity: Entity, ratios: EntityH
         if world.get::<Unmanaged>(entity).is_some() {
             continue;
         }
-        let Some(size) = world.get::<Bounds>(entity).map(|bounds| bounds.0) else {
+        let Some(size) = pending_size(world, entity) else {
             continue;
         };
-        let size = world
-            .get::<ResizeMarker>(entity)
-            .map_or(size, |resize| resize.0);
         let target_width = round_px(ratio * f64::from(width)).min(width);
         if (target_width - size.x).abs() <= 1 {
             continue;
@@ -635,10 +679,13 @@ fn display_change_handler(
 /// macOS may report an empty or incomplete display list during reconfiguration;
 /// applying that transient list would orphan every workspace. A successful
 /// scan refreshes both display ownership and the positions of its strips.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn reconcile_displays(
     mut messages: MessageReader<Event>,
     workspaces: Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
     mut displays: Query<(&mut Display, Entity)>,
+    docks: Query<&DockPosition>,
+    config: Res<Config>,
     window_manager: Res<WindowManager>,
     time: Res<Time>,
     mut state: ResMut<DisplayReconcileState>,
@@ -696,6 +743,9 @@ pub(crate) fn reconcile_displays(
         .iter()
         .map(|(display, entity)| (entity, display.bounds()))
         .collect();
+    // `move_display` changes each display at once, before the queued width
+    // snapshots run, so they take the viewport widths from before the scan.
+    let previous_widths = viewport_widths(&displays, &docks, &config);
     let previous_parents: HashMap<Entity, IRect> = workspaces
         .iter()
         .filter_map(|(_, entity, child)| {
@@ -727,7 +777,13 @@ pub(crate) fn reconcile_displays(
             error!("Unable to find added display: {display_id}");
             continue;
         };
-        add_display(display, &workspace_ids, &workspaces, &mut commands);
+        add_display(
+            display,
+            &workspace_ids,
+            &workspaces,
+            &previous_widths,
+            &mut commands,
+        );
     }
 
     // Displays that are still present: refresh their bounds (resolution or
@@ -741,6 +797,11 @@ pub(crate) fn reconcile_displays(
             &workspace_ids,
             &mut displays,
             &workspaces,
+            DisplayContext {
+                docks: &docks,
+                config: &config,
+                previous_widths: &previous_widths,
+            },
             &mut commands,
         );
     }
@@ -1100,11 +1161,38 @@ fn refresh_strip_layout(
     }
 }
 
+/// The strip viewport width each display had before a reconcile pass.
+type ViewportWidths = HashMap<Entity, i32>;
+
+fn viewport_widths(
+    displays: &Query<(&mut Display, Entity)>,
+    docks: &Query<&DockPosition>,
+    config: &Config,
+) -> ViewportWidths {
+    displays
+        .iter()
+        .map(|(display, entity)| {
+            let width = display
+                .actual_display_bounds(docks.get(entity).ok(), config)
+                .width();
+            (entity, width)
+        })
+        .collect()
+}
+
+/// What [`move_display`] reads about the displays beside the scan.
+struct DisplayContext<'a, 'w, 's, 'd> {
+    docks: &'a Query<'w, 's, &'d DockPosition>,
+    config: &'a Config,
+    previous_widths: &'a ViewportWidths,
+}
+
 #[instrument(level = Level::DEBUG, skip_all, fields(display_id))]
 fn add_display(
     display: Display,
     workspace_ids: &[WorkspaceId],
     existing_strips: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
+    previous_widths: &ViewportWidths,
     commands: &mut Commands,
 ) {
     let display_id = display.id();
@@ -1119,6 +1207,7 @@ fn add_display(
         display_entity,
         &display_bounds,
         existing_strips,
+        previous_widths,
         commands,
     );
 }
@@ -1192,6 +1281,7 @@ fn move_display(
     workspace_ids: &[WorkspaceId],
     displays: &mut Query<(&mut Display, Entity)>,
     existing_strips: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
+    context: DisplayContext,
     commands: &mut Commands,
 ) {
     let display_id = moved_display.id();
@@ -1208,11 +1298,31 @@ fn move_display(
     *display = moved_display.with_name(name);
     commands.trigger(ReadDisplayProperties(display_entity));
 
+    // A new resolution or scaling keeps the display, and its strips keep the
+    // share of the viewport each window had, as on a display swap. Later
+    // passes of the burst see the width already changed, so this scales once.
+    let width = display
+        .actual_display_bounds(context.docks.get(display_entity).ok(), context.config)
+        .width();
+    if let Some(&previous) = context.previous_widths.get(&display_entity)
+        && previous != width
+    {
+        debug!("display {display_id} viewport width changed from {previous} to {width}");
+        for (_, strip_entity, child) in existing_strips {
+            if child.is_some_and(|child| child.parent() == display_entity) {
+                commands.queue(move |world: &mut World| {
+                    remember_strip_widths_for_width(world, strip_entity, previous);
+                });
+            }
+        }
+    }
+
     reparent_existing_workspaces(
         workspace_ids,
         display_entity,
         &display.bounds(),
         existing_strips,
+        context.previous_widths,
         commands,
     );
 }
@@ -1222,6 +1332,7 @@ fn reparent_existing_workspaces(
     display_entity: Entity,
     display_bounds: &IRect,
     existing_strips: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
+    previous_widths: &ViewportWidths,
     commands: &mut Commands,
 ) {
     // Verifies that a moved display has all the workspaces which it owns.
@@ -1232,8 +1343,10 @@ fn reparent_existing_workspaces(
                 found = true;
                 if child.is_none_or(|child| child.parent() != display_entity) {
                     if let Some(source) = child.map(ChildOf::parent) {
-                        commands.queue(move |world: &mut World| {
-                            remember_strip_widths(world, entity, source);
+                        let previous = previous_widths.get(&source).copied();
+                        commands.queue(move |world: &mut World| match previous {
+                            Some(width) => remember_strip_widths_for_width(world, entity, width),
+                            None => remember_strip_widths(world, entity, source),
                         });
                     }
                     // Re-parent this workspace
