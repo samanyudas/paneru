@@ -5246,9 +5246,8 @@ fn a_late_resize_echo_after_a_stack_to_column_drop_does_not_undo_the_drop() {
     harness.advance(ms(250));
     assert_eq!(layout(harness.world()), vec![vec![1], vec![2], vec![0]]);
 
-    // App emits a transient late resize echo at an intermediate height between
-    // its pre-drop stacked height and the new full-height column, then reports
-    // the landed frame.
+    // App emits a late resize echo at 250 ms that holds for 250 ms (past the
+    // 200 ms observation pause) before reporting the landed frame at 500 ms.
     let dropped_frame = frame(harness.world(), 0);
     let mid_height = i32::midpoint(stacked_size.y, dropped_frame.size().y);
     let echo = IRect::from_corners(
@@ -5259,7 +5258,7 @@ fn a_late_resize_echo_after_a_stack_to_column_drop_does_not_undo_the_drop() {
     harness
         .world()
         .write_message(Event::WindowResized { window_id: 0 });
-    harness.advance(ms(50));
+    harness.advance(ms(250));
     harness
         .mock_state
         .update_window(0, |w| w.frame = dropped_frame);
@@ -5271,27 +5270,39 @@ fn a_late_resize_echo_after_a_stack_to_column_drop_does_not_undo_the_drop() {
     assert_eq!(
         layout(harness.world()),
         vec![vec![1], vec![2], vec![0]],
-        "a transient late resize echo within [before, target] must not undo the drop"
+        "a late resize echo within [before, target] that clears after 250 ms must not undo the drop"
     );
 }
 
 /// A delayed third-party snap (such as Magnet's middle third or a same-origin
-/// left third) after a wider window joins a narrower stack can land at a size
-/// between `before` and `target`. Whether it moves to a different origin or
-/// persists at the landed slot's origin, it must still undo the drop.
+/// left third arriving as late as 850 ms after the drop) after a wider window
+/// joins a narrower stack can land at a size between `before` and `target`.
+/// Both different-origin and same-origin third snaps must still undo the drop.
 #[test]
 fn a_delayed_third_snap_after_joining_a_narrower_stack_undoes_the_drop() {
-    for (label, third, target_y) in [
+    for (label, third, target_y, delay_ms) in [
         (
             "different-origin middle third",
             IRect::new(341, 20, 682, 768),
             600,
+            250,
         ),
-        ("same-origin left third", IRect::new(0, 20, 341, 768), 30),
+        (
+            "same-origin left third at 250 ms",
+            IRect::new(0, 20, 341, 768),
+            30,
+            250,
+        ),
+        (
+            "same-origin left third at 850 ms",
+            IRect::new(0, 20, 341, 768),
+            30,
+            850,
+        ),
     ] {
         let mut harness = three_columns();
         // Widen column 1 to 600 pt and narrow column 0 to 300 pt (so column 0
-        // sits at the leftmost origin (0, 20) for the same-origin case).
+        // sits at the leftmost origin (0, 20) for the same-origin cases).
         for (id, width) in [(0, 300), (1, 600)] {
             let mut f = frame(harness.world(), id);
             f.max.x = f.min.x + width;
@@ -5316,7 +5327,7 @@ fn a_delayed_third_snap_after_joining_a_narrower_stack_undoes_the_drop() {
         press_and_drag(&mut harness, 1, into_col0);
         release(&mut harness, into_col0);
         // Advance past VerifyWindowSize so `engine == false`, still inside TILED_DROP_WINDOW.
-        harness.advance(ms(250));
+        harness.advance(ms(delay_ms));
         assert_eq!(
             layout(harness.world()).len(),
             2,

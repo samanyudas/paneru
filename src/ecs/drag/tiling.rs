@@ -209,6 +209,26 @@ pub(crate) fn is_macos_tile(frame: IRect, visible: IRect) -> bool {
     })
 }
 
+/// Horizontal thirds and two-thirds rectangles in the visible frame (the
+/// layouts Magnet and Rectangle snap to that macOS native tiling does not).
+fn is_third_tile(frame: IRect, visible: IRect) -> bool {
+    let width = visible.width();
+    let third = width / 3;
+    let two_thirds = (width * 2) / 3;
+    let xs = [
+        (visible.min.x, visible.min.x + third),
+        (visible.min.x + third, visible.min.x + two_thirds),
+        (visible.min.x + two_thirds, visible.max.x),
+        (visible.min.x, visible.min.x + two_thirds),
+        (visible.min.x + third, visible.max.x),
+    ];
+    xs.into_iter().any(|(left, right)| {
+        let expected = IRect::new(left, visible.min.y, right, visible.max.y);
+        (frame.min - expected.min).abs().max_element() <= TILE_TOLERANCE
+            && (frame.max - expected.max).abs().max_element() <= TILE_TOLERANCE
+    })
+}
+
 pub(crate) fn tiled_in(strip: &LayoutStrip, entity: Entity) -> bool {
     strip
         .index_of(entity)
@@ -639,11 +659,18 @@ impl TilingRestore<'_, '_> {
         let engine = resize.is_some() || verifying;
         // Right after a drop, a new size is a snapping app's tile, unless
         // it is the app applying the engine's own resize or emitting a late
-        // resize echo at the landed slot's origin.
+        // resize echo at the landed slot's origin (not matching a third-party
+        // thirds snap rectangle).
         let echo_at_slot =
             !engine && (frame.min - managed.min).abs().max_element() <= RESIZE_STEP_TOLERANCE;
-        let target =
-            (engine || echo_at_slot).then(|| resize.map_or(managed.size(), |resize| resize.0));
+        let third_tile = echo_at_slot
+            && frame.size() != managed.size()
+            && self.dropped.snaps(entity, now, frame.size(), None)
+            && self.displays.iter().any(|(display, dock)| {
+                is_third_tile(margins.shown(frame), display.visible_bounds(dock))
+            });
+        let target = (engine || (echo_at_slot && !third_tile))
+            .then(|| resize.map_or(managed.size(), |resize| resize.0));
         let tile = self.displays.iter().any(|(display, dock)| {
             is_macos_tile(margins.shown(frame), display.visible_bounds(dock))
         }) || (frame.size() != managed.size()
@@ -786,13 +813,8 @@ impl TilingRestore<'_, '_> {
                 // A size that came with a move off every edge of the slot is
                 // an app's size while the user drags the window, not a
                 // resize. `managed` follows the app's own moves, so only the
-                // slot still shows the move. A persistent post-drop size
-                // mismatch that held through observation is a same-origin
-                // third-party snap rather than a transient echo.
-                if !kept_an_edge(start.slot(), frame)
-                    || (frame.size() != managed.size()
-                        && self.dropped.snaps(entity, now, frame.size(), None))
-                {
+                // slot still shows the move.
+                if !kept_an_edge(start.slot(), frame) {
                     let hold = start.with_phase(Phase::Holding {
                         until: now + TILE_RESTORE_HOLD,
                     });
