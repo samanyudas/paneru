@@ -235,6 +235,15 @@ struct MockDisplayData {
     workspaces: Vec<WorkspaceId>,
 }
 
+/// What macOS reports about a physical display, which stays the same while
+/// it is unplugged.
+#[derive(Clone, Default)]
+struct MockDisplayIdentity {
+    uuid: Option<String>,
+    name: Option<String>,
+    is_builtin: bool,
+}
+
 /// The internal state of our "Virtual macOS".
 #[allow(clippy::struct_excessive_bools)]
 struct MockStateInner {
@@ -243,6 +252,8 @@ struct MockStateInner {
     /// Ordered by id, so the engine meets the displays in the same order
     /// every run.
     displays: BTreeMap<u32, MockDisplayData>,
+    /// By display id, kept across `remove_display` and `add_display`.
+    display_identities: HashMap<u32, MockDisplayIdentity>,
     fullscreen_spaces: HashSet<WorkspaceId>,
     membership_failures: HashMap<WorkspaceId, u16>,
     membership_reads: HashMap<WorkspaceId, usize>,
@@ -560,6 +571,7 @@ impl MockState {
             apps: HashMap::new(),
             windows: HashMap::new(),
             displays: BTreeMap::new(),
+            display_identities: HashMap::new(),
             fullscreen_spaces: HashSet::new(),
             membership_failures: HashMap::new(),
             membership_reads: HashMap::new(),
@@ -911,6 +923,27 @@ impl MockState {
                 id,
                 bounds,
                 workspaces,
+            },
+        );
+    }
+
+    /// Gives display `id` the identity macOS reports for a physical monitor:
+    /// its UUID, its localized name, and whether it is the built-in screen.
+    /// The display keeps it while unplugged.
+    #[allow(unused)]
+    pub fn set_display_metadata(
+        &self,
+        id: u32,
+        uuid: Option<&str>,
+        name: Option<&str>,
+        is_builtin: bool,
+    ) {
+        self.inner.force_write().display_identities.insert(
+            id,
+            MockDisplayIdentity {
+                uuid: uuid.map(str::to_owned),
+                name: name.map(str::to_owned),
+                is_builtin,
             },
         );
     }
@@ -2237,13 +2270,21 @@ impl MockState {
 
         let s = self.clone();
         wm.expect_present_displays().returning(move || {
-            s.inner
-                .force_read()
+            let inner = s.inner.force_read();
+            inner
                 .displays
                 .values()
                 .map(|d| {
+                    let identity = inner
+                        .display_identities
+                        .get(&d.id)
+                        .cloned()
+                        .unwrap_or_default();
                     (
-                        Display::new(d.id, d.bounds, TEST_MENUBAR_HEIGHT),
+                        Display::new(d.id, d.bounds, TEST_MENUBAR_HEIGHT)
+                            .with_uuid(identity.uuid)
+                            .with_builtin(identity.is_builtin)
+                            .with_name(identity.name),
                         d.workspaces.clone(),
                     )
                 })

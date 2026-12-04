@@ -46,6 +46,8 @@ pub struct SavedDisplay {
     pub bounds: SavedRect,
     pub active: bool,
     pub workspace_ids: Vec<WorkspaceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_uuid: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -493,6 +495,7 @@ impl PaneruState {
                 bounds: display.bounds().into(),
                 active,
                 workspace_ids: display_workspace_ids.remove(&entity).unwrap_or_default(),
+                display_uuid: display.uuid().map(str::to_owned),
             })
             .collect();
 

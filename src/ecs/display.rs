@@ -335,7 +335,7 @@ impl DisplayMoves<'_, '_> {
 /// The width of a column that moves from `source` to `target`, both strip
 /// viewports: the share `width` had of the old viewport, at most the new
 /// viewport's width.
-fn new_column_width(width: i32, source: IRect, target: IRect) -> i32 {
+pub(crate) fn new_column_width(width: i32, source: IRect, target: IRect) -> i32 {
     let ratio = (source.width() > 0).then(|| f64::from(width) / f64::from(source.width()));
     // A window wider than its old viewport, such as one macOS filled,
     // fills the new viewport instead of overflowing it.
@@ -1189,7 +1189,9 @@ fn move_display(
         error!("Unable to find moved display!");
         return;
     };
-    *display = moved_display;
+    // A scan has no name, which only AppKit reads, in `ReadDisplayProperties`.
+    let name = moved_display.name().or(display.name()).map(str::to_owned);
+    *display = moved_display.with_name(name);
     commands.trigger(ReadDisplayProperties(display_entity));
 
     reparent_existing_workspaces(
@@ -1371,6 +1373,12 @@ fn read_display_properties_trigger(
         });
         if let Some(height) = notch {
             display.set_notch_height(height);
+        }
+        let name = read_screen_property(screens, display_id, |screen| {
+            screen.localizedName().to_string()
+        });
+        if name.is_some() {
+            display.set_name(name);
         }
     }
 

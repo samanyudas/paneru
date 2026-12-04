@@ -947,6 +947,20 @@ impl Config {
             .filter(|ratio| ratio.is_finite() && *ratio > 0.0 && *ratio <= 1.0)
     }
 
+    pub fn display_layout_policy(&self) -> DisplayLayoutPolicy {
+        self.inner()
+            .options
+            .display_layout_policy
+            .unwrap_or_default()
+    }
+
+    pub fn portable_display_transfer(&self) -> bool {
+        self.inner()
+            .options
+            .portable_display_transfer
+            .unwrap_or(false)
+    }
+
     /// How many windows one stack holds, before capping at what fits on a
     /// display (see `effective_stack_limit`).
     pub fn stack_limit(&self) -> StackLimit {
@@ -1623,6 +1637,31 @@ pub struct MainOptions {
     /// no cover) and Screen Recording permission, which the engine never asks
     /// for. Default: false.
     pub slide_window_pictures: Option<bool>,
+
+    /// What happens to the layout when a display disconnects, reconnects, or
+    /// is swapped for another: `"restore"` puts each display's columns back
+    /// when it returns, `"keep"` leaves windows where macOS put them, and
+    /// `"rules"` applies the `[windows]` rules again. Default: restore.
+    pub display_layout_policy: Option<DisplayLayoutPolicy>,
+
+    /// With the `restore` policy, gives the layout of a display that left
+    /// to a different display that arrived in its place, as when one desk
+    /// monitor is swapped for another. Default: false.
+    pub portable_display_transfer: Option<bool>,
+}
+
+/// What happens to the layout when the display configuration changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayLayoutPolicy {
+    /// Each display gets its columns back when it returns.
+    #[default]
+    Restore,
+    /// Windows stay where macOS put them.
+    Keep,
+    /// The `[windows]` rules place the windows again.
+    Rules,
 }
 
 /// Returns a default set of column widths.
@@ -1882,6 +1921,9 @@ pub struct WindowParams {
     pub grid: Option<String>,
     /// Per-window override for the active window border corner radius.
     pub border_radius: Option<f64>,
+    /// The display the window belongs on, when that display is present.
+    #[serde(default)]
+    pub display: Option<DisplayTarget>,
     /// Keyboard shortcuts that should be passed through to this app instead of
     /// being intercepted by paneru. Uses the same `"modifier+modifier-key"`
     /// format as `[bindings]` (e.g. `"ctrl+alt-h"`).
@@ -1910,6 +1952,7 @@ impl WindowParams {
             width: None,
             grid: None,
             border_radius: None,
+            display: None,
             bindings_passthrough: Vec::new(),
             parsed_passthrough: Vec::new(),
         }
@@ -1948,6 +1991,38 @@ impl WindowParams {
             parts[4] / cols,
             parts[5] / rows,
         ))
+    }
+}
+
+/// The display a `[windows]` rule puts its windows on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DisplayTarget {
+    /// The computer's own screen: `"built-in"`.
+    BuiltIn,
+    /// Any other screen: `"external"`.
+    External,
+    /// The display holding the menu bar origin: `"main"`.
+    Main,
+    /// A display UUID or the name macOS shows, ignoring case.
+    Named(String),
+}
+
+impl<'de> Deserialize<'de> for DisplayTarget {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let input = String::deserialize(deserializer)?;
+        let target = input.trim();
+        if target.is_empty() {
+            return Err(de::Error::custom("display must name a display"));
+        }
+        Ok(match target.to_ascii_lowercase().as_str() {
+            "built-in" | "builtin" => Self::BuiltIn,
+            "external" => Self::External,
+            "main" | "primary" => Self::Main,
+            _ => Self::Named(target.to_owned()),
+        })
     }
 }
 
@@ -3018,6 +3093,7 @@ fn test_grid_ratios() {
         width: None,
         grid: grid.map(Into::into),
         border_radius: None,
+        display: None,
         bindings_passthrough: vec![],
         parsed_passthrough: vec![],
     };
@@ -3774,4 +3850,69 @@ fn new_window_width_reads_a_ratio_above_zero_and_up_to_one() {
     for value in ["0", "-0.5", "1.5", "nan", "inf"] {
         assert_eq!(width(value), None, "accepted {value}");
     }
+}
+
+#[test]
+fn display_layout_policy_reads_restore_keep_or_rules() {
+    let policy = |value: &str| {
+        Config::try_from(format!("[options]\ndisplay_layout_policy = {value}\n").as_str())
+            .map(|config| config.display_layout_policy())
+    };
+    assert_eq!(
+        Config::default().display_layout_policy(),
+        DisplayLayoutPolicy::Restore
+    );
+    assert_eq!(policy("\"restore\"").unwrap(), DisplayLayoutPolicy::Restore);
+    assert_eq!(policy("\"keep\"").unwrap(), DisplayLayoutPolicy::Keep);
+    assert_eq!(policy("\"rules\"").unwrap(), DisplayLayoutPolicy::Rules);
+    assert!(policy("\"forget\"").is_err());
+    assert!(policy("1").is_err());
+}
+
+#[test]
+fn portable_display_transfer_is_off_unless_set() {
+    let transfer = |value: &str| {
+        Config::try_from(format!("[options]\nportable_display_transfer = {value}\n").as_str())
+            .unwrap()
+            .portable_display_transfer()
+    };
+    assert!(!Config::default().portable_display_transfer());
+    assert!(transfer("true"));
+    assert!(!transfer("false"));
+}
+
+#[test]
+fn window_rule_display_names_a_kind_or_a_display() {
+    let target = |value: &str| {
+        Config::try_from(format!("[windows.rule]\ntitle = \".*\"\ndisplay = {value}\n").as_str())
+            .map(|config| {
+                config.find_window_properties("Window", "", None, None, None)[0]
+                    .display
+                    .clone()
+            })
+    };
+    for (value, expected) in [
+        ("\"built-in\"", DisplayTarget::BuiltIn),
+        ("\"Builtin\"", DisplayTarget::BuiltIn),
+        ("\"external\"", DisplayTarget::External),
+        ("\"main\"", DisplayTarget::Main),
+        ("\"PRIMARY\"", DisplayTarget::Main),
+        (
+            "\" DELL U2720Q \"",
+            DisplayTarget::Named("DELL U2720Q".into()),
+        ),
+        (
+            "\"37D8832A-2D66-02CA-B9F7-8F30A301B230\"",
+            DisplayTarget::Named("37D8832A-2D66-02CA-B9F7-8F30A301B230".into()),
+        ),
+    ] {
+        assert_eq!(target(value).unwrap(), Some(expected), "{value}");
+    }
+    assert!(target("\"\"").is_err());
+    assert!(target("\"   \"").is_err());
+    let unset = Config::try_from("[windows.rule]\ntitle = \".*\"\n").unwrap();
+    assert_eq!(
+        unset.find_window_properties("Window", "", None, None, None)[0].display,
+        None
+    );
 }
