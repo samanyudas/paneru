@@ -5585,7 +5585,11 @@ fn a_1px_jitter_past_the_drop_window_does_not_drop_a_pending_thirds_snap_undo() 
     press_and_drag(&mut harness, 1, into_col0_top);
     release(&mut harness, into_col0_top);
     harness.advance(ms(880));
-    assert_eq!(layout(harness.world()).len(), 2, "window 1 joined column 0");
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![1, 0], vec![2]],
+        "window 1 joined column 0"
+    );
 
     // Same-origin thirds snap near the end of the 1s drop window enters Observing { snap_candidate: true }.
     macos_tile(&mut harness, 1, IRect::new(0, 20, 341, 768));
@@ -5610,4 +5614,176 @@ fn a_1px_jitter_past_the_drop_window_does_not_drop_a_pending_thirds_snap_undo() 
     );
     assert_eq!(frame(harness.world(), 1).width(), 600);
     crate::assert_focused!(harness.world(), 1);
+}
+
+/// #603 (Sol R1 S1): A late macOS snap on W1 arriving in the same update batch
+/// as W2's new drag start must be suppressed instead of reverting layout or
+/// stealing focus before `drag_events` runs.
+#[test]
+fn late_snap_and_new_drag_in_one_batch_do_not_undo_earlier_drop() {
+    let mut harness = three_columns();
+    let target = middle_of(harness.world(), 0, 600);
+    press_and_drag(&mut harness, 2, target);
+    release(&mut harness, target);
+    harness.advance(ms(100));
+    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+
+    harness.mock_state.focus_window_unreported(1);
+    harness
+        .world()
+        .write_message(Event::WindowFocused { window_id: 1 });
+    harness.advance(FRAME);
+
+    let start_1 = frame(harness.world(), 1);
+    let grab_1 = grab(start_1);
+    let dragged_to = grab_1 + Origin::new(20, 20);
+    let w1 = window_entity(&mut harness, 1);
+
+    // Deliver W1's (wid 2) macOS tile snap and W2's (wid 1) drag start in one update batch.
+    harness
+        .mock_state
+        .update_window(2, |w| w.frame = IRect::new(0, 20, 512, 768));
+    harness
+        .world()
+        .write_message(Event::WindowMoved { window_id: 2 });
+    harness
+        .world()
+        .write_message(Event::WindowResized { window_id: 2 });
+
+    harness.mock_state.set_left_button_down(true);
+    harness.world().write_message(mouse_down(grab_1, Some(1)));
+    harness.world().write_message(mouse_dragged(dragged_to));
+    harness
+        .mock_state
+        .os_move_window(1, start_1.min + (dragged_to - grab_1));
+    harness.advance(FRAME);
+
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![0, 2], vec![1]],
+        "same-batch snap on W1 must not revert layout when W2 starts dragging"
+    );
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "W2's accepted drag start must clear DropUndo in the same batch"
+    );
+    assert_eq!(drag_state(harness.world()).window(), Some(w1));
+    crate::assert_focused!(harness.world(), 1);
+}
+
+/// #603 (Sol R1 S2): Non-drag clicks (content click, empty desktop click, and
+/// title-bar double-click) that `press()` rejects must leave `DropUndo` armed.
+#[test]
+fn non_drag_clicks_after_drop_keep_drop_undo_armed() {
+    for kind in ["content", "desktop", "double-click"] {
+        let mut harness = three_columns();
+        let target = middle_of(harness.world(), 0, 600);
+        press_and_drag(&mut harness, 2, target);
+        release(&mut harness, target);
+        harness.advance(ms(100));
+        assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+        assert!(
+            harness
+                .world()
+                .resource::<crate::ecs::drag::DropUndo>()
+                .is_pending()
+        );
+
+        match kind {
+            "content" => {
+                let inside = frame(harness.world(), 1).center();
+                press_at(&mut harness, inside);
+                harness.advance(FRAME);
+                release(&mut harness, inside);
+                harness.advance(FRAME);
+            }
+            "desktop" => {
+                let empty = Origin::new(980, 400);
+                harness.mock_state.set_left_button_down(true);
+                harness.world().write_message(mouse_down(empty, None));
+                harness.advance(FRAME);
+                release(&mut harness, empty);
+                harness.advance(FRAME);
+            }
+            "double-click" => {
+                let title = grab(frame(harness.world(), 1));
+                harness.mock_state.set_left_button_down(true);
+                harness.world().write_message(Event::MouseDown {
+                    point: cg(title),
+                    button: MouseButton::Left,
+                    window_id: Some(1),
+                    clicks: 2,
+                    modifiers: Modifiers::empty(),
+                    hold: None,
+                });
+                harness.advance(FRAME);
+                release(&mut harness, title);
+                harness.advance(FRAME);
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(
+            harness
+                .world()
+                .resource::<crate::ecs::drag::DropUndo>()
+                .is_pending(),
+            "{kind} click must not clear pending DropUndo"
+        );
+
+        macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+        harness.advance(SETTLE);
+        assert_eq!(
+            layout(harness.world()),
+            vec![vec![0], vec![1], vec![2]],
+            "late snap after {kind} click must still undo the drop"
+        );
+    }
+}
+
+/// #605 (Sol R1 S3): Leaving the detected thirds rectangle for an unrelated
+/// size must clear `snap_candidate` instead of undoing the drop.
+#[test]
+fn non_thirds_frame_after_thirds_candidate_clears_snap_candidate_and_does_not_undo() {
+    let mut harness = three_columns();
+    for (id, width) in [(0, 300), (1, 600)] {
+        let mut f = frame(harness.world(), id);
+        f.max.x = f.min.x + width;
+        harness.mock_state.update_window(id, |w| w.frame = f);
+        let entity = window_entity(&mut harness, id);
+        harness
+            .world()
+            .get_mut::<crate::ecs::Bounds>(entity)
+            .unwrap()
+            .0
+            .x = width;
+    }
+    harness.advance(SETTLE);
+
+    let into_col0_top = middle_of(harness.world(), 0, 30);
+    press_and_drag(&mut harness, 1, into_col0_top);
+    release(&mut harness, into_col0_top);
+    harness.advance(ms(880));
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![1, 0], vec![2]],
+        "window 1 joined column 0"
+    );
+
+    // Same-origin thirds echo starts Observing { snap_candidate: true }.
+    macos_tile(&mut harness, 1, IRect::new(0, 20, 341, 768));
+    harness.advance(ms(120));
+
+    // Window settles at an unrelated size outside any thirds rectangle.
+    macos_tile(&mut harness, 1, IRect::new(0, 20, 320, 500));
+    harness.advance(SETTLE);
+
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![1, 0], vec![2]],
+        "non-thirds frame must clear snap_candidate rather than undoing the drop"
+    );
 }

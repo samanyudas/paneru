@@ -670,6 +670,10 @@ pub(crate) struct DragFeedback {
 #[derive(Default, Resource)]
 pub(crate) struct DropUndo {
     pending: Option<Undo>,
+    /// True during the frame `pending` was just armed, so `undo_tiled_drop`
+    /// running after `drag_events` does not act before `supersede_native_resize`
+    /// commands flush.
+    fresh: bool,
     /// Pre-drag strip position captured before `drag_edge_scroll` can move
     /// the strip, keyed by `(window, strip)`.
     drag_strip: Option<(Entity, Entity, Origin)>,
@@ -678,6 +682,7 @@ pub(crate) struct DropUndo {
 impl DropUndo {
     fn clear(&mut self) {
         self.pending = None;
+        self.fresh = false;
     }
 
     #[cfg(test)]
@@ -1259,7 +1264,7 @@ impl Plugin for DragEventsPlugin {
                     drag_watchdog.after(drag_events).run_if(in_progress),
                     undo_tiled_drop
                         .after(super::systems::window_frame_update)
-                        .before(drag_events)
+                        .after(drag_events)
                         .run_if(|undo: Res<DropUndo>| undo.pending.is_some()),
                     drag_edge_scroll
                         .after(drag_watchdog)
@@ -1393,16 +1398,6 @@ pub(super) fn drag_events(
         ) else {
             continue;
         };
-        if matches!(
-            input,
-            DragInput::Down {
-                button: MouseButton::Left,
-                ..
-            }
-        ) {
-            undo.clear();
-            undo.drag_strip = None;
-        }
         if *state == DragState::Idle && !matches!(input, DragInput::Down { .. }) {
             continue;
         }
@@ -1429,12 +1424,26 @@ pub(super) fn drag_events(
             };
             step(state.clone(), input, now, &hit)
         };
+        let accepted_press = matches!(
+            input,
+            DragInput::Down {
+                button: MouseButton::Left,
+                ..
+            }
+        ) && matches!(next, DragState::Pressed(_));
+        let clear_undo = accepted_press || next.is_dragging();
         if effects.is_empty() {
             restore_ended_hold(&state, &next, &moves, &mut placements);
         }
         // Written only when it differs, so a drag held still does not
         // count as a change and rebuild the feedback.
         state.set_if_neq(next);
+        if clear_undo {
+            undo.clear();
+            if accepted_press {
+                undo.drag_strip = None;
+            }
+        }
         if let Some(held) = state.held_window()
             && undo.drag_strip.is_none_or(|(w, ..)| w != held)
         {
@@ -1452,6 +1461,7 @@ pub(super) fn drag_events(
             let focused = windows.get(window).is_ok_and(|(_, _, _, focused)| focused);
             let drag_strip = undo.drag_strip.take();
             undo.pending = undo_for(window, target, now, drag_strip, &moves, &placements);
+            undo.fresh = undo.pending.is_some();
             if let Ok((_, bounds)) = placements.get(window) {
                 dropped.dropped(window, bounds.0, now + TILED_DROP_WINDOW);
             }
@@ -2028,6 +2038,9 @@ pub(super) fn undo_tiled_drop(
 ) {
     if drag_state.is_dragging() {
         undo.clear();
+        return;
+    }
+    if std::mem::take(&mut undo.fresh) {
         return;
     }
     let Some(pending) = undo.pending.as_ref() else {

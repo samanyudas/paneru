@@ -694,12 +694,12 @@ impl TilingRestore<'_, '_> {
         // thirds snap rectangle).
         let echo_at_slot =
             !engine && (frame.min - managed.min).abs().max_element() <= RESIZE_STEP_TOLERANCE;
-        let third_tile = echo_at_slot
+        let is_third_rect = echo_at_slot
             && frame.size() != managed.size()
-            && self.dropped.snaps(entity, now, frame.size(), None)
             && self.displays.iter().any(|(display, dock)| {
                 is_third_tile(margins.shown(frame), display.visible_bounds(dock))
             });
+        let third_tile = is_third_rect && self.dropped.snaps(entity, now, frame.size(), None);
         let target =
             (engine || echo_at_slot).then(|| resize.map_or(managed.size(), |resize| resize.0));
         let tile = self.displays.iter().any(|(display, dock)| {
@@ -868,8 +868,7 @@ impl TilingRestore<'_, '_> {
                     changed: now,
                     echo: start.echo().or(moving.then_some(now)),
                 },
-                snap_candidate: third_tile
-                    || (start.snap_candidate && frame.size() != managed.size()),
+                snap_candidate: third_tile || (start.snap_candidate && is_third_rect),
                 ..start
             });
         }
