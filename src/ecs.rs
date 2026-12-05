@@ -1603,9 +1603,13 @@ impl WindowProperties {
             subrole.as_deref(),
             identifier.as_deref(),
         );
-        let has_floating_rule = params.iter().any(|props| props.floating.is_some());
-        let mounted_disk_image =
-            !has_floating_rule && bundle_id == "com.apple.finder" && window.is_mounted_disk_image();
+        let floating_decided_by_rule = params
+            .iter()
+            .find(|props| props.floating.is_some())
+            .is_some_and(|props| props.floating == Some(true) || props.targets_window_kind());
+        let mounted_disk_image = !floating_decided_by_rule
+            && bundle_id == "com.apple.finder"
+            && window.is_mounted_disk_image();
         Self {
             params,
             resizable: window.is_resizable(),
@@ -1614,15 +1618,19 @@ impl WindowProperties {
         }
     }
 
-    /// Whether the window floats automatically: a rule decides, and without
-    /// one a window that cannot be resized, that its app keeps above ordinary
-    /// windows, or that displays a mounted disk image in Finder without a
-    /// toolbar floats.
+    /// Whether the window floats automatically: a `floating = true` rule always
+    /// floats, a `floating = false` rule with a window-kind matcher
+    /// (`identifier`, `role`, `subrole`, or non-wildcard `title`) forces tiling,
+    /// and a wildcard `floating = false` rule keeps ordinary windows tiled while
+    /// letting non-resizable, above-ordinary, or mounted-DMG windows auto-float.
     pub fn floating(&self) -> bool {
-        self.params
-            .iter()
-            .find_map(|props| props.floating)
-            .unwrap_or(!self.resizable || self.above_ordinary || self.mounted_disk_image)
+        let auto_float = !self.resizable || self.above_ordinary || self.mounted_disk_image;
+        for props in &self.params {
+            if let Some(floating) = props.floating {
+                return floating || (auto_float && !props.targets_window_kind());
+            }
+        }
+        auto_float
     }
 
     /// Whether the app keeps the window above ordinary windows, as for a
@@ -1890,5 +1898,106 @@ mod tests {
             !overlay_runs_after(&mut harness, &|_| {}),
             "idle frame after drag ends"
         );
+    }
+
+    fn spawn_test_window(
+        harness: &TestHarness,
+        pid: crate::platform::Pid,
+        id: crate::platform::WinID,
+        size: (i32, i32),
+        configure: impl FnOnce(&mut crate::tests::MockWindowData),
+    ) -> crate::manager::Window {
+        let window = harness.mock_state.spawn_window(
+            pid,
+            crate::tests::TEST_WORKSPACE_ID,
+            id,
+            IRect::new(0, 0, size.0, size.1),
+        );
+        harness.mock_state.update_window(id, configure);
+        window
+    }
+
+    #[test]
+    fn reapply_window_rules_keeps_wildcard_keep_tiled_helper_windows_floating() {
+        use super::layout::LayoutStrip;
+        use super::{SpawnWindowTrigger, Unmanaged};
+        use crate::manager::Window;
+        use crate::tests::{TEST_PROCESS_ID, find_window_entity};
+
+        const NOTION_PID: crate::platform::Pid = TEST_PROCESS_ID + 10;
+        const FINDER_PID: crate::platform::Pid = TEST_PROCESS_ID + 11;
+
+        let config = Config::try_from(
+            r#"
+[windows.all_float]
+title = ".*"
+floating = true
+
+[windows.notion_keep_tiled]
+bundle_id = "notion.id"
+title = ".*"
+floating = false
+
+[windows.finder_keep_tiled]
+bundle_id = "com.apple.finder"
+title = ".*"
+floating = false
+"#,
+        )
+        .expect("config should parse");
+
+        let mut harness = TestHarness::new()
+            .with_config(config)
+            .with_app(NOTION_PID, "notion.id", "Notion", |_| {})
+            .with_app(FINDER_PID, "com.apple.finder", "Finder", |_| {});
+        harness.advance(Duration::from_millis(500));
+
+        let windows = vec![
+            spawn_test_window(&harness, NOTION_PID, 200, (960, 514), |w| {
+                w.title = "Workspace".to_string();
+            }),
+            spawn_test_window(&harness, NOTION_PID, 201, (64, 64), |w| {
+                w.title = String::new();
+                w.fixed_size = true;
+            }),
+            spawn_test_window(&harness, NOTION_PID, 202, (64, 64), |w| {
+                w.title = String::new();
+                w.above_ordinary = true;
+            }),
+            spawn_test_window(&harness, FINDER_PID, 203, (800, 600), |w| {
+                w.title = "Applications".to_string();
+            }),
+            spawn_test_window(&harness, FINDER_PID, 204, (540, 380), |w| {
+                w.title = "MiriDMGBranded".to_string();
+                w.mounted_disk_image = true;
+            }),
+        ];
+        harness.world().trigger(SpawnWindowTrigger(windows));
+        harness.advance(Duration::from_millis(500));
+
+        super::display_rules::apply_after_display_change(harness.world());
+        harness.advance(Duration::from_millis(200));
+
+        let world = harness.world();
+        let is_floating = |world: &mut World, id| {
+            world
+                .query::<(&Window, Option<&Unmanaged>)>()
+                .iter(world)
+                .find(|(w, _)| w.id() == id)
+                .is_some_and(|(_, u)| matches!(u, Some(Unmanaged::Floating)))
+        };
+        let in_strip = |world: &mut World, id| {
+            let entity = find_window_entity(id, world);
+            world
+                .query::<&LayoutStrip>()
+                .iter(world)
+                .any(|strip| strip.contains(entity))
+        };
+
+        assert!(!is_floating(world, 200) && in_strip(world, 200));
+        assert!(!is_floating(world, 203) && in_strip(world, 203));
+        assert!(is_floating(world, 201) && !in_strip(world, 201));
+        assert!(is_floating(world, 202) && !in_strip(world, 202));
+        assert!(is_floating(world, 204) && !in_strip(world, 204));
     }
 }
