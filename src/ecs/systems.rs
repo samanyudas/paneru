@@ -2185,6 +2185,7 @@ fn settle_exit_frames(
 
     let deadline = Instant::now() + BUDGET;
     let writes_landed = || {
+        window_manager.finish_window_sinks();
         window_manager.wait_window_writes_landed(deadline.saturating_duration_since(Instant::now()))
     };
     for _ in 0..ROUNDS {
@@ -2217,7 +2218,7 @@ fn settle_exit_frames(
         });
     }
     if !window_manager.flush_window_writes(deadline.saturating_duration_since(Instant::now())) {
-        warn!("exit cleanup: some window moves did not reach their apps");
+        warn!("exit cleanup: window writer cleanup timed out before exit");
     }
     for (id, target) in pending {
         warn!("exit cleanup: window {id} did not reach {target:?}");

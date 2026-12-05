@@ -468,6 +468,7 @@ impl<W> Mailbox<W> {
                 };
             }
             if queue.begun && queue.finish_now {
+                queue.finish_now = false;
                 return Next::Finish;
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -504,7 +505,9 @@ impl<W> Mailbox<W> {
     fn finished(&self) {
         let mut queue = lock(&self.queue);
         queue.begun = false;
-        queue.finish_now = false;
+        if queue.pending.is_empty() {
+            queue.finish_now = false;
+        }
         drop(queue);
         self.landed.notify_all();
     }
@@ -826,16 +829,24 @@ impl<S: WriteSink> WindowWriters<S> {
             .is_none_or(|mailbox| mailbox.wait_until(deadline, |queue| !queue.holds(key)))
     }
 
+    fn mailboxes(&self) -> Vec<Arc<Mailbox<S::Window>>> {
+        lock(&self.shared.writers).values().cloned().collect()
+    }
+
+    /// Asks every writer to finish its sink once queued work drains, without
+    /// waiting.
+    pub fn finish_sinks(&self) {
+        for mailbox in self.mailboxes() {
+            mailbox.finish_soon();
+        }
+    }
+
     /// Waits up to `timeout` until every writer's queued and in-flight frame
     /// writes and raises have landed, without waiting on Accessibility
     /// questions or finishing sinks. Returns whether that happened.
     pub fn wait_writes_landed(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let mailboxes = lock(&self.shared.writers)
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        mailboxes
+        self.mailboxes()
             .iter()
             .all(|mailbox| mailbox.wait_until(deadline, Queue::writes_landed))
     }
@@ -844,10 +855,7 @@ impl<S: WriteSink> WindowWriters<S> {
     /// so far and finished its sink. Returns whether that happened.
     pub fn flush(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let mailboxes = lock(&self.shared.writers)
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
+        let mailboxes = self.mailboxes();
         for mailbox in &mailboxes {
             mailbox.finish_soon();
         }

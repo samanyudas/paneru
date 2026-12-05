@@ -1503,6 +1503,11 @@ impl MockState {
         self.engine_waits.load(Ordering::Relaxed)
     }
 
+    /// Asks every window writer to finish its sink once queued work drains.
+    pub fn finish_sinks(&self) {
+        self.writers.finish_sinks();
+    }
+
     /// Waits up to `timeout` for every queued and in-flight write to land.
     pub fn wait_writes_landed(&self, timeout: std::time::Duration) -> bool {
         self.writers.wait_writes_landed(timeout)
@@ -2398,6 +2403,10 @@ impl MockState {
         let s = self.clone();
         wm.expect_left_button_down()
             .returning(move || s.inner.force_read().left_button_down);
+
+        let s = self.clone();
+        wm.expect_finish_window_sinks()
+            .returning(move || s.finish_sinks());
 
         let s = self.clone();
         wm.expect_wait_window_writes_landed()

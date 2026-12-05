@@ -321,6 +321,12 @@ const WRITER_IDLE: Duration = Duration::from_secs(5);
 /// a second spans the pauses between key presses in a burst.
 const WRITER_SETTLE: Duration = Duration::from_secs(1);
 
+/// Asks every window writer to finish its sink once queued work drains,
+/// without waiting.
+pub(super) fn finish_window_sinks() {
+    WRITERS.finish_sinks();
+}
+
 /// Waits up to `timeout` for every window move, resize, and raise asked for
 /// so far to reach its app, without waiting on queued Accessibility questions
 /// or sink finishes.

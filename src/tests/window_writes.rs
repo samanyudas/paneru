@@ -1017,6 +1017,7 @@ struct ScriptedState {
     frame: IRect,
     right_limit: Option<i32>,
     ops: Vec<SinkOp>,
+    finishes: usize,
     held: bool,
     drop_next_size: bool,
     hold_next_raise: bool,
@@ -1079,7 +1080,10 @@ impl crate::manager::window_writer::WriteSink for ScriptedSink {
         std::mem::take(&mut self.unanswered)
     }
 
-    fn finish(&mut self) {}
+    fn finish(&mut self) {
+        self.state.lock().unwrap().finishes += 1;
+        self.condvar.notify_all();
+    }
 }
 
 fn scripted_pool(
@@ -1090,10 +1094,23 @@ fn scripted_pool(
     std::sync::Arc<std::sync::Mutex<ScriptedState>>,
     std::sync::Arc<std::sync::Condvar>,
 ) {
+    scripted_pool_with_settle(initial, right_limit, Duration::from_millis(10))
+}
+
+fn scripted_pool_with_settle(
+    initial: IRect,
+    right_limit: Option<i32>,
+    settle: Duration,
+) -> (
+    std::sync::Arc<crate::manager::window_writer::WindowWriters<ScriptedSink>>,
+    std::sync::Arc<std::sync::Mutex<ScriptedState>>,
+    std::sync::Arc<std::sync::Condvar>,
+) {
     let state = std::sync::Arc::new(std::sync::Mutex::new(ScriptedState {
         frame: initial,
         right_limit,
         ops: Vec::new(),
+        finishes: 0,
         held: false,
         drop_next_size: false,
         hold_next_raise: false,
@@ -1101,8 +1118,8 @@ fn scripted_pool(
     }));
     let condvar = std::sync::Arc::new(std::sync::Condvar::new());
     let pool = std::sync::Arc::new(crate::manager::window_writer::WindowWriters::new(
-        Duration::from_secs(1),
-        Duration::from_millis(10),
+        Duration::from_secs(1).max(settle),
+        settle,
         {
             let state = state.clone();
             let condvar = condvar.clone();
@@ -1491,7 +1508,8 @@ fn wait_writes_landed_ignores_blocked_question_while_flush_waits() {
 
     let initial = IRect::new(0, 40, 400, 640);
     let moved = Origin::new(80, 40);
-    let (pool, state, _condvar) = scripted_pool(initial, None);
+    // Long settle ensures `finish()` below only happens because `finish_sinks` requested it.
+    let (pool, state, condvar) = scripted_pool_with_settle(initial, None, Duration::from_secs(5));
 
     let (entered, release, _finished, answer) = ask_blocked(&pool, 1, 11_i32);
     assert_eq!(entered.recv_timeout(FLUSH), Ok(()));
@@ -1499,11 +1517,22 @@ fn wait_writes_landed_ignores_blocked_question_while_flush_waits() {
     let mut writes = FrameWrites::new(pool.clone()).starting_at(initial);
     writes.reposition(Some(2), || (), moved);
 
+    pool.finish_sinks();
     assert!(
         pool.wait_writes_landed(FLUSH),
         "wait_writes_landed must not block on another app's in-flight question"
     );
-    assert_eq!(state.lock().unwrap().ops, vec![SinkOp::Position(moved)]);
+    let guard = state.lock().unwrap();
+    let (guard, timed_out) = condvar
+        .wait_timeout_while(guard, FLUSH, |s| s.finishes == 0)
+        .unwrap();
+    assert!(!timed_out.timed_out());
+    assert!(
+        guard.finishes >= 1,
+        "finish_sinks must let responsive apps finish while another app's question is blocked"
+    );
+    assert_eq!(guard.ops, vec![SinkOp::Position(moved)]);
+    drop(guard);
     assert!(
         !pool.flush(Duration::from_millis(40)),
         "flush must still wait for the in-flight question"
