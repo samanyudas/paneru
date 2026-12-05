@@ -3713,6 +3713,59 @@ fn focus_back_skips_hidden_apps_floating_window() {
 }
 
 #[test]
+fn focus_back_in_same_frame_as_focus_change_does_not_swallow_later_click() {
+    let by_id = |id| focus_step(Operation::FocusId(id));
+    let mut harness = TestHarness::new().with_windows(4);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        by_id(0),
+        by_id(1),
+        by_id(2),
+    ]);
+    assert_focused!(harness.world(), 2);
+
+    let entity_2 = find_window_entity(2, harness.world());
+    let entity_3 = find_window_entity(3, harness.world());
+
+    // Deliver WindowFocused(3) followed by FocusBack in one frame while window 2
+    // is frontmost and focused. FocusBack keeps focus on window 2, so
+    // UpdateSet::Focus drops the stale WindowFocused(3) notification.
+    harness
+        .world()
+        .write_message(Event::WindowFocused { window_id: 3 });
+    harness
+        .world()
+        .write_message(focus_step(Operation::FocusBack));
+    harness.app.update();
+    harness.advance(Duration::from_millis(200));
+    assert_focused!(harness.world(), 2);
+
+    // Later genuine click on window 3 must record window 3 in VisitHistory so
+    // the next FocusBack returns to window 2.
+    harness.mock_state.focus_window(3);
+    harness.advance(Duration::from_millis(200));
+    assert_focused!(harness.world(), 3);
+    {
+        let world = harness.world();
+        let mut history = world.resource_mut::<crate::ecs::focus::FocusHistory>();
+        let (visits, cursor) = history.visits_mut().entries();
+        assert_eq!(visits.get(cursor).copied(), Some(entity_3));
+        assert!(visits[..cursor].contains(&entity_2));
+    }
+
+    harness.run(vec![focus_step(Operation::FocusBack)]);
+    assert_focused!(harness.world(), 2);
+
+    // Multi-frame FocusBack and FocusForward continue stepping across visits.
+    harness.run(vec![focus_step(Operation::FocusBack)]);
+    assert_focused!(harness.world(), 1);
+    harness.run(vec![focus_step(Operation::FocusForward)]);
+    assert_focused!(harness.world(), 2);
+    harness.run(vec![focus_step(Operation::FocusForward)]);
+    assert_focused!(harness.world(), 3);
+}
+
+#[test]
 fn focus_by_id_selects_the_requested_stack_member() {
     TestHarness::new()
         .with_windows(3)

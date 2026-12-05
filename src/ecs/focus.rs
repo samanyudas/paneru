@@ -102,6 +102,11 @@ pub struct VisitHistory {
     /// Windows a Back or Forward step targeted whose focus has not settled
     /// yet. Their focus arriving is the step landing, not a new visit.
     stepping: EntityHashSet,
+    /// Windows whose same-frame `WindowFocused` event was already accounted for
+    /// in `PreUpdate` before a Back or Forward step in the same batch.
+    /// Suppressed only for the remainder of the current frame and cleared in
+    /// `PostUpdateSet::Bookkeeping` so a later genuine click is never swallowed.
+    batch_suppressed: EntityHashSet,
 }
 
 impl VisitHistory {
@@ -111,10 +116,14 @@ impl VisitHistory {
             self.stepping.clear();
             return;
         }
-        if self.stepping.contains(&entity) {
+        if self.stepping.remove(&entity) {
+            return;
+        }
+        if self.batch_suppressed.remove(&entity) {
             return;
         }
         self.stepping.clear();
+        self.batch_suppressed.clear();
         self.visits.truncate(self.cursor + 1);
         self.visits.push(entity);
         if self.visits.len() > VISIT_HISTORY_CAP {
@@ -148,8 +157,8 @@ impl VisitHistory {
     /// Updates pending step targets after a command batch ends on `target`.
     /// When `target` is already focused, clears pending step targets; otherwise
     /// marks `target` as in-flight. Any `batch_visited` windows whose same-frame
-    /// focus notification has not yet run are also marked so they do not
-    /// overwrite the step.
+    /// focus notification has not yet run are recorded in `batch_suppressed`
+    /// for the remainder of the frame so they do not overwrite the step.
     pub(crate) fn finish_step_batch(
         &mut self,
         target: Entity,
@@ -161,11 +170,21 @@ impl VisitHistory {
         } else {
             self.stepping.insert(target);
         }
+        self.batch_suppressed.clear();
         for &visited in batch_visited {
             if visited != target {
-                self.stepping.insert(visited);
+                self.batch_suppressed.insert(visited);
             }
         }
+    }
+
+    /// Clears single-frame same-batch suppression once the frame finishes.
+    pub(crate) fn clear_batch_suppressed(&mut self) {
+        self.batch_suppressed.clear();
+    }
+
+    pub(crate) fn has_batch_suppressed(&self) -> bool {
+        !self.batch_suppressed.is_empty()
     }
 
     /// Removes every visit to `entity`, merging the neighbours that become
@@ -173,6 +192,7 @@ impl VisitHistory {
     /// one before it.
     fn forget(&mut self, entity: Entity) {
         self.stepping.remove(&entity);
+        self.batch_suppressed.remove(&entity);
         let mut kept: Vec<Entity> = Vec::with_capacity(self.visits.len());
         let mut cursor = 0;
         for (index, &visit) in self.visits.iter().enumerate() {
@@ -251,6 +271,14 @@ impl FocusHistory {
         &mut self.visits
     }
 
+    fn has_visit_batch_suppressed(&self) -> bool {
+        self.visits.has_batch_suppressed()
+    }
+
+    fn clear_visit_batch_suppressed(&mut self) {
+        self.visits.clear_batch_suppressed();
+    }
+
     pub fn window_recency(&self, entity: Entity) -> Option<u64> {
         self.window_recency.get(&entity).copied()
     }
@@ -316,6 +344,9 @@ impl Plugin for FocusEventsPlugin {
                         bevy::ecs::schedule::common_conditions::on_message::<PageHapticRequest>,
                     ),
                 clear_pending_focus_layout.in_set(super::PostUpdateSet::Bookkeeping),
+                clear_visit_batch_suppressed
+                    .in_set(super::PostUpdateSet::Bookkeeping)
+                    .run_if(|history: Res<FocusHistory>| history.has_visit_batch_suppressed()),
                 mouse_follows_focus.in_set(super::PostUpdateSet::Ui),
                 sync_window_dimming.in_set(super::PostUpdateSet::Ui),
                 clear_pointer_follows_focus
@@ -479,6 +510,10 @@ fn clear_pending_focus_layout(
     for entity in pending {
         commands.entity(entity).try_remove::<PendingFocusLayout>();
     }
+}
+
+fn clear_visit_batch_suppressed(mut history: ResMut<FocusHistory>) {
+    history.clear_visit_batch_suppressed();
 }
 
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
@@ -1904,6 +1939,27 @@ mod tests {
         // Same-frame on_focus_gained(d) must not overwrite the step back to c.
         history.visit(d);
         assert_eq!(history.entries(), (&[a, b, c, d][..], 2));
+    }
+
+    #[test]
+    fn visits_dropped_same_frame_batch_suppression_clears_for_later_click() {
+        let [a, b, c, d] = visit_entities(4)[..] else {
+            unreachable!()
+        };
+        let mut history = VisitHistory::default();
+        for entity in [a, b, c] {
+            history.visit(entity);
+        }
+        history.visit(d);
+        assert_eq!(history.step(true, Some(d), |_| true), Some(c));
+        history.finish_step_batch(c, Some(c), &[d]);
+        // Same-frame notification dropped before reaching VisitHistory::visit;
+        // PostUpdateSet::Bookkeeping clears single-frame batch suppression.
+        history.clear_batch_suppressed();
+        // A later genuine click on D must record D and step back to C.
+        history.visit(d);
+        assert_eq!(history.entries(), (&[a, b, c, d][..], 3));
+        assert_eq!(history.step(true, Some(d), |_| true), Some(c));
     }
 
     #[test]

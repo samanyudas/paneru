@@ -505,3 +505,284 @@ fn closing_unfocused_floating_window_with_no_focused_marker_does_not_steal_focus
 
     assert_eq!(state.raise_count(), raises_before);
 }
+
+fn assert_hide_hands_off_to_other_app_without_raising_sibling() {
+    const HIDING_PID: Pid = 2;
+
+    let mut harness = TestHarness::new().with_app(HIDING_PID, "hide.app", "HideApp", |_| {});
+    let state = harness.mock_state.clone();
+    let windows = [(0, HIDING_PID), (1, HIDING_PID), (2, TEST_PROCESS_ID)]
+        .into_iter()
+        .map(|(id, pid)| {
+            state.spawn_window(
+                pid,
+                TEST_WORKSPACE_ID,
+                id,
+                IRect::new(id * 300, 24, id * 300 + 300, 764),
+            )
+        })
+        .collect();
+    harness.existed_at_launch(0..3);
+    harness.world().trigger(SpawnWindowTrigger(windows));
+    harness.advance(Duration::from_secs(3));
+    state.focus_window(1);
+    harness.advance(Duration::from_millis(200));
+    crate::assert_focused!(harness.world(), 1);
+
+    let _ = state.take_raised();
+    state.update_app(HIDING_PID, |app| app.is_hidden = true);
+    harness
+        .world()
+        .write_message(Event::ApplicationHidden { pid: HIDING_PID });
+    harness.app.update();
+    let raised = state.take_raised();
+    assert!(
+        !raised.contains(&0) && !raised.contains(&1),
+        "hiding app windows must never be raised on hide: {raised:?}"
+    );
+    harness.advance(Duration::from_millis(200));
+    let raised_after = state.take_raised();
+    assert!(
+        !raised_after.contains(&0) && !raised_after.contains(&1),
+        "hiding app windows must stay unraised: {raised_after:?}"
+    );
+    crate::assert_focused!(harness.world(), 2);
+
+    let strip_windows: Vec<Entity> = harness
+        .world()
+        .query::<&LayoutStrip>()
+        .iter(harness.world())
+        .flat_map(LayoutStrip::all_windows)
+        .collect();
+    let entity_0 = find_window_entity(0, harness.world());
+    let entity_1 = find_window_entity(1, harness.world());
+    assert!(!strip_windows.contains(&entity_0));
+    assert!(!strip_windows.contains(&entity_1));
+}
+
+fn assert_hide_only_app_clears_focus_without_raising_sibling() {
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(Duration::from_secs(3));
+    let state = harness.mock_state.clone();
+    state.focus_window(1);
+    harness.advance(Duration::from_millis(200));
+    crate::assert_focused!(harness.world(), 1);
+
+    let _ = state.take_raised();
+    state.update_app(TEST_PROCESS_ID, |app| app.is_hidden = true);
+    harness.world().write_message(Event::ApplicationHidden {
+        pid: TEST_PROCESS_ID,
+    });
+    harness.app.update();
+    assert_eq!(
+        state.take_raised(),
+        Vec::<crate::platform::WinID>::new(),
+        "sibling window of hiding app must not be raised when no other app exists"
+    );
+    harness.advance(Duration::from_millis(200));
+    assert_eq!(state.take_raised(), Vec::<crate::platform::WinID>::new());
+
+    let focused_count = harness
+        .world()
+        .query_filtered::<Entity, bevy::prelude::With<crate::ecs::FocusedMarker>>()
+        .iter(harness.world())
+        .count();
+    assert_eq!(
+        focused_count, 0,
+        "FocusedMarker must be cleared when the only app hides"
+    );
+}
+
+fn assert_hide_app_does_not_reactivate_own_floating_window() {
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(Duration::from_secs(3));
+    let state = harness.mock_state.clone();
+    let own_float = state.spawn_window(
+        TEST_PROCESS_ID,
+        TEST_WORKSPACE_ID,
+        10,
+        IRect::new(200, 100, 500, 400),
+    );
+    harness.world().trigger(SpawnWindowTrigger(vec![own_float]));
+    harness.advance(Duration::from_millis(200));
+    let float_entity = find_window_entity(10, harness.world());
+    harness
+        .world()
+        .entity_mut(float_entity)
+        .insert(crate::ecs::Unmanaged::Floating);
+    harness.advance(Duration::from_millis(200));
+    state.focus_window(0);
+    harness.advance(Duration::from_millis(200));
+    crate::assert_focused!(harness.world(), 0);
+
+    let _ = state.take_raised();
+    state.update_app(TEST_PROCESS_ID, |app| app.is_hidden = true);
+    harness.world().write_message(Event::ApplicationHidden {
+        pid: TEST_PROCESS_ID,
+    });
+    harness.app.update();
+    assert_eq!(state.take_raised(), Vec::<crate::platform::WinID>::new());
+    harness.advance(Duration::from_millis(200));
+    assert_eq!(state.take_raised(), Vec::<crate::platform::WinID>::new());
+    let focused_count = harness
+        .world()
+        .query_filtered::<Entity, bevy::prelude::With<crate::ecs::FocusedMarker>>()
+        .iter(harness.world())
+        .count();
+    assert_eq!(focused_count, 0);
+}
+
+#[test]
+fn hiding_multi_window_app_does_not_raise_sibling_window_and_clears_or_hands_off_focus() {
+    assert_hide_hands_off_to_other_app_without_raising_sibling();
+    assert_hide_only_app_clears_focus_without_raising_sibling();
+    assert_hide_app_does_not_reactivate_own_floating_window();
+}
+
+fn spawn_floating_windows(
+    harness: &mut TestHarness,
+    specs: &[(Pid, crate::platform::WinID, IRect)],
+) {
+    let state = harness.mock_state.clone();
+    let windows = specs
+        .iter()
+        .map(|&(pid, id, frame)| state.spawn_window(pid, TEST_WORKSPACE_ID, id, frame))
+        .collect();
+    harness.world().trigger(SpawnWindowTrigger(windows));
+    harness.advance(Duration::from_millis(200));
+
+    let ids: Vec<crate::platform::WinID> = specs.iter().map(|&(_, id, _)| id).collect();
+    let world = harness.world();
+    let entities: Vec<Entity> = world
+        .query::<(&Window, Entity)>()
+        .iter(world)
+        .filter_map(|(window, entity)| ids.contains(&window.id()).then_some(entity))
+        .collect();
+    for entity in entities {
+        world
+            .entity_mut(entity)
+            .insert(crate::ecs::Unmanaged::Floating);
+    }
+    harness.advance(Duration::from_millis(200));
+}
+
+fn assert_closing_last_tiled_picks_most_recent_float() {
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(Duration::from_secs(3));
+    spawn_floating_windows(
+        &mut harness,
+        &[
+            (TEST_PROCESS_ID, 10, IRect::new(200, 100, 500, 400)),
+            (TEST_PROCESS_ID, 11, IRect::new(250, 120, 550, 420)),
+        ],
+    );
+
+    let state = harness.mock_state.clone();
+    state.focus_window(10);
+    harness.advance(Duration::from_millis(200));
+    state.focus_window(11);
+    harness.advance(Duration::from_millis(200));
+    state.focus_window(0);
+    harness.advance(Duration::from_millis(200));
+    crate::assert_focused!(harness.world(), 0);
+
+    close_window(&mut harness, 0);
+    crate::assert_focused!(harness.world(), 11);
+}
+
+fn assert_closing_last_tiled_excludes_hidden_app_float() {
+    const HIDDEN_PID: Pid = 2;
+    let mut harness = TestHarness::new().with_windows(1).with_app(
+        HIDDEN_PID,
+        "hidden.float",
+        "HiddenFloat",
+        |_| {},
+    );
+    harness.advance(Duration::from_secs(3));
+    spawn_floating_windows(
+        &mut harness,
+        &[
+            (TEST_PROCESS_ID, 10, IRect::new(200, 100, 500, 400)),
+            (HIDDEN_PID, 20, IRect::new(220, 120, 520, 420)),
+        ],
+    );
+
+    let state = harness.mock_state.clone();
+    state.focus_window(20);
+    harness.advance(Duration::from_millis(200));
+    state.update_app(HIDDEN_PID, |app| app.is_hidden = true);
+    harness.run(vec![Event::ApplicationHidden { pid: HIDDEN_PID }]);
+
+    state.focus_window(0);
+    harness.advance(Duration::from_millis(200));
+    crate::assert_focused!(harness.world(), 0);
+    close_window(&mut harness, 0);
+    crate::assert_focused!(harness.world(), 10);
+}
+
+fn assert_minimizing_last_tiled_focuses_float() {
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(Duration::from_secs(3));
+    spawn_floating_windows(
+        &mut harness,
+        &[(TEST_PROCESS_ID, 10, IRect::new(200, 100, 500, 400))],
+    );
+
+    let state = harness.mock_state.clone();
+    state.focus_window(0);
+    harness.advance(Duration::from_millis(200));
+    crate::assert_focused!(harness.world(), 0);
+
+    state.os_minimize_window(0, true);
+    harness.advance(Duration::from_millis(200));
+    crate::assert_focused!(harness.world(), 10);
+}
+
+fn assert_closing_unfocused_float_after_last_tiled_preserves_external_focus() {
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(Duration::from_secs(3));
+    spawn_floating_windows(
+        &mut harness,
+        &[
+            (TEST_PROCESS_ID, 10, IRect::new(200, 100, 500, 400)),
+            (TEST_PROCESS_ID, 11, IRect::new(250, 120, 550, 420)),
+        ],
+    );
+
+    let state = harness.mock_state.clone();
+    state.focus_window(0);
+    harness.advance(Duration::from_millis(200));
+    crate::assert_focused!(harness.world(), 0);
+
+    close_window(&mut harness, 0);
+    // Only floating windows remain; simulate external/Finder focus by clearing FocusedMarker.
+    let world = harness.world();
+    let focused_entities: Vec<Entity> = world
+        .query_filtered::<Entity, bevy::prelude::With<crate::ecs::FocusedMarker>>()
+        .iter(world)
+        .collect();
+    for entity in focused_entities {
+        world
+            .entity_mut(entity)
+            .remove::<crate::ecs::FocusedMarker>();
+    }
+    harness.advance(Duration::from_millis(200));
+
+    let raises_before = state.raise_count();
+    close_window(&mut harness, 11);
+    assert_eq!(state.raise_count(), raises_before);
+    let focused_count = harness
+        .world()
+        .query_filtered::<Entity, bevy::prelude::With<crate::ecs::FocusedMarker>>()
+        .iter(harness.world())
+        .count();
+    assert_eq!(focused_count, 0);
+}
+
+#[test]
+fn closing_last_tiled_window_focuses_visible_floating_survivor() {
+    assert_closing_last_tiled_picks_most_recent_float();
+    assert_closing_last_tiled_excludes_hidden_app_float();
+    assert_minimizing_last_tiled_focuses_float();
+    assert_closing_unfocused_float_after_last_tiled_preserves_external_focus();
+}
