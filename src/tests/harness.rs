@@ -56,9 +56,13 @@ pub(crate) struct TestHarness {
 
 impl TestHarness {
     pub(crate) fn new() -> Self {
+        Self::with_writer_timing(Duration::from_millis(200), Duration::ZERO)
+    }
+
+    pub(crate) fn with_writer_timing(idle: Duration, settle: Duration) -> Self {
         let pid = TEST_PROCESS_ID;
         let mut app = setup_world();
-        let mut mock_state = MockState::new();
+        let mut mock_state = MockState::new_with_writer_timing(idle, settle);
 
         // Setup default display
         mock_state.add_display(

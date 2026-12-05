@@ -310,6 +310,67 @@ fn exit_cleanup_returns_only_once_a_slow_app_has_its_exit_frames() {
     assert_eq!(landed, exit_frame);
 }
 
+/// Regression for Sol R4 S9: even when one app's blocked raise consumes the
+/// exit retry budget (leaving responsive apps' exit targets unchecked and in
+/// `keep_open`), the final flush gets a bounded grace period so responsive
+/// apps' writers still restore their sinks (`finish()`) before cleanup returns.
+#[test]
+fn exit_cleanup_finishes_responsive_app_sink_when_another_app_raise_is_blocked() {
+    let long = Duration::from_secs(60);
+    let config: Config = (
+        MainOptions {
+            swipe_gesture_fingers: Some(3),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::with_writer_timing(long, long)
+        .with_config(config)
+        .with_app(OTHER_APP, "other", "OtherApp", |_| {});
+    harness.mock_state.queue_writes(SLOW_APP);
+    harness.mock_state.queue_writes(OTHER_APP);
+    for (id, pid) in [(0, SLOW_APP), (1, OTHER_APP), (2, SLOW_APP)] {
+        let frame = IRect::new(0, 0, WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+        let window = harness
+            .mock_state
+            .spawn_window(pid, TEST_WORKSPACE_ID, id, frame);
+        harness.existed_at_launch([id]);
+        harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    }
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::First)),
+        },
+    ]);
+    assert!(harness.mock_state.flush_writes(FLUSH));
+
+    harness
+        .mock_state
+        .set_finish_delay(OTHER_APP, Duration::from_millis(50));
+    let finishes_before = harness.mock_state.sink_finish_count(OTHER_APP);
+
+    // Block SLOW_APP inside a raise so `wait_window_writes_landed` consumes
+    // the full exit retry budget while OTHER_APP still has an exit target.
+    harness.mock_state.hold_writes(SLOW_APP);
+    harness.world().write_message::<Event>(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::Last)),
+    });
+    harness.advance(FRAME);
+
+    run_exit_cleanup(harness.world());
+    let finishes_at_return = harness.mock_state.sink_finish_count(OTHER_APP);
+
+    harness.mock_state.release_writes(SLOW_APP);
+    assert!(harness.mock_state.flush_writes(FLUSH));
+
+    assert!(
+        finishes_at_return > finishes_before,
+        "exit cleanup must grant final flush grace so responsive apps finish their sinks even when another app's raise blocks the retry deadline"
+    );
+}
+
 // --- Readers of a window's frame while the engine's write to it is pending ---
 
 /// Holds the slow app, then has the engine move window `id` right by `dx`, so

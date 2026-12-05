@@ -2182,10 +2182,17 @@ fn settle_exit_frames(
     const ROUNDS: usize = 5;
     const WAIT: Duration = Duration::from_millis(60);
     const BUDGET: Duration = Duration::from_secs(1);
+    // Reserve bounded grace at the end of exit cleanup so responsive apps'
+    // writers can still run `sink.finish()` (restoring `AXEnhancedUserInterface`)
+    // even if a blocked app's write/raise consumed the retry budget.
+    const FINISH_GRACE: Duration = Duration::from_millis(200);
 
-    let deadline = Instant::now() + BUDGET;
+    let start = Instant::now();
+    let retry_deadline = start + BUDGET.saturating_sub(FINISH_GRACE);
+    let final_deadline = start + BUDGET;
     let writes_landed = || {
-        window_manager.wait_window_writes_landed(deadline.saturating_duration_since(Instant::now()))
+        window_manager
+            .wait_window_writes_landed(retry_deadline.saturating_duration_since(Instant::now()))
     };
     let mut remaining_by_pid: HashMap<Pid, usize> = HashMap::new();
     let mut unknown_pid: usize = 0;
@@ -2205,7 +2212,7 @@ fn settle_exit_frames(
         finish_settled_sinks(&remaining_by_pid, unknown_pid);
     }
     for _ in 0..ROUNDS {
-        if pending.is_empty() || !writes_landed() || Instant::now() + WAIT > deadline {
+        if pending.is_empty() || !writes_landed() || Instant::now() + WAIT > retry_deadline {
             break;
         }
         std::thread::sleep(WAIT);
@@ -2231,7 +2238,7 @@ fn settle_exit_frames(
                 }
                 false
             };
-            if Instant::now() > deadline {
+            if Instant::now() > retry_deadline {
                 return true;
             }
             let Some((_, mut window, _, _)) =
@@ -2242,7 +2249,7 @@ fn settle_exit_frames(
             match window.update_frame() {
                 Ok(actual) if actual == *target => drop_target(*pid),
                 // The read itself can outlast the deadline.
-                Ok(_) if Instant::now() > deadline => true,
+                Ok(_) if Instant::now() > retry_deadline => true,
                 Ok(_) => {
                     window.place(*target);
                     true
@@ -2254,7 +2261,10 @@ fn settle_exit_frames(
             }
         });
     }
-    if !window_manager.flush_window_writes(deadline.saturating_duration_since(Instant::now())) {
+    let flush_timeout = final_deadline
+        .saturating_duration_since(Instant::now())
+        .max(FINISH_GRACE);
+    if !window_manager.flush_window_writes(flush_timeout) {
         warn!("exit cleanup: window writer cleanup timed out before exit");
     }
     for (id, _, target) in pending {
