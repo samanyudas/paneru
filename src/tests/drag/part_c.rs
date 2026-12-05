@@ -5674,8 +5674,18 @@ fn late_snap_and_new_drag_in_one_batch_do_not_undo_earlier_drop() {
     crate::assert_focused!(harness.world(), 1);
 }
 
+fn is_maximized_in_strip(harness: &mut TestHarness, id: WinID) -> bool {
+    let entity = window_entity(harness, id);
+    let world = harness.world();
+    world
+        .query::<&LayoutStrip>()
+        .iter(world)
+        .any(|strip| strip.maximized(entity).is_some())
+}
+
 /// #603 (Sol R1 S2): Non-drag clicks (content click, empty desktop click, and
-/// title-bar double-click) that `press()` rejects must leave `DropUndo` armed.
+/// a title-bar control double-click that leaves layout intact) must leave
+/// `DropUndo` armed.
 #[test]
 fn non_drag_clicks_after_drop_keep_drop_undo_armed() {
     for kind in ["content", "desktop", "double-click"] {
@@ -5710,6 +5720,10 @@ fn non_drag_clicks_after_drop_keep_drop_undo_armed() {
             }
             "double-click" => {
                 let title = grab(frame(harness.world(), 1));
+                harness.mock_state.update_window(1, |w| {
+                    w.controls
+                        .push(IRect::from_center_size(title, Origin::new(16, 16)));
+                });
                 harness.mock_state.set_left_button_down(true);
                 harness.world().write_message(Event::MouseDown {
                     point: cg(title),
@@ -5722,6 +5736,10 @@ fn non_drag_clicks_after_drop_keep_drop_undo_armed() {
                 harness.advance(FRAME);
                 release(&mut harness, title);
                 harness.advance(FRAME);
+                assert!(
+                    !is_maximized_in_strip(&mut harness, 1),
+                    "control double-click must not maximize window 1"
+                );
             }
             _ => unreachable!(),
         }
@@ -5742,6 +5760,105 @@ fn non_drag_clicks_after_drop_keep_drop_undo_armed() {
             "late snap after {kind} click must still undo the drop"
         );
     }
+}
+
+/// #603 (Sol R2 S5): Maximizing another window in the same strip (via a
+/// title-bar double-click) must invalidate `DropUndo` so a subsequent late
+/// snap on the previously dropped window cannot overwrite the maximized strip.
+#[test]
+fn maximize_in_same_strip_invalidates_drop_undo_so_late_snap_preserves_maximize() {
+    let mut harness = three_columns();
+    let target = middle_of(harness.world(), 0, 600);
+    press_and_drag(&mut harness, 2, target);
+    release(&mut harness, target);
+    harness.advance(ms(100));
+    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+    assert!(
+        harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "dropping window 2 onto column 0 must arm DropUndo"
+    );
+
+    let title = grab(frame(harness.world(), 1));
+    harness.mock_state.simulate_double_click(title);
+    harness.advance(ms(100));
+
+    assert!(
+        is_maximized_in_strip(&mut harness, 1),
+        "title-bar double-click must maximize window 1"
+    );
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "maximizing in the same strip must invalidate pending DropUndo"
+    );
+
+    macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+    harness.advance(SETTLE);
+    assert!(
+        is_maximized_in_strip(&mut harness, 1),
+        "late snap after same-strip maximize must keep window 1 maximized"
+    );
+    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+}
+
+/// #605 (Sol R2 S6): When top edge padding offsets the managed slot to `y = 22`,
+/// a 1px jitter past `TILED_DROP_WINDOW` (`y = 20` -> `y = 19`) crosses the
+/// 2pt slot-proximity threshold while remaining inside the thirds rectangle and
+/// must still preserve `snap_candidate`.
+#[test]
+fn thirds_snap_candidate_survives_jitter_past_slot_proximity_with_padding() {
+    let mut harness = harness_with("[padding]\ntop = 2\n", TEST_DISPLAY_HEIGHT, 3);
+    for (id, width) in [(0, 300), (1, 600)] {
+        let mut f = frame(harness.world(), id);
+        f.max.x = f.min.x + width;
+        harness.mock_state.update_window(id, |w| w.frame = f);
+        let entity = window_entity(&mut harness, id);
+        harness
+            .world()
+            .get_mut::<crate::ecs::Bounds>(entity)
+            .unwrap()
+            .0
+            .x = width;
+    }
+    harness.advance(SETTLE);
+
+    let into_col0_top = middle_of(harness.world(), 0, 32);
+    press_and_drag(&mut harness, 1, into_col0_top);
+    release(&mut harness, into_col0_top);
+    harness.advance(ms(880));
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![1, 0], vec![2]],
+        "window 1 joined column 0"
+    );
+    assert_eq!(frame(harness.world(), 1).min.y, 22);
+
+    // Thirds snap at y=20 sits 2pt above the padded slot at y=22.
+    macos_tile(&mut harness, 1, IRect::new(0, 20, 341, 768));
+    harness.advance(ms(150));
+
+    // Past TILED_DROP_WINDOW, 1px upward jitter to y=19 is 3pt from the slot
+    // (> RESIZE_STEP_TOLERANCE) yet still within is_third_tile's y=20 +/- 2pt.
+    harness
+        .mock_state
+        .update_window(1, |w| w.frame = IRect::new(0, 19, 341, 768));
+    harness
+        .world()
+        .write_message(Event::WindowResized { window_id: 1 });
+    harness.advance(FRAME);
+    harness.advance(SETTLE);
+
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![0], vec![1], vec![2]],
+        "thirds jitter past slot proximity with padding must keep snap_candidate and undo the drop"
+    );
+    crate::assert_focused!(harness.world(), 1);
 }
 
 /// #605 (Sol R1 S3): Leaving the detected thirds rectangle for an unrelated

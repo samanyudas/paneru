@@ -33,7 +33,7 @@ use bevy::ecs::observer::On;
 use bevy::ecs::query::{Has, With};
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::{any_with_component, on_message};
-use bevy::ecs::system::{Commands, Local, Query, Res};
+use bevy::ecs::system::{Commands, Local, Query, Res, ResMut};
 use bevy::ecs::world::Ref;
 use bevy::math::{IRect, IVec2};
 use bevy::prelude::Event as BevyEvent;
@@ -42,8 +42,8 @@ use tracing::debug;
 
 use crate::commands::{Operation, filter_window_operations};
 use crate::config::Config;
-use crate::ecs::drag::PointerResize;
 use crate::ecs::drag::tiling::{supersede_native_resize, track_resize_gesture};
+use crate::ecs::drag::{DropUndo, PointerResize};
 use crate::ecs::layout::{
     Before, FALLBACK_TOP_BAR_HEIGHT, LayoutStrip, RestoreTo, ViewportAnchor, ViewportShare,
     effective_stack_limit,
@@ -393,6 +393,7 @@ type Toggles<'w, 's> = Query<
 /// Maximizes a window, or restores it when it is maximized. A tiled window
 /// becomes a column of its strip that fills its strip's display. A floating
 /// window fills a display over the layout.
+#[allow(clippy::too_many_arguments)]
 fn toggle_maximize(
     toggle: On<ToggleMaximize>,
     mut windows: Toggles,
@@ -400,6 +401,7 @@ fn toggle_maximize(
     displays: Query<(&Display, Option<&DockPosition>)>,
     config: Res<Config>,
     time: Res<Time>,
+    mut drop_undo: Option<ResMut<DropUndo>>,
     mut commands: Commands,
 ) {
     let ToggleMaximize { entity, at } = *toggle;
@@ -451,7 +453,7 @@ fn toggle_maximize(
             }
         }
         let frame = IRect::from_corners(position.0, position.0 + bounds.0);
-        toggle_tiled(
+        if toggle_tiled(
             entity,
             frame,
             strip_entity,
@@ -459,7 +461,10 @@ fn toggle_maximize(
             viewport,
             &config,
             &mut commands,
-        );
+        ) && let Some(ref mut drop_undo) = drop_undo
+        {
+            drop_undo.clear_for_strip(strip_entity);
+        }
         return;
     }
 
@@ -541,7 +546,8 @@ pub(crate) fn restore_tiled(
 }
 
 /// Maximizes tiled window `entity`, which shows `frame`, in `strip`, whose
-/// viewport is `viewport`, or restores it when it is maximized.
+/// viewport is `viewport`, or restores it when it is maximized. Returns
+/// whether the strip changed.
 fn toggle_tiled(
     entity: Entity,
     frame: IRect,
@@ -550,9 +556,9 @@ fn toggle_tiled(
     viewport: IRect,
     config: &Config,
     commands: &mut Commands,
-) {
+) -> bool {
     let limit = effective_stack_limit(config, viewport.height());
-    if let Some(restored) =
+    let changed = if let Some(restored) =
         restore_tiled(entity, strip, RestoreTo::Home { limit }, viewport, commands)
     {
         // The column goes back to where it stood, as after a width change,
@@ -565,6 +571,7 @@ fn toggle_tiled(
         if let Ok(mut strip_commands) = commands.get_entity(strip_entity) {
             strip_commands.try_insert(MaximizeMorph(entity));
         }
+        true
     } else {
         let members = strip.tab_group(entity).unwrap_or_else(|| vec![entity]);
         debug!("maximizing window {entity}");
@@ -581,23 +588,26 @@ fn toggle_tiled(
             ViewportShare::of(frame.height(), viewport.height()),
             anchor,
         );
-        match strip.maximize(entity, config.maximized_window_side().into(), before) {
+        let changed = match strip.maximize(entity, config.maximized_window_side().into(), before) {
             Ok(changed) => {
                 if changed && let Ok(mut strip_commands) = commands.get_entity(strip_entity) {
                     strip_commands.try_insert(MaximizeMorph(entity));
                 }
+                changed
             }
             Err(err) => {
                 debug!("no maximize: {err}");
-                return;
+                return false;
             }
-        }
+        };
         // A native resize the window was settling would otherwise adopt the
         // window's old size into the column it left.
         supersede_native_resize(&members, commands);
         commands.write_message(SaveSession);
-    }
+        changed
+    };
     commands.reshuffle_around(entity);
+    changed
 }
 
 /// The frame that fills `visible`, a display's usable area, padding included.

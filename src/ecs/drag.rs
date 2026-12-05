@@ -685,6 +685,16 @@ impl DropUndo {
         self.fresh = false;
     }
 
+    pub(crate) fn clear_for_strip(&mut self, strip: Entity) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|undo| undo.strip == strip)
+        {
+            self.clear();
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn is_pending(&self) -> bool {
         self.pending.is_some()
