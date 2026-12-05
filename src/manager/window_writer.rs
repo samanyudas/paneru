@@ -380,6 +380,8 @@ struct Queue<W> {
     /// Questions for the app, asked after the raise and writes taken with
     /// them.
     questions: Vec<Question>,
+    /// Number of popped `questions` currently executing on the writer thread.
+    questions_in_flight: usize,
 }
 
 impl<W> Queue<W> {
@@ -392,6 +394,7 @@ impl<W> Queue<W> {
             && self.in_flight.is_empty()
             && self.has_no_raises()
             && self.questions.is_empty()
+            && self.questions_in_flight == 0
     }
 
     fn has_work(&self) -> bool {
@@ -434,6 +437,7 @@ impl<W> Mailbox<W> {
                 begun: false,
                 finish_now: false,
                 questions: Vec::new(),
+                questions_in_flight: 0,
             }),
             work: Condvar::new(),
             landed: Condvar::new(),
@@ -454,11 +458,13 @@ impl<W> Mailbox<W> {
                 // A raise alone needs no begin.
                 let begin = !batch.is_empty() && !queue.begun;
                 queue.begun |= begin;
+                let questions = std::mem::take(&mut queue.questions);
+                queue.questions_in_flight = questions.len();
                 return Next::Write {
                     raise,
                     batch,
                     begin,
-                    questions: std::mem::take(&mut queue.questions),
+                    questions,
                 };
             }
             if queue.begun && queue.finish_now {
@@ -484,6 +490,13 @@ impl<W> Mailbox<W> {
         let mut queue = lock(&self.queue);
         queue.in_flight.clear();
         queue.raising = false;
+        drop(queue);
+        self.landed.notify_all();
+    }
+
+    fn questions_done(&self) {
+        let mut queue = lock(&self.queue);
+        queue.questions_in_flight = 0;
         drop(queue);
         self.landed.notify_all();
     }
@@ -520,6 +533,14 @@ impl<W> Mailbox<W> {
                 .0;
         }
         true
+    }
+}
+
+struct QuestionsGuard<'a, W>(&'a Mailbox<W>);
+
+impl<W> Drop for QuestionsGuard<'_, W> {
+    fn drop(&mut self) {
+        self.0.questions_done();
     }
 }
 
@@ -580,6 +601,8 @@ impl<S: WriteSink> Shared<S> {
                     begin,
                     questions,
                 } => {
+                    let questions_guard =
+                        (!questions.is_empty()).then_some(QuestionsGuard(mailbox));
                     objc2::rc::autoreleasepool(|_| {
                         if let Some(window) = &raise {
                             sink.raise(window);
@@ -611,8 +634,10 @@ impl<S: WriteSink> Shared<S> {
                         // another timeout behind the app that was busy.
                         for (key, write) in again {
                             // A newer frame for the window takes on this
-                            // one's parts instead.
+                            // one's parts instead, starting from the last
+                            // frame applied to the window.
                             if let Some(newer) = lock(&mailbox.queue).pending.get_mut(&key) {
+                                newer.from = write.from;
                                 newer.position |= write.position;
                                 newer.size |= write.size;
                                 newer.move_first |= write.move_first;
@@ -628,6 +653,7 @@ impl<S: WriteSink> Shared<S> {
                     for question in questions {
                         objc2::rc::autoreleasepool(|_| question());
                     }
+                    drop(questions_guard);
                 }
                 Next::Finish => {
                     objc2::rc::autoreleasepool(|_| sink.finish());
@@ -869,9 +895,11 @@ impl<S: WriteSink> FrameWrites<S> {
     }
 
     /// Takes `frame` as the frame last asked for, after the mapping to the
-    /// window's shown frame changed under it.
+    /// window's shown frame changed under it or an external read observed it,
+    /// and clears any remembered size limit from an earlier write.
     pub fn track(&mut self, frame: IRect) {
         self.frame = frame;
+        *lock(&self.size_limited) = None;
     }
 
     pub fn reposition(
@@ -986,7 +1014,7 @@ impl<S: WriteSink> FrameWrites<S> {
                 "the window's app has not applied the last move yet".to_string(),
             ));
         }
-        self.frame = read()?;
+        self.track(read()?);
         // A read asked for earlier may answer with an older frame.
         self.asked = None;
         Ok(self.frame)
@@ -1012,7 +1040,7 @@ impl<S: WriteSink> FrameWrites<S> {
         read: impl FnOnce() -> Result<IRect> + Send + 'static,
     ) -> Poll<Result<IRect>> {
         let Some(pid) = pid else {
-            return Poll::Ready(read().inspect(|&frame| self.frame = frame));
+            return Poll::Ready(read().inspect(|&frame| self.track(frame)));
         };
         if fresh {
             self.asked = None;
@@ -1022,13 +1050,13 @@ impl<S: WriteSink> FrameWrites<S> {
                 return Poll::Pending;
             };
             self.asked = None;
-            return Poll::Ready(result.inspect(|&frame| self.frame = frame));
+            return Poll::Ready(result.inspect(|&frame| self.track(frame)));
         }
         let answer = self.writers.ask(pid, read);
         if self.writers.wait_briefly(pid, &answer)
             && let Some(result) = answer.take()
         {
-            return Poll::Ready(result.inspect(|&frame| self.frame = frame));
+            return Poll::Ready(result.inspect(|&frame| self.track(frame)));
         }
         self.asked = Some(answer);
         Poll::Pending
