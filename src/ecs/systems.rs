@@ -2184,8 +2184,9 @@ fn settle_exit_frames(
     const BUDGET: Duration = Duration::from_secs(1);
 
     let deadline = Instant::now() + BUDGET;
-    let writes_landed =
-        || window_manager.flush_window_writes(deadline.saturating_duration_since(Instant::now()));
+    let writes_landed = || {
+        window_manager.wait_window_writes_landed(deadline.saturating_duration_since(Instant::now()))
+    };
     for _ in 0..ROUNDS {
         if pending.is_empty() || !writes_landed() || Instant::now() + WAIT > deadline {
             break;
@@ -2215,7 +2216,7 @@ fn settle_exit_frames(
             }
         });
     }
-    if !writes_landed() {
+    if !window_manager.flush_window_writes(deadline.saturating_duration_since(Instant::now())) {
         warn!("exit cleanup: some window moves did not reach their apps");
     }
     for (id, target) in pending {

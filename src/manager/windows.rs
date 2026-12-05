@@ -321,6 +321,13 @@ const WRITER_IDLE: Duration = Duration::from_secs(5);
 /// a second spans the pauses between key presses in a burst.
 const WRITER_SETTLE: Duration = Duration::from_secs(1);
 
+/// Waits up to `timeout` for every window move, resize, and raise asked for
+/// so far to reach its app, without waiting on queued Accessibility questions
+/// or sink finishes.
+pub(super) fn wait_window_writes_landed(timeout: Duration) -> bool {
+    WRITERS.wait_writes_landed(timeout)
+}
+
 /// Waits up to `timeout` for every window move and resize asked for so far
 /// to reach its app, and for each app to get its `AXEnhancedUserInterface`
 /// back. Returns whether all of them did.

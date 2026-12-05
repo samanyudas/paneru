@@ -389,12 +389,12 @@ impl<W> Queue<W> {
         self.pending.contains_key(&key) || self.in_flight.contains(&key)
     }
 
+    fn writes_landed(&self) -> bool {
+        self.pending.is_empty() && self.in_flight.is_empty() && self.has_no_raises()
+    }
+
     fn is_empty(&self) -> bool {
-        self.pending.is_empty()
-            && self.in_flight.is_empty()
-            && self.has_no_raises()
-            && self.questions.is_empty()
-            && self.questions_in_flight == 0
+        self.writes_landed() && self.questions.is_empty() && self.questions_in_flight == 0
     }
 
     fn has_work(&self) -> bool {
@@ -601,8 +601,7 @@ impl<S: WriteSink> Shared<S> {
                     begin,
                     questions,
                 } => {
-                    let questions_guard =
-                        (!questions.is_empty()).then_some(QuestionsGuard(mailbox));
+                    let questions_guard = (!questions.is_empty()).then(|| QuestionsGuard(mailbox));
                     objc2::rc::autoreleasepool(|_| {
                         if let Some(window) = &raise {
                             sink.raise(window);
@@ -827,6 +826,20 @@ impl<S: WriteSink> WindowWriters<S> {
             .is_none_or(|mailbox| mailbox.wait_until(deadline, |queue| !queue.holds(key)))
     }
 
+    /// Waits up to `timeout` until every writer's queued and in-flight frame
+    /// writes and raises have landed, without waiting on Accessibility
+    /// questions or finishing sinks. Returns whether that happened.
+    pub fn wait_writes_landed(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mailboxes = lock(&self.shared.writers)
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        mailboxes
+            .iter()
+            .all(|mailbox| mailbox.wait_until(deadline, Queue::writes_landed))
+    }
+
     /// Waits up to `timeout` until every writer has written everything queued
     /// so far and finished its sink. Returns whether that happened.
     pub fn flush(&self, timeout: Duration) -> bool {
@@ -996,6 +1009,10 @@ impl<S: WriteSink> FrameWrites<S> {
         pid.is_some_and(|pid| self.writers.is_pending(pid, self.key))
     }
 
+    fn accept_read(&mut self, result: Result<IRect>) -> Result<IRect> {
+        result.inspect(|&frame| self.track(frame))
+    }
+
     /// Reads the window's frame with `read`, after waiting up to
     /// [`LANDING_TIMEOUT`] for the engine's own writes to it to land.
     ///
@@ -1040,7 +1057,7 @@ impl<S: WriteSink> FrameWrites<S> {
         read: impl FnOnce() -> Result<IRect> + Send + 'static,
     ) -> Poll<Result<IRect>> {
         let Some(pid) = pid else {
-            return Poll::Ready(read().inspect(|&frame| self.track(frame)));
+            return Poll::Ready(self.accept_read(read()));
         };
         if fresh {
             self.asked = None;
@@ -1050,13 +1067,13 @@ impl<S: WriteSink> FrameWrites<S> {
                 return Poll::Pending;
             };
             self.asked = None;
-            return Poll::Ready(result.inspect(|&frame| self.track(frame)));
+            return Poll::Ready(self.accept_read(result));
         }
         let answer = self.writers.ask(pid, read);
         if self.writers.wait_briefly(pid, &answer)
             && let Some(result) = answer.take()
         {
-            return Poll::Ready(result.inspect(|&frame| self.track(frame)));
+            return Poll::Ready(self.accept_read(result));
         }
         self.asked = Some(answer);
         Poll::Pending

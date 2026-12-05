@@ -1208,7 +1208,7 @@ fn external_frame_reads_clear_stale_size_limited_before_reposition() {
 
     for (idx, kind) in [
         "update_frame",
-        "poll_frame_ready",
+        "poll_frame",
         "poll_frame_inline",
         "poll_frame_deferred",
         "track",
@@ -1238,7 +1238,7 @@ fn external_frame_reads_clear_stale_size_limited_before_reposition() {
                     Some(external)
                 );
             }
-            "poll_frame_ready" => {
+            "poll_frame" => {
                 let deadline = Instant::now() + FLUSH;
                 let mut got = None;
                 while Instant::now() < deadline {
@@ -1308,39 +1308,62 @@ fn external_frame_reads_clear_stale_size_limited_before_reposition() {
     }
 }
 
+struct QuestionRelease {
+    gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl QuestionRelease {
+    fn release(self) {
+        drop(self);
+    }
+}
+
+impl Drop for QuestionRelease {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.gate;
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        cv.notify_all();
+    }
+}
+
 fn ask_blocked<T: Send + 'static>(
     pool: &crate::manager::window_writer::WindowWriters<ScriptedSink>,
     pid: Pid,
     value: T,
 ) -> (
-    std::sync::Arc<std::sync::Barrier>,
-    std::sync::Arc<std::sync::Barrier>,
+    std::sync::mpsc::Receiver<()>,
+    QuestionRelease,
     std::sync::Arc<std::sync::atomic::AtomicBool>,
     crate::manager::Answer<T>,
 ) {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-    let entered = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let finished = Arc::new(AtomicBool::new(false));
     let answer = pool.ask(pid, {
-        let entered = entered.clone();
-        let release = release.clone();
+        let gate = gate.clone();
         let finished = finished.clone();
         move || {
-            entered.wait();
-            release.wait();
+            let _ = entered_tx.send(());
+            let (lock, cv) = &*gate;
+            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _guard = cv
+                .wait_timeout_while(guard, Duration::from_secs(5), |released| !*released)
+                .unwrap_or_else(PoisonError::into_inner);
             finished.store(true, Ordering::SeqCst);
             value
         }
     });
-    (entered, release, finished, answer)
+    (entered_rx, QuestionRelease { gate }, finished, answer)
 }
 
 fn assert_flush_blocks_on_question<T: PartialEq + std::fmt::Debug>(
     pool: &std::sync::Arc<crate::manager::window_writer::WindowWriters<ScriptedSink>>,
-    release: &std::sync::Barrier,
+    release: QuestionRelease,
     finished: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     answer: &crate::manager::Answer<T>,
     expected: T,
@@ -1364,7 +1387,7 @@ fn assert_flush_blocks_on_question<T: PartialEq + std::fmt::Debug>(
     };
     std::thread::sleep(Duration::from_millis(20));
     let returned_early = flush_done.load(Ordering::SeqCst);
-    release.wait();
+    release.release();
     let (flushed_after_release, saw_finished) = flush_thread.join().unwrap();
 
     assert!(
@@ -1395,10 +1418,10 @@ fn flush_waits_for_in_flight_questions_to_finish() {
     // Part A: question-only batch.
     let (pool, _state, _condvar) = scripted_pool(initial, None);
     let (entered, release, finished, answer) = ask_blocked(&pool, 1, 42_i32);
-    entered.wait();
+    assert_eq!(entered.recv_timeout(FLUSH), Ok(()));
     assert_flush_blocks_on_question(
         &pool,
-        &release,
+        release,
         &finished,
         &answer,
         42,
@@ -1439,7 +1462,7 @@ fn flush_waits_for_in_flight_questions_to_finish() {
         s.held = false;
         condvar.notify_all();
     }
-    entered.wait();
+    assert_eq!(entered.recv_timeout(FLUSH), Ok(()));
 
     assert!(
         pool.wait_landed(2, key, Duration::from_millis(200)),
@@ -1447,7 +1470,7 @@ fn flush_waits_for_in_flight_questions_to_finish() {
     );
     assert_flush_blocks_on_question(
         &pool,
-        &release,
+        release,
         &finished,
         &answer,
         7,
@@ -1457,4 +1480,36 @@ fn flush_waits_for_in_flight_questions_to_finish() {
         state.lock().unwrap().ops,
         vec![SinkOp::Position(Origin::new(50, 40))]
     );
+}
+
+/// Regression for miri#609 / exit cleanup: `wait_writes_landed` returns once
+/// all apps' frame writes have landed even while another app has a slow
+/// Accessibility question in flight, whereas `flush` still waits for it.
+#[test]
+fn wait_writes_landed_ignores_blocked_question_while_flush_waits() {
+    use crate::manager::window_writer::FrameWrites;
+
+    let initial = IRect::new(0, 40, 400, 640);
+    let moved = Origin::new(80, 40);
+    let (pool, state, _condvar) = scripted_pool(initial, None);
+
+    let (entered, release, _finished, answer) = ask_blocked(&pool, 1, 11_i32);
+    assert_eq!(entered.recv_timeout(FLUSH), Ok(()));
+
+    let mut writes = FrameWrites::new(pool.clone()).starting_at(initial);
+    writes.reposition(Some(2), || (), moved);
+
+    assert!(
+        pool.wait_writes_landed(FLUSH),
+        "wait_writes_landed must not block on another app's in-flight question"
+    );
+    assert_eq!(state.lock().unwrap().ops, vec![SinkOp::Position(moved)]);
+    assert!(
+        !pool.flush(Duration::from_millis(40)),
+        "flush must still wait for the in-flight question"
+    );
+
+    release.release();
+    assert!(pool.flush(FLUSH));
+    assert_eq!(answer.take(), Some(11));
 }

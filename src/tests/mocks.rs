@@ -1503,6 +1503,11 @@ impl MockState {
         self.engine_waits.load(Ordering::Relaxed)
     }
 
+    /// Waits up to `timeout` for every queued and in-flight write to land.
+    pub fn wait_writes_landed(&self, timeout: std::time::Duration) -> bool {
+        self.writers.wait_writes_landed(timeout)
+    }
+
     /// Waits up to `timeout` for every queued write to land.
     pub fn flush_writes(&self, timeout: std::time::Duration) -> bool {
         self.writers.flush(timeout)
@@ -2393,6 +2398,15 @@ impl MockState {
         let s = self.clone();
         wm.expect_left_button_down()
             .returning(move || s.inner.force_read().left_button_down);
+
+        let s = self.clone();
+        wm.expect_wait_window_writes_landed()
+            .returning(move |timeout| {
+                if !s.wait_writes_landed(std::time::Duration::ZERO) {
+                    s.engine_waits.fetch_add(1, Ordering::Relaxed);
+                }
+                s.wait_writes_landed(timeout)
+            });
 
         let s = self.clone();
         wm.expect_flush_window_writes().returning(move |timeout| {
