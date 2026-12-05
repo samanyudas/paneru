@@ -323,7 +323,15 @@ impl NativeResizeStart {
     }
 
     pub(crate) fn observing_snap_candidate(&self) -> bool {
-        self.snap_candidate && matches!(self.phase, Phase::Observing { .. })
+        self.snap_candidate
+            && matches!(
+                self.phase,
+                Phase::Observing { .. }
+                    | Phase::Settling {
+                        settlement: Settlement::Adopt(_),
+                        ..
+                    }
+            )
     }
 
     fn with_phase(self, phase: Phase) -> Self {
@@ -482,11 +490,21 @@ impl NativeResizeStart {
         matches!(self.phase, Phase::Holding { until } if now < until).then_some(self.size)
     }
 
+    #[cfg(test)]
+    pub(crate) fn target_origin(&self) -> Origin {
+        self.origin
+    }
+
     /// This tile restore, aimed at the slot `origin` and `size` instead.
     pub(crate) fn retarget(self, origin: Origin, size: IVec2) -> Self {
         Self {
             origin,
             size,
+            strip_x: None,
+            reached: false,
+            beside: None,
+            written: None,
+            caught: None,
             ..self
         }
     }
@@ -850,7 +868,8 @@ impl TilingRestore<'_, '_> {
                     changed: now,
                     echo: start.echo().or(moving.then_some(now)),
                 },
-                snap_candidate: third_tile,
+                snap_candidate: third_tile
+                    || (start.snap_candidate && frame.size() != managed.size()),
                 ..start
             });
         }
