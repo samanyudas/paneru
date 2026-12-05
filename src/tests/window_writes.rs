@@ -1017,7 +1017,7 @@ struct ScriptedState {
     frame: IRect,
     right_limit: Option<i32>,
     ops: Vec<SinkOp>,
-    finishes: usize,
+    finishes: Vec<Pid>,
     held: bool,
     drop_next_size: bool,
     hold_next_raise: bool,
@@ -1025,6 +1025,7 @@ struct ScriptedState {
 }
 
 struct ScriptedSink {
+    pid: Option<Pid>,
     state: std::sync::Arc<std::sync::Mutex<ScriptedState>>,
     condvar: std::sync::Arc<std::sync::Condvar>,
     unanswered: bool,
@@ -1081,8 +1082,10 @@ impl crate::manager::window_writer::WriteSink for ScriptedSink {
     }
 
     fn finish(&mut self) {
-        self.state.lock().unwrap().finishes += 1;
-        self.condvar.notify_all();
+        if let Some(pid) = self.pid {
+            self.state.lock().unwrap().finishes.push(pid);
+            self.condvar.notify_all();
+        }
     }
 }
 
@@ -1110,7 +1113,7 @@ fn scripted_pool_with_settle(
         frame: initial,
         right_limit,
         ops: Vec::new(),
-        finishes: 0,
+        finishes: Vec::new(),
         held: false,
         drop_next_size: false,
         hold_next_raise: false,
@@ -1123,7 +1126,8 @@ fn scripted_pool_with_settle(
         {
             let state = state.clone();
             let condvar = condvar.clone();
-            move |_| ScriptedSink {
+            move |pid| ScriptedSink {
+                pid,
                 state: state.clone(),
                 condvar: condvar.clone(),
                 unanswered: false,
@@ -1508,31 +1512,58 @@ fn wait_writes_landed_ignores_blocked_question_while_flush_waits() {
 
     let initial = IRect::new(0, 40, 400, 640);
     let moved = Origin::new(80, 40);
-    // Long settle ensures `finish()` below only happens because `finish_sinks` requested it.
-    let (pool, state, condvar) = scripted_pool_with_settle(initial, None, Duration::from_secs(5));
+    let retry_pos = Origin::new(120, 40);
+    // Ordinary settle stays well past the full test window so only
+    // `finish_sinks_except` / `flush` can finish sinks.
+    let (pool, state, condvar) = scripted_pool_with_settle(initial, None, Duration::from_secs(60));
 
     let (entered, release, _finished, answer) = ask_blocked(&pool, 1, 11_i32);
     assert_eq!(entered.recv_timeout(FLUSH), Ok(()));
 
-    let mut writes = FrameWrites::new(pool.clone()).starting_at(initial);
-    writes.reposition(Some(2), || (), moved);
+    let mut writes_2 = FrameWrites::new(pool.clone()).starting_at(initial);
+    writes_2.reposition(Some(2), || (), moved);
+    let mut writes_3 = FrameWrites::new(pool.clone()).starting_at(initial);
+    writes_3.reposition(Some(3), || (), moved);
 
-    pool.finish_sinks();
     assert!(
         pool.wait_writes_landed(FLUSH),
         "wait_writes_landed must not block on another app's in-flight question"
     );
+    assert!(
+        state.lock().unwrap().finishes.is_empty(),
+        "ordinary settle timer must not finish sinks within the observation window"
+    );
+
+    // App 2 has settled while app 3 still expects exit retries.
+    pool.finish_sinks_except(&[3]);
     let guard = state.lock().unwrap();
     let (guard, timed_out) = condvar
-        .wait_timeout_while(guard, FLUSH, |s| s.finishes == 0)
+        .wait_timeout_while(guard, Duration::from_secs(1), |s| !s.finishes.contains(&2))
         .unwrap();
     assert!(!timed_out.timed_out());
-    assert!(
-        guard.finishes >= 1,
-        "finish_sinks must let responsive apps finish while another app's question is blocked"
+    assert_eq!(
+        guard.finishes,
+        vec![2],
+        "finish_sinks_except must finish settled apps without finishing kept-open apps"
     );
-    assert_eq!(guard.ops, vec![SinkOp::Position(moved)]);
     drop(guard);
+
+    // App 3 can still receive retry writes without having finished early.
+    writes_3.reposition(Some(3), || (), retry_pos);
+    assert!(pool.wait_writes_landed(FLUSH));
+    {
+        let guard = state.lock().unwrap();
+        assert!(!guard.finishes.contains(&3));
+        assert_eq!(
+            guard.ops,
+            vec![
+                SinkOp::Position(moved),
+                SinkOp::Position(moved),
+                SinkOp::Position(retry_pos),
+            ]
+        );
+    }
+
     assert!(
         !pool.flush(Duration::from_millis(40)),
         "flush must still wait for the in-flight question"
@@ -1540,5 +1571,6 @@ fn wait_writes_landed_ignores_blocked_question_while_flush_waits() {
 
     release.release();
     assert!(pool.flush(FLUSH));
+    assert!(state.lock().unwrap().finishes.contains(&3));
     assert_eq!(answer.take(), Some(11));
 }

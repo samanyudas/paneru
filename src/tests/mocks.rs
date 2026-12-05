@@ -1503,9 +1503,10 @@ impl MockState {
         self.engine_waits.load(Ordering::Relaxed)
     }
 
-    /// Asks every window writer to finish its sink once queued work drains.
-    pub fn finish_sinks(&self) {
-        self.writers.finish_sinks();
+    /// Asks every writer whose pid is not in `keep_open` to finish its sink
+    /// once queued work drains.
+    pub fn finish_sinks_except(&self, keep_open: &[Pid]) {
+        self.writers.finish_sinks_except(keep_open);
     }
 
     /// Waits up to `timeout` for every queued and in-flight write to land.
@@ -2405,8 +2406,8 @@ impl MockState {
             .returning(move || s.inner.force_read().left_button_down);
 
         let s = self.clone();
-        wm.expect_finish_window_sinks()
-            .returning(move || s.finish_sinks());
+        wm.expect_finish_window_sinks_except()
+            .returning(move |keep_open| s.finish_sinks_except(keep_open));
 
         let s = self.clone();
         wm.expect_wait_window_writes_landed()

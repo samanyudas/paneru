@@ -833,10 +833,15 @@ impl<S: WriteSink> WindowWriters<S> {
         lock(&self.shared.writers).values().cloned().collect()
     }
 
-    /// Asks every writer to finish its sink once queued work drains, without
-    /// waiting.
-    pub fn finish_sinks(&self) {
-        for mailbox in self.mailboxes() {
+    /// Asks every writer whose pid is not in `keep_open` to finish its sink
+    /// once queued work drains, without waiting.
+    pub fn finish_sinks_except(&self, keep_open: &[Pid]) {
+        let mailboxes = lock(&self.shared.writers)
+            .iter()
+            .filter(|(pid, _)| !keep_open.contains(pid))
+            .map(|(_, mailbox)| mailbox.clone())
+            .collect::<Vec<_>>();
+        for mailbox in mailboxes {
             mailbox.finish_soon();
         }
     }
