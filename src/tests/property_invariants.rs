@@ -190,19 +190,15 @@ fn check_strip_invariants(
         }
     }
 
-    // Note: `relative_positions_with_minimums` uses `column_positions` (`Column::width` = max width)
-    // for the column x-offset while sizing members to `column_width()` (first uncapped member width),
-    // which leaves a gap whenever a wider window is stacked under a narrower one. Here we check
-    // non-overlap (`min.x >= prev_max`) and document the exact-adjacency gap in a dedicated test below.
     let mut prev_col_max_x: Option<i32> = None;
     for (col_idx, col) in strip.columns().enumerate() {
         let members: Vec<Entity> = col.window_iter().collect();
         let first_frame = frame_map[&members[0]];
         if let Some(prev_max) = prev_col_max_x
-            && first_frame.min.x < prev_max
+            && first_frame.min.x != prev_max
         {
             return Err(format!(
-                "column {col_idx} min.x={} overlaps previous col max.x={prev_max}",
+                "column {col_idx} min.x={} not adjacent to previous col max.x={prev_max}",
                 first_frame.min.x
             ));
         }
@@ -225,13 +221,9 @@ fn check_strip_invariants(
                 }
                 cursor_y = f.max.y;
             }
-            // Note: `binpack_heights` currently drops up to `members.len() - 1` remainder pixels
-            // (see `bug_repro_binpack_heights_drops_remainder_pixels`); enforce tight bound here.
-            let max_rem = i32::try_from(members.len()).unwrap() - 1;
-            if cursor_y < viewport.y - max_rem || cursor_y > viewport.y {
+            if cursor_y != viewport.y {
                 return Err(format!(
-                    "non-tabbed stack height sum {cursor_y} out of [{}..={}]",
-                    viewport.y - max_rem,
+                    "non-tabbed stack height sum {cursor_y} != viewport height {}",
                     viewport.y
                 ));
             }
@@ -1174,7 +1166,6 @@ fn prop_ecs_maximize_involution_and_refusal_rollback() {
 // ============================================================================
 
 #[test]
-#[ignore = "BUG discovered by prop_layout_strip: column_positions uses max width while relative_positions sizes members to first uncapped width, leaving a horizontal gap"]
 fn bug_repro_stack_wider_under_narrower_leaves_horizontal_gap() {
     let mut world = World::new();
     let e0 = world.spawn_empty().id();
@@ -1204,7 +1195,6 @@ fn bug_repro_stack_wider_under_narrower_leaves_horizontal_gap() {
 }
 
 #[test]
-#[ignore = "BUG discovered by prop_layout_strip: binpack_heights drops remainder pixels on non-even stacks (e.g. 3 windows in 800px = 798px)"]
 fn bug_repro_binpack_heights_drops_remainder_pixels() {
     let mut world = World::new();
     let e0 = world.spawn_empty().id();
