@@ -2182,14 +2182,18 @@ fn settle_exit_frames(
     const ROUNDS: usize = 5;
     const WAIT: Duration = Duration::from_millis(60);
     const BUDGET: Duration = Duration::from_secs(1);
-    // Reserve bounded grace at the end of exit cleanup so responsive apps'
-    // writers can still run `sink.finish()` (restoring `AXEnhancedUserInterface`)
-    // even if a blocked app's write/raise consumed the retry budget.
-    const FINISH_GRACE: Duration = Duration::from_millis(200);
+    // `AxApp::finish()` restores `AXEnhancedUserInterface` via one AX write
+    // plus an optional verification read on error, each bounded by
+    // `AX_MESSAGING_TIMEOUT` (250 ms). Reserve bounded grace after retries
+    // stop for both calls plus scheduling slack so responsive apps finish
+    // restoring even if a blocked app exhausted the retry budget (total
+    // worst-case exit cleanup 1.6 s, well under Miri's 3 s stop timeout).
+    const FINISH_GRACE: Duration = crate::manager::app::AX_MESSAGING_TIMEOUT
+        .saturating_mul(2)
+        .saturating_add(Duration::from_millis(100));
 
     let start = Instant::now();
-    let retry_deadline = start + BUDGET.saturating_sub(FINISH_GRACE);
-    let final_deadline = start + BUDGET;
+    let retry_deadline = start + BUDGET;
     let writes_landed = || {
         window_manager
             .wait_window_writes_landed(retry_deadline.saturating_duration_since(Instant::now()))
@@ -2261,7 +2265,7 @@ fn settle_exit_frames(
             }
         });
     }
-    let flush_timeout = final_deadline
+    let flush_timeout = retry_deadline
         .saturating_duration_since(Instant::now())
         .max(FINISH_GRACE);
     if !window_manager.flush_window_writes(flush_timeout) {

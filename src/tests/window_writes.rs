@@ -310,10 +310,12 @@ fn exit_cleanup_returns_only_once_a_slow_app_has_its_exit_frames() {
     assert_eq!(landed, exit_frame);
 }
 
-/// Regression for Sol R4 S9: even when one app's blocked raise consumes the
-/// exit retry budget (leaving responsive apps' exit targets unchecked and in
-/// `keep_open`), the final flush gets a bounded grace period so responsive
-/// apps' writers still restore their sinks (`finish()`) before cleanup returns.
+/// Regression for Sol R4 S9 / Sol R5 S10: even when one app's blocked raise
+/// consumes the exit retry budget (leaving responsive apps' exit targets
+/// unchecked and in `keep_open`), the final flush gets a bounded grace period
+/// covering the 250 ms AX restore timeout and verification read (here a
+/// 225 ms finish delay exceeds the old 200 ms grace) so responsive apps still
+/// restore their sinks (`finish()`) before cleanup returns.
 #[test]
 fn exit_cleanup_finishes_responsive_app_sink_when_another_app_raise_is_blocked() {
     let long = Duration::from_secs(60);
@@ -348,7 +350,7 @@ fn exit_cleanup_finishes_responsive_app_sink_when_another_app_raise_is_blocked()
 
     harness
         .mock_state
-        .set_finish_delay(OTHER_APP, Duration::from_millis(50));
+        .set_finish_delay(OTHER_APP, Duration::from_millis(225));
     let finishes_before = harness.mock_state.sink_finish_count(OTHER_APP);
 
     // Block SLOW_APP inside a raise so `wait_window_writes_landed` consumes
