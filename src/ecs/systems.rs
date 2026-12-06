@@ -14,7 +14,7 @@ use bevy::tasks::AsyncComputeTaskPool;
 use bevy::tasks::futures_lite::future;
 use bevy::time::{Time, Timer, TimerMode};
 use objc2_foundation::NSPoint;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::task::Poll;
@@ -53,7 +53,7 @@ use crate::manager::{
 };
 use crate::overlay::{FlashMessageManager, OverlayManager};
 use crate::platform::input::TapHealth;
-use crate::platform::{PlatformCallbacks, WinID};
+use crate::platform::{Pid, PlatformCallbacks, WinID};
 
 // Keep partially registered observers alive during slow AX startup.
 // A separate, low-frequency retry must not gate discovery of usable windows.
@@ -2151,7 +2151,7 @@ pub(crate) fn cleanup_on_exit(
             );
             let target = window.margins().tracked(target);
             window.place(target);
-            targets.push((window.id(), target));
+            targets.push((window.id(), window.pid().ok(), target));
         }
         settle_exit_frames(&mut all_windows, &window_manager, targets);
     }
@@ -2177,48 +2177,101 @@ type ExitWindow = (
 fn settle_exit_frames(
     all_windows: &mut Query<ExitWindow>,
     window_manager: &WindowManager,
-    mut pending: Vec<(WinID, IRect)>,
+    mut pending: Vec<(WinID, Option<Pid>, IRect)>,
 ) {
     const ROUNDS: usize = 5;
     const WAIT: Duration = Duration::from_millis(60);
     const BUDGET: Duration = Duration::from_secs(1);
+    // `AxApp::finish()` restores `AXEnhancedUserInterface` via one AX write
+    // plus an optional verification read on error, each bounded by
+    // `AX_MESSAGING_TIMEOUT` (250 ms). Reserve bounded grace after retries
+    // stop for both calls plus scheduling slack so responsive apps finish
+    // restoring even if a blocked app exhausted the retry budget (total
+    // worst-case exit cleanup 1.6 s, well under Miri's 3 s stop timeout).
+    const FINISH_GRACE: Duration = crate::manager::app::AX_MESSAGING_TIMEOUT
+        .saturating_mul(2)
+        .saturating_add(Duration::from_millis(100));
 
-    let deadline = Instant::now() + BUDGET;
-    let writes_landed =
-        || window_manager.flush_window_writes(deadline.saturating_duration_since(Instant::now()));
+    let start = Instant::now();
+    let retry_deadline = start + BUDGET;
+    let writes_landed = || {
+        window_manager
+            .wait_window_writes_landed(retry_deadline.saturating_duration_since(Instant::now()))
+    };
+    let mut remaining_by_pid: HashMap<Pid, usize> = HashMap::new();
+    let mut unknown_pid: usize = 0;
+    for (_, pid, _) in &pending {
+        match pid {
+            Some(pid) => *remaining_by_pid.entry(*pid).or_insert(0) += 1,
+            None => unknown_pid += 1,
+        }
+    }
+    let finish_settled_sinks = |remaining: &HashMap<Pid, usize>, unknown: usize| {
+        if unknown == 0 {
+            let keep_open: Vec<Pid> = remaining.keys().copied().collect();
+            window_manager.finish_window_sinks_except(&keep_open);
+        }
+    };
+    if !pending.is_empty() {
+        finish_settled_sinks(&remaining_by_pid, unknown_pid);
+    }
     for _ in 0..ROUNDS {
-        if pending.is_empty() || !writes_landed() || Instant::now() + WAIT > deadline {
+        if pending.is_empty() || !writes_landed() || Instant::now() + WAIT > retry_deadline {
             break;
         }
         std::thread::sleep(WAIT);
-        pending.retain(|(id, target)| {
-            if Instant::now() > deadline {
+        pending.retain(|(id, pid, target)| {
+            let mut drop_target = |pid: Option<Pid>| {
+                let mut settled = false;
+                if let Some(pid) = pid {
+                    if let Some(count) = remaining_by_pid.get_mut(&pid) {
+                        *count -= 1;
+                        if *count == 0 {
+                            remaining_by_pid.remove(&pid);
+                            settled = true;
+                        }
+                    }
+                } else {
+                    unknown_pid = unknown_pid.saturating_sub(1);
+                    if unknown_pid == 0 {
+                        settled = true;
+                    }
+                }
+                if settled {
+                    finish_settled_sinks(&remaining_by_pid, unknown_pid);
+                }
+                false
+            };
+            if Instant::now() > retry_deadline {
                 return true;
             }
             let Some((_, mut window, _, _)) =
                 all_windows.iter_mut().find(|(_, w, _, _)| w.id() == *id)
             else {
-                return false;
+                return drop_target(*pid);
             };
             match window.update_frame() {
-                Ok(actual) if actual == *target => false,
+                Ok(actual) if actual == *target => drop_target(*pid),
                 // The read itself can outlast the deadline.
-                Ok(_) if Instant::now() > deadline => true,
+                Ok(_) if Instant::now() > retry_deadline => true,
                 Ok(_) => {
                     window.place(*target);
                     true
                 }
                 Err(err) => {
                     warn!("exit cleanup: window {id} cannot be checked: {err}");
-                    false
+                    drop_target(*pid)
                 }
             }
         });
     }
-    if !writes_landed() {
-        warn!("exit cleanup: some window moves did not reach their apps");
+    let flush_timeout = retry_deadline
+        .saturating_duration_since(Instant::now())
+        .max(FINISH_GRACE);
+    if !window_manager.flush_window_writes(flush_timeout) {
+        warn!("exit cleanup: window writer cleanup timed out before exit");
     }
-    for (id, target) in pending {
+    for (id, _, target) in pending {
         warn!("exit cleanup: window {id} did not reach {target:?}");
     }
 }

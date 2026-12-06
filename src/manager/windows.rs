@@ -321,6 +321,19 @@ const WRITER_IDLE: Duration = Duration::from_secs(5);
 /// a second spans the pauses between key presses in a burst.
 const WRITER_SETTLE: Duration = Duration::from_secs(1);
 
+/// Asks every window writer whose pid is not in `keep_open` to finish its sink
+/// once queued work drains, without waiting.
+pub(super) fn finish_window_sinks_except(keep_open: &[Pid]) {
+    WRITERS.finish_sinks_except(keep_open);
+}
+
+/// Waits up to `timeout` for every window move, resize, and raise asked for
+/// so far to reach its app, without waiting on queued Accessibility questions
+/// or sink finishes.
+pub(super) fn wait_window_writes_landed(timeout: Duration) -> bool {
+    WRITERS.wait_writes_landed(timeout)
+}
+
 /// Waits up to `timeout` for every window move and resize asked for so far
 /// to reach its app, and for each app to get its `AXEnhancedUserInterface`
 /// back. Returns whether all of them did.

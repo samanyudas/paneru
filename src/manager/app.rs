@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::ptr::null_mut;
 use std::sync::{Arc, LazyLock, RwLock};
 use std::thread;
+use std::time::Duration;
 use stdext::sync::rw_lock::RwLockExt;
 
 use stdext::function_name;
@@ -36,6 +37,7 @@ use crate::util::{AXUIAttributes, AXUIWrapper, MacResult, add_run_loop, remove_r
 /// element before giving up. See [`ApplicationOS::new`] for why this is set at
 /// all; the default is six seconds.
 const AX_MESSAGING_TIMEOUT_SEC: f32 = 0.25;
+pub(crate) const AX_MESSAGING_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Applies [`AX_MESSAGING_TIMEOUT_SEC`] to the process rather than to one
 /// element, and must run before any application is observed.

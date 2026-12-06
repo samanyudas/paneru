@@ -9,7 +9,7 @@ use crate::commands::{Command, Direction, Operation};
 use crate::config::{Config, MainOptions};
 use crate::ecs::SpawnWindowTrigger;
 use crate::events::Event;
-use crate::manager::{Size, Window};
+use crate::manager::{Origin, Size, Window};
 use crate::platform::{Pid, WinID};
 
 use super::*;
@@ -308,6 +308,69 @@ fn exit_cleanup_returns_only_once_a_slow_app_has_its_exit_frames() {
     let exit_frame = engine_frame(harness.world(), 2);
     assert_ne!(exit_frame, parked, "the exit moved the parked window");
     assert_eq!(landed, exit_frame);
+}
+
+/// Regression for Sol R4 S9 / Sol R5 S10: even when one app's blocked raise
+/// consumes the exit retry budget (leaving responsive apps' exit targets
+/// unchecked and in `keep_open`), the final flush gets a bounded grace period
+/// covering the 250 ms AX restore timeout and verification read (here a
+/// 225 ms finish delay exceeds the old 200 ms grace) so responsive apps still
+/// restore their sinks (`finish()`) before cleanup returns.
+#[test]
+fn exit_cleanup_finishes_responsive_app_sink_when_another_app_raise_is_blocked() {
+    let long = Duration::from_secs(60);
+    let config: Config = (
+        MainOptions {
+            swipe_gesture_fingers: Some(3),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::with_writer_timing(long, long)
+        .with_config(config)
+        .with_app(OTHER_APP, "other", "OtherApp", |_| {});
+    harness.mock_state.queue_writes(SLOW_APP);
+    harness.mock_state.queue_writes(OTHER_APP);
+    for (id, pid) in [(0, SLOW_APP), (1, OTHER_APP), (2, SLOW_APP)] {
+        let frame = IRect::new(0, 0, WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+        let window = harness
+            .mock_state
+            .spawn_window(pid, TEST_WORKSPACE_ID, id, frame);
+        harness.existed_at_launch([id]);
+        harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    }
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::First)),
+        },
+    ]);
+    assert!(harness.mock_state.flush_writes(FLUSH));
+
+    harness
+        .mock_state
+        .set_finish_delay(OTHER_APP, Duration::from_millis(225));
+    let finishes_before = harness.mock_state.sink_finish_count(OTHER_APP);
+
+    // Block SLOW_APP inside a raise so `wait_window_writes_landed` consumes
+    // the full exit retry budget while OTHER_APP still has an exit target.
+    harness.mock_state.hold_writes(SLOW_APP);
+    harness.world().write_message::<Event>(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::Last)),
+    });
+    harness.advance(FRAME);
+
+    run_exit_cleanup(harness.world());
+    let finishes_at_return = harness.mock_state.sink_finish_count(OTHER_APP);
+
+    harness.mock_state.release_writes(SLOW_APP);
+    assert!(harness.mock_state.flush_writes(FLUSH));
+
+    assert!(
+        finishes_at_return > finishes_before,
+        "exit cleanup must grant final flush grace so responsive apps finish their sinks even when another app's raise blocks the retry deadline"
+    );
 }
 
 // --- Readers of a window's frame while the engine's write to it is pending ---
@@ -1003,4 +1066,574 @@ fn an_untracked_focus_notification_invalidates_a_pending_focus_question() {
             .count(),
         1
     );
+}
+
+// --- WindowWriter protocol invariant regressions (#607, #608, #609) ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SinkOp {
+    Position(Origin),
+    Size(Size),
+}
+
+struct ScriptedState {
+    frame: IRect,
+    right_limit: Option<i32>,
+    ops: Vec<SinkOp>,
+    finishes: Vec<Pid>,
+    held: bool,
+    drop_next_size: bool,
+    hold_next_raise: bool,
+    entered: Option<std::sync::mpsc::Sender<()>>,
+}
+
+struct ScriptedSink {
+    pid: Option<Pid>,
+    state: std::sync::Arc<std::sync::Mutex<ScriptedState>>,
+    condvar: std::sync::Arc<std::sync::Condvar>,
+    unanswered: bool,
+}
+
+impl crate::manager::window_writer::WriteSink for ScriptedSink {
+    type Window = ();
+
+    fn begin(&mut self) {}
+
+    fn set_position(&mut self, (): &(), origin: Origin) {
+        let mut state = self.state.lock().unwrap();
+        state.ops.push(SinkOp::Position(origin));
+        let size = state.frame.size();
+        state.frame = IRect::from_corners(origin, origin + size);
+    }
+
+    fn set_size(&mut self, (): &(), size: Size) {
+        let mut state = self.state.lock().unwrap();
+        if state.drop_next_size {
+            state.drop_next_size = false;
+            if let Some(tx) = state.entered.take() {
+                let _ = tx.send(());
+            }
+            let _guard = self.condvar.wait_while(state, |s| s.held).unwrap();
+            self.unanswered = true;
+            return;
+        }
+        let width = state.right_limit.map_or(size.x, |limit| {
+            size.x.min((limit - state.frame.min.x).max(0))
+        });
+        let applied = Size::new(width, size.y);
+        state.ops.push(SinkOp::Size(size));
+        state.frame.max = state.frame.min + applied;
+    }
+
+    fn read_frame(&mut self, (): &()) -> Option<IRect> {
+        Some(self.state.lock().unwrap().frame)
+    }
+
+    fn raise(&mut self, (): &()) {
+        let mut state = self.state.lock().unwrap();
+        if state.hold_next_raise {
+            state.hold_next_raise = false;
+            if let Some(tx) = state.entered.take() {
+                let _ = tx.send(());
+            }
+            let _guard = self.condvar.wait_while(state, |s| s.held).unwrap();
+        }
+    }
+
+    fn take_unanswered(&mut self) -> bool {
+        std::mem::take(&mut self.unanswered)
+    }
+
+    fn finish(&mut self) {
+        if let Some(pid) = self.pid {
+            self.state.lock().unwrap().finishes.push(pid);
+            self.condvar.notify_all();
+        }
+    }
+}
+
+fn scripted_pool(
+    initial: IRect,
+    right_limit: Option<i32>,
+) -> (
+    std::sync::Arc<crate::manager::window_writer::WindowWriters<ScriptedSink>>,
+    std::sync::Arc<std::sync::Mutex<ScriptedState>>,
+    std::sync::Arc<std::sync::Condvar>,
+) {
+    scripted_pool_with_settle(initial, right_limit, Duration::from_millis(10))
+}
+
+fn scripted_pool_with_settle(
+    initial: IRect,
+    right_limit: Option<i32>,
+    settle: Duration,
+) -> (
+    std::sync::Arc<crate::manager::window_writer::WindowWriters<ScriptedSink>>,
+    std::sync::Arc<std::sync::Mutex<ScriptedState>>,
+    std::sync::Arc<std::sync::Condvar>,
+) {
+    let state = std::sync::Arc::new(std::sync::Mutex::new(ScriptedState {
+        frame: initial,
+        right_limit,
+        ops: Vec::new(),
+        finishes: Vec::new(),
+        held: false,
+        drop_next_size: false,
+        hold_next_raise: false,
+        entered: None,
+    }));
+    let condvar = std::sync::Arc::new(std::sync::Condvar::new());
+    let pool = std::sync::Arc::new(crate::manager::window_writer::WindowWriters::new(
+        Duration::from_secs(1).max(settle),
+        settle,
+        {
+            let state = state.clone();
+            let condvar = condvar.clone();
+            move |pid| ScriptedSink {
+                pid,
+                state: state.clone(),
+                condvar: condvar.clone(),
+                unanswered: false,
+            }
+        },
+    ));
+    (pool, state, condvar)
+}
+
+/// Regression for miri#607: merging an unanswered write into a newer queued
+/// write preserves the last-applied `from` frame so offscreen width staging
+/// and `narrows` ordering compare against the real window frame.
+#[test]
+fn merging_an_unanswered_write_into_a_newer_write_preserves_applied_from() {
+    use crate::manager::window_writer::FrameWrites;
+
+    // Part A: offscreen width staging (`resize_staging_origin`).
+    let f0 = IRect::new(1000, 40, 1400, 640);
+    let f1 = IRect::new(1000, 40, 2600, 640);
+    let f2 = IRect::new(1050, 40, 2650, 640);
+    let (pool, state, condvar) = scripted_pool(f0, Some(1900));
+    let mut writes = FrameWrites::new(pool.clone()).starting_at(f0);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let mut s = state.lock().unwrap();
+        s.held = true;
+        s.drop_next_size = true;
+        s.entered = Some(tx);
+    }
+    writes.resize(Some(1), || (), f1.size());
+    assert_eq!(rx.recv_timeout(FLUSH), Ok(()));
+    writes.reposition(Some(1), || (), f2.min);
+    {
+        let mut s = state.lock().unwrap();
+        s.held = false;
+        condvar.notify_all();
+    }
+    assert!(pool.flush(FLUSH));
+
+    let (final_frame, ops) = {
+        let s = state.lock().unwrap();
+        (s.frame, s.ops.clone())
+    };
+    assert!(
+        ops.contains(&SinkOp::Position(Origin::new(300, 40))),
+        "merged write should stage offscreen from F0 (width 400 -> 1600); ops={ops:?}"
+    );
+    assert_eq!(
+        final_frame, f2,
+        "merged write should reach full target frame {f2:?}, got {final_frame:?}"
+    );
+
+    // Part B: `narrows` move-before-size ordering.
+    let f0 = IRect::new(100, 40, 1100, 640);
+    let f1 = IRect::new(100, 40, 600, 640);
+    let f2 = IRect::new(300, 40, 800, 640);
+    let (pool, state, condvar) = scripted_pool(f0, None);
+    let mut writes = FrameWrites::new(pool.clone()).starting_at(f0);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let mut s = state.lock().unwrap();
+        s.held = true;
+        s.drop_next_size = true;
+        s.entered = Some(tx);
+    }
+    writes.resize(Some(1), || (), f1.size());
+    assert_eq!(rx.recv_timeout(FLUSH), Ok(()));
+    writes.reposition(Some(1), || (), f2.min);
+    {
+        let mut s = state.lock().unwrap();
+        s.held = false;
+        condvar.notify_all();
+    }
+    assert!(pool.flush(FLUSH));
+
+    let ops = state.lock().unwrap().ops.clone();
+    assert_eq!(
+        ops,
+        vec![SinkOp::Position(f2.min), SinkOp::Size(f2.size())],
+        "merged write that narrows relative to F0 must move before resizing"
+    );
+}
+
+/// Regression for miri#608: reading or tracking an external frame clears stale
+/// `size_limited` state so a subsequent position-only `reposition()` does not
+/// issue a stale `set_size`.
+#[test]
+fn external_frame_reads_clear_stale_size_limited_before_reposition() {
+    use std::task::Poll;
+
+    use crate::manager::window_writer::FrameWrites;
+
+    let initial = IRect::new(0, 40, 500, 640);
+    let clamped_target = Size::new(800, 600);
+    let external = IRect::new(0, 40, 650, 640);
+    let moved_origin = Origin::new(120, 40);
+
+    for (idx, kind) in [
+        "update_frame",
+        "poll_frame",
+        "poll_frame_inline",
+        "poll_frame_deferred",
+        "track",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pid = Pid::try_from(idx + 10).unwrap();
+        let (pool, state, condvar) = scripted_pool(initial, Some(500));
+        let mut writes = FrameWrites::new(pool.clone()).starting_at(initial);
+
+        // Clamp the resize so `FrameWrites.size_limited` becomes `Some(500x600)`.
+        writes.resize(Some(pid), || (), clamped_target);
+        assert!(pool.flush(FLUSH));
+
+        // Simulate an external size change and lift the clamp before reading.
+        {
+            let mut s = state.lock().unwrap();
+            s.right_limit = None;
+            s.frame = external;
+        }
+
+        match kind {
+            "update_frame" => {
+                assert_eq!(
+                    writes.update_frame(Some(pid), || Ok(external)).ok(),
+                    Some(external)
+                );
+            }
+            "poll_frame" => {
+                let deadline = Instant::now() + FLUSH;
+                let mut got = None;
+                while Instant::now() < deadline {
+                    if let Poll::Ready(res) =
+                        writes.poll_frame(Some(pid), false, move || Ok(external))
+                    {
+                        got = Some(res.ok());
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert_eq!(got, Some(Some(external)));
+            }
+            "poll_frame_inline" => {
+                assert!(matches!(
+                    writes.poll_frame(None, false, move || Ok(external)),
+                    Poll::Ready(Ok(frame)) if frame == external
+                ));
+            }
+            "poll_frame_deferred" => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                {
+                    let mut s = state.lock().unwrap();
+                    s.held = true;
+                    s.hold_next_raise = true;
+                    s.entered = Some(tx);
+                }
+                writes.raise(Some(pid), ());
+                assert_eq!(rx.recv_timeout(FLUSH), Ok(()));
+                assert!(
+                    writes
+                        .poll_frame(Some(pid), false, move || Ok(external))
+                        .is_pending()
+                );
+                {
+                    let mut s = state.lock().unwrap();
+                    s.held = false;
+                    condvar.notify_all();
+                }
+                let deadline = Instant::now() + FLUSH;
+                let mut got = None;
+                while Instant::now() < deadline {
+                    if let Poll::Ready(res) =
+                        writes.poll_frame(Some(pid), false, move || Ok(external))
+                    {
+                        got = Some(res.ok());
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert_eq!(got, Some(Some(external)));
+            }
+            "track" => writes.track(external),
+            _ => unreachable!(),
+        }
+
+        state.lock().unwrap().ops.clear();
+        writes.reposition(Some(pid), || (), moved_origin);
+        assert!(pool.flush(FLUSH));
+
+        let ops = state.lock().unwrap().ops.clone();
+        assert_eq!(
+            ops,
+            vec![SinkOp::Position(moved_origin)],
+            "{kind} must clear stale size_limited so position-only reposition emits no set_size"
+        );
+    }
+}
+
+struct QuestionRelease {
+    gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl QuestionRelease {
+    fn release(self) {
+        drop(self);
+    }
+}
+
+impl Drop for QuestionRelease {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.gate;
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        cv.notify_all();
+    }
+}
+
+fn ask_blocked<T: Send + 'static>(
+    pool: &crate::manager::window_writer::WindowWriters<ScriptedSink>,
+    pid: Pid,
+    value: T,
+) -> (
+    std::sync::mpsc::Receiver<()>,
+    QuestionRelease,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    crate::manager::Answer<T>,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let finished = Arc::new(AtomicBool::new(false));
+    let answer = pool.ask(pid, {
+        let gate = gate.clone();
+        let finished = finished.clone();
+        move || {
+            let _ = entered_tx.send(());
+            let (lock, cv) = &*gate;
+            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _guard = cv
+                .wait_timeout_while(guard, Duration::from_secs(5), |released| !*released)
+                .unwrap_or_else(PoisonError::into_inner);
+            finished.store(true, Ordering::SeqCst);
+            value
+        }
+    });
+    (entered_rx, QuestionRelease { gate }, finished, answer)
+}
+
+fn assert_flush_blocks_on_question<T: PartialEq + std::fmt::Debug>(
+    pool: &std::sync::Arc<crate::manager::window_writer::WindowWriters<ScriptedSink>>,
+    release: QuestionRelease,
+    finished: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    answer: &crate::manager::Answer<T>,
+    expected: T,
+    label: &str,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let flushed_while_blocked = pool.flush(Duration::from_millis(40));
+    let flush_done = Arc::new(AtomicBool::new(false));
+    let flush_thread = {
+        let pool = pool.clone();
+        let finished = finished.clone();
+        let flush_done = flush_done.clone();
+        std::thread::spawn(move || {
+            let ok = pool.flush(FLUSH);
+            let saw_finished = finished.load(Ordering::SeqCst);
+            flush_done.store(true, Ordering::SeqCst);
+            (ok, saw_finished)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(20));
+    let returned_early = flush_done.load(Ordering::SeqCst);
+    release.release();
+    let (flushed_after_release, saw_finished) = flush_thread.join().unwrap();
+
+    assert!(
+        !flushed_while_blocked,
+        "flush() must not return true while {label} is blocked"
+    );
+    assert!(
+        !returned_early,
+        "blocking flush() must wait until {label} finishes"
+    );
+    assert!(flushed_after_release);
+    assert!(saw_finished);
+    assert_eq!(answer.take(), Some(expected));
+}
+
+/// Regression for miri#609: `WindowWriters::flush()` must not return `true`
+/// while queued Accessibility questions are still executing on the writer
+/// thread (both question-only and write+question batches), while `wait_landed`
+/// still returns as soon as writes land.
+#[test]
+fn flush_waits_for_in_flight_questions_to_finish() {
+    use std::sync::Arc;
+
+    use crate::manager::window_writer::{PendingWrite, WriteKey};
+
+    let initial = IRect::new(0, 40, 400, 640);
+
+    // Part A: question-only batch.
+    let (pool, _state, _condvar) = scripted_pool(initial, None);
+    let (entered, release, finished, answer) = ask_blocked(&pool, 1, 42_i32);
+    assert_eq!(entered.recv_timeout(FLUSH), Ok(()));
+    assert_flush_blocks_on_question(
+        &pool,
+        release,
+        &finished,
+        &answer,
+        42,
+        "a question-only batch",
+    );
+
+    // Part B: write + question batch (`wait_landed` returns before question,
+    // `flush` waits until question completes).
+    let (pool, state, condvar) = scripted_pool(initial, None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let mut s = state.lock().unwrap();
+        s.held = true;
+        s.hold_next_raise = true;
+        s.entered = Some(tx);
+    }
+    pool.raise(2, ());
+    assert_eq!(rx.recv_timeout(FLUSH), Ok(()));
+
+    let key = WriteKey::next();
+    let moved = IRect::new(50, 40, 450, 640);
+    pool.push(
+        2,
+        key,
+        PendingWrite {
+            window: (),
+            from: initial,
+            to: moved,
+            position: true,
+            size: false,
+            move_first: false,
+            size_limited: Arc::default(),
+        },
+    );
+    let (entered, release, finished, answer) = ask_blocked(&pool, 2, 7_i32);
+    {
+        let mut s = state.lock().unwrap();
+        s.held = false;
+        condvar.notify_all();
+    }
+    assert_eq!(entered.recv_timeout(FLUSH), Ok(()));
+
+    assert!(
+        pool.wait_landed(2, key, Duration::from_millis(200)),
+        "wait_landed() must return as soon as the write lands without waiting on questions"
+    );
+    assert_flush_blocks_on_question(
+        &pool,
+        release,
+        &finished,
+        &answer,
+        7,
+        "a write+question batch question",
+    );
+    assert_eq!(
+        state.lock().unwrap().ops,
+        vec![SinkOp::Position(Origin::new(50, 40))]
+    );
+}
+
+/// Regression for miri#609 / exit cleanup: `wait_writes_landed` returns once
+/// all apps' frame writes have landed even while another app has a slow
+/// Accessibility question in flight, whereas `flush` still waits for it.
+#[test]
+fn wait_writes_landed_ignores_blocked_question_while_flush_waits() {
+    use crate::manager::window_writer::FrameWrites;
+
+    let initial = IRect::new(0, 40, 400, 640);
+    let moved = Origin::new(80, 40);
+    let retry_pos = Origin::new(120, 40);
+    // Ordinary settle stays well past the full test window so only
+    // `finish_sinks_except` / `flush` can finish sinks.
+    let (pool, state, condvar) = scripted_pool_with_settle(initial, None, Duration::from_secs(60));
+
+    let (entered, release, _finished, answer) = ask_blocked(&pool, 1, 11_i32);
+    assert_eq!(entered.recv_timeout(FLUSH), Ok(()));
+
+    let mut writes_2 = FrameWrites::new(pool.clone()).starting_at(initial);
+    writes_2.reposition(Some(2), || (), moved);
+    let mut writes_3 = FrameWrites::new(pool.clone()).starting_at(initial);
+    writes_3.reposition(Some(3), || (), moved);
+
+    assert!(
+        pool.wait_writes_landed(FLUSH),
+        "wait_writes_landed must not block on another app's in-flight question"
+    );
+    assert!(
+        state.lock().unwrap().finishes.is_empty(),
+        "ordinary settle timer must not finish sinks within the observation window"
+    );
+
+    // App 2 has settled while app 3 still expects exit retries.
+    pool.finish_sinks_except(&[3]);
+    let guard = state.lock().unwrap();
+    let (guard, timed_out) = condvar
+        .wait_timeout_while(guard, Duration::from_secs(1), |s| !s.finishes.contains(&2))
+        .unwrap();
+    assert!(!timed_out.timed_out());
+    assert_eq!(
+        guard.finishes,
+        vec![2],
+        "finish_sinks_except must finish settled apps without finishing kept-open apps"
+    );
+    drop(guard);
+
+    // App 3 can still receive retry writes without having finished early.
+    writes_3.reposition(Some(3), || (), retry_pos);
+    assert!(pool.wait_writes_landed(FLUSH));
+    {
+        let guard = state.lock().unwrap();
+        assert!(!guard.finishes.contains(&3));
+        assert_eq!(
+            guard.ops,
+            vec![
+                SinkOp::Position(moved),
+                SinkOp::Position(moved),
+                SinkOp::Position(retry_pos),
+            ]
+        );
+    }
+
+    assert!(
+        !pool.flush(Duration::from_millis(40)),
+        "flush must still wait for the in-flight question"
+    );
+
+    release.release();
+    assert!(pool.flush(FLUSH));
+    assert!(state.lock().unwrap().finishes.contains(&3));
+    assert_eq!(answer.take(), Some(11));
 }

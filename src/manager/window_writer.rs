@@ -380,6 +380,8 @@ struct Queue<W> {
     /// Questions for the app, asked after the raise and writes taken with
     /// them.
     questions: Vec<Question>,
+    /// Number of popped `questions` currently executing on the writer thread.
+    questions_in_flight: usize,
 }
 
 impl<W> Queue<W> {
@@ -387,11 +389,12 @@ impl<W> Queue<W> {
         self.pending.contains_key(&key) || self.in_flight.contains(&key)
     }
 
+    fn writes_landed(&self) -> bool {
+        self.pending.is_empty() && self.in_flight.is_empty() && self.has_no_raises()
+    }
+
     fn is_empty(&self) -> bool {
-        self.pending.is_empty()
-            && self.in_flight.is_empty()
-            && self.has_no_raises()
-            && self.questions.is_empty()
+        self.writes_landed() && self.questions.is_empty() && self.questions_in_flight == 0
     }
 
     fn has_work(&self) -> bool {
@@ -434,6 +437,7 @@ impl<W> Mailbox<W> {
                 begun: false,
                 finish_now: false,
                 questions: Vec::new(),
+                questions_in_flight: 0,
             }),
             work: Condvar::new(),
             landed: Condvar::new(),
@@ -454,14 +458,17 @@ impl<W> Mailbox<W> {
                 // A raise alone needs no begin.
                 let begin = !batch.is_empty() && !queue.begun;
                 queue.begun |= begin;
+                let questions = std::mem::take(&mut queue.questions);
+                queue.questions_in_flight = questions.len();
                 return Next::Write {
                     raise,
                     batch,
                     begin,
-                    questions: std::mem::take(&mut queue.questions),
+                    questions,
                 };
             }
             if queue.begun && queue.finish_now {
+                queue.finish_now = false;
                 return Next::Finish;
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -488,10 +495,19 @@ impl<W> Mailbox<W> {
         self.landed.notify_all();
     }
 
+    fn questions_done(&self) {
+        let mut queue = lock(&self.queue);
+        queue.questions_in_flight = 0;
+        drop(queue);
+        self.landed.notify_all();
+    }
+
     fn finished(&self) {
         let mut queue = lock(&self.queue);
         queue.begun = false;
-        queue.finish_now = false;
+        if queue.pending.is_empty() {
+            queue.finish_now = false;
+        }
         drop(queue);
         self.landed.notify_all();
     }
@@ -520,6 +536,14 @@ impl<W> Mailbox<W> {
                 .0;
         }
         true
+    }
+}
+
+struct QuestionsGuard<'a, W>(&'a Mailbox<W>);
+
+impl<W> Drop for QuestionsGuard<'_, W> {
+    fn drop(&mut self) {
+        self.0.questions_done();
     }
 }
 
@@ -580,6 +604,7 @@ impl<S: WriteSink> Shared<S> {
                     begin,
                     questions,
                 } => {
+                    let questions_guard = (!questions.is_empty()).then(|| QuestionsGuard(mailbox));
                     objc2::rc::autoreleasepool(|_| {
                         if let Some(window) = &raise {
                             sink.raise(window);
@@ -611,8 +636,10 @@ impl<S: WriteSink> Shared<S> {
                         // another timeout behind the app that was busy.
                         for (key, write) in again {
                             // A newer frame for the window takes on this
-                            // one's parts instead.
+                            // one's parts instead, starting from the last
+                            // frame applied to the window.
                             if let Some(newer) = lock(&mailbox.queue).pending.get_mut(&key) {
+                                newer.from = write.from;
                                 newer.position |= write.position;
                                 newer.size |= write.size;
                                 newer.move_first |= write.move_first;
@@ -628,6 +655,7 @@ impl<S: WriteSink> Shared<S> {
                     for question in questions {
                         objc2::rc::autoreleasepool(|_| question());
                     }
+                    drop(questions_guard);
                 }
                 Next::Finish => {
                     objc2::rc::autoreleasepool(|_| sink.finish());
@@ -801,14 +829,38 @@ impl<S: WriteSink> WindowWriters<S> {
             .is_none_or(|mailbox| mailbox.wait_until(deadline, |queue| !queue.holds(key)))
     }
 
+    fn mailboxes(&self) -> Vec<Arc<Mailbox<S::Window>>> {
+        lock(&self.shared.writers).values().cloned().collect()
+    }
+
+    /// Asks every writer whose pid is not in `keep_open` to finish its sink
+    /// once queued work drains, without waiting.
+    pub fn finish_sinks_except(&self, keep_open: &[Pid]) {
+        let mailboxes = lock(&self.shared.writers)
+            .iter()
+            .filter(|(pid, _)| !keep_open.contains(pid))
+            .map(|(_, mailbox)| mailbox.clone())
+            .collect::<Vec<_>>();
+        for mailbox in mailboxes {
+            mailbox.finish_soon();
+        }
+    }
+
+    /// Waits up to `timeout` until every writer's queued and in-flight frame
+    /// writes and raises have landed, without waiting on Accessibility
+    /// questions or finishing sinks. Returns whether that happened.
+    pub fn wait_writes_landed(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        self.mailboxes()
+            .iter()
+            .all(|mailbox| mailbox.wait_until(deadline, Queue::writes_landed))
+    }
+
     /// Waits up to `timeout` until every writer has written everything queued
     /// so far and finished its sink. Returns whether that happened.
     pub fn flush(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let mailboxes = lock(&self.shared.writers)
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
+        let mailboxes = self.mailboxes();
         for mailbox in &mailboxes {
             mailbox.finish_soon();
         }
@@ -869,9 +921,11 @@ impl<S: WriteSink> FrameWrites<S> {
     }
 
     /// Takes `frame` as the frame last asked for, after the mapping to the
-    /// window's shown frame changed under it.
+    /// window's shown frame changed under it or an external read observed it,
+    /// and clears any remembered size limit from an earlier write.
     pub fn track(&mut self, frame: IRect) {
         self.frame = frame;
+        *lock(&self.size_limited) = None;
     }
 
     pub fn reposition(
@@ -968,6 +1022,10 @@ impl<S: WriteSink> FrameWrites<S> {
         pid.is_some_and(|pid| self.writers.is_pending(pid, self.key))
     }
 
+    fn accept_read(&mut self, result: Result<IRect>) -> Result<IRect> {
+        result.inspect(|&frame| self.track(frame))
+    }
+
     /// Reads the window's frame with `read`, after waiting up to
     /// [`LANDING_TIMEOUT`] for the engine's own writes to it to land.
     ///
@@ -986,7 +1044,7 @@ impl<S: WriteSink> FrameWrites<S> {
                 "the window's app has not applied the last move yet".to_string(),
             ));
         }
-        self.frame = read()?;
+        self.track(read()?);
         // A read asked for earlier may answer with an older frame.
         self.asked = None;
         Ok(self.frame)
@@ -1012,7 +1070,7 @@ impl<S: WriteSink> FrameWrites<S> {
         read: impl FnOnce() -> Result<IRect> + Send + 'static,
     ) -> Poll<Result<IRect>> {
         let Some(pid) = pid else {
-            return Poll::Ready(read().inspect(|&frame| self.frame = frame));
+            return Poll::Ready(self.accept_read(read()));
         };
         if fresh {
             self.asked = None;
@@ -1022,13 +1080,13 @@ impl<S: WriteSink> FrameWrites<S> {
                 return Poll::Pending;
             };
             self.asked = None;
-            return Poll::Ready(result.inspect(|&frame| self.frame = frame));
+            return Poll::Ready(self.accept_read(result));
         }
         let answer = self.writers.ask(pid, read);
         if self.writers.wait_briefly(pid, &answer)
             && let Some(result) = answer.take()
         {
-            return Poll::Ready(result.inspect(|&frame| self.frame = frame));
+            return Poll::Ready(self.accept_read(result));
         }
         self.asked = Some(answer);
         Poll::Pending

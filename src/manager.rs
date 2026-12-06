@@ -159,6 +159,13 @@ pub trait WindowManagerApi: Send + Sync {
     /// The process that owns `window_id`, as the window server knows it,
     /// without asking any app. `None` when no such window exists.
     fn window_owner(&self, window_id: WinID) -> Option<Pid>;
+    /// Asks every window writer whose pid is not in `keep_open` to finish its
+    /// sink once queued work drains, without waiting.
+    fn finish_window_sinks_except(&self, keep_open: &[Pid]);
+    /// Waits up to `timeout` for every window move, resize, and raise asked for
+    /// so far to reach its app, without waiting on queued Accessibility
+    /// questions or sink finishes. Returns whether all of them landed.
+    fn wait_window_writes_landed(&self, timeout: Duration) -> bool;
     /// Waits up to `timeout` for every window move and resize asked for so
     /// far to reach its app. Returns whether all of them did.
     fn flush_window_writes(&self, timeout: Duration) -> bool;
@@ -541,6 +548,14 @@ impl WindowManagerApi for WindowManagerOS {
         window_ids(
             CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         )
+    }
+
+    fn finish_window_sinks_except(&self, keep_open: &[Pid]) {
+        windows::finish_window_sinks_except(keep_open);
+    }
+
+    fn wait_window_writes_landed(&self, timeout: Duration) -> bool {
+        windows::wait_window_writes_landed(timeout)
     }
 
     fn flush_window_writes(&self, timeout: Duration) -> bool {

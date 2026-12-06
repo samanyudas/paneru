@@ -39,6 +39,9 @@ pub(crate) struct MockAppData {
     pub(crate) queued_writes: bool,
     /// How long each queued position or size write takes, like a busy app.
     pub(crate) write_delay: std::time::Duration,
+    /// How long `sink.finish()` takes for this app, e.g. restoring
+    /// `AXEnhancedUserInterface`.
+    pub(crate) finish_delay: std::time::Duration,
     /// Reads of the app's window frames and focused window wait while its
     /// writes are held, as a busy app answers neither. A read that would
     /// wait on the engine's thread fails the test.
@@ -317,6 +320,7 @@ struct MockStateInner {
     /// Windows the window server still shows at these frames, whatever their
     /// apps have taken since.
     shown_late: HashMap<WinID, IRect>,
+    sink_finishes: HashMap<Pid, usize>,
 }
 
 /// The window on top at `point`: raised windows first, then the lowest ID.
@@ -428,7 +432,24 @@ impl WriteSink for MockApp {
         }
     }
 
-    fn finish(&mut self) {}
+    fn finish(&mut self) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let delay = inner
+            .force_read()
+            .apps
+            .get(&self.pid)
+            .map_or(std::time::Duration::ZERO, |app| app.finish_delay);
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        *inner
+            .force_write()
+            .sink_finishes
+            .entry(self.pid)
+            .or_default() += 1;
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -567,6 +588,13 @@ fn mock_read_frame(
 
 impl MockState {
     pub fn new() -> Self {
+        Self::new_with_writer_timing(
+            std::time::Duration::from_millis(200),
+            std::time::Duration::ZERO,
+        )
+    }
+
+    pub fn new_with_writer_timing(idle: std::time::Duration, settle: std::time::Duration) -> Self {
         let inner = Arc::new(RwLock::new(MockStateInner {
             apps: HashMap::new(),
             windows: HashMap::new(),
@@ -602,20 +630,17 @@ impl MockState {
             spaces_follow_frames: false,
             spaces_follow_focus: false,
             shown_late: HashMap::new(),
+            sink_finishes: HashMap::new(),
         }));
         let holds = Arc::new(WriteHolds::default());
         let writers = {
             let inner = Arc::downgrade(&inner);
             let holds = holds.clone();
-            Arc::new(WindowWriters::new(
-                std::time::Duration::from_millis(200),
-                std::time::Duration::ZERO,
-                move |pid| MockApp {
-                    pid: pid.unwrap_or_default(),
-                    inner: inner.clone(),
-                    holds: holds.clone(),
-                },
-            ))
+            Arc::new(WindowWriters::new(idle, settle, move |pid| MockApp {
+                pid: pid.unwrap_or_default(),
+                inner: inner.clone(),
+                holds: holds.clone(),
+            }))
         };
         Self {
             inner,
@@ -679,6 +704,7 @@ impl MockState {
                 connection: Some(0),
                 queued_writes: false,
                 write_delay: std::time::Duration::ZERO,
+                finish_delay: std::time::Duration::ZERO,
                 reads_wait_on_hold: false,
                 regular: true,
                 ax_busy: false,
@@ -1451,6 +1477,21 @@ impl MockState {
         self.update_app(pid, |app| app.write_delay = delay);
     }
 
+    /// Makes each `sink.finish()` for `pid` take `delay`.
+    pub fn set_finish_delay(&self, pid: Pid, delay: std::time::Duration) {
+        self.update_app(pid, |app| app.finish_delay = delay);
+    }
+
+    /// How many times `sink.finish()` completed for `pid`.
+    pub fn sink_finish_count(&self, pid: Pid) -> usize {
+        self.inner
+            .force_read()
+            .sink_finishes
+            .get(&pid)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Makes reads of `pid`'s window frames and focused window wait while
     /// its writes are held, like an app too busy to answer either.
     pub fn hold_reads_with_writes(&self, pid: Pid) {
@@ -1501,6 +1542,17 @@ impl MockState {
     /// queued write had yet to land, each of which waits on an app's writer.
     pub fn engine_waits(&self) -> usize {
         self.engine_waits.load(Ordering::Relaxed)
+    }
+
+    /// Asks every writer whose pid is not in `keep_open` to finish its sink
+    /// once queued work drains.
+    pub fn finish_sinks_except(&self, keep_open: &[Pid]) {
+        self.writers.finish_sinks_except(keep_open);
+    }
+
+    /// Waits up to `timeout` for every queued and in-flight write to land.
+    pub fn wait_writes_landed(&self, timeout: std::time::Duration) -> bool {
+        self.writers.wait_writes_landed(timeout)
     }
 
     /// Waits up to `timeout` for every queued write to land.
@@ -2393,6 +2445,19 @@ impl MockState {
         let s = self.clone();
         wm.expect_left_button_down()
             .returning(move || s.inner.force_read().left_button_down);
+
+        let s = self.clone();
+        wm.expect_finish_window_sinks_except()
+            .returning(move |keep_open| s.finish_sinks_except(keep_open));
+
+        let s = self.clone();
+        wm.expect_wait_window_writes_landed()
+            .returning(move |timeout| {
+                if !s.wait_writes_landed(std::time::Duration::ZERO) {
+                    s.engine_waits.fetch_add(1, Ordering::Relaxed);
+                }
+                s.wait_writes_landed(timeout)
+            });
 
         let s = self.clone();
         wm.expect_flush_window_writes().returning(move |timeout| {
