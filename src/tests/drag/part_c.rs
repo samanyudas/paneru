@@ -5816,14 +5816,30 @@ fn snap_during_pressed_title_bar_defers_undo_until_release_or_cancels_on_drag() 
             "DropUndo must stay armed while Pressed has not confirmed a drag"
         );
 
-        // Hold past TILED_DROP_WINDOW (1 s) before releasing without dragging.
-        harness.advance(ms(250));
+        // Hold past TILED_DROP_WINDOW (1 s) and beyond TILE_RESTORE_HOLD (1 s after the 900 ms
+        // snap) so W1's NativeResizeStart exits Holding before W2 releases without dragging.
+        for _ in 0..12 {
+            harness.advance(ms(100));
+        }
+        let dropped_entity = harness
+            .world()
+            .query::<(Entity, &Window)>()
+            .iter(harness.world())
+            .find_map(|(entity, window)| (window.id() == 2).then_some(entity))
+            .expect("dropped window 2 entity");
+        assert!(
+            harness
+                .world()
+                .get::<crate::ecs::drag::NativeResizeStart>(dropped_entity)
+                .is_none_or(|start| !start.restores_tile()),
+            "NativeResizeStart must have left Holding before W2 releases"
+        );
         assert!(
             harness
                 .world()
                 .resource::<crate::ecs::drag::DropUndo>()
                 .is_pending(),
-            "qualified snap deferred during Pressed must survive past TILED_DROP_WINDOW"
+            "qualified DropUndo deferred during Pressed must survive past NativeResizeStart exit"
         );
 
         release(&mut harness, title);
@@ -5831,12 +5847,12 @@ fn snap_during_pressed_title_bar_defers_undo_until_release_or_cancels_on_drag() 
         assert_eq!(
             layout(harness.world()),
             vec![vec![0], vec![1], vec![2]],
-            "releasing a non-drag title-bar press past the deadline must still apply the qualified undo"
+            "releasing a non-drag title-bar press after Holding ends must still apply the qualified undo"
         );
     }
 
-    // 2. Confirming a drag after a snap during Pressed discards DropUndo.
-    {
+    // 2. Confirming a drag after a snap during Pressed (including past Holding) discards DropUndo.
+    for hold_ms in [0u64, 1200] {
         let mut harness = three_columns();
         let target = middle_of(harness.world(), 0, 600);
         press_and_drag(&mut harness, 2, target);
@@ -5851,6 +5867,9 @@ fn snap_during_pressed_title_bar_defers_undo_until_release_or_cancels_on_drag() 
 
         macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
         harness.advance(FRAME);
+        for _ in 0..(hold_ms / 100) {
+            harness.advance(ms(100));
+        }
 
         let dragged_to = grab_1 + Origin::new(20, 20);
         harness.mock_state.update_window(1, |w| {

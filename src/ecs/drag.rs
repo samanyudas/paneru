@@ -2071,16 +2071,13 @@ pub(super) fn undo_tiled_drop(
     if drag_state.holds_window() {
         return;
     }
-    if !restoring {
+    if !pending.qualified {
         let observing_candidate = start.is_some_and(|start| start.observing_snap_candidate());
         if time.elapsed() > pending.until && !observing_candidate {
             undo.clear();
         }
         return;
     }
-    let Some(start) = start else {
-        return;
-    };
     let Some(Undo {
         window,
         strip,
@@ -2136,7 +2133,11 @@ pub(super) fn undo_tiled_drop(
         commands.reposition_entity(window, origin);
         commands.resize_entity(window, size);
         if let Ok(mut entity_commands) = commands.get_entity(window) {
-            entity_commands.try_insert(start.retarget(origin, size));
+            if let Some(start) = start.filter(tiling::NativeResizeStart::restores_tile) {
+                entity_commands.try_insert(start.retarget(origin, size));
+            } else if start.is_some() {
+                entity_commands.try_remove::<NativeResizeStart>();
+            }
         }
     }
     commands.ensure_visible(window);
