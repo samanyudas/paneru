@@ -928,6 +928,7 @@ fn command_swap_focus(
     mut messages: MessageReader<Event>,
     windows: Windows,
     mut active_display: ActiveDisplayMut,
+    mut drop_undo: Option<ResMut<crate::ecs::drag::DropUndo>>,
     mut commands: Commands,
 ) {
     let Some(Operation::Swap(direction)) =
@@ -936,6 +937,7 @@ fn command_swap_focus(
         return;
     };
 
+    let strip_entity = active_display.active_strip_entity();
     let active_strip = active_display.active_strip();
     let mut handler = || {
         let (_, current) = windows.focused()?;
@@ -949,6 +951,9 @@ fn command_swap_focus(
     // Only when the slot would fall off the edge does the strip scroll —
     // and only by the shortfall.
     if let Some(window) = handler() {
+        if let Some(ref mut undo) = drop_undo {
+            undo.clear_for_strip(strip_entity);
+        }
         commands.ensure_visible(window);
     } else {
         debug!(

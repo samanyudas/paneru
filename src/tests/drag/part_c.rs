@@ -5900,6 +5900,52 @@ fn snap_during_pressed_title_bar_defers_undo_until_release_or_cancels_on_drag() 
     }
 }
 
+/// #603 (Sol R7 S10): A strip-reordering command (such as swapping columns)
+/// while a title-bar press holds must clear a qualified deferred `DropUndo` so
+/// releasing the press cannot overwrite the newer layout.
+#[test]
+fn column_swap_during_pressed_title_bar_clears_deferred_drop_undo() {
+    let mut harness = three_columns();
+    let target = middle_of(harness.world(), 0, 600);
+    press_and_drag(&mut harness, 2, target);
+    release(&mut harness, target);
+    harness.advance(ms(800));
+
+    let title = grab(frame(harness.world(), 1));
+    press_at(&mut harness, title);
+    harness.advance(ms(100));
+    macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+    harness.advance(FRAME);
+    for _ in 0..12 {
+        harness.advance(ms(100));
+    }
+
+    harness.mock_state.focus_window(1);
+    harness.settle();
+    harness.world().write_message(Event::Command {
+        command: crate::commands::Command::Window(crate::commands::Operation::Swap(
+            crate::commands::Direction::West,
+        )),
+    });
+    harness.settle();
+    assert_eq!(layout(harness.world()), vec![vec![1], vec![0, 2]]);
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "swapping columns while a press holds must clear deferred DropUndo"
+    );
+
+    release(&mut harness, title);
+    harness.advance(FRAME);
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![1], vec![0, 2]],
+        "releasing the title-bar press after a column swap must preserve the swap"
+    );
+}
+
 /// #603 (Sol R2 S5): Maximizing another window in the same strip (via a
 /// title-bar double-click) must invalidate `DropUndo` so a subsequent late
 /// snap on the previously dropped window cannot overwrite the maximized strip.

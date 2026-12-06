@@ -709,6 +709,7 @@ struct Undo {
     qualified: bool,
     strip: Entity,
     layout: LayoutStrip,
+    after_layout: LayoutStrip,
     sizes: Vec<(Entity, IVec2)>,
     /// The window's layout position inside `layout` before the drop.
     layout_position: Origin,
@@ -1489,6 +1490,11 @@ pub(super) fn drag_events(
                 &mut commands,
                 &mut native,
             );
+            if let Some(pending) = undo.pending.as_mut()
+                && let Ok((_, strip, ..)) = moves.strips.get(pending.strip)
+            {
+                pending.after_layout = strip.clone();
+            }
         }
     }
 }
@@ -2023,12 +2029,14 @@ fn undo_for(
         .into_iter()
         .filter_map(|entity| Some((entity, placements.get(entity).ok()?.1.0)))
         .collect();
+    let after_layout = layout.clone();
     Some(Undo {
         window,
         until: now + TILED_DROP_WINDOW,
         qualified: false,
         strip,
         layout: layout.clone(),
+        after_layout,
         sizes,
         layout_position,
         strip_position,
@@ -2060,6 +2068,14 @@ pub(super) fn undo_tiled_drop(
     let Some(pending) = undo.pending.as_mut() else {
         return;
     };
+    let strip_changed = strips
+        .get(pending.strip)
+        .ok()
+        .is_none_or(|(current, ..)| !current.same_arrangement(&pending.after_layout));
+    if strip_changed {
+        undo.clear();
+        return;
+    }
     let start = tiles.get(pending.window).ok().copied();
     let restoring = start.is_some_and(|start| {
         start.restores_tile()
