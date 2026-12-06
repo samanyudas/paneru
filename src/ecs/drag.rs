@@ -704,6 +704,9 @@ impl DropUndo {
 struct Undo {
     window: Entity,
     until: Duration,
+    /// True once `undo_tiled_drop` observed a qualifying snap before `until`,
+    /// so an unconfirmed click hold past `until` does not drop the queued undo.
+    qualified: bool,
     strip: Entity,
     layout: LayoutStrip,
     sizes: Vec<(Entity, IVec2)>,
@@ -2023,6 +2026,7 @@ fn undo_for(
     Some(Undo {
         window,
         until: now + TILED_DROP_WINDOW,
+        qualified: false,
         strip,
         layout: layout.clone(),
         sizes,
@@ -2053,16 +2057,20 @@ pub(super) fn undo_tiled_drop(
     if std::mem::take(&mut undo.fresh) {
         return;
     }
-    if drag_state.holds_window() {
-        return;
-    }
-    let Some(pending) = undo.pending.as_ref() else {
+    let Some(pending) = undo.pending.as_mut() else {
         return;
     };
     let start = tiles.get(pending.window).ok().copied();
     let restoring = start.is_some_and(|start| {
-        start.restores_tile() && (time.elapsed() <= pending.until || start.snap_candidate())
+        start.restores_tile()
+            && (pending.qualified || time.elapsed() <= pending.until || start.snap_candidate())
     });
+    if restoring {
+        pending.qualified = true;
+    }
+    if drag_state.holds_window() {
+        return;
+    }
     if !restoring {
         let observing_candidate = start.is_some_and(|start| start.observing_snap_candidate());
         if time.elapsed() > pending.until && !observing_candidate {

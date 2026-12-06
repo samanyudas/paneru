@@ -5786,19 +5786,21 @@ fn non_drag_clicks_after_drop_keep_drop_undo_armed() {
 /// without dragging executes the undo, while confirming a drag discards it.
 #[test]
 fn snap_during_pressed_title_bar_defers_undo_until_release_or_cancels_on_drag() {
-    // 1. Release without dragging executes the deferred undo.
+    // 1. Direct snap before the 1s drop deadline still executes after release past 1s.
     {
         let mut harness = three_columns();
         let target = middle_of(harness.world(), 0, 600);
         press_and_drag(&mut harness, 2, target);
         release(&mut harness, target);
-        harness.advance(FRAME);
+        harness.advance(ms(800));
 
         let title = grab(frame(harness.world(), 1));
         press_at(&mut harness, title);
         harness.advance(FRAME);
         assert!(matches!(drag_state(harness.world()), DragState::Pressed(_)));
 
+        // Direct macOS half-tile snap arrives at ~900 ms (before the 1 s drop deadline).
+        harness.advance(ms(100));
         macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
         harness.advance(FRAME);
         assert_eq!(
@@ -5814,12 +5816,22 @@ fn snap_during_pressed_title_bar_defers_undo_until_release_or_cancels_on_drag() 
             "DropUndo must stay armed while Pressed has not confirmed a drag"
         );
 
+        // Hold past TILED_DROP_WINDOW (1 s) before releasing without dragging.
+        harness.advance(ms(250));
+        assert!(
+            harness
+                .world()
+                .resource::<crate::ecs::drag::DropUndo>()
+                .is_pending(),
+            "qualified snap deferred during Pressed must survive past TILED_DROP_WINDOW"
+        );
+
         release(&mut harness, title);
         harness.advance(FRAME);
         assert_eq!(
             layout(harness.world()),
             vec![vec![0], vec![1], vec![2]],
-            "releasing a non-drag title-bar press must let deferred DropUndo run"
+            "releasing a non-drag title-bar press past the deadline must still apply the qualified undo"
         );
     }
 
