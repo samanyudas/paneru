@@ -392,11 +392,12 @@ fn command_focus_window(
             Event::WindowFocused { window_id } => {
                 if let Some(next) = find_id(*window_id)
                     && app_of(next.entity).is_some_and(|app| app.is_frontmost())
-                    && current.map(|c| c.entity) != Some(next.entity)
                 {
-                    previous = current;
-                    current = Some(next);
-                    history.visits_mut().visit(next.entity);
+                    if current.map(|c| c.entity) != Some(next.entity) {
+                        previous = current;
+                        current = Some(next);
+                        history.visits_mut().visit(next.entity);
+                    }
                     batch_visited.push(next.entity);
                 }
                 continue;

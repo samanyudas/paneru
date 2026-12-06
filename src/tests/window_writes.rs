@@ -934,6 +934,7 @@ fn a_newer_focus_notification_supersedes_a_ready_deferred_focus_answer() {
             window_id: 2,
             app: app_entity,
             answer: crate::manager::Answer::ready(Ok(2)),
+            suppressed_visit: None,
         },
     ));
     harness.world().flush();
@@ -1029,6 +1030,7 @@ fn an_untracked_focus_notification_invalidates_a_pending_focus_question() {
             window_id: 2,
             app: app_entity,
             answer: crate::manager::Answer::ready(Ok(2)),
+            suppressed_visit: None,
         },
     ));
     harness.world().flush();

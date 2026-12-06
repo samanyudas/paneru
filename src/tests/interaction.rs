@@ -3713,6 +3713,169 @@ fn focus_back_skips_hidden_apps_floating_window() {
 }
 
 #[test]
+fn focus_back_in_same_frame_as_focus_change_does_not_swallow_later_click() {
+    let by_id = |id| focus_step(Operation::FocusId(id));
+    let mut harness = TestHarness::new().with_windows(4);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        by_id(0),
+        by_id(1),
+        by_id(2),
+    ]);
+    assert_focused!(harness.world(), 2);
+
+    let entity_2 = find_window_entity(2, harness.world());
+    let entity_3 = find_window_entity(3, harness.world());
+
+    // Deliver WindowFocused(3) followed by FocusBack in one frame while window 2
+    // is frontmost and focused. FocusBack keeps focus on window 2, so
+    // UpdateSet::Focus drops the stale WindowFocused(3) notification.
+    harness
+        .world()
+        .write_message(Event::WindowFocused { window_id: 3 });
+    harness
+        .world()
+        .write_message(focus_step(Operation::FocusBack));
+    harness.app.update();
+    harness.advance(Duration::from_millis(200));
+    assert_focused!(harness.world(), 2);
+
+    // Later genuine click on window 3 must record window 3 in VisitHistory so
+    // the next FocusBack returns to window 2.
+    harness.mock_state.focus_window(3);
+    harness.advance(Duration::from_millis(200));
+    assert_focused!(harness.world(), 3);
+    {
+        let world = harness.world();
+        let mut history = world.resource_mut::<crate::ecs::focus::FocusHistory>();
+        let (visits, cursor) = history.visits_mut().entries();
+        assert_eq!(visits.get(cursor).copied(), Some(entity_3));
+        assert!(visits[..cursor].contains(&entity_2));
+    }
+
+    harness.run(vec![focus_step(Operation::FocusBack)]);
+    assert_focused!(harness.world(), 2);
+
+    // Multi-frame FocusBack and FocusForward continue stepping across visits.
+    harness.run(vec![focus_step(Operation::FocusBack)]);
+    assert_focused!(harness.world(), 1);
+    harness.run(vec![focus_step(Operation::FocusForward)]);
+    assert_focused!(harness.world(), 2);
+    harness.run(vec![focus_step(Operation::FocusForward)]);
+    assert_focused!(harness.world(), 3);
+}
+
+/// #600 (Sol R1 S2): If `WindowFocused(D)` starts an async `WindowFocusQuestion`
+/// in the `FocusBack` frame and answers `D` on a later frame after bookkeeping
+/// clears `batch_suppressed`, the carried `suppress_visit` prevents `D` from
+/// overwriting the Back step, while a later genuine click on `D` still records.
+#[test]
+fn deferred_focus_question_from_back_frame_does_not_overwrite_back_or_swallow_fresh_click() {
+    let by_id = |id| focus_step(Operation::FocusId(id));
+    let harness = TestHarness::new();
+    harness.mock_state.queue_writes(TEST_PROCESS_ID);
+    let mut harness = harness.with_windows(4);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        by_id(0),
+        by_id(1),
+        by_id(2),
+    ]);
+    assert!(harness.mock_state.flush_writes(Duration::from_secs(2)));
+    assert_focused!(harness.world(), 2);
+
+    let entity_1 = find_window_entity(1, harness.world());
+    let entity_2 = find_window_entity(2, harness.world());
+    let entity_3 = find_window_entity(3, harness.world());
+
+    // Simulate Frame N: duplicate WindowFocused(3) notifications and FocusBack
+    // arrive in one batch while window 2 is currently focused and the app is
+    // held so the second notification supersedes the first deferred
+    // `WindowFocusQuestion` and still inherits `batch_suppressed` for `entity_3`.
+    harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+    harness.mock_state.focus_window_unreported(3);
+    harness.mock_state.hold_writes(TEST_PROCESS_ID);
+    harness.mock_state.hold_reads_with_writes(TEST_PROCESS_ID);
+    harness
+        .world()
+        .write_message(Event::WindowFocused { window_id: 3 });
+    harness
+        .world()
+        .write_message(Event::WindowFocused { window_id: 3 });
+    harness
+        .world()
+        .write_message(focus_step(Operation::FocusBack));
+    harness.app.update();
+    assert_focused!(harness.world(), 2);
+
+    // Bookkeeping at end of Frame N clears `batch_suppressed`; replacement question stays pending.
+    let q_count = harness
+        .world()
+        .query::<&crate::ecs::WindowFocusQuestion>()
+        .iter(harness.world())
+        .count();
+    assert_eq!(q_count, 1, "deferred WindowFocusQuestion must stay pending");
+    assert!(
+        !harness
+            .world()
+            .resource_mut::<crate::ecs::focus::FocusHistory>()
+            .visits_mut()
+            .is_batch_suppressed(entity_3),
+        "PostUpdateSet::Bookkeeping must have cleared batch_suppressed"
+    );
+
+    // Frame N+1: app answers window 3 to the deferred question before any newer
+    // notification arrives. Focus applies to window 3, while carried suppression
+    // keeps VisitHistory's cursor on entity_2.
+    harness.mock_state.release_writes(TEST_PROCESS_ID);
+    assert!(harness.mock_state.flush_writes(Duration::from_secs(2)));
+    harness.app.update();
+
+    assert_eq!(
+        harness
+            .world()
+            .query::<&crate::ecs::WindowFocusQuestion>()
+            .iter(harness.world())
+            .count(),
+        0,
+        "deferred WindowFocusQuestion must complete once writes release"
+    );
+    assert_focused!(harness.world(), 3);
+    {
+        let world = harness.world();
+        let mut history = world.resource_mut::<crate::ecs::focus::FocusHistory>();
+        let (visits, cursor) = history.visits_mut().entries();
+        assert_eq!(
+            visits.get(cursor).copied(),
+            Some(entity_2),
+            "deferred WindowFocusQuestion answer must not undo FocusBack in VisitHistory"
+        );
+    }
+
+    // Subsequent genuine click path: focus window 1 then click window 3 again.
+    harness.run(vec![by_id(1)]);
+    assert!(harness.mock_state.flush_writes(Duration::from_secs(2)));
+    assert_focused!(harness.world(), 1);
+    harness.mock_state.focus_window(3);
+    harness.advance(Duration::from_millis(200));
+    assert!(harness.mock_state.flush_writes(Duration::from_secs(2)));
+    harness.advance(Duration::from_millis(100));
+    assert_focused!(harness.world(), 3);
+
+    {
+        let world = harness.world();
+        let mut history = world.resource_mut::<crate::ecs::focus::FocusHistory>();
+        let (visits, cursor) = history.visits_mut().entries();
+        assert_eq!(
+            visits.get(cursor).copied(),
+            Some(entity_3),
+            "later genuine click on window 3 must record normally"
+        );
+        assert!(visits[..cursor].contains(&entity_1));
+    }
+}
+
+#[test]
 fn focus_by_id_selects_the_requested_stack_member() {
     TestHarness::new()
         .with_windows(3)
