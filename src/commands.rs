@@ -1317,7 +1317,7 @@ fn resize_and_clear_native(commands: &mut Commands, entity: Entity, size: Size) 
 
 /// Resizes the focused window to the next or previous preset column width, or
 /// by one `window_resize_step` of the display width.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn resize_window(
     mut messages: MessageReader<Event>,
     mut ctx: ParamSet<(WindowCtx, Query<&mut Window, Without<FloatingMaximized>>)>,
@@ -1326,6 +1326,7 @@ fn resize_window(
     interrupted: Res<WidthBatchInterrupted>,
     time: Res<Time>,
     mut active_display: ActiveDisplayMut,
+    mut drop_undo: Option<ResMut<crate::ecs::drag::DropUndo>>,
 ) {
     let Some(operation) = filter_window_operations(&mut messages, |op| {
         matches!(
@@ -1432,6 +1433,9 @@ fn resize_window(
             .ok()
             .and_then(|idx| strip.get(idx).ok())
     {
+        if let Some(ref mut undo) = drop_undo {
+            undo.clear_for_strip(strip_entity);
+        }
         for member in column.window_iter() {
             clear_native_resize_start(&mut commands, member);
         }
@@ -1499,7 +1503,7 @@ fn step_ratio(ratio: f64, direction: ResizeDirection, step: f64, maximum: f64) -
 /// Only stacks are eligible: `binpack_heights` stretches a column's lone member
 /// to the full strip height, so a height written anywhere else is overwritten on
 /// the next layout pass.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn resize_window_vertical(
     mut messages: MessageReader<Event>,
     windows: Windows,
@@ -1507,6 +1511,7 @@ fn resize_window_vertical(
     minimum_heights: Query<&MinimumHeight>,
     step_partners: Query<&StepPartners>,
     config: Res<Config>,
+    mut drop_undo: Option<ResMut<crate::ecs::drag::DropUndo>>,
     mut commands: Commands,
 ) {
     let Some((direction, stepped)) = filter_window_operations(&mut messages, |op| {
@@ -1598,6 +1603,7 @@ fn resize_window_vertical(
         .get(entity)
         .map(|partners| partners.0.clone())
         .unwrap_or_default();
+    let mut resized_any = false;
     for (index, item) in items.iter().enumerate() {
         if index != position && new_heights[index] == heights[index] {
             continue;
@@ -1622,8 +1628,15 @@ fn resize_window_vertical(
                 .map(|size| size.with_y(new_heights[index]))
             {
                 resize_and_clear_native(&mut commands, entity, size);
+                resized_any = true;
             }
         }
+    }
+    if new_heights != heights
+        && resized_any
+        && let Some(ref mut undo) = drop_undo
+    {
+        undo.clear_for_strip(active_display.active_strip_entity());
     }
     if !partners.is_empty()
         && let Ok(mut entity_commands) = commands.get_entity(entity)
@@ -2439,6 +2452,7 @@ fn mouse_to_next_display(
 }
 
 /// Distributes heights equally among all windows in the currently focused stack.
+#[allow(clippy::too_many_arguments)]
 fn equalize_column(
     mut messages: MessageReader<Event>,
     current_focus: Single<(&Window, Entity), With<FocusedMarker>>,
@@ -2446,6 +2460,7 @@ fn equalize_column(
     active_display: ActiveDisplay,
     minimum_heights: Query<&MinimumHeight>,
     config: Res<Config>,
+    mut drop_undo: Option<ResMut<crate::ecs::drag::DropUndo>>,
     mut commands: Commands,
 ) {
     if filter_window_operations(&mut messages, |op| matches!(op, Operation::Equalize))
@@ -2482,12 +2497,17 @@ fn equalize_column(
             .collect::<Vec<_>>();
         hold_minimum_heights(&mut heights, &minimums, MIN_WINDOW_HEIGHT, total);
 
+        let mut resized_any = false;
         for (item, height) in stack.iter().zip(heights) {
             for entity in item.window_iter() {
                 if let Some(size) = windows.size(entity).map(|size| size.with_y(height)) {
                     resize_and_clear_native(&mut commands, entity, size);
+                    resized_any = true;
                 }
             }
+        }
+        if resized_any && let Some(ref mut undo) = drop_undo {
+            undo.clear_for_strip(active_display.active_strip_entity());
         }
     }
 }
@@ -2498,6 +2518,7 @@ fn balance_strip(
     windows: Windows,
     active_display: ActiveDisplay,
     config: Res<Config>,
+    mut drop_undo: Option<ResMut<crate::ecs::drag::DropUndo>>,
     mut commands: Commands,
 ) {
     if filter_window_operations(&mut messages, |op| matches!(op, Operation::Balance))
@@ -2524,6 +2545,7 @@ fn balance_strip(
         return;
     };
 
+    let mut resized_any = false;
     for column in strip.columns() {
         if matches!(column, Column::Fullscreen(_) | Column::Maximized(_)) {
             continue;
@@ -2532,8 +2554,12 @@ fn balance_strip(
         for entity in column.window_iter() {
             if let Some(size) = windows.size(entity).map(|size| size.with_x(focused_width)) {
                 resize_and_clear_native(&mut commands, entity, size);
+                resized_any = true;
             }
         }
+    }
+    if resized_any && let Some(ref mut undo) = drop_undo {
+        undo.clear_for_strip(active_display.active_strip_entity());
     }
 
     commands.reshuffle_around(focused_entity);
@@ -2654,6 +2680,7 @@ pub fn stack_windows_handler(
     windows: Windows,
     mut active_display: ActiveDisplayMut,
     config: Res<Config>,
+    mut drop_undo: Option<ResMut<crate::ecs::drag::DropUndo>>,
     mut commands: Commands,
 ) {
     let Some(operation) = filter_window_operations(&mut messages, |op| {
@@ -2671,6 +2698,7 @@ pub fn stack_windows_handler(
     {
         let viewport = active_display.actual_bounds(&config);
         let limit = effective_stack_limit(&config, viewport.height());
+        let strip_entity = active_display.active_strip_entity();
         let strip = active_display.active_strip();
         // A maximized window, and a maximized column it would join, are
         // restored where they stand first, so the window goes where the
@@ -2683,11 +2711,14 @@ pub fn stack_windows_handler(
         for window in std::iter::once(entity).chain(target) {
             restore_tiled(window, strip, RestoreTo::Here, viewport, &mut commands);
         }
-        _ = match operation {
-            Operation::Stack(side) => strip.stack_within_limit(entity, side, limit),
-            Operation::Unstack(side) => strip.unstack(entity, side),
-            _ => Ok(()),
+        let changed = match operation {
+            Operation::Stack(side) => strip.stack_within_limit(entity, side, limit).is_ok(),
+            Operation::Unstack(side) => strip.unstack(entity, side).is_ok(),
+            _ => false,
         };
+        if changed && let Some(ref mut undo) = drop_undo {
+            undo.clear_for_strip(strip_entity);
+        }
 
         // Stacking/unstacking moves the focused window to a new column slot
         // (into a neighbouring column, or out to its own column).
@@ -2707,6 +2738,7 @@ pub fn consume_windows_handler(
     windows: Windows,
     mut active_display: ActiveDisplayMut,
     config: Res<Config>,
+    mut drop_undo: Option<ResMut<crate::ecs::drag::DropUndo>>,
     mut commands: Commands,
 ) {
     if filter_window_operations(&mut messages, |op| matches!(op, Operation::Consume))
@@ -2754,6 +2786,9 @@ pub fn consume_windows_handler(
         if strip.consume(entity).is_err() {
             return;
         }
+        if let Some(ref mut undo) = drop_undo {
+            undo.clear_for_strip(strip_entity);
+        }
         if let Ok(mut entity_commands) = commands.get_entity(strip_entity) {
             entity_commands.try_remove::<crate::ecs::Scrolling>();
         }
@@ -2768,6 +2803,7 @@ pub fn expel_windows_handler(
     mut messages: MessageReader<Event>,
     windows: Windows,
     mut active_display: ActiveDisplayMut,
+    mut drop_undo: Option<ResMut<crate::ecs::drag::DropUndo>>,
     mut commands: Commands,
 ) {
     if filter_window_operations(&mut messages, |op| matches!(op, Operation::Expel))
@@ -2797,6 +2833,9 @@ pub fn expel_windows_handler(
         {
             return;
         }
+        if let Some(ref mut undo) = drop_undo {
+            undo.clear_for_strip(strip_entity);
+        }
         if let Ok(mut entity_commands) = commands.get_entity(strip_entity) {
             entity_commands.try_remove::<crate::ecs::Scrolling>();
         }
@@ -2813,6 +2852,7 @@ pub fn toggle_tabbed_display_handler(
     mut messages: MessageReader<Event>,
     windows: Windows,
     mut active_display: ActiveDisplayMut,
+    mut drop_undo: Option<ResMut<crate::ecs::drag::DropUndo>>,
     mut commands: Commands,
 ) {
     if filter_window_operations(&mut messages, |op| {
@@ -2829,12 +2869,16 @@ pub fn toggle_tabbed_display_handler(
         .and_then(|(_, entity)| windows.get_managed(entity))
         && unmanaged.is_none()
     {
+        let strip_entity = active_display.active_strip_entity();
         let strip = active_display.active_strip();
         // `None` means the toggle wasn't applicable (not in a multi-window
         // Stack) — stay silent rather than reporting it the same way as a
         // real "turned tabs off", which previously made repeated presses on
         // a non-stacked window look like a stuck toggle.
         if let Some(now_tabbed) = strip.toggle_tabbed_display(entity) {
+            if let Some(ref mut undo) = drop_undo {
+                undo.clear_for_strip(strip_entity);
+            }
             commands.reshuffle_around(entity);
             commands.flash_message(
                 if now_tabbed { "Tabs on" } else { "Tabs off" }.to_string(),

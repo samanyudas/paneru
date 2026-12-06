@@ -1253,7 +1253,7 @@ fn answer_foreign_move(
 pub(crate) fn window_frame_update(
     mut messages: MessageReader<Event>,
     mut windows: NativeFrameWindows,
-    mut workspaces: Query<(&mut LayoutStrip, &mut Position)>,
+    mut workspaces: Query<(Entity, &mut LayoutStrip, &mut Position)>,
     rechecks: FrameRechecks,
     swipes: Query<&Scrolling>,
     tiling: TilingRestore,
@@ -1263,6 +1263,7 @@ pub(crate) fn window_frame_update(
     mut native: ResMut<NativeMembership>,
     mut answers: Query<&mut ForeignMoveAnswers>,
     presented: Query<(&PresentedOrigin, Has<Slide>)>,
+    mut drop_undo: Option<ResMut<crate::ecs::drag::DropUndo>>,
     time: Res<Time>,
     mut commands: Commands,
 ) {
@@ -1307,9 +1308,12 @@ pub(crate) fn window_frame_update(
             }
             continue;
         };
-        let strip = workspaces.iter().find(|(strip, _)| strip.contains(entity));
-        let strip_space = strip.map(|(strip, _)| strip.id());
-        let tiled = unmanaged.is_none() && strip.is_some_and(|(strip, _)| tiled_in(strip, entity));
+        let strip = workspaces
+            .iter()
+            .find(|(_, strip, _)| strip.contains(entity));
+        let strip_space = strip.map(|(_, strip, _)| strip.id());
+        let tiled =
+            unmanaged.is_none() && strip.is_some_and(|(_, strip, _)| tiled_in(strip, entity));
         let (native_resize, deferred, asked) =
             rechecks
                 .get(entity)
@@ -1339,7 +1343,7 @@ pub(crate) fn window_frame_update(
             || !(moved
                 || resized
                 || asked
-                || (tiled && tiling.due(entity, strip.map(|(strip, _)| strip))))
+                || (tiled && tiling.due(entity, strip.map(|(_, strip, _)| strip))))
         {
             continue;
         }
@@ -1391,7 +1395,7 @@ pub(crate) fn window_frame_update(
                 entity,
                 new_frame,
                 IRect::from_corners(position.0, position.0 + bounds.0),
-                strip.map(|(strip, position)| (strip, position.0.x)),
+                strip.map(|(_, strip, position)| (strip, position.0.x)),
                 window.margins(),
                 &mut commands,
             )
@@ -1404,9 +1408,9 @@ pub(crate) fn window_frame_update(
             NativeFrame::Deferred => false,
             NativeFrame::Restored(strip_x) => {
                 if let Some(x) = strip_x
-                    && let Some((_, mut strip_position)) = workspaces
+                    && let Some((_, _, mut strip_position)) = workspaces
                         .iter_mut()
-                        .find(|(strip, _)| strip.contains(entity))
+                        .find(|(_, strip, _)| strip.contains(entity))
                 {
                     strip_position.0.x = x;
                 }
@@ -1437,13 +1441,21 @@ pub(crate) fn window_frame_update(
                 if (resized || floating) && !engine {
                     // The user's edge resize of a maximized window ends
                     // maximize, and the window keeps the width it was given.
-                    if tiling.user_resizes(entity)
-                        && let Some((mut strip, _)) = workspaces
+                    if tiling.user_resizes(entity) {
+                        if let Some((strip_entity, _, _)) = workspaces
+                            .iter()
+                            .find(|(_, strip, _)| strip.contains(entity) && tiled_in(strip, entity))
+                            && let Some(ref mut undo) = drop_undo
+                        {
+                            undo.clear_for_strip(strip_entity);
+                        }
+                        if let Some((_, mut strip, _)) = workspaces
                             .iter_mut()
-                            .find(|(strip, _)| strip.maximized(entity).is_some())
-                    {
-                        strip.unmaximize(entity, RestoreTo::Here);
-                        commands.write_message(SaveSession);
+                            .find(|(_, strip, _)| strip.maximized(entity).is_some())
+                        {
+                            strip.unmaximize(entity, RestoreTo::Here);
+                            commands.write_message(SaveSession);
+                        }
                     }
                     adopt_native_size(
                         entity,
@@ -1624,7 +1636,7 @@ fn adopt_native_size(
     entity: Entity,
     new_frame: IRect,
     windows: &mut NativeFrameWindows,
-    workspaces: &mut Query<(&mut LayoutStrip, &mut Position)>,
+    workspaces: &mut Query<(Entity, &mut LayoutStrip, &mut Position)>,
     commands: &mut Commands,
 ) {
     let Ok((
@@ -1640,10 +1652,10 @@ fn adopt_native_size(
     };
     let active_strip = workspaces
         .iter_mut()
-        .find(|(strip, _)| strip.contains(entity));
+        .find(|(_, strip, _)| strip.contains(entity));
     let tabbed = active_strip
         .as_ref()
-        .is_some_and(|strip| strip.0.tabbed(entity));
+        .is_some_and(|(_, strip, _)| strip.tabbed(entity));
 
     // The window now has less height than its recorded minimum, so the
     // app accepts less than it once refused.
@@ -1680,7 +1692,7 @@ fn adopt_native_size(
     }
 
     // If the window was resized, shift LayoutStrip slightly to avoid moving right corner.
-    let Some((strip, mut strip_position)) = active_strip else {
+    let Some((_, _, mut strip_position)) = active_strip else {
         // Floating window, don't nudge the strip.
         return;
     };
@@ -1700,7 +1712,10 @@ fn adopt_native_size(
     // accomodate.
     let diff = old_frame.min.y - new_frame.min.y;
     if diff.abs() > 0
-        && let Some(above_entity) = strip.above(entity)
+        && let Some(above_entity) = workspaces
+            .iter()
+            .find(|(_, strip, _)| strip.contains(entity))
+            .and_then(|(_, strip, _)| strip.above(entity))
         && let Ok((_, _, _, mut above_bounds, ..)) = windows.get_mut(above_entity)
         && above_bounds.0.y - diff > 200
     {
@@ -1732,7 +1747,7 @@ fn adopt_refused_frame(
     entity: Entity,
     new_frame: IRect,
     windows: &mut NativeFrameWindows,
-    workspaces: &Query<(&mut LayoutStrip, &mut Position)>,
+    workspaces: &Query<(Entity, &mut LayoutStrip, &mut Position)>,
     commands: &mut Commands,
 ) {
     let wider = windows.get_mut(entity).is_ok_and(
@@ -1751,7 +1766,7 @@ fn adopt_refused_frame(
         },
     );
     if wider
-        && let Some(column) = workspaces.iter().find_map(|(strip, _)| {
+        && let Some(column) = workspaces.iter().find_map(|(_, strip, _)| {
             strip
                 .index_of(entity)
                 .ok()

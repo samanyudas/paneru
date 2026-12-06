@@ -5946,6 +5946,53 @@ fn column_swap_during_pressed_title_bar_clears_deferred_drop_undo() {
     );
 }
 
+/// #603 (Sol R8 S11): A width command that leaves column order and stack
+/// membership unchanged while a title-bar press holds must clear a qualified
+/// deferred `DropUndo` so releasing the press cannot restore pre-drop widths.
+#[test]
+fn width_command_during_pressed_title_bar_clears_deferred_drop_undo() {
+    let mut harness = three_columns();
+    let target = middle_of(harness.world(), 0, 600);
+    press_and_drag(&mut harness, 2, target);
+    release(&mut harness, target);
+    harness.advance(ms(800));
+
+    let title = grab(frame(harness.world(), 1));
+    press_at(&mut harness, title);
+    harness.advance(ms(100));
+    macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+    harness.advance(FRAME);
+    for _ in 0..12 {
+        harness.advance(ms(100));
+    }
+
+    harness.mock_state.focus_window(0);
+    harness.settle();
+    harness.world().write_message(Event::Command {
+        command: crate::commands::Command::Window(crate::commands::Operation::SetWidth(0.75)),
+    });
+    harness.settle();
+    let resized_width = frame(harness.world(), 0).width();
+    assert_eq!(resized_width, 768);
+    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "resizing a column while a press holds must clear deferred DropUndo"
+    );
+
+    release(&mut harness, title);
+    harness.advance(SETTLE);
+    assert_eq!(
+        frame(harness.world(), 0).width(),
+        resized_width,
+        "releasing the title-bar press after a width command must keep the resized width"
+    );
+    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+}
+
 /// #603 (Sol R2 S5): Maximizing another window in the same strip (via a
 /// title-bar double-click) must invalidate `DropUndo` so a subsequent late
 /// snap on the previously dropped window cannot overwrite the maximized strip.
