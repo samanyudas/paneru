@@ -786,3 +786,105 @@ fn closing_last_tiled_window_focuses_visible_floating_survivor() {
     assert_minimizing_last_tiled_focuses_float();
     assert_closing_unfocused_float_after_last_tiled_preserves_external_focus();
 }
+
+/// #601 / #602 (Sol R1 S1): A floating window that receives `WindowMinimized`
+/// in the same frame that the focused app hides (or is no longer on screen)
+/// must never win focus handoff.
+#[test]
+fn hiding_app_same_frame_as_float_minimize_does_not_focus_minimized_float() {
+    const FLOAT_PID: Pid = 2;
+    let mut harness =
+        TestHarness::new()
+            .with_windows(1)
+            .with_app(FLOAT_PID, "float.app", "FloatApp", |_| {});
+    harness.advance(Duration::from_secs(3));
+    spawn_floating_windows(
+        &mut harness,
+        &[(FLOAT_PID, 10, IRect::new(200, 100, 500, 400))],
+    );
+    let state = harness.mock_state.clone();
+    state.focus_window(0);
+    harness.advance(Duration::from_millis(200));
+    crate::assert_focused!(harness.world(), 0);
+
+    let _ = state.take_raised();
+    state.update_app(TEST_PROCESS_ID, |app| app.is_hidden = true);
+    state.update_window(10, |w| {
+        w.minimized = true;
+        w.visible = false;
+    });
+    harness
+        .world()
+        .write_message(Event::WindowMinimized { window_id: 10 });
+    harness.world().write_message(Event::ApplicationHidden {
+        pid: TEST_PROCESS_ID,
+    });
+    harness.app.update();
+    harness.advance(Duration::from_millis(200));
+
+    let focused_count = harness
+        .world()
+        .query_filtered::<Entity, bevy::prelude::With<crate::ecs::FocusedMarker>>()
+        .iter(harness.world())
+        .count();
+    assert_eq!(
+        focused_count, 0,
+        "minimized floating window must not receive FocusedMarker"
+    );
+    assert!(!state.take_raised().contains(&10));
+}
+
+/// #601 (Sol R1 S3): A batch containing `[ApplicationVisible, ApplicationHidden]`
+/// for an already-hidden app must keep its windows `Unmanaged::Hidden` and out
+/// of the strip.
+#[test]
+fn visible_then_hidden_in_same_batch_keeps_hidden_app_out_of_strip() {
+    const HIDING_PID: Pid = 2;
+    let mut harness = TestHarness::new().with_app(HIDING_PID, "hide.app", "HideApp", |_| {});
+    let state = harness.mock_state.clone();
+    let windows = [(0, HIDING_PID), (1, TEST_PROCESS_ID)]
+        .into_iter()
+        .map(|(id, pid)| {
+            state.spawn_window(
+                pid,
+                TEST_WORKSPACE_ID,
+                id,
+                IRect::new(id * 300, 24, id * 300 + 300, 764),
+            )
+        })
+        .collect();
+    harness.existed_at_launch(0..2);
+    harness.world().trigger(SpawnWindowTrigger(windows));
+    harness.advance(Duration::from_secs(3));
+    state.focus_window(0);
+    harness.advance(Duration::from_millis(200));
+
+    state.update_app(HIDING_PID, |app| app.is_hidden = true);
+    harness.run(vec![Event::ApplicationHidden { pid: HIDING_PID }]);
+    let entity_0 = find_window_entity(0, harness.world());
+    assert!(matches!(
+        harness.world().get::<crate::ecs::Unmanaged>(entity_0),
+        Some(crate::ecs::Unmanaged::Hidden)
+    ));
+
+    let _ = state.take_raised();
+    harness.run(vec![
+        Event::ApplicationVisible { pid: HIDING_PID },
+        Event::ApplicationHidden { pid: HIDING_PID },
+    ]);
+
+    assert!(matches!(
+        harness.world().get::<crate::ecs::Unmanaged>(entity_0),
+        Some(crate::ecs::Unmanaged::Hidden)
+    ));
+    let in_strip = harness
+        .world()
+        .query::<&LayoutStrip>()
+        .iter(harness.world())
+        .any(|strip| strip.contains(entity_0));
+    assert!(
+        !in_strip,
+        "window must stay out of strip after Visible -> Hidden"
+    );
+    assert!(!state.take_raised().contains(&0));
+}

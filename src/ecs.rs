@@ -870,6 +870,7 @@ pub struct WindowFocusQuestion {
     pub window_id: WinID,
     pub app: Entity,
     pub answer: Answer<Result<WinID>>,
+    pub suppressed_visit: Option<Entity>,
 }
 
 /// Attached to a window after a keyboard focus request to verify whether the

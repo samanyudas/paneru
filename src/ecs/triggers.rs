@@ -684,6 +684,7 @@ fn apply_window_focus(
     parent: Entity,
     app: &Application,
     answer: crate::errors::Result<WinID>,
+    suppressed_visit: Option<Entity>,
     workspaces: &mut Query<(Entity, &mut LayoutStrip, Has<ActiveWorkspaceMarker>)>,
     restore_guards: &Query<(Entity, &RestoreFocusMarker)>,
     released_outside: &Query<(Entity, &DragReleasedOutsideMarker)>,
@@ -692,6 +693,7 @@ fn apply_window_focus(
     global_state: &GlobalState,
     ctx: &mut WindowCtx,
     current_focused: &mut Option<(Entity, WinID)>,
+    suppressed_visit_entity: &mut Option<Entity>,
 ) {
     let Some((window, entity, actual_parent)) = ctx.windows.find_parent(window_id) else {
         return;
@@ -863,6 +865,7 @@ fn apply_window_focus(
         return;
     }
 
+    *suppressed_visit_entity = suppressed_visit.filter(|&suppressed| suppressed == entity);
     *current_focused = Some((entity, window_id));
 }
 
@@ -900,6 +903,7 @@ pub(super) fn window_focused_trigger(
         .focused()
         .map(|(window, entity)| (entity, window.id()));
     let mut current_focused = initial_focused;
+    let mut suppressed_visit_entity = None;
 
     // Collect newer eligible focus notifications before applying any deferred
     // answers so a newer notification supersedes even a ready deferred answer.
@@ -962,6 +966,7 @@ pub(super) fn window_focused_trigger(
                 question.app,
                 app,
                 answer,
+                question.suppressed_visit,
                 &mut workspaces,
                 &restore_guards,
                 &released_outside,
@@ -970,6 +975,7 @@ pub(super) fn window_focused_trigger(
                 &global_state,
                 &mut ctx,
                 &mut current_focused,
+                &mut suppressed_visit_entity,
             );
         } else if let Ok(mut entity_commands) = ctx.commands.get_entity(q_entity) {
             // Any newer eligible or untracked focus notification supersedes the
@@ -997,6 +1003,7 @@ pub(super) fn window_focused_trigger(
                 parent,
                 app,
                 result,
+                None,
                 &mut workspaces,
                 &restore_guards,
                 &released_outside,
@@ -1005,13 +1012,17 @@ pub(super) fn window_focused_trigger(
                 &global_state,
                 &mut ctx,
                 &mut current_focused,
+                &mut suppressed_visit_entity,
             );
         } else {
             // A busy app can take longer than the brief same-frame wait (for
             // instance 10-50 ms for Chromium, or up to the 250 ms timeout).
             // Wait for its real answer on a later frame instead of skipping
             // stale-focus and native-tab redirection.
-            if let Some((_, target_entity)) = ctx.windows.find(window_id) {
+            let target_entity = ctx.windows.find(window_id).map(|(_, entity)| entity);
+            let suppressed_visit = target_entity
+                .filter(|&entity| focus_history.visits_mut().take_batch_suppressed(entity));
+            if let Some(target_entity) = target_entity {
                 for (guard_entity, guard) in &released_outside {
                     if guard.0 == target_entity {
                         let extended = Timeout::new(
@@ -1038,6 +1049,7 @@ pub(super) fn window_focused_trigger(
                         window_id,
                         app: parent,
                         answer,
+                        suppressed_visit,
                     },
                 ))
                 .id();
@@ -1053,6 +1065,9 @@ pub(super) fn window_focused_trigger(
         && current_focused != initial_focused
         && let Ok(mut entity_commands) = ctx.commands.get_entity(entity)
     {
+        if suppressed_visit_entity == Some(entity) {
+            focus_history.visits_mut().suppress_batch(entity);
+        }
         entity_commands.try_insert(FocusedMarker);
         debug!("window {window_id} ({entity}) focused.");
     }
@@ -1282,6 +1297,95 @@ fn hide_departing_windows(
 /// * `displays` - A query for the active display.
 /// * `main_cid` - The main connection ID resource.
 /// * `commands` - Bevy commands to spawn or despawn entities.
+fn record_app_visibility(
+    order: &mut Vec<crate::platform::Pid>,
+    final_visibility: &mut std::collections::HashMap<crate::platform::Pid, bool>,
+    pid: crate::platform::Pid,
+    visible: bool,
+) {
+    if !final_visibility.contains_key(&pid) {
+        order.push(pid);
+    }
+    final_visibility.insert(pid, visible);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_app_visibility(
+    visibility_order: &[crate::platform::Pid],
+    final_visibility: &std::collections::HashMap<crate::platform::Pid, bool>,
+    pending_minimized: &EntityHashSet,
+    windows: &Windows,
+    applications: &Query<(Entity, &Application, Option<&Children>)>,
+    unmanaged_query: &Query<&Unmanaged>,
+    workspaces: &Query<(&LayoutStrip, Option<&ChildOf>, Has<ActiveWorkspaceMarker>)>,
+    displays: &Query<&Display>,
+    window_manager: &WindowManager,
+    focus_history: &FocusHistory,
+    config: &Config,
+    overrides: &TileOverrides,
+    global_state: &mut GlobalState,
+    commands: &mut Commands,
+) {
+    let mut hidden_departing = EntityHashSet::new();
+    let mut hidden_order = Vec::new();
+    let mut to_hide = Vec::new();
+
+    for &pid in visibility_order {
+        let Some((app_entity, app, children)) =
+            applications.iter().find(|(_, app, _)| app.pid() == pid)
+        else {
+            let label = if final_visibility[&pid] {
+                "Unable to find application with pid"
+            } else {
+                "Unable to find with pid"
+            };
+            warn!("{label} {pid}");
+            continue;
+        };
+        if final_visibility[&pid] {
+            restore_hidden_windows(
+                app_entity,
+                app,
+                children,
+                windows,
+                unmanaged_query,
+                config,
+                overrides,
+                commands,
+            );
+        } else {
+            for &entity in children.into_iter().flatten() {
+                if hidden_departing.insert(entity) {
+                    hidden_order.push(entity);
+                    // Only hide windows that are currently managed (no Unmanaged component).
+                    // Preserve existing Floating, Minimized, and Hidden states.
+                    if unmanaged_query.get(entity).is_err() {
+                        to_hide.push(entity);
+                    }
+                }
+            }
+        }
+    }
+
+    if !hidden_departing.is_empty() {
+        hidden_departing.extend(pending_minimized.iter().copied());
+        hide_departing_windows(
+            &hidden_departing,
+            &hidden_order,
+            &to_hide,
+            windows,
+            applications,
+            workspaces,
+            displays,
+            window_manager,
+            focus_history,
+            config,
+            global_state,
+            commands,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_application_messages(
     mut messages: MessageReader<Event>,
@@ -1299,9 +1403,9 @@ pub(super) fn dispatch_application_messages(
     mut commands: Commands,
 ) {
     let find_window = |window_id| windows.find(window_id);
-    let mut hidden_departing = EntityHashSet::new();
-    let mut hidden_order = Vec::new();
-    let mut to_hide = Vec::new();
+    let mut pending_minimized = EntityHashSet::new();
+    let mut final_visibility = std::collections::HashMap::new();
+    let mut visibility_order = Vec::new();
 
     for event in messages.read() {
         match event {
@@ -1309,6 +1413,7 @@ pub(super) fn dispatch_application_messages(
                 if let Some((_, entity)) = find_window(*window_id)
                     && let Ok(mut entity_commands) = commands.get_entity(entity)
                 {
+                    pending_minimized.insert(entity);
                     if matches!(unmanaged_query.get(entity), Ok(Unmanaged::Floating)) {
                         entity_commands.try_insert(FloatsWhenRestored);
                     }
@@ -1318,81 +1423,49 @@ pub(super) fn dispatch_application_messages(
 
             Event::WindowDeminimized { window_id } => {
                 if let Some((_, entity)) = find_window(*window_id)
-                    && matches!(unmanaged_query.get(entity), Ok(Unmanaged::Minimized))
                     && let Ok(mut entity_commands) = commands.get_entity(entity)
                 {
-                    if floats_when_restored.contains(entity) {
-                        entity_commands
-                            .try_remove::<FloatsWhenRestored>()
-                            .try_insert(Unmanaged::Floating);
-                    } else {
-                        entity_commands.try_remove::<Unmanaged>();
+                    pending_minimized.remove(&entity);
+                    if matches!(unmanaged_query.get(entity), Ok(Unmanaged::Minimized)) {
+                        if floats_when_restored.contains(entity) {
+                            entity_commands
+                                .try_remove::<FloatsWhenRestored>()
+                                .try_insert(Unmanaged::Floating);
+                        } else {
+                            entity_commands.try_remove::<Unmanaged>();
+                        }
+                        commands.queue(move |world: &mut World| {
+                            crate::ecs::display_rules::apply_deferred(world, entity);
+                        });
                     }
-                    commands.queue(move |world: &mut World| {
-                        crate::ecs::display_rules::apply_deferred(world, entity);
-                    });
                 }
             }
 
             Event::ApplicationHidden { pid } => {
-                let Some((_, _, children)) =
-                    applications.iter().find(|(_, app, _)| app.pid() == *pid)
-                else {
-                    warn!("Unable to find with pid {pid}");
-                    continue;
-                };
-                for &entity in children.into_iter().flatten() {
-                    if hidden_departing.insert(entity) {
-                        hidden_order.push(entity);
-                        // Only hide windows that are currently managed (no Unmanaged component).
-                        // Preserve existing Floating, Minimized, and Hidden states.
-                        if unmanaged_query.get(entity).is_err() {
-                            to_hide.push(entity);
-                        }
-                    }
-                }
+                record_app_visibility(&mut visibility_order, &mut final_visibility, *pid, false);
             }
 
             Event::ApplicationVisible { pid } => {
-                let Some((app_entity, app, children)) =
-                    applications.iter().find(|(_, app, _)| app.pid() == *pid)
-                else {
-                    warn!("Unable to find application with pid {pid}");
-                    continue;
-                };
-                for &entity in children.into_iter().flatten() {
-                    if hidden_departing.remove(&entity) {
-                        hidden_order.retain(|&candidate| candidate != entity);
-                        to_hide.retain(|&candidate| candidate != entity);
-                    }
-                }
-                restore_hidden_windows(
-                    app_entity,
-                    app,
-                    children,
-                    &windows,
-                    &unmanaged_query,
-                    &config,
-                    &overrides,
-                    &mut commands,
-                );
+                record_app_visibility(&mut visibility_order, &mut final_visibility, *pid, true);
             }
             _ => (),
         }
     }
 
-    if !hidden_departing.is_empty() {
-        hide_departing_windows(
-            &hidden_departing,
-            &hidden_order,
-            &to_hide,
+    if !visibility_order.is_empty() {
+        resolve_app_visibility(
+            &visibility_order,
+            &final_visibility,
+            &pending_minimized,
             &windows,
             &applications,
+            &unmanaged_query,
             &workspaces,
             &displays,
             &window_manager,
             &focus_history,
             &config,
+            &overrides,
             &mut global_state,
             &mut commands,
         );
@@ -2180,6 +2253,9 @@ fn pick_visible_floating_survivor(
     window_manager: &WindowManager,
     focus_history: &FocusHistory,
 ) -> Option<Entity> {
+    let on_screen: Option<std::collections::HashSet<_>> = window_manager
+        .windows_on_screen()
+        .map(|ids| ids.into_iter().collect());
     crate::commands::visible_floating_entities(
         windows,
         window_manager,
@@ -2190,6 +2266,12 @@ fn pick_visible_floating_survivor(
     .filter(|entity| !departing.contains(entity) && !is_app_hidden(*entity))
     .filter_map(|entity| {
         let window = windows.get(entity)?;
+        if on_screen
+            .as_ref()
+            .is_some_and(|visible| !visible.contains(&window.id()))
+        {
+            return None;
+        }
         let recency = focus_history.window_recency(entity);
         let last_floating = focus_history.last_floating(workspace_id) == Some(entity);
         Some((
