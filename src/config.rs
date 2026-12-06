@@ -1958,15 +1958,28 @@ impl WindowParams {
         }
     }
 
+    fn has_title_filter(&self) -> bool {
+        !matches!(self.title.as_str(), ".*" | "^.*$" | "")
+    }
+
+    /// Whether this rule targets a specific kind of window (`identifier`, `role`,
+    /// `subrole`, or a non-wildcard `title`) rather than matching every window of
+    /// an app or every window globally.
+    pub(crate) fn targets_window_kind(&self) -> bool {
+        self.identifier.is_some()
+            || self.role.is_some()
+            || self.subrole.is_some()
+            || self.has_title_filter()
+    }
+
     /// Number of narrowing matcher fields this rule specifies. Higher values
     /// win when multiple rules match the same window.
     fn specificity(&self) -> u8 {
-        let has_title_filter = !matches!(self.title.as_str(), ".*" | "^.*$" | "");
         u8::from(self.bundle_id.is_some())
             + u8::from(self.identifier.is_some())
             + u8::from(self.role.is_some())
             + u8::from(self.subrole.is_some())
-            + u8::from(has_title_filter)
+            + u8::from(self.has_title_filter())
     }
 
     /// Returns the resolved passthrough keybindings for this window rule.
@@ -3915,4 +3928,56 @@ fn window_rule_display_names_a_kind_or_a_display() {
         unset.find_window_properties("Window", "", None, None, None)[0].display,
         None
     );
+}
+
+#[test]
+fn test_window_params_targets_window_kind() {
+    let parse_first = |toml: &str| {
+        Config::try_from(toml)
+            .expect("config should parse")
+            .inner()
+            .windows
+            .as_ref()
+            .expect("windows table present")[0]
+            .1
+            .clone()
+    };
+
+    for title in [".*", "^.*$", ""] {
+        let global = parse_first(&format!("[windows.rule]\ntitle = \"{title}\"\n"));
+        assert!(!global.targets_window_kind(), "global {title:?}");
+        assert_eq!(global.specificity(), 0, "global {title:?}");
+
+        let app_wide = parse_first(&format!(
+            "[windows.rule]\nbundle_id = \"notion.id\"\ntitle = \"{title}\"\n"
+        ));
+        assert!(!app_wide.targets_window_kind(), "app-wide {title:?}");
+        assert_eq!(app_wide.specificity(), 1, "app-wide {title:?}");
+    }
+
+    let by_identifier = parse_first(
+        "[windows.rule]\nbundle_id = \"notion.id\"\nidentifier = \"fixed-panel\"\ntitle = \".*\"\n",
+    );
+    assert!(by_identifier.targets_window_kind());
+    assert_eq!(by_identifier.specificity(), 2);
+
+    let by_role = parse_first("[windows.rule]\nrole = \"AXWindow\"\ntitle = \".*\"\n");
+    assert!(by_role.targets_window_kind());
+    assert_eq!(by_role.specificity(), 1);
+
+    let by_subrole = parse_first(
+        "[windows.rule]\nbundle_id = \"com.example.tools\"\nsubrole = \"AXFloatingWindow\"\ntitle = \".*\"\n",
+    );
+    assert!(by_subrole.targets_window_kind());
+    assert_eq!(by_subrole.specificity(), 2);
+
+    let by_exact_title = parse_first(
+        "[windows.rule]\nbundle_id = \"com.example.tools\"\ntitle = \"^Fixed Tool$\"\n",
+    );
+    assert!(by_exact_title.targets_window_kind());
+    assert_eq!(by_exact_title.specificity(), 2);
+
+    let by_partial_title = parse_first("[windows.rule]\ntitle = \"Preview\"\n");
+    assert!(by_partial_title.targets_window_kind());
+    assert_eq!(by_partial_title.specificity(), 1);
 }

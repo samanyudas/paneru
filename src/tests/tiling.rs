@@ -4208,3 +4208,338 @@ fn test_float_id_ignores_window_minimized_in_same_frame() {
         "window minimized in the same frame as FloatId must stay tiled on restore"
     );
 }
+
+fn spawn_rule_window(
+    harness: &TestHarness,
+    pid: crate::platform::Pid,
+    id: crate::platform::WinID,
+    size: (i32, i32),
+    configure: impl FnOnce(&mut MockWindowData),
+) -> Window {
+    let window = harness.mock_state.spawn_window(
+        pid,
+        TEST_WORKSPACE_ID,
+        id,
+        IRect::new(0, 0, size.0, size.1),
+    );
+    harness.mock_state.update_window(id, configure);
+    window
+}
+
+#[test]
+fn wildcard_keep_tiled_rule_auto_floats_helper_windows_and_tiles_standard_window() {
+    const NOTION_PID: crate::platform::Pid = TEST_PROCESS_ID + 51;
+    let config = Config::try_from(
+        r#"
+[windows.notion_keep_tiled]
+bundle_id = "notion.id"
+title = ".*"
+floating = false
+
+[windows.finder_keep_tiled]
+bundle_id = "com.apple.finder"
+title = ".*"
+floating = false
+"#,
+    )
+    .expect("config should parse");
+
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_app(NOTION_PID, "notion.id", "Notion", |_| {})
+        .with_app(FINDER_PID, "com.apple.finder", "Finder", |_| {});
+    harness.advance(Duration::from_millis(500));
+
+    let windows = vec![
+        spawn_rule_window(&harness, NOTION_PID, 100, (960, 514), |w| {
+            w.title = "Workspace".to_string();
+        }),
+        spawn_rule_window(&harness, NOTION_PID, 101, (64, 64), |w| {
+            w.title = String::new();
+            w.fixed_size = true;
+        }),
+        spawn_rule_window(&harness, NOTION_PID, 102, (64, 64), |w| {
+            w.title = String::new();
+            w.above_ordinary = true;
+        }),
+        spawn_rule_window(&harness, FINDER_PID, 103, (800, 600), |w| {
+            w.title = "Applications".to_string();
+        }),
+        spawn_rule_window(&harness, FINDER_PID, 104, (540, 380), |w| {
+            w.title = "MiriDMGBranded".to_string();
+            w.mounted_disk_image = true;
+        }),
+    ];
+    harness.world().trigger(SpawnWindowTrigger(windows));
+    harness.advance(Duration::from_millis(500));
+
+    let world = harness.world();
+    assert!(
+        !is_floating(world, 100) && in_a_strip(world, 100),
+        "standard Notion window must tile"
+    );
+    assert!(
+        !is_floating(world, 103) && in_a_strip(world, 103),
+        "regular Finder window must tile"
+    );
+    assert!(
+        is_floating(world, 101) && !in_a_strip(world, 101),
+        "non-resizable Notion helper must auto-float instead of tiling as ghost column"
+    );
+    assert!(
+        is_floating(world, 102) && !in_a_strip(world, 102),
+        "above-ordinary Notion helper must auto-float instead of tiling as ghost column"
+    );
+    assert!(
+        is_floating(world, 104) && !in_a_strip(world, 104),
+        "mounted-DMG Finder window must auto-float instead of tiling under wildcard Keep tiled"
+    );
+
+    let total_columns: usize = world
+        .query::<&LayoutStrip>()
+        .iter(world)
+        .map(LayoutStrip::len)
+        .sum();
+    assert_eq!(
+        total_columns, 2,
+        "only the two standard windows may occupy strip columns"
+    );
+}
+
+#[test]
+fn wildcard_keep_tiled_rule_overrides_global_float_without_tiling_helpers() {
+    const NOTION_PID: crate::platform::Pid = TEST_PROCESS_ID + 52;
+    const OTHER_PID: crate::platform::Pid = TEST_PROCESS_ID + 53;
+
+    let config = Config::try_from(
+        r#"
+[windows.global_float]
+title = ".*"
+floating = true
+
+[windows.notion_keep_tiled]
+bundle_id = "notion.id"
+title = ".*"
+floating = false
+"#,
+    )
+    .expect("config should parse");
+
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_app(NOTION_PID, "notion.id", "Notion", |_| {})
+        .with_app(OTHER_PID, "com.example.other", "Other", |_| {});
+    harness.advance(Duration::from_millis(500));
+
+    let windows = vec![
+        spawn_rule_window(&harness, OTHER_PID, 110, (800, 600), |w| {
+            w.title = "Other Main".to_string();
+        }),
+        spawn_rule_window(&harness, NOTION_PID, 111, (960, 514), |w| {
+            w.title = "Workspace".to_string();
+        }),
+        spawn_rule_window(&harness, NOTION_PID, 112, (64, 64), |w| {
+            w.title = String::new();
+            w.fixed_size = true;
+        }),
+        spawn_rule_window(&harness, NOTION_PID, 113, (64, 64), |w| {
+            w.title = String::new();
+            w.above_ordinary = true;
+        }),
+    ];
+    harness.world().trigger(SpawnWindowTrigger(windows));
+    harness.advance(Duration::from_millis(500));
+
+    let world = harness.world();
+    assert!(is_floating(world, 110) && !in_a_strip(world, 110));
+    assert!(!is_floating(world, 111) && in_a_strip(world, 111));
+    assert!(is_floating(world, 112) && !in_a_strip(world, 112));
+    assert!(is_floating(world, 113) && !in_a_strip(world, 113));
+
+    let total_columns: usize = world
+        .query::<&LayoutStrip>()
+        .iter(world)
+        .map(LayoutStrip::len)
+        .sum();
+    assert_eq!(total_columns, 1);
+}
+
+#[test]
+fn live_reload_wildcard_keep_tiled_keeps_helper_windows_floating() {
+    const NOTION_PID: crate::platform::Pid = TEST_PROCESS_ID + 54;
+
+    let initial = Config::try_from(
+        r#"
+[windows.global_float]
+title = ".*"
+floating = true
+"#,
+    )
+    .expect("initial config parses");
+
+    let mut harness = TestHarness::new()
+        .with_config(initial)
+        .with_app(NOTION_PID, "notion.id", "Notion", |_| {})
+        .with_app(FINDER_PID, "com.apple.finder", "Finder", |_| {});
+    harness.advance(Duration::from_millis(500));
+
+    let windows = vec![
+        spawn_rule_window(&harness, NOTION_PID, 120, (960, 514), |w| {
+            w.title = "Workspace".to_string();
+        }),
+        spawn_rule_window(&harness, NOTION_PID, 121, (64, 64), |w| {
+            w.title = String::new();
+            w.fixed_size = true;
+        }),
+        spawn_rule_window(&harness, NOTION_PID, 122, (64, 64), |w| {
+            w.title = String::new();
+            w.above_ordinary = true;
+        }),
+        spawn_rule_window(&harness, FINDER_PID, 123, (540, 380), |w| {
+            w.title = "MiriDMGBranded".to_string();
+            w.mounted_disk_image = true;
+        }),
+    ];
+    harness.world().trigger(SpawnWindowTrigger(windows));
+    harness.advance(Duration::from_millis(500));
+
+    for id in [120, 121, 122, 123] {
+        assert!(is_floating(harness.world(), id));
+    }
+
+    reload_toml_config(
+        harness.world(),
+        r#"
+[windows.global_float]
+title = ".*"
+floating = true
+
+[windows.notion_keep_tiled]
+bundle_id = "notion.id"
+title = ".*"
+floating = false
+
+[windows.finder_keep_tiled]
+bundle_id = "com.apple.finder"
+title = ".*"
+floating = false
+"#,
+    );
+    harness.advance(Duration::from_millis(200));
+
+    let world = harness.world();
+    assert!(!is_floating(world, 120) && in_a_strip(world, 120));
+    assert!(is_floating(world, 121) && !in_a_strip(world, 121));
+    assert!(is_floating(world, 122) && !in_a_strip(world, 122));
+    assert!(is_floating(world, 123) && !in_a_strip(world, 123));
+
+    let total_columns: usize = world
+        .query::<&LayoutStrip>()
+        .iter(world)
+        .map(LayoutStrip::len)
+        .sum();
+    assert_eq!(total_columns, 1);
+}
+
+#[test]
+fn kind_specific_keep_tiled_rule_tiles_fixed_size_and_mounted_dmg_windows() {
+    const TOOLS_PID: crate::platform::Pid = TEST_PROCESS_ID + 55;
+    const ROLE_TOOLS_PID: crate::platform::Pid = TEST_PROCESS_ID + 56;
+
+    let config = Config::try_from(
+        r#"
+[windows.tools_wildcard]
+bundle_id = "com.example.tools"
+title = ".*"
+floating = false
+
+[windows.tools_identifier]
+bundle_id = "com.example.tools"
+identifier = "fixed-panel"
+title = ".*"
+floating = false
+
+[windows.tools_subrole]
+bundle_id = "com.example.tools"
+subrole = "AXFloatingWindow"
+title = ".*"
+floating = false
+
+[windows.role_tools]
+bundle_id = "com.example.roletools"
+role = "AXWindow"
+title = ".*"
+floating = false
+
+[windows.tools_title]
+bundle_id = "com.example.tools"
+title = "^Fixed Tool$"
+floating = false
+
+[windows.finder_dmg_title]
+bundle_id = "com.apple.finder"
+title = "^MiriDMGBranded$"
+floating = false
+"#,
+    )
+    .expect("config should parse");
+
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_app(TOOLS_PID, "com.example.tools", "Tools", |_| {})
+        .with_app(ROLE_TOOLS_PID, "com.example.roletools", "RoleTools", |_| {})
+        .with_app(FINDER_PID, "com.apple.finder", "Finder", |_| {});
+    harness.advance(Duration::from_millis(500));
+
+    let windows = vec![
+        spawn_rule_window(&harness, TOOLS_PID, 130, (300, 400), |w| {
+            w.title = "Panel".to_string();
+            w.identifier = "fixed-panel".to_string();
+            w.fixed_size = true;
+        }),
+        spawn_rule_window(&harness, TOOLS_PID, 131, (300, 400), |w| {
+            w.title = "Palette".to_string();
+            w.subrole = "AXFloatingWindow".to_string();
+            w.fixed_size = true;
+        }),
+        spawn_rule_window(&harness, ROLE_TOOLS_PID, 132, (300, 400), |w| {
+            w.title = "RoleFixed".to_string();
+            w.role = "AXWindow".to_string();
+            w.fixed_size = true;
+        }),
+        spawn_rule_window(&harness, TOOLS_PID, 133, (300, 400), |w| {
+            w.title = "Fixed Tool".to_string();
+            w.fixed_size = true;
+        }),
+        spawn_rule_window(&harness, FINDER_PID, 134, (540, 380), |w| {
+            w.title = "MiriDMGBranded".to_string();
+            w.mounted_disk_image = true;
+        }),
+        spawn_rule_window(&harness, TOOLS_PID, 135, (64, 64), |w| {
+            w.title = "Unmatched Helper".to_string();
+            w.identifier = "other-id".to_string();
+            w.fixed_size = true;
+        }),
+    ];
+    harness.world().trigger(SpawnWindowTrigger(windows));
+    harness.advance(Duration::from_millis(500));
+
+    let world = harness.world();
+    for id in [130, 131, 132, 133, 134] {
+        assert!(
+            !is_floating(world, id) && in_a_strip(world, id),
+            "kind-targeted window {id} must force-tile"
+        );
+    }
+    assert!(
+        is_floating(world, 135) && !in_a_strip(world, 135),
+        "control fixed-size helper matching only wildcard keep-tiled must stay floating"
+    );
+
+    let total_columns: usize = world
+        .query::<&LayoutStrip>()
+        .iter(world)
+        .map(LayoutStrip::len)
+        .sum();
+    assert_eq!(total_columns, 5);
+}

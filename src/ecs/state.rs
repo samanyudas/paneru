@@ -625,6 +625,8 @@ pub struct QueryStateParams<'w, 's> {
     apps: Query<'w, 's, &'static Application>,
     window_manager: Res<'w, WindowManager>,
     config: Res<'w, Config>,
+    overrides: Option<Res<'w, crate::ecs::tile_overrides::TileOverrides>>,
+    manual_overrides: Query<'w, 's, &'static crate::ecs::ManualPlacementOverride>,
 }
 
 impl QueryStateParams<'_, '_> {
@@ -643,6 +645,8 @@ impl QueryStateParams<'_, '_> {
             &self.apps,
             &self.window_manager,
             &self.config,
+            self.overrides.as_deref(),
+            &self.manual_overrides,
         )
     }
 
@@ -843,7 +847,7 @@ fn column_kind(column: &Column) -> crate::types::windowset::ColumnKind {
 }
 
 /// Builds the query/subscribe state document from the ECS world.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn extract_query_state(
     workspaces: &Query<(
         &ChildOf,
@@ -856,6 +860,8 @@ fn extract_query_state(
     apps: &Query<&Application>,
     window_manager: &WindowManager,
     config: &Config,
+    overrides: Option<&crate::ecs::tile_overrides::TileOverrides>,
+    manual_overrides: &Query<&crate::ecs::ManualPlacementOverride>,
 ) -> PaneruQueryState {
     let focused_entity = windows.focused().map(|(_, entity)| entity);
     let sliver_width = config.sliver_width();
@@ -909,6 +915,11 @@ fn extract_query_state(
                 let (column, row) = positions
                     .get(&entity)
                     .map_or((None, None), |&(column, row)| (Some(column), Some(row)));
+                let auto_floats = !window.is_resizable()
+                    || window.is_above_ordinary_windows()
+                    || (bundle_id == "com.apple.finder" && window.is_mounted_disk_image());
+                let manual_override = manual_overrides.contains(entity)
+                    || overrides.is_some_and(|overrides| overrides.contains(window, app));
                 Some(PaneruWindowState {
                     window_id: window.id(),
                     bundle_id,
@@ -929,6 +940,8 @@ fn extract_query_state(
                     column,
                     row,
                     tabbed: strip.is_tabbed_display(entity),
+                    auto_floats: Some(auto_floats),
+                    manual_override: Some(manual_override),
                 })
             })
             .collect::<Vec<_>>();

@@ -663,6 +663,8 @@ mod tests {
                     column: Some(0),
                     row: Some(0),
                     tabbed: false,
+                    auto_floats: None,
+                    manual_override: None,
                 }],
             }],
         }
