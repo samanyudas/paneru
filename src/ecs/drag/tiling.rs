@@ -871,6 +871,10 @@ impl TilingRestore<'_, '_> {
             let one_pt_jitter = matches!(
                 start.phase,
                 Phase::Observing { frame: seen, .. }
+                    | Phase::Settling {
+                        settlement: Settlement::Adopt(seen),
+                        ..
+                    }
                     if (frame.min - seen.min).abs().max_element() <= 1
                         && (frame.max - seen.max).abs().max_element() <= 1
             );

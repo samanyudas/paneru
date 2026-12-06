@@ -5566,7 +5566,9 @@ fn undo_tiled_drop_after_edge_scroll_restores_strip_without_fighting_layout() {
 /// preserve `snap_candidate` until observation finishes so the drop still undoes.
 #[test]
 fn a_1px_jitter_past_the_drop_window_does_not_drop_a_pending_thirds_snap_undo() {
-    for (initial_right, jitter_right) in [(341, 342), (343, 344)] {
+    for (initial_right, jitter_right, fail_settlement_read) in
+        [(341, 342, false), (343, 344, false), (343, 344, true)]
+    {
         let mut harness = three_columns();
         for (id, width) in [(0, 300), (1, 600)] {
             let mut f = frame(harness.world(), id);
@@ -5595,23 +5597,37 @@ fn a_1px_jitter_past_the_drop_window_does_not_drop_a_pending_thirds_snap_undo() 
         // Same-origin thirds snap near the end of the 1s drop window enters Observing { snap_candidate: true }.
         macos_tile(&mut harness, 1, IRect::new(0, 20, initial_right, 768));
 
-        // Advance past TILED_DROP_WINDOW (1s), still within NATIVE_RESIZE_SETTLE (200ms).
-        harness.advance(ms(120));
+        if fail_settlement_read {
+            // Fail the settlement read so NativeResizeStart enters Phase::Settling { Adopt(343) }
+            // past TILED_DROP_WINDOW, then deliver the 1px jitter on the retry read.
+            harness
+                .mock_state
+                .update_window(1, |w| w.frame_read_failures = u8::MAX);
+            harness.advance(ms(250));
+            harness.mock_state.update_window(1, |w| {
+                w.frame_read_failures = 0;
+                w.frame = IRect::new(0, 20, jitter_right, 768);
+            });
+            harness.advance(ms(250));
+        } else {
+            // Advance past TILED_DROP_WINDOW (1s), still within NATIVE_RESIZE_SETTLE (200ms).
+            harness.advance(ms(120));
 
-        // 1px jitter past TILED_DROP_WINDOW must preserve snap_candidate (even across 343 -> 344).
-        harness
-            .mock_state
-            .update_window(1, |w| w.frame = IRect::new(0, 20, jitter_right, 768));
-        harness
-            .world()
-            .write_message(Event::WindowResized { window_id: 1 });
-        harness.advance(FRAME);
+            // 1px jitter past TILED_DROP_WINDOW must preserve snap_candidate (even across 343 -> 344).
+            harness
+                .mock_state
+                .update_window(1, |w| w.frame = IRect::new(0, 20, jitter_right, 768));
+            harness
+                .world()
+                .write_message(Event::WindowResized { window_id: 1 });
+            harness.advance(FRAME);
+        }
 
         harness.advance(SETTLE);
         assert_eq!(
             layout(harness.world()),
             vec![vec![0], vec![1], vec![2]],
-            "1px jitter ({initial_right} -> {jitter_right}) past TILED_DROP_WINDOW must not drop a pending thirds-snap undo"
+            "1px jitter ({initial_right} -> {jitter_right}, fail_read={fail_settlement_read}) past TILED_DROP_WINDOW must not drop a pending thirds-snap undo"
         );
         assert_eq!(frame(harness.world(), 1).width(), 600);
         crate::assert_focused!(harness.world(), 1);
