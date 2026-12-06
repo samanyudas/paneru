@@ -389,7 +389,7 @@ accessibility role/subrole.
 | `bundle_id` | String | Optional Bundle ID to match (e.g., `com.apple.Terminal`). |
 | `role` | String | Optional accessibility role to match exactly (e.g., `AXWindow`). A rule with `role` never matches a window that reports none. |
 | `subrole` | String | Optional accessibility subrole to match exactly (e.g., `AXStandardWindow`, `AXDialog`, `AXFloatingWindow`). A rule with `subrole` never matches a window that reports none. |
-| `floating` | Boolean | `true` forces matching windows to float; `false` keeps ordinary windows tiled while letting auto-floating windows (non-resizable, above ordinary windows, or mounted disk images) keep floating unless the rule also narrows by `identifier`, `role`, `subrole`, or non-wildcard `title` (recognized all-windows wildcards are `".*"`, `"^.*$"`, and `""`). |
+| `floating` | Boolean | `true` forces matching windows to float; `false` keeps ordinary windows tiled while letting auto-floating windows (non-resizable, above ordinary windows, or mounted disk images) keep floating unless the rule also narrows by `identifier`, `role`, `subrole`, or non-wildcard `title` (recognized all-windows wildcards for specificity are `".*"`, `"^.*$"`, and `""`, with standard regex matching still applied). |
 | `manage` | Boolean | Force Paneru to manage this app/window even if macOS reports the app as unobservable or the window has a non-standard role/subrole. |
 | `index` | Integer | Preferred position in the strip when spawned. |
 | `dont_focus` | Boolean | Prevent the window from taking focus when spawned. |

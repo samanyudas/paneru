@@ -1350,3 +1350,28 @@ fn test_set_frame_places_a_floating_window() {
         "and sitting exactly where it was put"
     );
 }
+
+#[test]
+fn test_query_state_reports_live_manual_placement_override() {
+    use crate::tests::TestHarness;
+
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.settle();
+    harness.run(vec![Event::WindowFocused { window_id: 0 }]);
+
+    let before = extract_query_state(harness.world()).expect("query state extraction");
+    let before_win = &before.virtual_workspaces[0].windows[0];
+    assert_eq!(before_win.manual_override, Some(false));
+
+    harness.run(vec![Event::Command {
+        command: crate::commands::Command::Window(crate::commands::Operation::Manage),
+    }]);
+    let after = extract_query_state(harness.world()).expect("query state extraction");
+    let after_win = &after.virtual_workspaces[0].windows[0];
+    assert!(after_win.floating);
+    assert_eq!(
+        after_win.manual_override,
+        Some(true),
+        "live ManualPlacementOverride::Float component must surface as manual_override=true in query state"
+    );
+}
