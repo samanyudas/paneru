@@ -149,6 +149,15 @@ pub struct WindowState {
     /// from a daemon that predates it.
     #[serde(default)]
     pub tabbed: bool,
+    /// Whether the window automatically floats without a rule (`!resizable`,
+    /// `above_ordinary`, or a Finder mounted disk image). Missing from a daemon
+    /// that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_floats: Option<bool>,
+    /// Whether the user manually tiled this window against a floating/auto-float
+    /// rule. Missing from a daemon that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_override: Option<bool>,
 }
 
 impl QueryState {
@@ -317,6 +326,8 @@ mod tests {
                 column: Some(0),
                 row: Some(0),
                 tabbed: false,
+                auto_floats: None,
+                manual_override: None,
             }],
             active: ActiveState::default(),
         };
@@ -373,6 +384,8 @@ mod tests {
             assert_eq!(window.role, None);
             assert_eq!(window.subrole, None);
             assert!(!window.tabbed);
+            assert_eq!(window.auto_floats, None);
+            assert_eq!(window.manual_override, None);
         }
     }
 
@@ -398,6 +411,8 @@ mod tests {
             column: None,
             row: None,
             tabbed: false,
+            auto_floats: None,
+            manual_override: None,
         };
 
         let state = QueryState {

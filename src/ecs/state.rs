@@ -625,6 +625,7 @@ pub struct QueryStateParams<'w, 's> {
     apps: Query<'w, 's, &'static Application>,
     window_manager: Res<'w, WindowManager>,
     config: Res<'w, Config>,
+    overrides: Option<Res<'w, crate::ecs::tile_overrides::TileOverrides>>,
 }
 
 impl QueryStateParams<'_, '_> {
@@ -643,6 +644,7 @@ impl QueryStateParams<'_, '_> {
             &self.apps,
             &self.window_manager,
             &self.config,
+            self.overrides.as_deref(),
         )
     }
 
@@ -856,6 +858,7 @@ fn extract_query_state(
     apps: &Query<&Application>,
     window_manager: &WindowManager,
     config: &Config,
+    overrides: Option<&crate::ecs::tile_overrides::TileOverrides>,
 ) -> PaneruQueryState {
     let focused_entity = windows.focused().map(|(_, entity)| entity);
     let sliver_width = config.sliver_width();
@@ -909,6 +912,11 @@ fn extract_query_state(
                 let (column, row) = positions
                     .get(&entity)
                     .map_or((None, None), |&(column, row)| (Some(column), Some(row)));
+                let auto_floats = !window.is_resizable()
+                    || window.is_above_ordinary_windows()
+                    || (bundle_id == "com.apple.finder" && window.is_mounted_disk_image());
+                let manual_override =
+                    overrides.is_some_and(|overrides| overrides.contains(window, app));
                 Some(PaneruWindowState {
                     window_id: window.id(),
                     bundle_id,
@@ -929,6 +937,8 @@ fn extract_query_state(
                     column,
                     row,
                     tabbed: strip.is_tabbed_display(entity),
+                    auto_floats: Some(auto_floats),
+                    manual_override: Some(manual_override),
                 })
             })
             .collect::<Vec<_>>();
