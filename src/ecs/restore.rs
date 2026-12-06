@@ -22,7 +22,8 @@ use crate::ecs::tile_overrides::TileOverrides;
 use crate::ecs::workspace::{PreviousStripPosition, RestoredActivation};
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, AwaitsTitleMatch, DockPosition, Position,
-    RestoreWindowState, SelectedVirtualMarker, SpawnCommandsExt, Unmanaged, WindowProperties,
+    RestoreWindowState, SelectedVirtualMarker, SpawnCommandsExt, Unmanaged, WidthLimits,
+    WindowProperties,
 };
 use crate::manager::{Application, Display, Size, Window};
 use crate::platform::{Pid, WinID, WorkspaceId};
@@ -469,6 +470,7 @@ pub(super) fn restore_window_state(
     )>,
     displays: Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
     docks: Query<&DockPosition>,
+    width_limits: Query<&WidthLimits>,
     apps: Query<&Application>,
     session: Option<Res<SessionRestore>>,
     restoration: Option<Res<PaneruState>>,
@@ -626,7 +628,9 @@ pub(super) fn restore_window_state(
                 Some(frame)
             };
             let (_, x) = strip
-                .column_positions(&frame, viewport.width())
+                .column_positions_with_limits(&frame, viewport.width(), |entity| {
+                    width_limits.get(entity).copied().unwrap_or_default()
+                })
                 .find(|(column, _)| column.position_of(anchor).is_some())?;
             Some((anchor, display.bounds().min.x + view.x - x))
         });

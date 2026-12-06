@@ -2428,3 +2428,68 @@ fn test_startup_waiting_for_the_unlock_quits_when_asked() {
         Duration::from_millis(1)
     ));
 }
+
+/// #598 (Sol R1 S1): Restoring a saved view anchored to a column right of a
+/// stack whose top member has a `WidthLimits` max cap must measure the stack
+/// width with those live limits instead of shifting the next column right.
+#[test]
+fn test_startup_restore_respects_stack_width_limits_for_view_offset() {
+    use crate::ecs::WidthLimits;
+    use crate::ecs::layout::ViewportShare;
+    use crate::ecs::state::{SavedStackItem, SavedView};
+
+    let mut harness = TestHarness::new()
+        .with_window(0, |window| {
+            window.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, 300, 390);
+            window.maximum_size = Some(Size::new(300, 1000));
+        })
+        .with_window(1, |window| {
+            window.frame = IRect::new(0, 390, 512, TEST_DISPLAY_HEIGHT);
+        })
+        .with_window(2, |window| {
+            window.frame = IRect::new(512, TEST_MENUBAR_HEIGHT, 912, TEST_DISPLAY_HEIGHT);
+        })
+        .with_window(3, |window| {
+            window.frame = IRect::new(912, TEST_MENUBAR_HEIGHT, 1312, TEST_DISPLAY_HEIGHT);
+        });
+    harness.settle();
+    harness.run(vec![Event::Command {
+        command: Command::Window(Operation::FocusId(2)),
+    }]);
+    harness.settle();
+
+    let e0 = find_window_entity(0, harness.world());
+    harness.world().entity_mut(e0).insert(WidthLimits {
+        min: None,
+        max: Some(300),
+    });
+
+    let with_width = |id, px| SavedWindow {
+        width: Some(ViewportShare::of(px, TEST_DISPLAY_WIDTH)),
+        ..saved_window(id)
+    };
+    let state = state_with_strips(vec![SavedStrip {
+        view: Some(SavedView {
+            window_id: 2,
+            x: 400,
+        }),
+        virtual_index: 0,
+        columns: vec![
+            SavedColumn::Stack(vec![
+                SavedStackItem::Single(with_width(0, 300)),
+                SavedStackItem::Single(with_width(1, 512)),
+            ]),
+            SavedColumn::Single(with_width(2, 400)),
+            SavedColumn::Single(with_width(3, 400)),
+        ],
+    }]);
+    harness.world().insert_resource(state);
+    harness.world().trigger(RestoreWindowState);
+    harness.settle();
+
+    let w2_frame = harness.mock_state.create_window(2).frame();
+    assert_eq!(
+        w2_frame.min.x, 400,
+        "restored column after capped/uncapped stack must keep saved view x=400 instead of measuring the stack at 300px"
+    );
+}

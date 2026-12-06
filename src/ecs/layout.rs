@@ -905,6 +905,9 @@ impl Column {
         }
     }
 
+    /// The widest current member frame width across this column's windows
+    /// (used when reading settled columns, widening siblings, and checking
+    /// width settlement).
     pub fn width<W>(&self, get_window_frame: &W) -> Option<i32>
     where
         W: Fn(Entity) -> Option<IRect>,
@@ -913,6 +916,58 @@ impl Column {
             .filter_map(get_window_frame)
             .map(|frame| frame.width())
             .max()
+    }
+
+    /// The horizontal width `self` occupies when laid out with
+    /// `get_width_limits`: `viewport_width` for a maximized column, otherwise
+    /// the widest rendered member after applying [`column_width`] and
+    /// per-member maximum width caps. Returns `None` when no top member has a
+    /// frame.
+    fn effective_width<W, L>(
+        &self,
+        viewport_width: i32,
+        get_window_frame: &W,
+        get_width_limits: &L,
+    ) -> Option<i32>
+    where
+        W: Fn(Entity) -> Option<IRect>,
+        L: Fn(Entity) -> WidthLimits,
+    {
+        match self {
+            Column::Maximized(_) => Some(viewport_width),
+            Column::Single(entity) | Column::Fullscreen(entity) => {
+                let width = get_window_frame(*entity)?.width();
+                let limits = get_width_limits(*entity);
+                let col_w = width.max(limits.min.unwrap_or(0));
+                Some(limits.max.map_or(col_w, |max| max.min(col_w)))
+            }
+            Column::Tabs(tabs) => {
+                let top = *tabs.first()?;
+                let width = get_window_frame(top)?.width();
+                let col_w = tabs
+                    .iter()
+                    .filter_map(|entity| get_width_limits(*entity).min)
+                    .fold(width, i32::max);
+                Some(
+                    get_width_limits(top)
+                        .max
+                        .map_or(col_w, |max| max.min(col_w)),
+                )
+            }
+            Column::Stack(items) => {
+                let col_w = column_width(items, get_window_frame, get_width_limits)?;
+                items
+                    .iter()
+                    .filter_map(StackItem::top)
+                    .filter(|entity| get_window_frame(*entity).is_some())
+                    .map(|entity| {
+                        get_width_limits(entity)
+                            .max
+                            .map_or(col_w, |max| max.min(col_w))
+                    })
+                    .max()
+            }
+        }
     }
 
     /// Returns the entity at the given index, or the last entity if the index exceeds the size.
@@ -1895,7 +1950,8 @@ impl LayoutStrip {
     {
         let layout_strip_height = viewport.y;
         let mut output = Vec::with_capacity(self.columns.len());
-        for (column, position) in self.column_positions(get_window_frame, viewport.x) {
+        let mut position = 0;
+        for column in self.columns() {
             // Zero-allocation fast path for single-window columns when the height floor fits
             // the viewport (falls back to the general row solver for extreme short viewports
             // without eagerly reading the window's top bar).
@@ -1918,6 +1974,7 @@ impl LayoutStrip {
                         frame.min.y = 0;
                         frame.max.y = height;
                         output.push((*entity, frame));
+                        position += width;
                     }
                     continue;
                 }
@@ -1931,6 +1988,7 @@ impl LayoutStrip {
                 Column::Maximized(maximized) => {
                     let frame = IRect::new(position, 0, position + viewport.x, viewport.y);
                     output.extend(maximized.item.window_iter().map(|e| (e, frame)));
+                    position += viewport.x;
                     continue;
                 }
             };
@@ -1946,6 +2004,19 @@ impl LayoutStrip {
                     .iter()
                     .flat_map(StackItem::window_iter)
                     .any(|e| self.tabbed_stacks.contains(&e));
+            // A column a stack item joined or left starts from full
+            // height for every item, which binpack splits evenly.
+            let splits_evenly = items
+                .iter()
+                .flat_map(StackItem::window_iter)
+                .any(|entity| self.even_splits.contains(&entity));
+            let items: Vec<StackItem> = items
+                .into_iter()
+                .filter(|item| item.top().and_then(get_window_frame).is_some())
+                .collect();
+            if items.is_empty() {
+                continue;
+            }
 
             let minimums = items
                 .iter()
@@ -2003,12 +2074,6 @@ impl LayoutStrip {
                     stacked_rows(&heights)
                 }
             } else {
-                // A column a stack item joined or left starts from full
-                // height for every item, which binpack splits evenly.
-                let splits_evenly = items
-                    .iter()
-                    .flat_map(StackItem::window_iter)
-                    .any(|entity| self.even_splits.contains(&entity));
                 let current_heights = items
                     .iter()
                     .filter_map(|item| item.top().and_then(get_window_frame))
@@ -2056,6 +2121,7 @@ impl LayoutStrip {
                 continue;
             };
 
+            let mut rendered_width: Option<i32> = None;
             for (item, row) in items.into_iter().zip(rows) {
                 let Some(entity) = item.top() else {
                     continue;
@@ -2063,45 +2129,48 @@ impl LayoutStrip {
                 let Some(mut frame) = get_window_frame(entity) else {
                     continue;
                 };
+                let width = get_width_limits(entity)
+                    .max
+                    .map_or(column_width, |max| max.min(column_width));
                 frame.min.x = position;
-                frame.max.x = frame.min.x
-                    + get_width_limits(entity)
-                        .max
-                        .map_or(column_width, |max| max.min(column_width));
+                frame.max.x = frame.min.x + width;
+                rendered_width = Some(rendered_width.map_or(width, |w| w.max(width)));
 
                 frame.min.y = row.y;
                 frame.max.y = row.y + row.height;
 
                 output.extend(item.window_iter().map(|e| (e, frame)));
             }
+            if let Some(width) = rendered_width {
+                position += width;
+            }
         }
         output
     }
 
-    /// Each column with its left edge, the columns laid edge to edge. A
-    /// maximized column is `viewport_width` wide.
+    /// Each column with its left edge, the columns laid edge to edge,
+    /// accounting for per-window [`WidthLimits`] so every column's slot width
+    /// matches [`Self::relative_positions_with_minimums`]. A maximized column
+    /// is `viewport_width` wide.
     #[instrument(level = Level::TRACE, skip_all)]
-    pub fn column_positions<W>(
+    pub fn column_positions_with_limits<W, L>(
         &self,
         get_window_frame: &W,
         viewport_width: i32,
+        get_width_limits: L,
     ) -> impl Iterator<Item = (&Column, i32)>
     where
         W: Fn(Entity) -> Option<IRect>,
+        L: Fn(Entity) -> WidthLimits,
     {
         let mut left_edge = 0;
 
         self.columns().filter_map(move |column| {
-            let width = match column {
-                Column::Maximized(_) => Some(viewport_width),
-                column => column.width(get_window_frame),
-            };
-
-            width.map(|width| {
-                let temp = left_edge;
-                left_edge += width;
-                (column, temp)
-            })
+            let width =
+                column.effective_width(viewport_width, get_window_frame, &get_width_limits)?;
+            let position = left_edge;
+            left_edge += width;
+            Some((column, position))
         })
     }
 
@@ -2364,14 +2433,15 @@ impl std::fmt::Display for LayoutStrip {
     }
 }
 
-/// Deduplicates `entities`, preserving first-seen order.
 /// The width every window in a column shares: the master's (top item's), so a
 /// window stacked onto a master of a different width resizes to match it
-/// instead of keeping its own width. This also matches the column slot width
-/// from `column_positions`, which is the widest member. A member at the widest
-/// width it accepts does not set the column width, and keeps its own width at
-/// the left edge, leaving the rest of the column empty. A member that refused
-/// anything narrower widens the column to its minimum.
+/// instead of keeping its own width. [`Column::effective_width`] and
+/// [`LayoutStrip::relative_positions_with_minimums`] advance the strip by the
+/// widest rendered member after applying this width and per-member maximum
+/// caps. A member at the widest width it accepts does not set the column width,
+/// and keeps its own width at the left edge, leaving the rest of the column
+/// empty. A member that refused anything narrower widens the column to its
+/// minimum.
 fn column_width<W, L>(
     items: &[StackItem],
     get_window_frame: &W,
@@ -2398,12 +2468,14 @@ where
     Some(
         items
             .iter()
+            .filter(|item| item.top().and_then(get_window_frame).is_some())
             .flat_map(StackItem::window_iter)
             .filter_map(|entity| get_width_limits(entity).min)
             .fold(width, i32::max),
     )
 }
 
+/// Deduplicates `entities`, preserving first-seen order.
 fn dedup_entities(entities: &[Entity]) -> Vec<Entity> {
     let mut seen = EntityHashSet::default();
     entities
@@ -2448,19 +2520,27 @@ fn binpack_heights(heights: &[i32], min_height: i32, total_height: i32) -> Optio
     }
 
     let remaining = i32::try_from(heights.len() - count).ok()?;
-    if remaining > 0 && count > 0 {
+    if remaining > 0 {
+        if count == 0 {
+            return None;
+        }
         count -= 1;
         output.truncate(count);
         let sum = output.iter().sum::<i32>();
-        // Integer division (floor) on purpose: rounding here could make the
-        // heights sum past `total_height`.
-        let avg_height = (total_height - sum) / (remaining + 1);
+        let slots = remaining + 1;
+        let leftover = total_height - sum;
+        // Distribute remainder pixels (+1 px to the first `rem` slots) so
+        // equalized slots fill `total_height` exactly without overshooting.
+        let avg_height = leftover / slots;
         if avg_height < min_height {
             return None;
         }
+        let mut rem = leftover % slots;
 
         while count < heights.len() {
-            output.push(avg_height);
+            let extra = i32::from(rem > 0);
+            rem -= extra;
+            output.push(avg_height + extra);
             count += 1;
         }
     }
@@ -2922,6 +3002,7 @@ fn relayout_on_edge_padding_change(
     mut strips: ViewportStrips,
     displays: DisplayViewports,
     windows: Windows,
+    width_limits: Query<&WidthLimits>,
     mut commands: Commands,
 ) {
     let padding = config.edge_padding();
@@ -2937,6 +3018,7 @@ fn relayout_on_edge_padding_change(
         &displays,
         &config,
         &windows,
+        &width_limits,
         &mut commands,
     );
 }
@@ -2949,6 +3031,7 @@ fn relayout_on_viewport_move(
     mut strips: ViewportStrips,
     displays: DisplayViewports,
     windows: Windows,
+    width_limits: Query<&WidthLimits>,
     mut commands: Commands,
 ) {
     if moved.is_empty() {
@@ -2961,6 +3044,7 @@ fn relayout_on_viewport_move(
         &displays,
         &config,
         &windows,
+        &width_limits,
         &mut commands,
     );
     for (display, _) in &moved {
@@ -2980,6 +3064,7 @@ fn follow_viewport(
     displays: &DisplayViewports,
     config: &Config,
     windows: &Windows,
+    width_limits: &Query<&WidthLimits>,
     commands: &mut Commands,
 ) {
     let focused = windows.focused().map(|(_, entity)| entity);
@@ -3006,6 +3091,7 @@ fn follow_viewport(
                     viewport,
                     focused,
                     windows,
+                    width_limits,
                 )
             })
             .unwrap_or(destination + shift);
@@ -3027,6 +3113,7 @@ fn origin_filling_viewport(
     viewport: IRect,
     focused: Option<Entity>,
     windows: &Windows,
+    width_limits: &Query<&WidthLimits>,
 ) -> Option<Origin> {
     let frame = |entity| windows.moving_frame(entity);
     let anchor = focused
@@ -3045,7 +3132,9 @@ fn origin_filling_viewport(
                 .map(|(entity, _)| entity)
         })?;
     let (column, x) = strip
-        .column_positions(&frame, viewport.width())
+        .column_positions_with_limits(&frame, viewport.width(), |entity| {
+            width_limits.get(entity).copied().unwrap_or_default()
+        })
         .find(|(column, _)| column.position_of(anchor).is_some())?;
     matches!(column, Column::Maximized(_)).then(|| Origin::new(viewport.min.x - x, viewport.min.y))
 }
@@ -6020,5 +6109,278 @@ mod tests {
         assert_eq!(scrolling.settle, Some(0.0));
         assert_eq!(ease.start, 1.0);
         assert_eq!(ease.flick, None);
+    }
+
+    #[test]
+    fn binpack_heights_distributes_remainder_and_handles_count_zero() {
+        assert_eq!(
+            binpack_heights(&[600, 600, 600], MIN_WINDOW_HEIGHT, 800),
+            Some(vec![267, 267, 266])
+        );
+        assert_eq!(
+            binpack_heights(&[800, 800, 800], MIN_WINDOW_HEIGHT, 800),
+            Some(vec![267, 267, 266])
+        );
+        assert_eq!(
+            binpack_heights(&[100, 600, 600, 600], MIN_WINDOW_HEIGHT, 800),
+            Some(vec![100, 234, 233, 233])
+        );
+        assert_eq!(binpack_heights(&[400, 400, 400, 400], 100, 390), None);
+        assert_eq!(binpack_heights(&[350, 350], MIN_WINDOW_HEIGHT, 350), None);
+        assert_eq!(binpack_heights(&[], MIN_WINDOW_HEIGHT, 800), Some(vec![]));
+    }
+
+    #[test]
+    fn short_non_overflowing_stack_with_capped_window_keeps_all_windows() {
+        let (_world, mut strip, e) = strip_of(2);
+        strip.stack(e[1], Side::West).unwrap();
+        strip.take_even_splits();
+
+        let frame = |entity| {
+            let h = if entity == e[0] { 100 } else { 350 };
+            Some(IRect::new(0, 0, 400, h))
+        };
+        let min_h = |entity| (entity == e[0]).then_some(100);
+        let max_h = |entity| (entity == e[0]).then_some(100);
+
+        let frames = strip.relative_positions_with_minimums(
+            Size::new(1000, 350),
+            &frame,
+            &min_h,
+            &max_h,
+            &|_| FALLBACK_TOP_BAR_HEIGHT,
+            &|_| WidthLimits::default(),
+        );
+        let heights: Vec<_> = frames.iter().map(|(_, f)| f.height()).collect();
+        assert_eq!(heights, vec![100, 250]);
+    }
+
+    fn assert_positions_match_frames(
+        strip: &LayoutStrip,
+        widths: &std::collections::HashMap<Entity, i32>,
+        limits: &std::collections::HashMap<Entity, WidthLimits>,
+        expected_positions: &[i32],
+    ) -> std::collections::HashMap<Entity, IRect> {
+        let get_frame = |entity| widths.get(&entity).map(|&w| IRect::new(0, 0, w, 600));
+        let get_limits = |entity| limits.get(&entity).copied().unwrap_or_default();
+        let positions: Vec<_> = strip
+            .column_positions_with_limits(&get_frame, 1200, get_limits)
+            .map(|(_, x)| x)
+            .collect();
+        assert_eq!(positions, expected_positions);
+        strip
+            .relative_positions_with_minimums(
+                Size::new(1200, 800),
+                &get_frame,
+                &|_| None,
+                &|_| None,
+                &|_| FALLBACK_TOP_BAR_HEIGHT,
+                &get_limits,
+            )
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn column_positions_and_relative_positions_match_across_width_limits() {
+        let (_world, mut strip, e) = strip_of(3);
+        strip.stack(e[1], Side::West).unwrap();
+        let base_widths = std::collections::HashMap::from([(e[0], 350), (e[1], 650), (e[2], 400)]);
+
+        // Wider uncapped under narrower uncapped -> master width (350).
+        let frames = assert_positions_match_frames(
+            &strip,
+            &base_widths,
+            &std::collections::HashMap::new(),
+            &[0, 350],
+        );
+        assert_eq!(
+            (
+                frames[&e[0]].max.x,
+                frames[&e[1]].max.x,
+                frames[&e[2]].min.x
+            ),
+            (350, 350, 350)
+        );
+
+        // Max-capped narrow top above uncapped wide sibling -> next column at 512.
+        let capped_widths =
+            std::collections::HashMap::from([(e[0], 300), (e[1], 512), (e[2], 400)]);
+        let capped_limits = std::collections::HashMap::from([(
+            e[0],
+            WidthLimits {
+                min: None,
+                max: Some(300),
+            },
+        )]);
+        let frames =
+            assert_positions_match_frames(&strip, &capped_widths, &capped_limits, &[0, 512]);
+        assert_eq!(
+            (
+                frames[&e[0]].max.x,
+                frames[&e[1]].max.x,
+                frames[&e[2]].min.x
+            ),
+            (300, 512, 512)
+        );
+
+        // Min-width widening in Stack -> both widened to 500, next column at 500.
+        let min_limits = std::collections::HashMap::from([(
+            e[1],
+            WidthLimits {
+                min: Some(500),
+                max: None,
+            },
+        )]);
+        let frames = assert_positions_match_frames(&strip, &base_widths, &min_limits, &[0, 500]);
+        assert_eq!(
+            (
+                frames[&e[0]].max.x,
+                frames[&e[1]].max.x,
+                frames[&e[2]].min.x
+            ),
+            (500, 500, 500)
+        );
+
+        // All-capped stack -> column advances by widest capped member (350).
+        let all_capped_widths =
+            std::collections::HashMap::from([(e[0], 500), (e[1], 500), (e[2], 400)]);
+        let all_capped_limits = std::collections::HashMap::from([
+            (
+                e[0],
+                WidthLimits {
+                    min: None,
+                    max: Some(300),
+                },
+            ),
+            (
+                e[1],
+                WidthLimits {
+                    min: None,
+                    max: Some(350),
+                },
+            ),
+        ]);
+        let frames = assert_positions_match_frames(
+            &strip,
+            &all_capped_widths,
+            &all_capped_limits,
+            &[0, 350],
+        );
+        assert_eq!(
+            (
+                frames[&e[0]].max.x,
+                frames[&e[1]].max.x,
+                frames[&e[2]].min.x
+            ),
+            (300, 350, 350)
+        );
+    }
+
+    #[test]
+    fn single_column_positions_match_relative_positions_across_width_limits() {
+        let (_world2, single_strip, s) = strip_of(2);
+        let frames = assert_positions_match_frames(
+            &single_strip,
+            &std::collections::HashMap::from([(s[0], 300), (s[1], 400)]),
+            &std::collections::HashMap::from([(
+                s[0],
+                WidthLimits {
+                    min: Some(400),
+                    max: None,
+                },
+            )]),
+            &[0, 400],
+        );
+        assert_eq!((frames[&s[0]].max.x, frames[&s[1]].min.x), (400, 400));
+
+        let frames = assert_positions_match_frames(
+            &single_strip,
+            &std::collections::HashMap::from([(s[0], 500), (s[1], 400)]),
+            &std::collections::HashMap::from([(
+                s[0],
+                WidthLimits {
+                    min: None,
+                    max: Some(300),
+                },
+            )]),
+            &[0, 300],
+        );
+        assert_eq!((frames[&s[0]].max.x, frames[&s[1]].min.x), (300, 300));
+    }
+
+    #[test]
+    fn stack_with_missing_top_frame_aligns_rows_and_column_width() {
+        const DISPLAY_WIDTH: i32 = 1024;
+        const DISPLAY_HEIGHT: i32 = 768;
+
+        let mut world = World::new();
+        let s: Vec<Entity> = (0..4).map(|_| world.spawn_empty().id()).collect();
+        // Build stack [s[0], s[1], s[2]] in column 0 followed by s[3] in column 1.
+        let mut ordered = LayoutStrip::new(0, 0);
+        ordered.insert_at(0, s[0]);
+        ordered.insert_at(1, s[1]);
+        ordered.stack(s[1], Side::West).unwrap();
+        ordered.insert_at(1, s[2]);
+        ordered.stack(s[2], Side::West).unwrap();
+        ordered.insert_at(1, s[3]);
+
+        // s[0] has no frame yet (None) with a 700px minimum (Sol R2 S3), s[1] is capped at 300,
+        // s[2] is 512 uncapped, s[3] is 400.
+        let widths = std::collections::HashMap::from([(s[1], 300), (s[2], 512), (s[3], 400)]);
+        let limits = std::collections::HashMap::from([
+            (
+                s[0],
+                WidthLimits {
+                    min: Some(700),
+                    max: None,
+                },
+            ),
+            (
+                s[1],
+                WidthLimits {
+                    min: None,
+                    max: Some(300),
+                },
+            ),
+        ]);
+        let get_frame = |e: Entity| {
+            widths
+                .get(&e)
+                .map(|w| IRect::new(0, 0, *w, DISPLAY_HEIGHT / 3))
+        };
+        let get_limits = |e: Entity| limits.get(&e).copied().unwrap_or_default();
+
+        let frames: std::collections::HashMap<Entity, IRect> = ordered
+            .relative_positions_with_minimums(
+                IVec2::new(DISPLAY_WIDTH, DISPLAY_HEIGHT),
+                &get_frame,
+                &|_| None,
+                &|_| None,
+                &|_| 30,
+                &get_limits,
+            )
+            .into_iter()
+            .collect();
+        let positions: Vec<(i32, i32)> = ordered
+            .column_positions_with_limits(&get_frame, DISPLAY_WIDTH, get_limits)
+            .map(|(col, x)| {
+                (
+                    x,
+                    col.effective_width(DISPLAY_WIDTH, &get_frame, &get_limits)
+                        .unwrap(),
+                )
+            })
+            .collect();
+
+        assert!(frames.contains_key(&s[1]));
+        assert!(
+            frames.contains_key(&s[2]),
+            "third window with frame must still be placed"
+        );
+        assert_eq!(frames[&s[1]].width(), 300);
+        assert_eq!(frames[&s[2]].width(), 512);
+        assert_eq!(positions, vec![(0, 512), (512, 400)]);
+        assert_eq!(frames[&s[3]].min.x, 512);
     }
 }
