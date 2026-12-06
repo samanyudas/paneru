@@ -183,8 +183,8 @@ impl VisitHistory {
         self.batch_suppressed.clear();
     }
 
-    pub(crate) fn take_batch_suppressed(&mut self, entity: Entity) -> bool {
-        self.batch_suppressed.remove(&entity)
+    pub(crate) fn is_batch_suppressed(&self, entity: Entity) -> bool {
+        self.batch_suppressed.contains(&entity)
     }
 
     pub(crate) fn suppress_batch(&mut self, entity: Entity) {

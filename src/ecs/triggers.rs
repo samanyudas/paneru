@@ -1021,7 +1021,7 @@ pub(super) fn window_focused_trigger(
             // stale-focus and native-tab redirection.
             let target_entity = ctx.windows.find(window_id).map(|(_, entity)| entity);
             let suppressed_visit = target_entity
-                .filter(|&entity| focus_history.visits_mut().take_batch_suppressed(entity));
+                .filter(|&entity| focus_history.visits_mut().is_batch_suppressed(entity));
             if let Some(target_entity) = target_entity {
                 for (guard_entity, guard) in &released_outside {
                     if guard.0 == target_entity {

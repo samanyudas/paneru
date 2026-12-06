@@ -3788,10 +3788,10 @@ fn deferred_focus_question_from_back_frame_does_not_overwrite_back_or_swallow_fr
     let entity_2 = find_window_entity(2, harness.world());
     let entity_3 = find_window_entity(3, harness.world());
 
-    // Simulate Frame N: WindowFocused(3) and FocusBack arrive in one batch while
-    // window 2 is currently focused and the app is held so `WindowFocused(3)`
-    // spawns a deferred `WindowFocusQuestion`. FocusBack steps history back to
-    // window 2 (`visits = [0, 1, 2, 3], cursor = 2 (entity_2)`).
+    // Simulate Frame N: duplicate WindowFocused(3) notifications and FocusBack
+    // arrive in one batch while window 2 is currently focused and the app is
+    // held so the second notification supersedes the first deferred
+    // `WindowFocusQuestion` and still inherits `batch_suppressed` for `entity_3`.
     harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
     harness.mock_state.focus_window_unreported(3);
     harness.mock_state.hold_writes(TEST_PROCESS_ID);
@@ -3801,11 +3801,14 @@ fn deferred_focus_question_from_back_frame_does_not_overwrite_back_or_swallow_fr
         .write_message(Event::WindowFocused { window_id: 3 });
     harness
         .world()
+        .write_message(Event::WindowFocused { window_id: 3 });
+    harness
+        .world()
         .write_message(focus_step(Operation::FocusBack));
     harness.app.update();
     assert_focused!(harness.world(), 2);
 
-    // Bookkeeping at end of Frame N clears `batch_suppressed`; question stays pending.
+    // Bookkeeping at end of Frame N clears `batch_suppressed`; replacement question stays pending.
     let q_count = harness
         .world()
         .query::<&crate::ecs::WindowFocusQuestion>()
@@ -3817,7 +3820,7 @@ fn deferred_focus_question_from_back_frame_does_not_overwrite_back_or_swallow_fr
             .world()
             .resource_mut::<crate::ecs::focus::FocusHistory>()
             .visits_mut()
-            .take_batch_suppressed(entity_3),
+            .is_batch_suppressed(entity_3),
         "PostUpdateSet::Bookkeeping must have cleared batch_suppressed"
     );
 
