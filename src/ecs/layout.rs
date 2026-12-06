@@ -2004,6 +2004,19 @@ impl LayoutStrip {
                     .iter()
                     .flat_map(StackItem::window_iter)
                     .any(|e| self.tabbed_stacks.contains(&e));
+            // A column a stack item joined or left starts from full
+            // height for every item, which binpack splits evenly.
+            let splits_evenly = items
+                .iter()
+                .flat_map(StackItem::window_iter)
+                .any(|entity| self.even_splits.contains(&entity));
+            let items: Vec<StackItem> = items
+                .into_iter()
+                .filter(|item| item.top().and_then(get_window_frame).is_some())
+                .collect();
+            if items.is_empty() {
+                continue;
+            }
 
             let minimums = items
                 .iter()
@@ -2061,12 +2074,6 @@ impl LayoutStrip {
                     stacked_rows(&heights)
                 }
             } else {
-                // A column a stack item joined or left starts from full
-                // height for every item, which binpack splits evenly.
-                let splits_evenly = items
-                    .iter()
-                    .flat_map(StackItem::window_iter)
-                    .any(|entity| self.even_splits.contains(&entity));
                 let current_heights = items
                     .iter()
                     .filter_map(|item| item.top().and_then(get_window_frame))
@@ -2141,24 +2148,10 @@ impl LayoutStrip {
         output
     }
 
-    /// Each column with its left edge, the columns laid edge to edge. A
-    /// maximized column is `viewport_width` wide.
-    #[instrument(level = Level::TRACE, skip_all)]
-    pub fn column_positions<W>(
-        &self,
-        get_window_frame: &W,
-        viewport_width: i32,
-    ) -> impl Iterator<Item = (&Column, i32)>
-    where
-        W: Fn(Entity) -> Option<IRect>,
-    {
-        self.column_positions_with_limits(get_window_frame, viewport_width, |_| {
-            WidthLimits::default()
-        })
-    }
-
-    /// [`Self::column_positions`], accounting for per-window [`WidthLimits`]
-    /// so every column's slot width matches [`Self::relative_positions_with_minimums`].
+    /// Each column with its left edge, the columns laid edge to edge,
+    /// accounting for per-window [`WidthLimits`] so every column's slot width
+    /// matches [`Self::relative_positions_with_minimums`]. A maximized column
+    /// is `viewport_width` wide.
     #[instrument(level = Level::TRACE, skip_all)]
     pub fn column_positions_with_limits<W, L>(
         &self,
@@ -6313,5 +6306,70 @@ mod tests {
             &[0, 300],
         );
         assert_eq!((frames[&s[0]].max.x, frames[&s[1]].min.x), (300, 300));
+    }
+
+    #[test]
+    fn stack_with_missing_top_frame_aligns_rows_and_column_width() {
+        const DISPLAY_WIDTH: i32 = 1024;
+        const DISPLAY_HEIGHT: i32 = 768;
+
+        let mut world = World::new();
+        let s: Vec<Entity> = (0..4).map(|_| world.spawn_empty().id()).collect();
+        // Build stack [s[0], s[1], s[2]] in column 0 followed by s[3] in column 1.
+        let mut ordered = LayoutStrip::new(0, 0);
+        ordered.insert_at(0, s[0]);
+        ordered.insert_at(1, s[1]);
+        ordered.stack(s[1], Side::West).unwrap();
+        ordered.insert_at(1, s[2]);
+        ordered.stack(s[2], Side::West).unwrap();
+        ordered.insert_at(1, s[3]);
+
+        // s[0] has no frame yet (None), s[1] is capped at 300, s[2] is 512 uncapped, s[3] is 400.
+        let widths = std::collections::HashMap::from([(s[1], 300), (s[2], 512), (s[3], 400)]);
+        let limits = std::collections::HashMap::from([(
+            s[1],
+            WidthLimits {
+                min: None,
+                max: Some(300),
+            },
+        )]);
+        let get_frame = |e: Entity| {
+            widths
+                .get(&e)
+                .map(|w| IRect::new(0, 0, *w, DISPLAY_HEIGHT / 3))
+        };
+        let get_limits = |e: Entity| limits.get(&e).copied().unwrap_or_default();
+
+        let frames: std::collections::HashMap<Entity, IRect> = ordered
+            .relative_positions_with_minimums(
+                IVec2::new(DISPLAY_WIDTH, DISPLAY_HEIGHT),
+                &get_frame,
+                &|_| None,
+                &|_| None,
+                &|_| 30,
+                &get_limits,
+            )
+            .into_iter()
+            .collect();
+        let positions: Vec<(i32, i32)> = ordered
+            .column_positions_with_limits(&get_frame, DISPLAY_WIDTH, get_limits)
+            .map(|(col, x)| {
+                (
+                    x,
+                    col.effective_width(DISPLAY_WIDTH, &get_frame, &get_limits)
+                        .unwrap(),
+                )
+            })
+            .collect();
+
+        assert!(frames.contains_key(&s[1]));
+        assert!(
+            frames.contains_key(&s[2]),
+            "third window with frame must still be placed"
+        );
+        assert_eq!(frames[&s[1]].width(), 300);
+        assert_eq!(frames[&s[2]].width(), 512);
+        assert_eq!(positions, vec![(0, 512), (512, 400)]);
+        assert_eq!(frames[&s[3]].min.x, 512);
     }
 }
