@@ -5566,54 +5566,56 @@ fn undo_tiled_drop_after_edge_scroll_restores_strip_without_fighting_layout() {
 /// preserve `snap_candidate` until observation finishes so the drop still undoes.
 #[test]
 fn a_1px_jitter_past_the_drop_window_does_not_drop_a_pending_thirds_snap_undo() {
-    let mut harness = three_columns();
-    for (id, width) in [(0, 300), (1, 600)] {
-        let mut f = frame(harness.world(), id);
-        f.max.x = f.min.x + width;
-        harness.mock_state.update_window(id, |w| w.frame = f);
-        let entity = window_entity(&mut harness, id);
+    for (initial_right, jitter_right) in [(341, 342), (343, 344)] {
+        let mut harness = three_columns();
+        for (id, width) in [(0, 300), (1, 600)] {
+            let mut f = frame(harness.world(), id);
+            f.max.x = f.min.x + width;
+            harness.mock_state.update_window(id, |w| w.frame = f);
+            let entity = window_entity(&mut harness, id);
+            harness
+                .world()
+                .get_mut::<crate::ecs::Bounds>(entity)
+                .unwrap()
+                .0
+                .x = width;
+        }
+        harness.advance(SETTLE);
+
+        let into_col0_top = middle_of(harness.world(), 0, 30);
+        press_and_drag(&mut harness, 1, into_col0_top);
+        release(&mut harness, into_col0_top);
+        harness.advance(ms(880));
+        assert_eq!(
+            layout(harness.world()),
+            vec![vec![1, 0], vec![2]],
+            "window 1 joined column 0"
+        );
+
+        // Same-origin thirds snap near the end of the 1s drop window enters Observing { snap_candidate: true }.
+        macos_tile(&mut harness, 1, IRect::new(0, 20, initial_right, 768));
+
+        // Advance past TILED_DROP_WINDOW (1s), still within NATIVE_RESIZE_SETTLE (200ms).
+        harness.advance(ms(120));
+
+        // 1px jitter past TILED_DROP_WINDOW must preserve snap_candidate (even across 343 -> 344).
+        harness
+            .mock_state
+            .update_window(1, |w| w.frame = IRect::new(0, 20, jitter_right, 768));
         harness
             .world()
-            .get_mut::<crate::ecs::Bounds>(entity)
-            .unwrap()
-            .0
-            .x = width;
+            .write_message(Event::WindowResized { window_id: 1 });
+        harness.advance(FRAME);
+
+        harness.advance(SETTLE);
+        assert_eq!(
+            layout(harness.world()),
+            vec![vec![0], vec![1], vec![2]],
+            "1px jitter ({initial_right} -> {jitter_right}) past TILED_DROP_WINDOW must not drop a pending thirds-snap undo"
+        );
+        assert_eq!(frame(harness.world(), 1).width(), 600);
+        crate::assert_focused!(harness.world(), 1);
     }
-    harness.advance(SETTLE);
-
-    let into_col0_top = middle_of(harness.world(), 0, 30);
-    press_and_drag(&mut harness, 1, into_col0_top);
-    release(&mut harness, into_col0_top);
-    harness.advance(ms(880));
-    assert_eq!(
-        layout(harness.world()),
-        vec![vec![1, 0], vec![2]],
-        "window 1 joined column 0"
-    );
-
-    // Same-origin thirds snap near the end of the 1s drop window enters Observing { snap_candidate: true }.
-    macos_tile(&mut harness, 1, IRect::new(0, 20, 341, 768));
-
-    // Advance past TILED_DROP_WINDOW (1s), still within NATIVE_RESIZE_SETTLE (200ms).
-    harness.advance(ms(120));
-
-    // 1px jitter past TILED_DROP_WINDOW must preserve snap_candidate.
-    harness
-        .mock_state
-        .update_window(1, |w| w.frame = IRect::new(0, 20, 342, 768));
-    harness
-        .world()
-        .write_message(Event::WindowResized { window_id: 1 });
-    harness.advance(FRAME);
-
-    harness.advance(SETTLE);
-    assert_eq!(
-        layout(harness.world()),
-        vec![vec![0], vec![1], vec![2]],
-        "1px jitter past TILED_DROP_WINDOW must not drop a pending thirds-snap undo"
-    );
-    assert_eq!(frame(harness.world(), 1).width(), 600);
-    crate::assert_focused!(harness.world(), 1);
 }
 
 /// #603 (Sol R1 S1): A late macOS snap on W1 arriving in the same update batch
@@ -5989,6 +5991,64 @@ fn width_command_during_pressed_title_bar_clears_deferred_drop_undo() {
         frame(harness.world(), 0).width(),
         resized_width,
         "releasing the title-bar press after a width command must keep the resized width"
+    );
+    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+}
+
+/// #603 (Sol R9 S13): When an app resizes itself via `NativeFrame::Settled`
+/// in the same strip while a title-bar press holds, a qualified deferred
+/// `DropUndo` must be cleared so releasing the press cannot overwrite the
+/// adopted width.
+#[test]
+fn native_settled_resize_during_pressed_title_bar_clears_deferred_drop_undo() {
+    let mut harness = three_columns();
+    let target = middle_of(harness.world(), 0, 600);
+    press_and_drag(&mut harness, 2, target);
+    release(&mut harness, target);
+    harness.advance(ms(800));
+
+    let title = grab(frame(harness.world(), 1));
+    press_at(&mut harness, title);
+    harness.advance(ms(100));
+    macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+    harness.advance(FRAME);
+    for _ in 0..12 {
+        harness.advance(ms(100));
+    }
+
+    let before_0 = frame(harness.world(), 0);
+    let app_resized_0 = IRect::new(
+        before_0.min.x,
+        before_0.min.y,
+        before_0.min.x + 560,
+        before_0.max.y,
+    );
+    harness
+        .mock_state
+        .update_window(0, |w| w.frame = app_resized_0);
+    harness
+        .world()
+        .write_message(Event::WindowResized { window_id: 0 });
+    for _ in 0..3 {
+        harness.advance(ms(100));
+    }
+    harness.settle();
+    assert_eq!(frame(harness.world(), 0).width(), 560);
+    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "adopting a native resize while a press holds must clear deferred DropUndo"
+    );
+
+    release(&mut harness, title);
+    harness.advance(SETTLE);
+    assert_eq!(
+        frame(harness.world(), 0).width(),
+        560,
+        "releasing the title-bar press after a native resize must keep the adopted width"
     );
     assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
 }

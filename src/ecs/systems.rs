@@ -1425,13 +1425,16 @@ pub(crate) fn window_frame_update(
                 false
             }
             NativeFrame::Settled => {
-                adopt_native_size(
+                if let Some(strip_entity) = adopt_native_size(
                     entity,
                     new_frame,
                     &mut windows,
                     &mut workspaces,
                     &mut commands,
-                );
+                ) && let Some(ref mut undo) = drop_undo
+                {
+                    undo.clear_for_strip(strip_entity);
+                }
                 !repositioning
             }
             NativeFrame::Ordinary => {
@@ -1457,13 +1460,16 @@ pub(crate) fn window_frame_update(
                             commands.write_message(SaveSession);
                         }
                     }
-                    adopt_native_size(
+                    if let Some(strip_entity) = adopt_native_size(
                         entity,
                         new_frame,
                         &mut windows,
                         &mut workspaces,
                         &mut commands,
-                    );
+                    ) && let Some(ref mut undo) = drop_undo
+                    {
+                        undo.clear_for_strip(strip_entity);
+                    }
                 }
                 // Our own move, echoed back: `animate_entities` lerps from the
                 // current `Position`, so overwriting it with the echoed frame
@@ -1638,7 +1644,7 @@ fn adopt_native_size(
     windows: &mut NativeFrameWindows,
     workspaces: &mut Query<(Entity, &mut LayoutStrip, &mut Position)>,
     commands: &mut Commands,
-) {
+) -> Option<Entity> {
     let Ok((
         _,
         _,
@@ -1648,7 +1654,7 @@ fn adopt_native_size(
         (minimum_height, maximum_height, width_limits, maximize_refused),
     )) = windows.get_mut(entity)
     else {
-        return;
+        return None;
     };
     let active_strip = workspaces
         .iter_mut()
@@ -1683,7 +1689,8 @@ fn adopt_native_size(
         entity_commands.try_remove::<MaximizeRefused>();
     }
     let old_frame = IRect::from_corners(position.0, position.0 + bounds.0);
-    if old_frame.size() != new_frame.size() {
+    let size_changed = old_frame.size() != new_frame.size();
+    if size_changed {
         if tabbed {
             bounds.bypass_change_detection().0 = new_frame.size();
         } else {
@@ -1692,14 +1699,15 @@ fn adopt_native_size(
     }
 
     // If the window was resized, shift LayoutStrip slightly to avoid moving right corner.
-    let Some((_, _, mut strip_position)) = active_strip else {
+    let Some((strip_entity, strip, mut strip_position)) = active_strip else {
         // Floating window, don't nudge the strip.
-        return;
+        return None;
     };
+    let tiled_strip = (size_changed && tiled_in(&strip, entity)).then_some(strip_entity);
     if tabbed {
         // Native tabs share a single layout slot. Keep the strip anchored
         // and let the tab sync/layout systems propagate the new size.
-        return;
+        return tiled_strip;
     }
 
     if old_frame.min.x != new_frame.min.x {
@@ -1721,6 +1729,7 @@ fn adopt_native_size(
     {
         above_bounds.0.y -= diff;
     }
+    tiled_strip
 }
 
 fn keep_refused_height(
