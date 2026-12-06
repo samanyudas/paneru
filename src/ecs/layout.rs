@@ -2468,6 +2468,7 @@ where
     Some(
         items
             .iter()
+            .filter(|item| item.top().and_then(get_window_frame).is_some())
             .flat_map(StackItem::window_iter)
             .filter_map(|entity| get_width_limits(entity).min)
             .fold(width, i32::max),
@@ -6324,15 +6325,25 @@ mod tests {
         ordered.stack(s[2], Side::West).unwrap();
         ordered.insert_at(1, s[3]);
 
-        // s[0] has no frame yet (None), s[1] is capped at 300, s[2] is 512 uncapped, s[3] is 400.
+        // s[0] has no frame yet (None) with a 700px minimum (Sol R2 S3), s[1] is capped at 300,
+        // s[2] is 512 uncapped, s[3] is 400.
         let widths = std::collections::HashMap::from([(s[1], 300), (s[2], 512), (s[3], 400)]);
-        let limits = std::collections::HashMap::from([(
-            s[1],
-            WidthLimits {
-                min: None,
-                max: Some(300),
-            },
-        )]);
+        let limits = std::collections::HashMap::from([
+            (
+                s[0],
+                WidthLimits {
+                    min: Some(700),
+                    max: None,
+                },
+            ),
+            (
+                s[1],
+                WidthLimits {
+                    min: None,
+                    max: Some(300),
+                },
+            ),
+        ]);
         let get_frame = |e: Entity| {
             widths
                 .get(&e)
