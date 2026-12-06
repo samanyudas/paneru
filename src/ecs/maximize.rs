@@ -33,7 +33,7 @@ use bevy::ecs::observer::On;
 use bevy::ecs::query::{Has, With};
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::{any_with_component, on_message};
-use bevy::ecs::system::{Commands, Local, Query, Res};
+use bevy::ecs::system::{Commands, Local, Query, Res, ResMut};
 use bevy::ecs::world::Ref;
 use bevy::math::{IRect, IVec2};
 use bevy::prelude::Event as BevyEvent;
@@ -42,8 +42,8 @@ use tracing::debug;
 
 use crate::commands::{Operation, filter_window_operations};
 use crate::config::Config;
-use crate::ecs::drag::PointerResize;
 use crate::ecs::drag::tiling::{supersede_native_resize, track_resize_gesture};
+use crate::ecs::drag::{DropUndo, PointerResize};
 use crate::ecs::layout::{
     Before, FALLBACK_TOP_BAR_HEIGHT, LayoutStrip, RestoreTo, ViewportAnchor, ViewportShare,
     effective_stack_limit,
@@ -393,6 +393,7 @@ type Toggles<'w, 's> = Query<
 /// Maximizes a window, or restores it when it is maximized. A tiled window
 /// becomes a column of its strip that fills its strip's display. A floating
 /// window fills a display over the layout.
+#[allow(clippy::too_many_arguments)]
 fn toggle_maximize(
     toggle: On<ToggleMaximize>,
     mut windows: Toggles,
@@ -400,6 +401,7 @@ fn toggle_maximize(
     displays: Query<(&Display, Option<&DockPosition>)>,
     config: Res<Config>,
     time: Res<Time>,
+    mut drop_undo: Option<ResMut<DropUndo>>,
     mut commands: Commands,
 ) {
     let ToggleMaximize { entity, at } = *toggle;
@@ -451,7 +453,7 @@ fn toggle_maximize(
             }
         }
         let frame = IRect::from_corners(position.0, position.0 + bounds.0);
-        toggle_tiled(
+        if toggle_tiled(
             entity,
             frame,
             strip_entity,
@@ -459,7 +461,10 @@ fn toggle_maximize(
             viewport,
             &config,
             &mut commands,
-        );
+        ) && let Some(ref mut drop_undo) = drop_undo
+        {
+            drop_undo.clear_for_strip(strip_entity);
+        }
         return;
     }
 
@@ -541,7 +546,8 @@ pub(crate) fn restore_tiled(
 }
 
 /// Maximizes tiled window `entity`, which shows `frame`, in `strip`, whose
-/// viewport is `viewport`, or restores it when it is maximized.
+/// viewport is `viewport`, or restores it when it is maximized. Returns
+/// whether the strip changed.
 fn toggle_tiled(
     entity: Entity,
     frame: IRect,
@@ -550,9 +556,9 @@ fn toggle_tiled(
     viewport: IRect,
     config: &Config,
     commands: &mut Commands,
-) {
+) -> bool {
     let limit = effective_stack_limit(config, viewport.height());
-    if let Some(restored) =
+    let changed = if let Some(restored) =
         restore_tiled(entity, strip, RestoreTo::Home { limit }, viewport, commands)
     {
         // The column goes back to where it stood, as after a width change,
@@ -565,6 +571,7 @@ fn toggle_tiled(
         if let Ok(mut strip_commands) = commands.get_entity(strip_entity) {
             strip_commands.try_insert(MaximizeMorph(entity));
         }
+        true
     } else {
         let members = strip.tab_group(entity).unwrap_or_else(|| vec![entity]);
         debug!("maximizing window {entity}");
@@ -581,23 +588,26 @@ fn toggle_tiled(
             ViewportShare::of(frame.height(), viewport.height()),
             anchor,
         );
-        match strip.maximize(entity, config.maximized_window_side().into(), before) {
+        let changed = match strip.maximize(entity, config.maximized_window_side().into(), before) {
             Ok(changed) => {
                 if changed && let Ok(mut strip_commands) = commands.get_entity(strip_entity) {
                     strip_commands.try_insert(MaximizeMorph(entity));
                 }
+                changed
             }
             Err(err) => {
                 debug!("no maximize: {err}");
-                return;
+                return false;
             }
-        }
+        };
         // A native resize the window was settling would otherwise adopt the
         // window's old size into the column it left.
         supersede_native_resize(&members, commands);
         commands.write_message(SaveSession);
-    }
+        changed
+    };
     commands.reshuffle_around(entity);
+    changed
 }
 
 /// The frame that fills `visible`, a display's usable area, padding included.
@@ -743,6 +753,7 @@ fn hold_frames(
     config: Res<Config>,
     time: Res<Time>,
     mut refusals: Local<EntityHashMap<WidthRefusal>>,
+    mut drop_undo: Option<ResMut<DropUndo>>,
     mut commands: Commands,
 ) {
     let now = time.elapsed();
@@ -810,7 +821,7 @@ fn hold_frames(
                 }
                 if refusal.count >= REFUSALS
                     && now.saturating_sub(refusal.since) >= REFUSED_GRACE
-                    && undo_refused_maximize(
+                    && let Some(strip_entity) = undo_refused_maximize(
                         entity,
                         (frame.width(), target.width()),
                         now,
@@ -820,6 +831,9 @@ fn hold_frames(
                         &mut commands,
                     )
                 {
+                    if let Some(ref mut drop_undo) = drop_undo {
+                        drop_undo.clear_for_strip(strip_entity);
+                    }
                     refusals.remove(&entity);
                     continue;
                 }
@@ -847,8 +861,9 @@ fn end_hold(entity: Entity, refusals: &mut EntityHashMap<WidthRefusal>, commands
 }
 
 /// Undoes the maximize of tiled window `entity`, whose app took `widths.0`
-/// points of the `widths.1` its maximized column asked for. Returns `false`
-/// when the window is not maximized in a strip.
+/// points of the `widths.1` its maximized column asked for. Returns the
+/// owning strip entity when the undo succeeded, or `None` when the window is
+/// not maximized in a strip.
 fn undo_refused_maximize(
     entity: Entity,
     widths: (i32, i32),
@@ -857,27 +872,22 @@ fn undo_refused_maximize(
     displays: &Query<(&Display, Option<&DockPosition>)>,
     config: &Config,
     commands: &mut Commands,
-) -> bool {
-    let Some((strip_entity, mut strip, child_of)) = strips
+) -> Option<Entity> {
+    let (strip_entity, mut strip, child_of) = strips
         .iter_mut()
-        .find(|(_, strip, _)| strip.maximized(entity).is_some())
-    else {
-        return false;
-    };
+        .find(|(_, strip, _)| strip.maximized(entity).is_some())?;
     let Ok((display, dock)) = displays.get(child_of.parent()) else {
-        return false;
+        return None;
     };
     let viewport = display.actual_display_bounds(dock, config);
     let limit = effective_stack_limit(config, viewport.height());
-    let Some(restored) = restore_tiled(
+    let restored = restore_tiled(
         entity,
         &mut strip,
         RestoreTo::Home { limit },
         viewport,
         commands,
-    ) else {
-        return false;
-    };
+    )?;
     debug!(
         "window {entity} takes {} of the {} points of its maximized column: maximize undone",
         widths.0, widths.1
@@ -905,7 +915,7 @@ fn undo_refused_maximize(
         strip_commands.try_insert(MaximizeMorph(entity));
     }
     commands.reshuffle_around(entity);
-    true
+    Some(strip_entity)
 }
 
 /// Writes `target` to a window that shows `from`. A window that must get

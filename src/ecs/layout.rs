@@ -1167,6 +1167,12 @@ impl LayoutStrip {
             .any(|column| column.position_of(entity).is_some())
     }
 
+    /// Returns whether `self` and `other` have the exact same column arrangement
+    /// and tabbed-stack membership (ignoring transient `even_splits` flags).
+    pub(crate) fn same_arrangement(&self, other: &Self) -> bool {
+        self.columns == other.columns && self.tabbed_stacks == other.tabbed_stacks
+    }
+
     /// Inserts a window ID into the pane at a specified position.
     /// The new window will be placed as a `Single` panel.
     ///

@@ -12,14 +12,14 @@ use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Has, Without};
-use bevy::ecs::system::{Commands, Query, Res};
+use bevy::ecs::system::{Commands, Query, Res, ResMut};
 use bevy::math::IRect;
 use bevy::platform::collections::HashSet;
 use tracing::{debug, warn};
 
 use crate::commands::{Command, Operation, Side};
 use crate::config::Config;
-use crate::ecs::drag::NativeResizeStart;
+use crate::ecs::drag::{DropUndo, NativeResizeStart};
 use crate::ecs::layout::{Column, LayoutStrip, RestoreTo, effective_stack_limit};
 use crate::ecs::maximize::restore_tiled;
 use crate::ecs::params::Windows;
@@ -34,6 +34,7 @@ type Workspaces<'w, 's> = Query<
     'w,
     's,
     (
+        Entity,
         &'static mut LayoutStrip,
         Has<ActiveWorkspaceMarker>,
         Option<&'static ChildOf>,
@@ -50,6 +51,7 @@ pub(crate) fn apply_layout_ops(
     mut workspaces: Workspaces,
     displays: Displays,
     config: Res<Config>,
+    mut drop_undo: Option<ResMut<DropUndo>>,
     mut commands: Commands,
 ) {
     let batches: Vec<Vec<LayoutOp>> = messages
@@ -75,6 +77,7 @@ pub(crate) fn apply_layout_ops(
                 &displays,
                 &config,
                 &mut floated,
+                &mut drop_undo,
                 &mut commands,
             );
         }
@@ -82,7 +85,7 @@ pub(crate) fn apply_layout_ops(
 }
 
 /// Applies one op, or explains why it could not be.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn apply(
     op: LayoutOp,
     windows: &Windows,
@@ -90,6 +93,7 @@ fn apply(
     displays: &Displays,
     config: &Config,
     floated: &mut HashSet<Entity>,
+    drop_undo: &mut Option<ResMut<DropUndo>>,
     commands: &mut Commands,
 ) {
     // Resolve up front so every arm below can assume the window still exists.
@@ -118,9 +122,9 @@ fn apply(
                 debug!(target: "paneru::lua", "skipping {op:?}: window {other} is gone");
                 return;
             };
-            let Some((mut strip, ..)) = workspaces
+            let Some((strip_entity, mut strip, ..)) = workspaces
                 .iter_mut()
-                .find(|(strip, ..)| strip.contains(entity) && strip.contains(other_entity))
+                .find(|(_, strip, ..)| strip.contains(entity) && strip.contains(other_entity))
             else {
                 debug!(target: "paneru::lua", "skipping {op:?}: the two windows share no strip");
                 return;
@@ -130,6 +134,9 @@ fn apply(
                 return;
             };
             strip.swap(left, right);
+            if let Some(undo) = drop_undo.as_deref_mut() {
+                undo.clear_for_strip(strip_entity);
+            }
             commands.reshuffle_around(entity);
         }
 
@@ -191,15 +198,22 @@ fn apply(
                     commands,
                 );
             }
-            if let Some((strip, ..)) = workspaces.iter().find(|(strip, ..)| strip.contains(entity))
-                && let Some(column) = strip
+            if let Some((strip_entity, strip, ..)) = workspaces
+                .iter()
+                .find(|(_, strip, ..)| strip.contains(entity))
+            {
+                if let Some(undo) = drop_undo.as_deref_mut() {
+                    undo.clear_for_strip(strip_entity);
+                }
+                if let Some(column) = strip
                     .index_of(entity)
                     .ok()
                     .and_then(|index| strip.get(index).ok())
-            {
-                for member in column.window_iter() {
-                    if let Ok(mut entity_commands) = commands.get_entity(member) {
-                        entity_commands.try_remove::<NativeResizeStart>();
+                {
+                    for member in column.window_iter() {
+                        if let Ok(mut entity_commands) = commands.get_entity(member) {
+                            entity_commands.try_remove::<NativeResizeStart>();
+                        }
                     }
                 }
             }
@@ -216,9 +230,9 @@ fn apply(
             // the display its strip is on. Storing a `WidthRatio` would not
             // do: nothing reacts to it, and the next bounds sync recomputes it
             // from the live frame.
-            let Some((strip, _, parent)) = workspaces
+            let Some((_, strip, _, parent)) = workspaces
                 .iter()
-                .find(|(strip, _, _)| strip.contains(entity))
+                .find(|(_, strip, ..)| strip.contains(entity))
             else {
                 debug!(target: "paneru::lua", "skipping {op:?}: the window is in no strip");
                 return;
@@ -263,8 +277,15 @@ fn apply(
             let size = Size::new(frame.width.max(1), frame.height.max(1));
             let group = workspaces
                 .iter()
-                .find_map(|(strip, ..)| strip.tab_group(entity))
+                .find_map(|(_, strip, ..)| strip.tab_group(entity))
                 .unwrap_or_else(|| vec![entity]);
+            if let Some((strip_entity, ..)) = workspaces
+                .iter()
+                .find(|(_, strip, ..)| strip.contains(entity))
+                && let Some(undo) = drop_undo.as_deref_mut()
+            {
+                undo.clear_for_strip(strip_entity);
+            }
             for member in group {
                 if let Ok(mut entity_commands) = commands.get_entity(member) {
                     entity_commands.try_remove::<NativeResizeStart>();
@@ -292,9 +313,9 @@ fn apply(
                     commands,
                 );
             }
-            let Some((mut strip, ..)) = workspaces
+            let Some((strip_entity, mut strip, ..)) = workspaces
                 .iter_mut()
-                .find(|(strip, ..)| strip.contains(entity) && strip.contains(onto_entity))
+                .find(|(_, strip, ..)| strip.contains(entity) && strip.contains(onto_entity))
             else {
                 debug!(target: "paneru::lua", "skipping {op:?}: the two windows share no strip");
                 return;
@@ -324,6 +345,9 @@ fn apply(
                 debug!(target: "paneru::lua", "skipping {op:?}: the layout refused the stack");
                 return;
             }
+            if let Some(undo) = drop_undo.as_deref_mut() {
+                undo.clear_for_strip(strip_entity);
+            }
             commands.reshuffle_around(entity);
         }
 
@@ -337,15 +361,18 @@ fn apply(
                 config,
                 commands,
             );
-            let Some((mut strip, ..)) = workspaces
+            let Some((strip_entity, mut strip, ..)) = workspaces
                 .iter_mut()
-                .find(|(strip, ..)| strip.contains(entity))
+                .find(|(_, strip, ..)| strip.contains(entity))
             else {
                 return;
             };
             if strip.unstack(entity, Side::East).is_err() {
                 debug!(target: "paneru::lua", "skipping {op:?}: the window is not in a stack");
                 return;
+            }
+            if let Some(undo) = drop_undo.as_deref_mut() {
+                undo.clear_for_strip(strip_entity);
             }
             commands.reshuffle_around(entity);
         }
@@ -383,8 +410,10 @@ fn set_floating(
     }
 
     if !floating
-        && !workspaces.iter().any(|(strip, ..)| strip.contains(entity))
-        && let Some((mut strip, ..)) = workspaces.iter_mut().find(|(_, active, _)| *active)
+        && !workspaces
+            .iter()
+            .any(|(_, strip, ..)| strip.contains(entity))
+        && let Some((_, mut strip, ..)) = workspaces.iter_mut().find(|(_, _, active, _)| *active)
     {
         strip.append(entity);
         commands.reshuffle_around(entity);
@@ -402,9 +431,9 @@ fn restore_first(
     config: &Config,
     commands: &mut Commands,
 ) {
-    if let Some((mut strip, _, Some(child_of))) = workspaces
+    if let Some((_, mut strip, _, Some(child_of))) = workspaces
         .iter_mut()
-        .find(|(strip, ..)| strip.maximized(entity).is_some())
+        .find(|(_, strip, ..)| strip.maximized(entity).is_some())
         && let Ok((display, dock)) = displays.get(child_of.parent())
     {
         let viewport = display.actual_display_bounds(dock, config);

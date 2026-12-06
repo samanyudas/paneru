@@ -5400,3 +5400,886 @@ fn an_in_range_one_third_echo_that_clears_to_landed_does_not_undo_the_drop() {
         "a transient 1/3-width echo that clears back to landed must not undo the drop"
     );
 }
+
+/// #603: A late macOS snap on a previously dropped window must not undo the
+/// earlier drop or steal focus/corrupt layout while a second drag is active.
+#[test]
+fn a_late_snap_on_a_dropped_window_does_not_corrupt_a_second_drag() {
+    let mut harness = three_columns();
+    let target = middle_of(harness.world(), 0, 600);
+    press_and_drag(&mut harness, 2, target);
+    release(&mut harness, target);
+    harness.advance(ms(100));
+    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+    assert!(
+        harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "dropping W1 must arm DropUndo"
+    );
+
+    harness.mock_state.focus_window_unreported(1);
+    harness
+        .world()
+        .write_message(Event::WindowFocused { window_id: 1 });
+    harness.advance(FRAME);
+    let w1 = window_entity(&mut harness, 1);
+    press_and_drag(&mut harness, 1, Origin::new(300, 300));
+    assert!(drag_state(harness.world()).is_dragging());
+    assert_eq!(drag_state(harness.world()).window(), Some(w1));
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "starting a second drag must clear stale DropUndo"
+    );
+    crate::assert_focused!(harness.world(), 1);
+
+    let w1_bounds_before = harness.world().get::<crate::ecs::Bounds>(w1).unwrap().0;
+    let w1_frame_before = frame(harness.world(), 1);
+
+    macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+    harness.advance(ms(100));
+
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![0, 2], vec![1]],
+        "late snap on W1 must not revert layout during W2 drag"
+    );
+    assert!(drag_state(harness.world()).is_dragging());
+    assert_eq!(drag_state(harness.world()).window(), Some(w1));
+    assert_eq!(
+        harness.world().get::<crate::ecs::Bounds>(w1).unwrap().0,
+        w1_bounds_before,
+        "late snap on W1 must not reset W2 Bounds during W2 drag"
+    );
+    assert_eq!(
+        frame(harness.world(), 1),
+        w1_frame_before,
+        "late snap on W1 must not move W2 during W2 drag"
+    );
+    crate::assert_focused!(harness.world(), 1);
+}
+
+/// #604: Undoing a macOS snap after edge-scrolling during a drag must restore
+/// the strip offset and retarget `NativeResizeStart` to the true restored slot
+/// origin without fighting layout.
+#[test]
+fn undo_tiled_drop_after_edge_scroll_restores_strip_without_fighting_layout() {
+    let mut harness = TestHarness::new().with_windows(6);
+    harness.settle();
+    harness.advance(SETTLE);
+    harness.run(vec![command(Operation::Focus(Direction::Last))]);
+    harness.advance(SETTLE);
+
+    let before_layout = layout(harness.world());
+    let before_strip_x = strip_x(harness.world(), TEST_WORKSPACE_ID);
+    let before_frame = frame(harness.world(), 4);
+
+    let edge = Origin::new(2, 500);
+    press_and_drag(&mut harness, 4, edge);
+    harness.advance(ms(540));
+    assert!(
+        strip_x(harness.world(), TEST_WORKSPACE_ID) > before_strip_x,
+        "edge scroll must shift the strip right"
+    );
+    release(&mut harness, edge);
+    assert_ne!(
+        layout(harness.world()),
+        before_layout,
+        "dropping after edge scroll must change layout"
+    );
+
+    macos_tile(&mut harness, 4, IRect::new(0, 20, 1024, 768));
+    assert_eq!(
+        layout(harness.world()),
+        before_layout,
+        "undo_tiled_drop must restore the pre-drop layout"
+    );
+    assert_eq!(
+        strip_x(harness.world(), TEST_WORKSPACE_ID),
+        before_strip_x,
+        "undo_tiled_drop must restore the pre-drag strip offset"
+    );
+    {
+        let w4 = window_entity(&mut harness, 4);
+        let world = harness.world();
+        let current_strip_pos = world
+            .query_filtered::<(&LayoutStrip, &crate::ecs::Position), With<crate::ecs::SelectedVirtualMarker>>()
+            .iter(world)
+            .find(|(strip, _)| strip.id() == TEST_WORKSPACE_ID)
+            .expect("shown strip")
+            .1
+            .0;
+        let target_origin = world
+            .get::<crate::ecs::drag::NativeResizeStart>(w4)
+            .expect("NativeResizeStart active after undo")
+            .target_origin();
+        let presented_origin = world.get::<crate::ecs::PresentedOrigin>(w4).unwrap().0;
+        let layout_pos = world.get::<crate::ecs::LayoutPosition>(w4).unwrap().0;
+        assert_eq!(target_origin, before_frame.min);
+        assert_eq!(target_origin, presented_origin);
+        assert_eq!(target_origin, layout_pos + current_strip_pos);
+    }
+
+    harness.advance(ms(600));
+    assert_eq!(
+        frame(harness.world(), 4),
+        before_frame,
+        "window must settle at its restored slot origin and size"
+    );
+
+    let total_writes = |harness: &TestHarness| {
+        let mut writes = 0;
+        harness.mock_state.update_window(4, |w| {
+            writes = w.position_writes + w.resize_writes;
+        });
+        writes
+    };
+    let writes_after_restore = total_writes(&harness);
+
+    for step in 0..55 {
+        harness.advance(ms(100));
+        assert_eq!(
+            frame(harness.world(), 4),
+            before_frame,
+            "restored window must stay at its slot at step {step} without layout fighting"
+        );
+    }
+    assert_eq!(
+        total_writes(&harness),
+        writes_after_restore,
+        "undo_tiled_drop must not fight layout with extra position/resize writes"
+    );
+    assert_eq!(
+        strip_x(harness.world(), TEST_WORKSPACE_ID),
+        before_strip_x,
+        "strip offset must remain at the restored pre-drag offset"
+    );
+    crate::assert_focused!(harness.world(), 4);
+}
+
+/// #605: Once `snap_candidate` is set during `Observing` for a same-origin
+/// thirds snap, minor 1px frame jitter arriving past `TILED_DROP_WINDOW` must
+/// preserve `snap_candidate` until observation finishes so the drop still undoes.
+#[test]
+fn a_1px_jitter_past_the_drop_window_does_not_drop_a_pending_thirds_snap_undo() {
+    for (initial_right, jitter_right, fail_settlement_read) in
+        [(341, 342, false), (343, 344, false), (343, 344, true)]
+    {
+        let mut harness = three_columns();
+        for (id, width) in [(0, 300), (1, 600)] {
+            let mut f = frame(harness.world(), id);
+            f.max.x = f.min.x + width;
+            harness.mock_state.update_window(id, |w| w.frame = f);
+            let entity = window_entity(&mut harness, id);
+            harness
+                .world()
+                .get_mut::<crate::ecs::Bounds>(entity)
+                .unwrap()
+                .0
+                .x = width;
+        }
+        harness.advance(SETTLE);
+
+        let into_col0_top = middle_of(harness.world(), 0, 30);
+        press_and_drag(&mut harness, 1, into_col0_top);
+        release(&mut harness, into_col0_top);
+        harness.advance(ms(880));
+        assert_eq!(
+            layout(harness.world()),
+            vec![vec![1, 0], vec![2]],
+            "window 1 joined column 0"
+        );
+
+        // Same-origin thirds snap near the end of the 1s drop window enters Observing { snap_candidate: true }.
+        macos_tile(&mut harness, 1, IRect::new(0, 20, initial_right, 768));
+
+        if fail_settlement_read {
+            // Fail the settlement read so NativeResizeStart enters Phase::Settling { Adopt(343) }
+            // past TILED_DROP_WINDOW, then deliver the 1px jitter on the retry read.
+            harness
+                .mock_state
+                .update_window(1, |w| w.frame_read_failures = u8::MAX);
+            harness.advance(ms(250));
+            harness.mock_state.update_window(1, |w| {
+                w.frame_read_failures = 0;
+                w.frame = IRect::new(0, 20, jitter_right, 768);
+            });
+            harness.advance(ms(250));
+        } else {
+            // Advance past TILED_DROP_WINDOW (1s), still within NATIVE_RESIZE_SETTLE (200ms).
+            harness.advance(ms(120));
+
+            // 1px jitter past TILED_DROP_WINDOW must preserve snap_candidate (even across 343 -> 344).
+            harness
+                .mock_state
+                .update_window(1, |w| w.frame = IRect::new(0, 20, jitter_right, 768));
+            harness
+                .world()
+                .write_message(Event::WindowResized { window_id: 1 });
+            harness.advance(FRAME);
+        }
+
+        harness.advance(SETTLE);
+        assert_eq!(
+            layout(harness.world()),
+            vec![vec![0], vec![1], vec![2]],
+            "1px jitter ({initial_right} -> {jitter_right}, fail_read={fail_settlement_read}) past TILED_DROP_WINDOW must not drop a pending thirds-snap undo"
+        );
+        assert_eq!(frame(harness.world(), 1).width(), 600);
+        crate::assert_focused!(harness.world(), 1);
+    }
+}
+
+/// #603 (Sol R1 S1): A late macOS snap on W1 arriving in the same update batch
+/// as W2's new drag start must be suppressed instead of reverting layout or
+/// stealing focus before `drag_events` runs.
+#[test]
+fn late_snap_and_new_drag_in_one_batch_do_not_undo_earlier_drop() {
+    let mut harness = three_columns();
+    let target = middle_of(harness.world(), 0, 600);
+    press_and_drag(&mut harness, 2, target);
+    release(&mut harness, target);
+    harness.advance(ms(100));
+    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+
+    harness.mock_state.focus_window_unreported(1);
+    harness
+        .world()
+        .write_message(Event::WindowFocused { window_id: 1 });
+    harness.advance(FRAME);
+
+    let start_1 = frame(harness.world(), 1);
+    let grab_1 = grab(start_1);
+    let dragged_to = grab_1 + Origin::new(20, 20);
+    let w1 = window_entity(&mut harness, 1);
+
+    // Deliver W1's (wid 2) macOS tile snap and W2's (wid 1) drag start in one update batch.
+    harness
+        .mock_state
+        .update_window(2, |w| w.frame = IRect::new(0, 20, 512, 768));
+    harness
+        .world()
+        .write_message(Event::WindowMoved { window_id: 2 });
+    harness
+        .world()
+        .write_message(Event::WindowResized { window_id: 2 });
+
+    harness.mock_state.set_left_button_down(true);
+    harness.world().write_message(mouse_down(grab_1, Some(1)));
+    harness.world().write_message(mouse_dragged(dragged_to));
+    harness.mock_state.update_window(1, |w| {
+        let size = w.frame.size();
+        let origin = start_1.min + (dragged_to - grab_1);
+        w.frame = IRect::from_corners(origin, origin + size);
+    });
+    harness
+        .world()
+        .write_message(Event::WindowMoved { window_id: 1 });
+    harness.advance(FRAME);
+
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![0, 2], vec![1]],
+        "same-batch snap on W1 must not revert layout when W2 starts dragging"
+    );
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "W2's accepted drag start must clear DropUndo in the same batch"
+    );
+    assert_eq!(drag_state(harness.world()).window(), Some(w1));
+    crate::assert_focused!(harness.world(), 1);
+}
+
+fn is_maximized_in_strip(harness: &mut TestHarness, id: WinID) -> bool {
+    let entity = window_entity(harness, id);
+    let world = harness.world();
+    world
+        .query::<&LayoutStrip>()
+        .iter(world)
+        .any(|strip| strip.maximized(entity).is_some())
+}
+
+/// #603 (Sol R1 S2, R4 S9): Non-drag clicks (content click, empty desktop click,
+/// single title-bar press-and-release, and a title-bar control double-click
+/// that leaves layout intact) must leave `DropUndo` armed.
+#[test]
+fn non_drag_clicks_after_drop_keep_drop_undo_armed() {
+    for kind in ["content", "desktop", "title-bar", "double-click"] {
+        let mut harness = three_columns();
+        let target = middle_of(harness.world(), 0, 600);
+        press_and_drag(&mut harness, 2, target);
+        release(&mut harness, target);
+        harness.advance(ms(100));
+        assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+        assert!(
+            harness
+                .world()
+                .resource::<crate::ecs::drag::DropUndo>()
+                .is_pending()
+        );
+
+        match kind {
+            "content" => {
+                let inside = frame(harness.world(), 1).center();
+                press_at(&mut harness, inside);
+                harness.advance(FRAME);
+                release(&mut harness, inside);
+                harness.advance(FRAME);
+            }
+            "desktop" => {
+                let empty = Origin::new(980, 400);
+                harness.mock_state.set_left_button_down(true);
+                harness.world().write_message(mouse_down(empty, None));
+                harness.advance(FRAME);
+                release(&mut harness, empty);
+                harness.advance(FRAME);
+            }
+            "title-bar" => {
+                let title = grab(frame(harness.world(), 1));
+                harness.mock_state.update_window(1, |w| {
+                    w.controls
+                        .push(IRect::from_center_size(title, Origin::new(16, 16)));
+                });
+                press_at(&mut harness, title);
+                harness.advance(FRAME);
+                assert!(
+                    matches!(drag_state(harness.world()), DragState::Pressed(_)),
+                    "single title-bar press must enter DragState::Pressed"
+                );
+                assert!(
+                    harness
+                        .world()
+                        .resource::<crate::ecs::drag::DropUndo>()
+                        .is_pending(),
+                    "single title-bar press must keep pending DropUndo until a drag is confirmed"
+                );
+                release(&mut harness, title);
+                harness.advance(FRAME);
+            }
+            "double-click" => {
+                let title = grab(frame(harness.world(), 1));
+                harness.mock_state.update_window(1, |w| {
+                    w.controls
+                        .push(IRect::from_center_size(title, Origin::new(16, 16)));
+                });
+                harness.mock_state.simulate_double_click(title);
+                harness.advance(FRAME);
+                harness.advance(FRAME);
+                assert_eq!(drag_state(harness.world()), DragState::Idle);
+                assert!(
+                    !is_maximized_in_strip(&mut harness, 1),
+                    "control double-click must not maximize window 1"
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(
+            harness
+                .world()
+                .resource::<crate::ecs::drag::DropUndo>()
+                .is_pending(),
+            "{kind} click must not clear pending DropUndo"
+        );
+
+        macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+        harness.advance(SETTLE);
+        assert_eq!(
+            layout(harness.world()),
+            vec![vec![0], vec![1], vec![2]],
+            "late snap after {kind} click must still undo the drop"
+        );
+    }
+}
+
+/// #603 (Sol R4 S9): A macOS tile snap arriving while another window is in
+/// `DragState::Pressed` must defer `DropUndo` until the press ends: releasing
+/// without dragging executes the undo, while confirming a drag discards it.
+#[test]
+fn snap_during_pressed_title_bar_defers_undo_until_release_or_cancels_on_drag() {
+    // 1. Direct snap before the 1s drop deadline still executes after release past 1s.
+    {
+        let mut harness = three_columns();
+        let target = middle_of(harness.world(), 0, 600);
+        press_and_drag(&mut harness, 2, target);
+        release(&mut harness, target);
+        harness.advance(ms(800));
+
+        let title = grab(frame(harness.world(), 1));
+        press_at(&mut harness, title);
+        harness.advance(FRAME);
+        assert!(matches!(drag_state(harness.world()), DragState::Pressed(_)));
+
+        // Direct macOS half-tile snap arrives at ~900 ms (before the 1 s drop deadline).
+        harness.advance(ms(100));
+        macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+        harness.advance(FRAME);
+        assert_eq!(
+            layout(harness.world()),
+            vec![vec![0, 2], vec![1]],
+            "snap during Pressed must defer undo while a drag may still confirm"
+        );
+        assert!(
+            harness
+                .world()
+                .resource::<crate::ecs::drag::DropUndo>()
+                .is_pending(),
+            "DropUndo must stay armed while Pressed has not confirmed a drag"
+        );
+
+        // Hold past TILED_DROP_WINDOW (1 s) and beyond TILE_RESTORE_HOLD (1 s after the 900 ms
+        // snap) so W1's NativeResizeStart exits Holding before W2 releases without dragging.
+        for _ in 0..12 {
+            harness.advance(ms(100));
+        }
+        let dropped_entity = harness
+            .world()
+            .query::<(Entity, &Window)>()
+            .iter(harness.world())
+            .find_map(|(entity, window)| (window.id() == 2).then_some(entity))
+            .expect("dropped window 2 entity");
+        assert!(
+            harness
+                .world()
+                .get::<crate::ecs::drag::NativeResizeStart>(dropped_entity)
+                .is_none_or(|start| !start.restores_tile()),
+            "NativeResizeStart must have left Holding before W2 releases"
+        );
+        assert!(
+            harness
+                .world()
+                .resource::<crate::ecs::drag::DropUndo>()
+                .is_pending(),
+            "qualified DropUndo deferred during Pressed must survive past NativeResizeStart exit"
+        );
+
+        release(&mut harness, title);
+        harness.advance(FRAME);
+        assert_eq!(
+            layout(harness.world()),
+            vec![vec![0], vec![1], vec![2]],
+            "releasing a non-drag title-bar press after Holding ends must still apply the qualified undo"
+        );
+    }
+
+    // 2. Confirming a drag after a snap during Pressed (including past Holding) discards DropUndo.
+    for hold_ms in [0u64, 1200] {
+        let mut harness = three_columns();
+        let target = middle_of(harness.world(), 0, 600);
+        press_and_drag(&mut harness, 2, target);
+        release(&mut harness, target);
+        harness.advance(FRAME);
+
+        let start_1 = frame(harness.world(), 1);
+        let grab_1 = grab(start_1);
+        press_at(&mut harness, grab_1);
+        harness.advance(FRAME);
+        assert!(matches!(drag_state(harness.world()), DragState::Pressed(_)));
+
+        macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+        harness.advance(FRAME);
+        for _ in 0..(hold_ms / 100) {
+            harness.advance(ms(100));
+        }
+
+        let dragged_to = grab_1 + Origin::new(20, 20);
+        harness.mock_state.update_window(1, |w| {
+            let size = w.frame.size();
+            let origin = start_1.min + (dragged_to - grab_1);
+            w.frame = IRect::from_corners(origin, origin + size);
+        });
+        harness
+            .world()
+            .write_message(Event::WindowMoved { window_id: 1 });
+        harness.world().write_message(mouse_dragged(dragged_to));
+        harness.advance(FRAME);
+        assert!(drag_state(harness.world()).is_dragging());
+        assert!(
+            !harness
+                .world()
+                .resource::<crate::ecs::drag::DropUndo>()
+                .is_pending(),
+            "confirming a drag on window 1 must discard pending DropUndo"
+        );
+        release(&mut harness, dragged_to);
+        harness.advance(FRAME);
+        assert_eq!(
+            layout(harness.world()),
+            vec![vec![0, 2], vec![1]],
+            "layout must stay dropped once the second drag confirmed"
+        );
+    }
+}
+
+/// #603 (Sol R7 S10): A strip-reordering command (such as swapping columns)
+/// while a title-bar press holds must clear a qualified deferred `DropUndo` so
+/// releasing the press cannot overwrite the newer layout.
+#[test]
+fn column_swap_during_pressed_title_bar_clears_deferred_drop_undo() {
+    let mut harness = three_columns();
+    let target = middle_of(harness.world(), 0, 600);
+    press_and_drag(&mut harness, 2, target);
+    release(&mut harness, target);
+    harness.advance(ms(800));
+
+    let title = grab(frame(harness.world(), 1));
+    press_at(&mut harness, title);
+    harness.advance(ms(100));
+    macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+    harness.advance(FRAME);
+    for _ in 0..12 {
+        harness.advance(ms(100));
+    }
+
+    harness.mock_state.focus_window(1);
+    harness.settle();
+    harness.world().write_message(Event::Command {
+        command: crate::commands::Command::Window(crate::commands::Operation::Swap(
+            crate::commands::Direction::West,
+        )),
+    });
+    harness.settle();
+    assert_eq!(layout(harness.world()), vec![vec![1], vec![0, 2]]);
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "swapping columns while a press holds must clear deferred DropUndo"
+    );
+
+    release(&mut harness, title);
+    harness.advance(FRAME);
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![1], vec![0, 2]],
+        "releasing the title-bar press after a column swap must preserve the swap"
+    );
+}
+
+/// #603 (Sol R8 S11): A width command that leaves column order and stack
+/// membership unchanged while a title-bar press holds must clear a qualified
+/// deferred `DropUndo` so releasing the press cannot restore pre-drop widths.
+#[test]
+fn width_command_during_pressed_title_bar_clears_deferred_drop_undo() {
+    let mut harness = three_columns();
+    let target = middle_of(harness.world(), 0, 600);
+    press_and_drag(&mut harness, 2, target);
+    release(&mut harness, target);
+    harness.advance(ms(800));
+
+    let title = grab(frame(harness.world(), 1));
+    press_at(&mut harness, title);
+    harness.advance(ms(100));
+    macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+    harness.advance(FRAME);
+    for _ in 0..12 {
+        harness.advance(ms(100));
+    }
+
+    harness.mock_state.focus_window(0);
+    harness.settle();
+    harness.world().write_message(Event::Command {
+        command: crate::commands::Command::Window(crate::commands::Operation::SetWidth(0.75)),
+    });
+    harness.settle();
+    let resized_width = frame(harness.world(), 0).width();
+    assert_eq!(resized_width, 768);
+    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "resizing a column while a press holds must clear deferred DropUndo"
+    );
+
+    release(&mut harness, title);
+    harness.advance(SETTLE);
+    assert_eq!(
+        frame(harness.world(), 0).width(),
+        resized_width,
+        "releasing the title-bar press after a width command must keep the resized width"
+    );
+    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+}
+
+/// #603 (Sol R9 S13): When an app resizes itself via `NativeFrame::Settled`
+/// in the same strip while a title-bar press holds, a qualified deferred
+/// `DropUndo` must be cleared so releasing the press cannot overwrite the
+/// adopted width.
+#[test]
+fn native_settled_resize_during_pressed_title_bar_clears_deferred_drop_undo() {
+    let mut harness = three_columns();
+    let target = middle_of(harness.world(), 0, 600);
+    press_and_drag(&mut harness, 2, target);
+    release(&mut harness, target);
+    harness.advance(ms(800));
+
+    let title = grab(frame(harness.world(), 1));
+    press_at(&mut harness, title);
+    harness.advance(ms(100));
+    macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+    harness.advance(FRAME);
+    for _ in 0..12 {
+        harness.advance(ms(100));
+    }
+
+    let before_0 = frame(harness.world(), 0);
+    let app_resized_0 = IRect::new(
+        before_0.min.x,
+        before_0.min.y,
+        before_0.min.x + 560,
+        before_0.max.y,
+    );
+    harness
+        .mock_state
+        .update_window(0, |w| w.frame = app_resized_0);
+    harness
+        .world()
+        .write_message(Event::WindowResized { window_id: 0 });
+    for _ in 0..3 {
+        harness.advance(ms(100));
+    }
+    harness.settle();
+    assert_eq!(frame(harness.world(), 0).width(), 560);
+    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "adopting a native resize while a press holds must clear deferred DropUndo"
+    );
+
+    release(&mut harness, title);
+    harness.advance(SETTLE);
+    assert_eq!(
+        frame(harness.world(), 0).width(),
+        560,
+        "releasing the title-bar press after a native resize must keep the adopted width"
+    );
+    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+}
+
+/// #603 (Sol R2 S5): Maximizing another window in the same strip (via a
+/// title-bar double-click) must invalidate `DropUndo` so a subsequent late
+/// snap on the previously dropped window cannot overwrite the maximized strip.
+#[test]
+fn maximize_in_same_strip_invalidates_drop_undo_so_late_snap_preserves_maximize() {
+    let mut harness = three_columns();
+    let target = middle_of(harness.world(), 0, 600);
+    press_and_drag(&mut harness, 2, target);
+    release(&mut harness, target);
+    harness.advance(ms(100));
+    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+    assert!(
+        harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "dropping window 2 onto column 0 must arm DropUndo"
+    );
+
+    let title = grab(frame(harness.world(), 1));
+    harness.mock_state.simulate_double_click(title);
+    harness.advance(ms(100));
+
+    assert!(
+        is_maximized_in_strip(&mut harness, 1),
+        "title-bar double-click must maximize window 1"
+    );
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "maximizing in the same strip must invalidate pending DropUndo"
+    );
+
+    macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+    harness.advance(SETTLE);
+    assert!(
+        is_maximized_in_strip(&mut harness, 1),
+        "late snap after same-strip maximize must keep window 1 maximized"
+    );
+    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+}
+
+/// #605 (Sol R2 S6): When top edge padding offsets the managed slot to `y = 22`,
+/// a 1px jitter past `TILED_DROP_WINDOW` (`y = 20` -> `y = 19`) crosses the
+/// 2pt slot-proximity threshold while remaining inside the thirds rectangle and
+/// must still preserve `snap_candidate`.
+#[test]
+fn thirds_snap_candidate_survives_jitter_past_slot_proximity_with_padding() {
+    let mut harness = harness_with("[padding]\ntop = 2\n", TEST_DISPLAY_HEIGHT, 3);
+    for (id, width) in [(0, 300), (1, 600)] {
+        let mut f = frame(harness.world(), id);
+        f.max.x = f.min.x + width;
+        harness.mock_state.update_window(id, |w| w.frame = f);
+        let entity = window_entity(&mut harness, id);
+        harness
+            .world()
+            .get_mut::<crate::ecs::Bounds>(entity)
+            .unwrap()
+            .0
+            .x = width;
+    }
+    harness.advance(SETTLE);
+
+    let into_col0_top = middle_of(harness.world(), 0, 32);
+    press_and_drag(&mut harness, 1, into_col0_top);
+    release(&mut harness, into_col0_top);
+    harness.advance(ms(880));
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![1, 0], vec![2]],
+        "window 1 joined column 0"
+    );
+    assert_eq!(frame(harness.world(), 1).min.y, 22);
+
+    // Thirds snap at y=20 sits 2pt above the padded slot at y=22.
+    macos_tile(&mut harness, 1, IRect::new(0, 20, 341, 768));
+    harness.advance(ms(150));
+
+    // Past TILED_DROP_WINDOW, 1px upward jitter to y=19 is 3pt from the slot
+    // (> RESIZE_STEP_TOLERANCE) yet still within is_third_tile's y=20 +/- 2pt.
+    harness
+        .mock_state
+        .update_window(1, |w| w.frame = IRect::new(0, 19, 341, 768));
+    harness
+        .world()
+        .write_message(Event::WindowResized { window_id: 1 });
+    harness.advance(FRAME);
+    harness.advance(SETTLE);
+
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![0], vec![1], vec![2]],
+        "thirds jitter past slot proximity with padding must keep snap_candidate and undo the drop"
+    );
+    crate::assert_focused!(harness.world(), 1);
+}
+
+/// #605 (Sol R1 S3): Leaving the detected thirds rectangle for an unrelated
+/// size must clear `snap_candidate` instead of undoing the drop.
+#[test]
+fn non_thirds_frame_after_thirds_candidate_clears_snap_candidate_and_does_not_undo() {
+    let mut harness = three_columns();
+    for (id, width) in [(0, 300), (1, 600)] {
+        let mut f = frame(harness.world(), id);
+        f.max.x = f.min.x + width;
+        harness.mock_state.update_window(id, |w| w.frame = f);
+        let entity = window_entity(&mut harness, id);
+        harness
+            .world()
+            .get_mut::<crate::ecs::Bounds>(entity)
+            .unwrap()
+            .0
+            .x = width;
+    }
+    harness.advance(SETTLE);
+
+    let into_col0_top = middle_of(harness.world(), 0, 30);
+    press_and_drag(&mut harness, 1, into_col0_top);
+    release(&mut harness, into_col0_top);
+    harness.advance(ms(880));
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![1, 0], vec![2]],
+        "window 1 joined column 0"
+    );
+
+    // Same-origin thirds echo starts Observing { snap_candidate: true }.
+    macos_tile(&mut harness, 1, IRect::new(0, 20, 341, 768));
+    harness.advance(ms(120));
+
+    // Window settles at an unrelated size outside any thirds rectangle.
+    macos_tile(&mut harness, 1, IRect::new(0, 20, 320, 500));
+    harness.advance(SETTLE);
+
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![1, 0], vec![2]],
+        "non-thirds frame must clear snap_candidate rather than undoing the drop"
+    );
+}
+
+/// #603 / #604 (Sol R3 S5): If window A is maximized and refusing width while
+/// window B is dropped onto another column of the same strip, rolling back A's
+/// refused maximize must invalidate `DropUndo` so a subsequent macOS snap on B
+/// cannot reinstate A's refused maximize.
+#[test]
+fn refused_maximize_rollback_invalidates_pending_drop_undo() {
+    let mut harness = harness_with(
+        "[options]\nanimation_speed = 10000.0\nfocus_follows_mouse = false\n",
+        TEST_DISPLAY_HEIGHT,
+        3,
+    );
+    harness.run(vec![command(Operation::Focus(Direction::First))]);
+    let max_width = frame(harness.world(), 0).width() + 40;
+    harness.mock_state.update_window(0, |window| {
+        window.maximum_size = Some(Size::new(max_width, 4000));
+    });
+    let title = grab(frame(harness.world(), 0));
+    harness.mock_state.simulate_double_click(title);
+    harness.advance(ms(50));
+    assert!(
+        is_maximized_in_strip(&mut harness, 0),
+        "window 0 must enter strip maximize before refusal rollback"
+    );
+
+    // Reveal columns 1 and 2 on screen while window 0 remains maximized and
+    // within the refusal grace window.
+    harness
+        .world()
+        .write_message(command(Operation::Focus(Direction::Last)));
+    harness.advance(ms(50));
+
+    let target = middle_of(harness.world(), 1, 600);
+    press_and_drag(&mut harness, 2, target);
+    release(&mut harness, target);
+    harness.advance(FRAME);
+    assert!(
+        is_maximized_in_strip(&mut harness, 0),
+        "window 0 must stay maximized when DropUndo arms"
+    );
+    assert_eq!(layout(harness.world()), vec![vec![0], vec![1, 2]]);
+    assert!(
+        harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "dropping window 2 onto column 1 must arm DropUndo"
+    );
+
+    // Let maximize refusal roll back within TILED_DROP_WINDOW (1s).
+    harness.advance(ms(450));
+    assert!(
+        !is_maximized_in_strip(&mut harness, 0),
+        "refused maximize must roll back to tiled"
+    );
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "refused maximize rollback must invalidate pending DropUndo for that strip"
+    );
+
+    // A macOS snap on the dropped window must not reinstate the refused maximize.
+    macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+    harness.advance(SETTLE);
+    assert!(
+        !is_maximized_in_strip(&mut harness, 0),
+        "late snap after refused maximize rollback must keep window 0 unmaximized"
+    );
+    assert_eq!(layout(harness.world()), vec![vec![0], vec![1, 2]]);
+}

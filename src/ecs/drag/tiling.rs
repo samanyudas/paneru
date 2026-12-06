@@ -211,7 +211,7 @@ pub(crate) fn is_macos_tile(frame: IRect, visible: IRect) -> bool {
 
 /// Horizontal thirds and two-thirds rectangles in the visible frame (the
 /// layouts Magnet and Rectangle snap to that macOS native tiling does not).
-fn is_third_tile(frame: IRect, visible: IRect) -> bool {
+fn is_third_tile_within(frame: IRect, visible: IRect, tolerance: i32) -> bool {
     let width = visible.width();
     let third = width / 3;
     let two_thirds = (width * 2) / 3;
@@ -224,9 +224,13 @@ fn is_third_tile(frame: IRect, visible: IRect) -> bool {
     ];
     xs.into_iter().any(|(left, right)| {
         let expected = IRect::new(left, visible.min.y, right, visible.max.y);
-        (frame.min - expected.min).abs().max_element() <= TILE_TOLERANCE
-            && (frame.max - expected.max).abs().max_element() <= TILE_TOLERANCE
+        (frame.min - expected.min).abs().max_element() <= tolerance
+            && (frame.max - expected.max).abs().max_element() <= tolerance
     })
+}
+
+fn is_third_tile(frame: IRect, visible: IRect) -> bool {
+    is_third_tile_within(frame, visible, TILE_TOLERANCE)
 }
 
 pub(crate) fn tiled_in(strip: &LayoutStrip, entity: Entity) -> bool {
@@ -323,7 +327,15 @@ impl NativeResizeStart {
     }
 
     pub(crate) fn observing_snap_candidate(&self) -> bool {
-        self.snap_candidate && matches!(self.phase, Phase::Observing { .. })
+        self.snap_candidate
+            && matches!(
+                self.phase,
+                Phase::Observing { .. }
+                    | Phase::Settling {
+                        settlement: Settlement::Adopt(_),
+                        ..
+                    }
+            )
     }
 
     fn with_phase(self, phase: Phase) -> Self {
@@ -482,11 +494,21 @@ impl NativeResizeStart {
         matches!(self.phase, Phase::Holding { until } if now < until).then_some(self.size)
     }
 
+    #[cfg(test)]
+    pub(crate) fn target_origin(&self) -> Origin {
+        self.origin
+    }
+
     /// This tile restore, aimed at the slot `origin` and `size` instead.
     pub(crate) fn retarget(self, origin: Origin, size: IVec2) -> Self {
         Self {
             origin,
             size,
+            strip_x: None,
+            reached: false,
+            beside: None,
+            written: None,
+            caught: None,
             ..self
         }
     }
@@ -676,12 +698,14 @@ impl TilingRestore<'_, '_> {
         // thirds snap rectangle).
         let echo_at_slot =
             !engine && (frame.min - managed.min).abs().max_element() <= RESIZE_STEP_TOLERANCE;
-        let third_tile = echo_at_slot
+        let matches_third_rect = !engine
             && frame.size() != managed.size()
-            && self.dropped.snaps(entity, now, frame.size(), None)
             && self.displays.iter().any(|(display, dock)| {
                 is_third_tile(margins.shown(frame), display.visible_bounds(dock))
             });
+        let third_tile = echo_at_slot
+            && matches_third_rect
+            && self.dropped.snaps(entity, now, frame.size(), None);
         let target =
             (engine || echo_at_slot).then(|| resize.map_or(managed.size(), |resize| resize.0));
         let tile = self.displays.iter().any(|(display, dock)| {
@@ -844,13 +868,34 @@ impl TilingRestore<'_, '_> {
             _ => {}
         }
         if !matches!(start.phase, Phase::Observing { frame: seen, .. } if seen == frame) {
+            let one_pt_jitter = matches!(
+                start.phase,
+                Phase::Observing { frame: seen, .. }
+                    | Phase::Settling {
+                        settlement: Settlement::Adopt(seen),
+                        ..
+                    }
+                    if (frame.min - seen.min).abs().max_element() <= 1
+                        && (frame.max - seen.max).abs().max_element() <= 1
+            );
+            let within_third_jitter = !engine
+                && frame.size() != managed.size()
+                && one_pt_jitter
+                && self.displays.iter().any(|(display, dock)| {
+                    is_third_tile_within(
+                        margins.shown(frame),
+                        display.visible_bounds(dock),
+                        TILE_TOLERANCE + 1,
+                    )
+                });
             entity_commands.try_insert(NativeResizeStart {
                 phase: Phase::Observing {
                     frame,
                     changed: now,
                     echo: start.echo().or(moving.then_some(now)),
                 },
-                snap_candidate: third_tile,
+                snap_candidate: third_tile
+                    || (start.snap_candidate && (matches_third_rect || within_third_jitter)),
                 ..start
             });
         }

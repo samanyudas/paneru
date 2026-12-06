@@ -23,6 +23,7 @@ use bevy::app::{App, Plugin, PostUpdate, Update};
 use bevy::ecs::change_detection::{DetectChanges as _, DetectChangesMut as _};
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
+use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::RemovedComponents;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Changed, Has, Or, With, Without};
@@ -40,12 +41,12 @@ use tracing::debug;
 use crate::config::Config;
 use crate::ecs::display::{DisplayMoves, Placement};
 use crate::ecs::layout::{
-    Column, FALLBACK_TOP_BAR_HEIGHT, LayoutStrip, RestoreTo, effective_stack_limit,
+    Column, FALLBACK_TOP_BAR_HEIGHT, LayoutStrip, RestoreTo, effective_stack_limit, origin_exposing,
 };
 use crate::ecs::maximize::restore_tiled;
 use crate::ecs::native_membership::NativeMembership;
 use crate::ecs::{
-    Bounds, FocusedMarker, Initializing, LayoutPosition, ManualStripOffset, Position,
+    Bounds, DockPosition, FocusedMarker, Initializing, LayoutPosition, ManualStripOffset, Position,
     PresentedOrigin, RepositionMarker, Scrolling, SpawnCommandsExt, TopBarHeight, Unmanaged,
 };
 use crate::events::{Event, MouseButton};
@@ -667,16 +668,53 @@ pub(crate) struct DragFeedback {
 /// If macOS tiles the dropped window instead, the drop is undone, so the
 /// window goes back to its place in the layout.
 #[derive(Default, Resource)]
-pub(crate) struct DropUndo(Option<Undo>);
+pub(crate) struct DropUndo {
+    pending: Option<Undo>,
+    /// True during the frame `pending` was just armed, so `undo_tiled_drop`
+    /// running after `drag_events` does not act before `supersede_native_resize`
+    /// commands flush.
+    fresh: bool,
+    /// Pre-drag strip position captured before `drag_edge_scroll` can move
+    /// the strip, keyed by `(window, strip)`.
+    drag_strip: Option<(Entity, Entity, Origin)>,
+}
+
+impl DropUndo {
+    fn clear(&mut self) {
+        self.pending = None;
+        self.fresh = false;
+    }
+
+    pub(crate) fn clear_for_strip(&mut self, strip: Entity) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|undo| undo.strip == strip)
+        {
+            self.clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+}
 
 struct Undo {
     window: Entity,
     until: Duration,
+    /// True once `undo_tiled_drop` observed a qualifying snap before `until`,
+    /// so an unconfirmed click hold past `until` does not drop the queued undo.
+    qualified: bool,
     strip: Entity,
     layout: LayoutStrip,
+    after_layout: LayoutStrip,
     sizes: Vec<(Entity, IVec2)>,
-    /// Where the window was shown before the drop.
-    origin: Origin,
+    /// The window's layout position inside `layout` before the drop.
+    layout_position: Origin,
+    /// The strip's position before the drag (before any edge-scroll).
+    strip_position: Origin,
 }
 
 /// What the ECS side has to do after a step.
@@ -1240,8 +1278,8 @@ impl Plugin for DragEventsPlugin {
                     drag_watchdog.after(drag_events).run_if(in_progress),
                     undo_tiled_drop
                         .after(super::systems::window_frame_update)
-                        .before(drag_events)
-                        .run_if(|undo: Res<DropUndo>| undo.0.is_some()),
+                        .after(drag_events)
+                        .run_if(|undo: Res<DropUndo>| undo.pending.is_some()),
                     drag_edge_scroll
                         .after(drag_watchdog)
                         .run_if(in_progress.or_eager(resource_changed::<DragState>)),
@@ -1400,17 +1438,44 @@ pub(super) fn drag_events(
             };
             step(state.clone(), input, now, &hit)
         };
+        let accepted_press = matches!(
+            input,
+            DragInput::Down {
+                button: MouseButton::Left,
+                ..
+            }
+        ) && matches!(next, DragState::Pressed(_));
+        let confirmed_drag = next.is_dragging();
         if effects.is_empty() {
             restore_ended_hold(&state, &next, &moves, &mut placements);
         }
         // Written only when it differs, so a drag held still does not
         // count as a change and rebuild the feedback.
         state.set_if_neq(next);
+        if confirmed_drag {
+            undo.clear();
+        }
+        if accepted_press {
+            undo.drag_strip = None;
+        }
+        if let Some(held) = state.held_window()
+            && undo.drag_strip.is_none_or(|(w, ..)| w != held)
+        {
+            undo.drag_strip = moves
+                .strips
+                .iter()
+                .find(|(_, strip, _, _, _)| strip.contains(held))
+                .map(|(strip, _, position, _, _)| (held, strip, position.0));
+        } else if effects.is_empty() && !state.holds_window() {
+            undo.drag_strip = None;
+        }
 
         for DragEffect::Drop { window, target } in effects {
             debug!("dropping {window} at {target:?}");
             let focused = windows.get(window).is_ok_and(|(_, _, _, focused)| focused);
-            undo.0 = undo_for(window, target, now, &moves, &placements, &presented);
+            let drag_strip = undo.drag_strip.take();
+            undo.pending = undo_for(window, target, now, drag_strip, &moves, &placements);
+            undo.fresh = undo.pending.is_some();
             if let Ok((_, bounds)) = placements.get(window) {
                 dropped.dropped(window, bounds.0, now + TILED_DROP_WINDOW);
             }
@@ -1425,6 +1490,11 @@ pub(super) fn drag_events(
                 &mut commands,
                 &mut native,
             );
+            if let Some(pending) = undo.pending.as_mut()
+                && let Ok((_, strip, ..)) = moves.strips.get(pending.strip)
+            {
+                pending.after_layout = strip.clone();
+            }
         }
     }
 }
@@ -1934,11 +2004,11 @@ fn undo_for(
     window: Entity,
     target: DropTarget,
     now: Duration,
+    drag_strip: Option<(Entity, Entity, Origin)>,
     moves: &DisplayMoves,
     placements: &Placements,
-    presented: &Presented,
 ) -> Option<Undo> {
-    let (strip, layout, _, parent, _) = moves
+    let (strip, layout, current_strip_pos, parent, _) = moves
         .strips
         .iter()
         .find(|(_, strip, _, _, _)| strip.contains(window))?;
@@ -1950,61 +2020,93 @@ fn undo_for(
     if source.id() != display {
         return None;
     }
+    let layout_position = placements.get(window).ok()?.0.0;
+    let strip_position = drag_strip
+        .filter(|&(w, s, _)| w == window && s == strip)
+        .map_or(current_strip_pos.0, |(_, _, pos)| pos);
     let sizes = layout
         .all_windows()
         .into_iter()
         .filter_map(|entity| Some((entity, placements.get(entity).ok()?.1.0)))
         .collect();
+    let after_layout = layout.clone();
     Some(Undo {
         window,
         until: now + TILED_DROP_WINDOW,
+        qualified: false,
         strip,
         layout: layout.clone(),
+        after_layout,
         sizes,
-        origin: presented.get(window).ok()?.0.0,
+        layout_position,
+        strip_position,
     })
 }
 
 /// Undoes a drop when macOS tiles the dropped window instead: the strip and
 /// its sizes go back to how they were before the drop, and the window keeps
 /// focus.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn undo_tiled_drop(
     mut undo: ResMut<DropUndo>,
+    drag_state: Res<DragState>,
     time: Res<Time>,
     tiles: Query<&NativeResizeStart>,
-    mut strips: Query<&mut LayoutStrip>,
+    mut strips: Query<(&mut LayoutStrip, &mut Position, &ChildOf), Without<Window>>,
+    displays: Query<(&Display, Option<&DockPosition>)>,
+    config: Res<Config>,
     mut placements: Placements,
     mut commands: Commands,
 ) {
-    let Some(pending) = undo.0.as_ref() else {
+    if drag_state.is_dragging() {
+        undo.clear();
+        return;
+    }
+    if std::mem::take(&mut undo.fresh) {
+        return;
+    }
+    let Some(pending) = undo.pending.as_mut() else {
         return;
     };
+    let strip_changed = strips
+        .get(pending.strip)
+        .ok()
+        .is_none_or(|(current, ..)| !current.same_arrangement(&pending.after_layout));
+    if strip_changed {
+        undo.clear();
+        return;
+    }
     let start = tiles.get(pending.window).ok().copied();
     let restoring = start.is_some_and(|start| {
-        start.restores_tile() && (time.elapsed() <= pending.until || start.snap_candidate())
+        start.restores_tile()
+            && (pending.qualified || time.elapsed() <= pending.until || start.snap_candidate())
     });
-    if !restoring {
+    if restoring {
+        pending.qualified = true;
+    }
+    if drag_state.holds_window() {
+        return;
+    }
+    if !pending.qualified {
         let observing_candidate = start.is_some_and(|start| start.observing_snap_candidate());
         if time.elapsed() > pending.until && !observing_candidate {
-            undo.0 = None;
+            undo.clear();
         }
         return;
     }
-    let Some(start) = start else {
-        return;
-    };
     let Some(Undo {
         window,
         strip,
         layout,
         sizes,
-        origin,
+        layout_position,
+        strip_position,
         ..
-    }) = undo.0.take()
+    }) = undo.pending.take()
     else {
         return;
     };
-    let Ok(mut current) = strips.get_mut(strip) else {
+    let Ok((mut current, mut current_strip_pos, parent)) = strips.get_mut(strip) else {
         return;
     };
     // A window that came or went meanwhile would be lost or doubled.
@@ -2029,10 +2131,29 @@ pub(super) fn undo_tiled_drop(
     // The tile restore goes on, now for the window's own slot, so a tile
     // that macOS finishes after the undo still goes back there.
     if let Some(size) = home {
+        let restored_strip =
+            displays
+                .get(parent.parent())
+                .ok()
+                .map_or(strip_position, |(display, dock)| {
+                    let viewport = display.actual_display_bounds(dock, &config);
+                    origin_exposing(layout_position, size, strip_position, viewport)
+                });
+        if current_strip_pos.0 != restored_strip {
+            current_strip_pos.0 = restored_strip;
+        }
+        if let Ok(mut strip_commands) = commands.get_entity(strip) {
+            strip_commands.try_remove::<(RepositionMarker, ManualStripOffset, Scrolling)>();
+        }
+        let origin = layout_position + restored_strip;
         commands.reposition_entity(window, origin);
         commands.resize_entity(window, size);
         if let Ok(mut entity_commands) = commands.get_entity(window) {
-            entity_commands.try_insert(start.retarget(origin, size));
+            if let Some(start) = start.filter(tiling::NativeResizeStart::restores_tile) {
+                entity_commands.try_insert(start.retarget(origin, size));
+            } else if start.is_some() {
+                entity_commands.try_remove::<NativeResizeStart>();
+            }
         }
     }
     commands.ensure_visible(window);
