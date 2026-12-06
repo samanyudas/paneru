@@ -1441,18 +1441,18 @@ pub(super) fn drag_events(
                 ..
             }
         ) && matches!(next, DragState::Pressed(_));
-        let clear_undo = accepted_press || next.is_dragging();
+        let confirmed_drag = next.is_dragging();
         if effects.is_empty() {
             restore_ended_hold(&state, &next, &moves, &mut placements);
         }
         // Written only when it differs, so a drag held still does not
         // count as a change and rebuild the feedback.
         state.set_if_neq(next);
-        if clear_undo {
+        if confirmed_drag {
             undo.clear();
-            if accepted_press {
-                undo.drag_strip = None;
-            }
+        }
+        if accepted_press {
+            undo.drag_strip = None;
         }
         if let Some(held) = state.held_window()
             && undo.drag_strip.is_none_or(|(w, ..)| w != held)
@@ -2051,6 +2051,9 @@ pub(super) fn undo_tiled_drop(
         return;
     }
     if std::mem::take(&mut undo.fresh) {
+        return;
+    }
+    if drag_state.holds_window() {
         return;
     }
     let Some(pending) = undo.pending.as_ref() else {

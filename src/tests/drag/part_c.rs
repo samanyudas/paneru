@@ -5653,9 +5653,14 @@ fn late_snap_and_new_drag_in_one_batch_do_not_undo_earlier_drop() {
     harness.mock_state.set_left_button_down(true);
     harness.world().write_message(mouse_down(grab_1, Some(1)));
     harness.world().write_message(mouse_dragged(dragged_to));
+    harness.mock_state.update_window(1, |w| {
+        let size = w.frame.size();
+        let origin = start_1.min + (dragged_to - grab_1);
+        w.frame = IRect::from_corners(origin, origin + size);
+    });
     harness
-        .mock_state
-        .os_move_window(1, start_1.min + (dragged_to - grab_1));
+        .world()
+        .write_message(Event::WindowMoved { window_id: 1 });
     harness.advance(FRAME);
 
     assert_eq!(
@@ -5683,12 +5688,12 @@ fn is_maximized_in_strip(harness: &mut TestHarness, id: WinID) -> bool {
         .any(|strip| strip.maximized(entity).is_some())
 }
 
-/// #603 (Sol R1 S2): Non-drag clicks (content click, empty desktop click, and
-/// a title-bar control double-click that leaves layout intact) must leave
-/// `DropUndo` armed.
+/// #603 (Sol R1 S2, R4 S9): Non-drag clicks (content click, empty desktop click,
+/// single title-bar press-and-release, and a title-bar control double-click
+/// that leaves layout intact) must leave `DropUndo` armed.
 #[test]
 fn non_drag_clicks_after_drop_keep_drop_undo_armed() {
-    for kind in ["content", "desktop", "double-click"] {
+    for kind in ["content", "desktop", "title-bar", "double-click"] {
         let mut harness = three_columns();
         let target = middle_of(harness.world(), 0, 600);
         press_and_drag(&mut harness, 2, target);
@@ -5718,24 +5723,38 @@ fn non_drag_clicks_after_drop_keep_drop_undo_armed() {
                 release(&mut harness, empty);
                 harness.advance(FRAME);
             }
+            "title-bar" => {
+                let title = grab(frame(harness.world(), 1));
+                harness.mock_state.update_window(1, |w| {
+                    w.controls
+                        .push(IRect::from_center_size(title, Origin::new(16, 16)));
+                });
+                press_at(&mut harness, title);
+                harness.advance(FRAME);
+                assert!(
+                    matches!(drag_state(harness.world()), DragState::Pressed(_)),
+                    "single title-bar press must enter DragState::Pressed"
+                );
+                assert!(
+                    harness
+                        .world()
+                        .resource::<crate::ecs::drag::DropUndo>()
+                        .is_pending(),
+                    "single title-bar press must keep pending DropUndo until a drag is confirmed"
+                );
+                release(&mut harness, title);
+                harness.advance(FRAME);
+            }
             "double-click" => {
                 let title = grab(frame(harness.world(), 1));
                 harness.mock_state.update_window(1, |w| {
                     w.controls
                         .push(IRect::from_center_size(title, Origin::new(16, 16)));
                 });
-                harness.mock_state.set_left_button_down(true);
-                harness.world().write_message(Event::MouseDown {
-                    point: cg(title),
-                    button: MouseButton::Left,
-                    window_id: Some(1),
-                    clicks: 2,
-                    modifiers: Modifiers::empty(),
-                    hold: None,
-                });
+                harness.mock_state.simulate_double_click(title);
                 harness.advance(FRAME);
-                release(&mut harness, title);
                 harness.advance(FRAME);
+                assert_eq!(drag_state(harness.world()), DragState::Idle);
                 assert!(
                     !is_maximized_in_strip(&mut harness, 1),
                     "control double-click must not maximize window 1"
@@ -5758,6 +5777,94 @@ fn non_drag_clicks_after_drop_keep_drop_undo_armed() {
             layout(harness.world()),
             vec![vec![0], vec![1], vec![2]],
             "late snap after {kind} click must still undo the drop"
+        );
+    }
+}
+
+/// #603 (Sol R4 S9): A macOS tile snap arriving while another window is in
+/// `DragState::Pressed` must defer `DropUndo` until the press ends: releasing
+/// without dragging executes the undo, while confirming a drag discards it.
+#[test]
+fn snap_during_pressed_title_bar_defers_undo_until_release_or_cancels_on_drag() {
+    // 1. Release without dragging executes the deferred undo.
+    {
+        let mut harness = three_columns();
+        let target = middle_of(harness.world(), 0, 600);
+        press_and_drag(&mut harness, 2, target);
+        release(&mut harness, target);
+        harness.advance(FRAME);
+
+        let title = grab(frame(harness.world(), 1));
+        press_at(&mut harness, title);
+        harness.advance(FRAME);
+        assert!(matches!(drag_state(harness.world()), DragState::Pressed(_)));
+
+        macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+        harness.advance(FRAME);
+        assert_eq!(
+            layout(harness.world()),
+            vec![vec![0, 2], vec![1]],
+            "snap during Pressed must defer undo while a drag may still confirm"
+        );
+        assert!(
+            harness
+                .world()
+                .resource::<crate::ecs::drag::DropUndo>()
+                .is_pending(),
+            "DropUndo must stay armed while Pressed has not confirmed a drag"
+        );
+
+        release(&mut harness, title);
+        harness.advance(FRAME);
+        assert_eq!(
+            layout(harness.world()),
+            vec![vec![0], vec![1], vec![2]],
+            "releasing a non-drag title-bar press must let deferred DropUndo run"
+        );
+    }
+
+    // 2. Confirming a drag after a snap during Pressed discards DropUndo.
+    {
+        let mut harness = three_columns();
+        let target = middle_of(harness.world(), 0, 600);
+        press_and_drag(&mut harness, 2, target);
+        release(&mut harness, target);
+        harness.advance(FRAME);
+
+        let start_1 = frame(harness.world(), 1);
+        let grab_1 = grab(start_1);
+        press_at(&mut harness, grab_1);
+        harness.advance(FRAME);
+        assert!(matches!(drag_state(harness.world()), DragState::Pressed(_)));
+
+        macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+        harness.advance(FRAME);
+
+        let dragged_to = grab_1 + Origin::new(20, 20);
+        harness.mock_state.update_window(1, |w| {
+            let size = w.frame.size();
+            let origin = start_1.min + (dragged_to - grab_1);
+            w.frame = IRect::from_corners(origin, origin + size);
+        });
+        harness
+            .world()
+            .write_message(Event::WindowMoved { window_id: 1 });
+        harness.world().write_message(mouse_dragged(dragged_to));
+        harness.advance(FRAME);
+        assert!(drag_state(harness.world()).is_dragging());
+        assert!(
+            !harness
+                .world()
+                .resource::<crate::ecs::drag::DropUndo>()
+                .is_pending(),
+            "confirming a drag on window 1 must discard pending DropUndo"
+        );
+        release(&mut harness, dragged_to);
+        harness.advance(FRAME);
+        assert_eq!(
+            layout(harness.world()),
+            vec![vec![0, 2], vec![1]],
+            "layout must stay dropped once the second drag confirmed"
         );
     }
 }
