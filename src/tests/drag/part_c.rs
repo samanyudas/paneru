@@ -5904,3 +5904,75 @@ fn non_thirds_frame_after_thirds_candidate_clears_snap_candidate_and_does_not_un
         "non-thirds frame must clear snap_candidate rather than undoing the drop"
     );
 }
+
+/// #603 / #604 (Sol R3 S5): If window A is maximized and refusing width while
+/// window B is dropped onto another column of the same strip, rolling back A's
+/// refused maximize must invalidate `DropUndo` so a subsequent macOS snap on B
+/// cannot reinstate A's refused maximize.
+#[test]
+fn refused_maximize_rollback_invalidates_pending_drop_undo() {
+    let mut harness = harness_with(
+        "[options]\nanimation_speed = 10000.0\nfocus_follows_mouse = false\n",
+        TEST_DISPLAY_HEIGHT,
+        3,
+    );
+    harness.run(vec![command(Operation::Focus(Direction::First))]);
+    let max_width = frame(harness.world(), 0).width() + 40;
+    harness.mock_state.update_window(0, |window| {
+        window.maximum_size = Some(Size::new(max_width, 4000));
+    });
+    let title = grab(frame(harness.world(), 0));
+    harness.mock_state.simulate_double_click(title);
+    harness.advance(ms(50));
+    assert!(
+        is_maximized_in_strip(&mut harness, 0),
+        "window 0 must enter strip maximize before refusal rollback"
+    );
+
+    // Reveal columns 1 and 2 on screen while window 0 remains maximized and
+    // within the refusal grace window.
+    harness
+        .world()
+        .write_message(command(Operation::Focus(Direction::Last)));
+    harness.advance(ms(50));
+
+    let target = middle_of(harness.world(), 1, 600);
+    press_and_drag(&mut harness, 2, target);
+    release(&mut harness, target);
+    harness.advance(FRAME);
+    assert!(
+        is_maximized_in_strip(&mut harness, 0),
+        "window 0 must stay maximized when DropUndo arms"
+    );
+    assert_eq!(layout(harness.world()), vec![vec![0], vec![1, 2]]);
+    assert!(
+        harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "dropping window 2 onto column 1 must arm DropUndo"
+    );
+
+    // Let maximize refusal roll back within TILED_DROP_WINDOW (1s).
+    harness.advance(ms(450));
+    assert!(
+        !is_maximized_in_strip(&mut harness, 0),
+        "refused maximize must roll back to tiled"
+    );
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "refused maximize rollback must invalidate pending DropUndo for that strip"
+    );
+
+    // A macOS snap on the dropped window must not reinstate the refused maximize.
+    macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+    harness.advance(SETTLE);
+    assert!(
+        !is_maximized_in_strip(&mut harness, 0),
+        "late snap after refused maximize rollback must keep window 0 unmaximized"
+    );
+    assert_eq!(layout(harness.world()), vec![vec![0], vec![1, 2]]);
+}
