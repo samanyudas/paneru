@@ -923,7 +923,7 @@ impl Column {
     /// the widest rendered member after applying [`column_width`] and
     /// per-member maximum width caps. Returns `None` when no top member has a
     /// frame.
-    fn effective_width<W, L>(
+    pub(crate) fn effective_width<W, L>(
         &self,
         viewport_width: i32,
         get_window_frame: &W,
