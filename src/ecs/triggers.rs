@@ -39,13 +39,13 @@ use crate::ecs::params::{ActiveDisplay, GlobalState, WindowCtx, Windows};
 use crate::ecs::state::PaneruState;
 use crate::ecs::systems::{app_listing_watch, launch_watch};
 use crate::ecs::tile_overrides::TileOverrides;
-use crate::ecs::workspace::RestoreFocusMarker;
+use crate::ecs::workspace::{PreviousStripPosition, RestoreFocusMarker};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, DockPosition, EnsureVisibleMarker, Initializing, LaunchWindows,
-    LayoutPosition, MaximumHeight, MinimumHeight, PendingWidthSettlement, Position, PreLaunchFrame,
-    Release, RepositionMarker, ResizeMarker, RestoreWindowState, Scrolling, SendMessageTrigger,
-    SpawnCommandsExt, StepPartners, VerifyWindowPosition, VerifyWindowSize, WidthLimits,
-    WidthRatio, WidthRun, WidthSettlementPhase, WindowProperties,
+    LayoutPosition, ManualStripOffset, MaximumHeight, MinimumHeight, PendingWidthSettlement,
+    Position, PreLaunchFrame, Release, RepositionMarker, ResizeMarker, RestoreWindowState,
+    Scrolling, SendMessageTrigger, SpawnCommandsExt, StepPartners, VerifyWindowPosition,
+    VerifyWindowSize, WidthLimits, WidthRatio, WidthRun, WidthSettlementPhase, WindowProperties,
 };
 use crate::events::{DestroySource, Event};
 use crate::manager::{
@@ -1703,22 +1703,67 @@ pub(super) fn window_minimized_trigger(
     }
 }
 
+type ManagedStrips<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut LayoutStrip,
+        &'static mut Position,
+        Option<&'static mut RepositionMarker>,
+        Option<&'static mut Scrolling>,
+        Has<ActiveWorkspaceMarker>,
+        Has<PreviousStripPosition>,
+    ),
+    Without<Window>,
+>;
+
+/// Inserts `entity` into `strip` at `insertion`, shifting the strip left by
+/// `column_width` when `preserve_viewport` is true and another focused window
+/// sits at or right of `insertion`. Returns whether another focused window
+/// belongs to `strip`.
+#[allow(clippy::too_many_arguments)]
+fn insert_preserving_focus(
+    strip: &mut LayoutStrip,
+    insertion: usize,
+    entity: Entity,
+    other_focused: Option<Entity>,
+    preserve_viewport: bool,
+    column_width: Option<i32>,
+    position: &mut Position,
+    reposition: Option<&mut RepositionMarker>,
+    scrolling: Option<&mut Scrolling>,
+    config: &Config,
+) -> bool {
+    let insertion = insertion.min(strip.len());
+    let focused_index = other_focused.and_then(|focused| strip.index_of(focused).ok());
+    strip.insert_at(insertion, entity);
+    if preserve_viewport && let Some(width) = column_width {
+        let shift_current = focused_index.is_some_and(|idx| insertion <= idx);
+        crate::ecs::scroll::absorb_column_delta(
+            strip,
+            insertion,
+            width,
+            shift_current,
+            None,
+            position,
+            reposition,
+            scrolling,
+            config,
+        );
+    }
+    focused_index.is_some()
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 pub(super) fn window_managed_trigger(
     trigger: On<Remove<Unmanaged>>,
     active_display: Single<(&Display, Option<&DockPosition>), With<ActiveDisplayMarker>>,
     apps: Query<(Entity, &Application)>,
-    mut workspaces: Query<
-        (
-            Entity,
-            &mut LayoutStrip,
-            &mut Position,
-            Has<ActiveWorkspaceMarker>,
-        ),
-        Without<Window>,
-    >,
+    mut workspaces: ManagedStrips,
     previous_strips: Query<&PreviousManagedStrip>,
+    width_limits: Query<&WidthLimits>,
     opened_hidden: Query<&Unmanaged, With<OpenedHidden>>,
     launch_windows: Option<Res<LaunchWindows>>,
     restore: Option<Res<crate::ecs::restore::SessionRestore>>,
@@ -1760,9 +1805,10 @@ pub(super) fn window_managed_trigger(
             previous.rejoin == Rejoin::AnyRow
                 || workspaces
                     .iter()
-                    .any(|(_, strip, _, active)| active && previous.left(strip))
+                    .any(|(_, strip, _, _, _, active, _)| active && previous.left(strip))
         });
     let mut insert_at = previous.map(|previous| previous.index);
+    let mut resized_width = None;
 
     if let Some(window) = ctx.windows.get(entity)
         && let Some((_, app)) = ctx
@@ -1789,7 +1835,10 @@ pub(super) fn window_managed_trigger(
         if let Some(width_ratio) = properties.fixed_width_ratio() {
             let width = round_px(f64::from(display_bounds.width()) * width_ratio);
             let height = display_bounds.height();
-            ctx.commands.resize_entity(entity, Size::new(width, height));
+            if width > 0 && height > 0 {
+                ctx.commands.resize_entity(entity, Size::new(width, height));
+                resized_width = Some(width);
+            }
         }
 
         // A rule's index places a new window, not a floated one that left a slot.
@@ -1804,7 +1853,7 @@ pub(super) fn window_managed_trigger(
         if let Ok(unmanaged) = opened_hidden.get(entity) {
             ctx.commands.entity(entity).try_remove::<OpenedHidden>();
             if matches!(unmanaged, Unmanaged::Hidden) && properties.fixed_width_ratio().is_none() {
-                size_new_column(
+                resized_width = size_new_column(
                     entity,
                     window,
                     app,
@@ -1819,30 +1868,75 @@ pub(super) fn window_managed_trigger(
         }
     }
 
-    for (_, mut strip, _, _) in &mut workspaces {
+    for (_, mut strip, ..) in &mut workspaces {
         strip.remove(entity);
     }
 
-    // The strip the window ended up in, and whether that strip is the one
-    // currently on screen.
+    let other_focused = ctx
+        .windows
+        .focused()
+        .map(|(_, focused)| focused)
+        .filter(|&focused| focused != entity);
+    let limits = width_limits.get(entity).ok();
+    let min_width = limits.and_then(|limits| limits.min);
+    let max_width = limits.and_then(|limits| limits.max);
+    let column_width = resized_width
+        .filter(|&width| width > 0)
+        .or_else(|| ctx.windows.moving_frame(entity).map(|frame| frame.width()))
+        .map(|width| {
+            let clamped = min_width.map_or(width, |min| width.max(min));
+            max_width.map_or(clamped, |max| clamped.min(max))
+        })
+        .filter(|&width| width > 0);
+
+    // The strip the window ended up in, whether that strip is currently on
+    // screen, and whether another focused window already sits in it.
     let mut landed_in = None;
     if let Some(previous) = previous {
-        for (strip_entity, mut strip, _, active) in &mut workspaces {
+        for (
+            strip_entity,
+            mut strip,
+            mut position,
+            reposition,
+            scrolling,
+            active,
+            has_previous_position,
+        ) in &mut workspaces
+        {
             if previous.left(&strip) {
-                strip.insert_at(insert_at.unwrap_or(previous.index), entity);
-                landed_in = Some((strip_entity, active));
+                let has_other_focused = insert_preserving_focus(
+                    &mut strip,
+                    insert_at.unwrap_or(previous.index),
+                    entity,
+                    other_focused,
+                    active && !has_previous_position,
+                    column_width,
+                    &mut position,
+                    reposition.map(Mut::into_inner),
+                    scrolling.map(Mut::into_inner),
+                    &ctx.config,
+                );
+                landed_in = Some((strip_entity, active, has_other_focused));
                 break;
             }
         }
     }
 
     if landed_in.is_none()
-        && let Some((strip_entity, mut active_strip, _, _)) =
-            workspaces.iter_mut().find(|(_, _, _, active)| *active)
+        && let Some((
+            strip_entity,
+            mut active_strip,
+            mut position,
+            reposition,
+            scrolling,
+            _,
+            has_previous_position,
+        )) = workspaces
+            .iter_mut()
+            .find(|(_, _, _, _, _, active, _)| *active)
     {
-        landed_in = Some((strip_entity, true));
-        if let Some(index) = insert_at {
-            active_strip.insert_at(index, entity);
+        let target_index = if let Some(index) = insert_at {
+            index
         } else {
             // Insert at the column the floating window visually overlaps so the
             // strip doesn't have to scroll to the end to expose the new column.
@@ -1854,22 +1948,34 @@ pub(super) fn window_managed_trigger(
                         .is_some_and(|col| col.center().x > center_x)
                 })
             });
-            let insertion = insertion.unwrap_or(active_strip.len());
-            active_strip.insert_at(insertion, entity);
-        }
+            insertion.unwrap_or(active_strip.len())
+        };
+        let has_other_focused = insert_preserving_focus(
+            &mut active_strip,
+            target_index,
+            entity,
+            other_focused,
+            !has_previous_position,
+            column_width,
+            &mut position,
+            reposition.map(Mut::into_inner),
+            scrolling.map(Mut::into_inner),
+            &ctx.config,
+        );
+        landed_in = Some((strip_entity, true, has_other_focused));
     }
 
     if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
         entity_commands.try_remove::<PreviousManagedStrip>();
     }
 
-    if let Some((strip_entity, false)) = landed_in {
+    if let Some((strip_entity, false, _)) = landed_in {
         // This strip isn't on screen, so the window's current frame (possibly
         // popped onto the active display while unmanaged) must not be kept.
         // Marking the strip's position changed forces the layout to re-derive
         // this window's frame from the strip's off-screen origin, instead of
         // painting it over the active row while it still belongs to the hidden one.
-        if let Ok((_, _, mut position, _)) = workspaces.get_mut(strip_entity) {
+        if let Ok((_, _, mut position, ..)) = workspaces.get_mut(strip_entity) {
             position.set_changed();
         }
         return;
@@ -1881,7 +1987,12 @@ pub(super) fn window_managed_trigger(
     if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
         entity_commands.try_insert(VerifyWindowPosition::default());
     }
-    ctx.commands.reshuffle_around(entity);
+    // Keep an existing focused window in place when another window becomes
+    // managed in its strip; the focus handler scrolls `entity` into view if it
+    // takes focus.
+    if !landed_in.is_some_and(|(_, _, has_other_focused)| has_other_focused) {
+        ctx.commands.reshuffle_around(entity);
+    }
 }
 
 const HANDLE_RECOVERY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -3436,6 +3547,8 @@ pub(super) fn window_resize_verifier(
     mut verification: SizeVerification,
     mut commands: Commands,
 ) {
+    let mut updated_limits = std::collections::HashMap::new();
+    let mut updated_resizes = std::collections::HashMap::new();
     for (entity, mut request) in &mut requested {
         let Ok((mut window, position, bounds)) = verification.windows.get_mut(entity) else {
             if let Ok(mut entity_commands) = commands.get_entity(entity) {
@@ -3461,32 +3574,16 @@ pub(super) fn window_resize_verifier(
         if step_release(&mut request, &mut window, bounds.0, now) {
             continue;
         }
-        if let Ok(start) = verification.native_resizes.get(entity)
-            && let frame = window.update_frame().ok()
-            && !frame.is_some_and(|frame| start.misses_only_height(frame))
+        if !matches!(updated_resizes.get(&entity), Some(Some(_)))
+            && retire_during_native_restore(
+                entity,
+                &mut window,
+                verification.native_resizes.get(entity).ok(),
+                now,
+                &mut commands,
+            )
         {
-            // macOS puts a tile frame back while a restored slot holds, so a
-            // readback then is not the app refusing the size.
-            if start.held_size(now).is_some() {
-                // An app that never reports its resize shows here that it
-                // took the restored size.
-                let seen = frame.and_then(|frame| start.seen(frame.size()));
-                if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                    entity_commands.try_remove::<VerifyWindowSize>();
-                    if let Some(seen) = seen {
-                        entity_commands.try_insert(seen);
-                    }
-                }
-                continue;
-            }
-            // After the hold, the tile restore decides whether a window that
-            // took its restored size has had a tile put back.
-            if start.reached() {
-                if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                    entity_commands.try_remove::<VerifyWindowSize>();
-                }
-                continue;
-            }
+            continue;
         }
         if request
             .mismatched_since
@@ -3541,6 +3638,7 @@ pub(super) fn window_resize_verifier(
                 entity,
                 &mut request,
                 frame.size(),
+                &mut updated_resizes,
                 &mut commands,
             )
         {
@@ -3550,9 +3648,50 @@ pub(super) fn window_resize_verifier(
             entity_commands.try_remove::<VerifyWindowSize>();
         }
         if let Ok(frame) = frame {
-            verification.reconcile(entity, frame.size(), &mut commands);
+            verification.reconcile(
+                entity,
+                frame.size(),
+                &mut updated_limits,
+                &mut updated_resizes,
+                &mut commands,
+            );
+        } else if let Some(Some(queued)) = updated_resizes.get(&entity).copied() {
+            commands.resize_entity(entity, queued);
         }
     }
+}
+
+fn retire_during_native_restore(
+    entity: Entity,
+    window: &mut Window,
+    start: Option<&crate::ecs::drag::NativeResizeStart>,
+    now: Duration,
+    commands: &mut Commands,
+) -> bool {
+    let Some(start) = start else {
+        return false;
+    };
+    let frame = window.update_frame().ok();
+    if frame.is_some_and(|frame| start.misses_only_height(frame)) {
+        return false;
+    }
+    if start.held_size(now).is_some() {
+        let seen = frame.and_then(|frame| start.seen(frame.size()));
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<VerifyWindowSize>();
+            if let Some(seen) = seen {
+                entity_commands.try_insert(seen);
+            }
+        }
+        return true;
+    }
+    if start.reached() {
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<VerifyWindowSize>();
+        }
+        return true;
+    }
+    false
 }
 
 /// Takes the next step of a release once the window shows the last one, and
@@ -3611,6 +3750,7 @@ impl SizeVerification<'_, '_> {
         entity: Entity,
         request: &mut VerifyWindowSize,
         actual_size: Size,
+        updated_resizes: &mut std::collections::HashMap<Entity, Option<Size>>,
         commands: &mut Commands,
     ) -> bool {
         if request.retried_width {
@@ -3627,48 +3767,160 @@ impl SizeVerification<'_, '_> {
         }
         let asked_height = bounds.0.y;
         bounds.0.y = actual_size.y;
+        if let Some(Some(queued)) = updated_resizes.get(&entity).copied()
+            && queued.y != actual_size.y
+        {
+            let next = queued.with_y(actual_size.y);
+            commands.resize_entity(entity, next);
+            updated_resizes.insert(entity, Some(next));
+        }
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_insert(MinimumHeight(actual_size.y));
         }
         request.retried_width = true;
         request.mismatched_since = None;
         request.release = Release::Done;
-        self.return_refused_step(entity, actual_size.y - asked_height, commands);
+        self.return_refused_step(
+            entity,
+            actual_size.y - asked_height,
+            updated_resizes,
+            commands,
+        );
         true
     }
 
-    fn reconcile(&mut self, entity: Entity, actual_size: Size, commands: &mut Commands) {
-        let Ok((window, _, mut bounds)) = self.windows.get_mut(entity) else {
-            return;
-        };
-        let asked = bounds.0.y;
-        let limits = self.width_limits.get(entity).ok().copied();
-        let wider = adopt_refused_size(entity, &window, &mut bounds, actual_size, limits, commands);
-        let refused = bounds.0.y - asked;
-        self.return_refused_step(entity, refused, commands);
-        if !wider {
-            return;
-        }
-        let Some(column) = self.layout_strips.iter().find_map(|strip| {
+    fn layout_frame(
+        &self,
+        member: Entity,
+        updated_resizes: &std::collections::HashMap<Entity, Option<Size>>,
+    ) -> Option<IRect> {
+        self.windows.get(member).ok().map(|(_, position, bounds)| {
+            let width = match updated_resizes.get(&member) {
+                Some(Some(target)) => target.x,
+                Some(None) => bounds.0.x,
+                None => self
+                    .resizes
+                    .get(member)
+                    .ok()
+                    .map_or(bounds.0.x, |resize| resize.0.x),
+            };
+            IRect::from_corners(position.0, position.0 + bounds.0.with_x(width))
+        })
+    }
+
+    fn member_limits(
+        &self,
+        member: Entity,
+        updated_limits: &std::collections::HashMap<Entity, WidthLimits>,
+    ) -> WidthLimits {
+        updated_limits
+            .get(&member)
+            .copied()
+            .or_else(|| self.width_limits.get(member).ok().copied())
+            .unwrap_or_default()
+    }
+
+    fn reconcile(
+        &mut self,
+        entity: Entity,
+        actual_size: Size,
+        updated_limits: &mut std::collections::HashMap<Entity, WidthLimits>,
+        updated_resizes: &mut std::collections::HashMap<Entity, Option<Size>>,
+        commands: &mut Commands,
+    ) {
+        let column = self.layout_strips.iter().find_map(|strip| {
             strip
                 .index_of(entity)
                 .ok()
                 .and_then(|idx| strip.get(idx).ok())
-        }) else {
-            return;
+        });
+        let old_col_width = column
+            .as_ref()
+            .filter(|col| !matches!(col, Column::Maximized(_) | Column::Fullscreen(_)))
+            .and_then(|col| {
+                col.effective_width(
+                    0,
+                    &|member| self.layout_frame(member, updated_resizes),
+                    &|member| self.member_limits(member, updated_limits),
+                )
+            });
+        let limits = updated_limits
+            .get(&entity)
+            .copied()
+            .or_else(|| self.width_limits.get(entity).ok().copied());
+        let (refused, asked, refused_height, adopted_bounds) = {
+            let Ok((window, _, mut bounds)) = self.windows.get_mut(entity) else {
+                return;
+            };
+            let asked = bounds.0.y;
+            let expected_size = bounds.0;
+            let refused = adopt_refused_size(
+                entity,
+                &window,
+                &mut bounds,
+                expected_size,
+                actual_size,
+                limits,
+                commands,
+            );
+            (refused, asked, bounds.0.y - asked, bounds.0)
         };
-        widen_column_siblings(
+        self.return_refused_step(entity, refused_height, updated_resizes, commands);
+        if let Some((_, _, new_limits)) = refused.width_change {
+            updated_limits.insert(entity, new_limits);
+        }
+        let effective_limits = refused.width_change.map_or_else(
+            || limits.unwrap_or_default(),
+            |(_, _, new_limits)| new_limits,
+        );
+        reconcile_queued_widening(
             entity,
-            &column,
-            |sibling| self.frame(sibling),
-            |sibling| self.resizes.get(sibling).ok().map(|resize| resize.0.y),
+            adopted_bounds,
+            effective_limits,
+            (!refused.height_refused).then_some(asked),
+            false,
+            updated_resizes,
             commands,
         );
+        if refused.wider
+            && let Some(column) = &column
+        {
+            let widened = widen_column_siblings(
+                entity,
+                column,
+                |sibling| self.layout_frame(sibling, updated_resizes),
+                |sibling| match updated_resizes.get(&sibling) {
+                    Some(Some(target)) => Some(target.y),
+                    Some(None) => None,
+                    None => self.resizes.get(sibling).ok().map(|resize| resize.0.y),
+                },
+                commands,
+            );
+            for (sibling, target) in widened {
+                updated_resizes.insert(sibling, Some(target));
+            }
+        }
+        if let Some(old_col_width) = old_col_width
+            && let Some(column) = &column
+            && let Some(new_col_width) = column.effective_width(
+                0,
+                &|member| self.layout_frame(member, updated_resizes),
+                &|member| self.member_limits(member, updated_limits),
+            )
+        {
+            queue_column_width_delta(entity, old_col_width, new_col_width, commands);
+        }
     }
 
     /// Gives the `refused` part of a height step on `entity` back to the
     /// windows the step moved height to or from, up to what each moved.
-    fn return_refused_step(&mut self, entity: Entity, mut refused: i32, commands: &mut Commands) {
+    fn return_refused_step(
+        &mut self,
+        entity: Entity,
+        mut refused: i32,
+        updated_resizes: &mut std::collections::HashMap<Entity, Option<Size>>,
+        commands: &mut Commands,
+    ) {
         let Ok(partners) = self.step_partners.get(entity) else {
             return;
         };
@@ -3682,8 +3934,15 @@ impl SizeVerification<'_, '_> {
                 continue;
             }
             refused -= back;
-            if let Ok(resize) = self.resizes.get(partner) {
-                commands.resize_entity(partner, resize.0.with_y(resize.0.y - back));
+            let pending = match updated_resizes.get(&partner).copied() {
+                Some(Some(target)) => Some(target),
+                Some(None) => None,
+                None => self.resizes.get(partner).ok().map(|resize| resize.0),
+            };
+            if let Some(target) = pending {
+                let next = target.with_y(target.y - back);
+                commands.resize_entity(partner, next);
+                updated_resizes.insert(partner, Some(next));
             } else if let Ok((_, _, mut bounds)) = self.windows.get_mut(partner) {
                 bounds.0.y -= back;
                 if back > 0
@@ -3707,26 +3966,44 @@ impl SizeVerification<'_, '_> {
         if frames.len() != members.len() {
             return false;
         }
+        let mut updated_limits = std::collections::HashMap::new();
+        let mut updated_resizes = std::collections::HashMap::new();
         for (member, frame) in frames {
-            self.reconcile(member, frame.size(), commands);
+            self.reconcile(
+                member,
+                frame.size(),
+                &mut updated_limits,
+                &mut updated_resizes,
+                commands,
+            );
         }
         true
     }
+}
+
+pub(crate) struct RefusedSize {
+    pub(crate) wider: bool,
+    pub(crate) height_refused: bool,
+    pub(crate) width_change: Option<(i32, i32, WidthLimits)>,
 }
 
 pub(crate) fn adopt_refused_size(
     entity: Entity,
     window: &Window,
     bounds: &mut Mut<Bounds>,
+    expected_size: Size,
     actual_size: Size,
     window_limits: Option<WidthLimits>,
     commands: &mut Commands,
-) -> bool {
-    let expected_size = bounds.0;
+) -> RefusedSize {
     let width_ord = fuzzy_equal(actual_size.x, expected_size.x);
     let height_ord = fuzzy_equal(actual_size.y, expected_size.y);
     if width_ord == Ordering::Equal && height_ord == Ordering::Equal {
-        return false;
+        return RefusedSize {
+            wider: false,
+            height_refused: false,
+            width_change: None,
+        };
     }
     debug!(
         "window '{}'({}) did not fully resize to {}, was {} instead",
@@ -3736,6 +4013,7 @@ pub(crate) fn adopt_refused_size(
         actual_size
     );
     bounds.0 = actual_size;
+    let mut width_change = None;
     if let Ok(mut entity_commands) = commands.get_entity(entity) {
         // A window that cannot be resized has one height, whichever way it
         // refused. Only such a window gets a maximum: a resizable one can
@@ -3762,9 +4040,102 @@ pub(crate) fn adopt_refused_size(
                 limits.max = Some(actual_size.x);
             }
             entity_commands.try_insert(limits);
+            width_change = Some((expected_size.x, actual_size.x, limits));
         }
     }
-    width_ord == Ordering::Less
+    RefusedSize {
+        wider: width_ord == Ordering::Less,
+        height_refused: height_ord != Ordering::Equal,
+        width_change,
+    }
+}
+
+/// Queues strip compensation when an adopted refusal changes a column's
+/// effective width.
+pub(crate) fn queue_column_width_delta(
+    entity: Entity,
+    old_col_width: i32,
+    new_col_width: i32,
+    commands: &mut Commands,
+) {
+    let delta = new_col_width - old_col_width;
+    if delta == 0 {
+        return;
+    }
+    commands.queue(move |world: &mut World| {
+        compensate_refused_column_width(world, entity, delta);
+    });
+}
+
+/// Shifts an active strip (or retargets a swipe settle) when a column left of
+/// the focused window or swipe destination adopts a refused width so the
+/// focused column stays anchored in its viewport slot.
+fn compensate_refused_column_width(world: &mut World, entity: Entity, delta: i32) {
+    if delta == 0 {
+        return;
+    }
+    let focused = world
+        .query_filtered::<Entity, With<FocusedMarker>>()
+        .iter(world)
+        .next();
+    let Some((strip_entity, col_idx, parent_display)) = world
+        .query_filtered::<(Entity, &LayoutStrip, &ChildOf), (
+            With<ActiveWorkspaceMarker>,
+            Without<PreviousStripPosition>,
+        )>()
+        .iter(world)
+        .find_map(|(strip_entity, strip, child_of)| {
+            let col_idx = strip.index_of(entity).ok()?;
+            let column = strip.get(col_idx).ok()?;
+            if matches!(column, Column::Maximized(_) | Column::Fullscreen(_)) {
+                return None;
+            }
+            Some((strip_entity, col_idx, child_of.parent()))
+        })
+    else {
+        return;
+    };
+    let Some(viewport_min_x) = world.get::<Display>(parent_display).map(|display| {
+        display
+            .actual_display_bounds(
+                world.get::<DockPosition>(parent_display),
+                world.resource::<Config>(),
+            )
+            .min
+            .x
+    }) else {
+        return;
+    };
+
+    world.resource_scope::<Config, _>(|world, config| {
+        if let Ok((strip, mut position, reposition, scrolling, has_manual_offset)) = world
+            .query::<(
+                &LayoutStrip,
+                &mut Position,
+                Option<&mut RepositionMarker>,
+                Option<&mut Scrolling>,
+                Has<ManualStripOffset>,
+            )>()
+            .get_mut(world, strip_entity)
+        {
+            let shift_current = focused
+                .and_then(|focused| strip.index_of(focused).ok())
+                .is_some_and(|focused_idx| col_idx < focused_idx);
+            let clamp_rightward =
+                (!config.auto_center() && !has_manual_offset).then_some(viewport_min_x);
+            crate::ecs::scroll::absorb_column_delta(
+                strip,
+                col_idx,
+                delta,
+                shift_current,
+                clamp_rightward,
+                &mut position,
+                reposition.map(Mut::into_inner),
+                scrolling.map(Mut::into_inner),
+                &config,
+            );
+        }
+    });
 }
 
 pub(crate) fn widen_column_siblings(
@@ -3773,16 +4144,66 @@ pub(crate) fn widen_column_siblings(
     frame: impl Fn(Entity) -> Option<IRect>,
     resizing_height: impl Fn(Entity) -> Option<i32>,
     commands: &mut Commands,
-) {
+) -> Vec<(Entity, Size)> {
     let Some(column_width) = column.width(&frame) else {
-        return;
+        return Vec::new();
     };
+    let mut widened = Vec::new();
     for sibling in column.window_iter().filter(|sibling| *sibling != entity) {
         if let Some(frame) = frame(sibling)
             && frame.width() < column_width
         {
             let height = resizing_height(sibling).unwrap_or(frame.height());
-            commands.resize_entity(sibling, Size::new(column_width, height));
+            if column_width > 0 && height > 0 {
+                let target = Size::new(column_width, height);
+                commands.resize_entity(sibling, target);
+                widened.push((sibling, target));
+            }
+        }
+    }
+    if !widened.is_empty() {
+        let members: Vec<Entity> = widened.iter().map(|(sibling, _)| *sibling).collect();
+        crate::ecs::drag::tiling::supersede_native_resize(&members, commands);
+    }
+    widened
+}
+
+pub(crate) fn reconcile_queued_widening(
+    entity: Entity,
+    adopted_bounds: Size,
+    effective_limits: WidthLimits,
+    asked_height: Option<i32>,
+    marker_removed: bool,
+    updated_resizes: &mut std::collections::HashMap<Entity, Option<Size>>,
+    commands: &mut Commands,
+) {
+    let Some(queued) = updated_resizes.get(&entity).copied().flatten() else {
+        if marker_removed {
+            updated_resizes.insert(entity, None);
+        }
+        return;
+    };
+    let target_x = effective_limits
+        .max
+        .map_or(queued.x, |max| max.min(queued.x))
+        .max(adopted_bounds.x);
+    let target_y = if asked_height.is_some_and(|asked| queued.y != asked) {
+        queued.y
+    } else {
+        adopted_bounds.y
+    };
+    let target = Size::new(target_x, target_y);
+    if (target.x > adopted_bounds.x || target.y != adopted_bounds.y) && target.x > 0 && target.y > 0
+    {
+        commands.resize_entity(entity, target);
+        if marker_removed && let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<crate::ecs::drag::NativeResizeStart>();
+        }
+        updated_resizes.insert(entity, Some(target));
+    } else {
+        updated_resizes.insert(entity, None);
+        if !marker_removed && let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<ResizeMarker>();
         }
     }
 }
@@ -4257,5 +4678,201 @@ mod tests {
                 .run_system_once(|activity: crate::ecs::params::FrameActivity| activity.mid_frame())
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn test_size_verification_widening_preserves_pending_sibling_resize_target() {
+        let mut harness = TestHarness::new().with_windows(2);
+        harness.settle();
+        harness.mock_state.focus_window(1);
+        harness.settle();
+        harness.world().write_message(crate::tests::window_command(
+            crate::commands::Operation::Stack(crate::commands::Side::West),
+        ));
+        for _ in 0..40 {
+            harness.advance(Duration::from_millis(200));
+            harness.settle();
+        }
+        harness.mock_state.focus_window(0);
+        harness.settle();
+        harness.world().write_message(crate::tests::window_command(
+            crate::commands::Operation::SetWidth(500.0 / 1024.0),
+        ));
+        for _ in 0..40 {
+            harness.advance(Duration::from_millis(200));
+            harness.settle();
+        }
+
+        let e0 = find_window_entity(0, harness.world());
+        let e1 = find_window_entity(1, harness.world());
+        let h0 = harness
+            .world()
+            .get::<crate::ecs::Bounds>(e0)
+            .expect("e0 has Bounds")
+            .0
+            .y;
+        harness
+            .world()
+            .entity_mut(e0)
+            .insert(crate::ecs::ResizeMarker(Size::new(700, h0)));
+        harness.mock_state.update_window(1, |window| {
+            window.minimum_size = Some(Size::new(650, 0));
+            window.frame.max.x = window.frame.min.x + 650;
+        });
+        harness
+            .world()
+            .entity_mut(e1)
+            .insert(crate::ecs::VerifyWindowSize::default());
+
+        let verifier = harness
+            .world()
+            .register_system(super::window_resize_verifier);
+        for _ in 0..4 {
+            harness.world().run_system(verifier).unwrap();
+            harness
+                .world()
+                .resource_mut::<Time>()
+                .advance_by(super::LATE_RESIZE_GRACE);
+        }
+
+        assert_eq!(
+            harness
+                .world()
+                .get::<crate::ecs::WidthLimits>(e1)
+                .and_then(|limits| limits.min),
+            Some(650)
+        );
+        assert_eq!(
+            harness
+                .world()
+                .get::<crate::ecs::Bounds>(e0)
+                .map(|bounds| bounds.0.x),
+            Some(500)
+        );
+        assert_eq!(
+            harness
+                .world()
+                .get::<crate::ecs::ResizeMarker>(e0)
+                .map(|marker| marker.0.x),
+            Some(700)
+        );
+    }
+
+    fn run_queued_height_reconcile_case(
+        b_width: i32,
+        expected_target_x: i32,
+        expected_limits: (Option<i32>, Option<i32>),
+    ) {
+        let mut harness = TestHarness::new().with_windows(4);
+        harness.settle();
+        for id in [1, 2] {
+            harness.mock_state.focus_window(id);
+            harness.settle();
+            harness.world().write_message(crate::tests::window_command(
+                crate::commands::Operation::Stack(crate::commands::Side::West),
+            ));
+            for _ in 0..40 {
+                harness.advance(Duration::from_millis(200));
+                harness.settle();
+            }
+        }
+        harness.mock_state.focus_window(0);
+        harness.settle();
+        harness.world().write_message(crate::tests::window_command(
+            crate::commands::Operation::SetWidth(600.0 / 1024.0),
+        ));
+        for _ in 0..40 {
+            harness.advance(Duration::from_millis(200));
+            harness.settle();
+        }
+        harness.mock_state.focus_window(3);
+        harness.settle();
+
+        let e0 = find_window_entity(0, harness.world());
+        let e1 = find_window_entity(1, harness.world());
+        let e2 = find_window_entity(2, harness.world());
+        let h1 = harness
+            .world()
+            .get::<crate::ecs::Bounds>(e1)
+            .expect("e1")
+            .0
+            .y;
+        let h2 = harness
+            .world()
+            .get::<crate::ecs::Bounds>(e2)
+            .expect("e2")
+            .0
+            .y;
+
+        let verifier = harness
+            .world()
+            .register_system(super::window_resize_verifier);
+        harness.world().run_system(verifier).unwrap();
+
+        harness.mock_state.update_window(0, |window| {
+            window.minimum_size = Some(Size::new(750, 0));
+            window.frame.max.x = window.frame.min.x + 750;
+        });
+        harness.mock_state.update_window(1, |window| {
+            window.fixed_size = true;
+            window.frame.max.y = window.frame.min.y + h1 + 40;
+        });
+        harness.mock_state.update_window(2, |window| {
+            window.frame.max.x = window.frame.min.x + b_width;
+        });
+        harness.world().entity_mut(e0).insert((
+            crate::ecs::VerifyWindowSize::default(),
+            crate::ecs::StepPartners(vec![]),
+        ));
+        harness.world().entity_mut(e1).insert((
+            crate::ecs::VerifyWindowSize::default(),
+            crate::ecs::StepPartners(vec![(e2, 40)]),
+        ));
+        harness.world().entity_mut(e2).insert((
+            crate::ecs::VerifyWindowSize::default(),
+            crate::ecs::StepPartners(vec![]),
+        ));
+
+        let order: Vec<Entity> = harness
+            .world()
+            .query_filtered::<Entity, (With<crate::ecs::VerifyWindowSize>, super::SizeCheckReady)>()
+            .iter(harness.world())
+            .collect();
+        assert_eq!(order, vec![e0, e1, e2]);
+
+        harness.world().run_system(verifier).unwrap();
+        harness
+            .world()
+            .resource_mut::<Time>()
+            .advance_by(super::LATE_RESIZE_GRACE);
+        harness.world().run_system(verifier).unwrap();
+
+        assert_eq!(
+            harness
+                .world()
+                .get::<crate::ecs::WidthLimits>(e2)
+                .map(|limits| (limits.min, limits.max)),
+            Some(expected_limits)
+        );
+        assert_eq!(
+            harness
+                .world()
+                .get::<crate::ecs::ResizeMarker>(e2)
+                .map(|marker| marker.0),
+            Some(Size::new(expected_target_x, h2 - 40))
+        );
+        assert!(
+            harness
+                .world()
+                .get::<crate::ecs::VerifyWindowSize>(e2)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_size_verification_preserves_queued_height_correction_on_width_refusal() {
+        run_queued_height_reconcile_case(640, 750, (Some(640), None));
+        run_queued_height_reconcile_case(500, 500, (None, Some(500)));
+        run_queued_height_reconcile_case(800, 800, (Some(800), None));
     }
 }

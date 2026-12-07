@@ -1295,6 +1295,8 @@ pub(crate) fn window_frame_update(
         }
     }
 
+    let mut updated_limits = std::collections::HashMap::new();
+    let mut updated_resizes = std::collections::HashMap::new();
     for (entity, moved, resized) in notified {
         let Ok((_, mut window, position, bounds, unmanaged, resize, verifying, repositioning, _)) =
             windows.get_mut(entity)
@@ -1362,6 +1364,7 @@ pub(crate) fn window_frame_update(
             }
             continue;
         }
+        let queued_resize = updated_resizes.get(&entity).copied().flatten();
         // A busy app can leave the read unanswered for the whole
         // Accessibility timeout, so the app's writer asks it, and the frame
         // after it answers reads the answer.
@@ -1381,7 +1384,7 @@ pub(crate) fn window_frame_update(
                     entity_commands.try_remove::<DeferredFrameRead>();
                 }
                 let Ok(new_frame) = read else {
-                    if tiled {
+                    if tiled && queued_resize.is_none() {
                         tiling.retry(entity, &mut commands);
                     }
                     continue;
@@ -1389,18 +1392,27 @@ pub(crate) fn window_frame_update(
                 new_frame
             }
         };
-        let engine = resize.is_some() || verifying;
-        let outcome = if tiled {
-            tiling.observe(
+        let engine = resize.is_some() || verifying || queued_resize.is_some();
+        let managed = IRect::from_corners(position.0, position.0 + bounds.0);
+        let outcome = if !tiled {
+            NativeFrame::Ordinary
+        } else if queued_resize.is_some() {
+            tiling.observe_superseded_refusal(
                 entity,
                 new_frame,
-                IRect::from_corners(position.0, position.0 + bounds.0),
-                strip.map(|(_, strip, position)| (strip, position.0.x)),
+                managed,
                 window.margins(),
                 &mut commands,
             )
         } else {
-            NativeFrame::Ordinary
+            tiling.observe(
+                entity,
+                new_frame,
+                managed,
+                strip.map(|(_, strip, position)| (strip, position.0.x)),
+                window.margins(),
+                &mut commands,
+            )
         };
 
         let only_moved = matches!(outcome, NativeFrame::Moved);
@@ -1416,8 +1428,17 @@ pub(crate) fn window_frame_update(
                 }
                 false
             }
-            NativeFrame::Refused => {
-                adopt_refused_frame(entity, new_frame, &mut windows, &workspaces, &mut commands);
+            NativeFrame::Refused(expected_size) => {
+                adopt_refused_frame(
+                    entity,
+                    expected_size,
+                    new_frame,
+                    &mut windows,
+                    &workspaces,
+                    &mut updated_limits,
+                    &mut updated_resizes,
+                    &mut commands,
+                );
                 false
             }
             NativeFrame::KeptRefusal => {
@@ -1752,53 +1773,152 @@ fn keep_refused_height(
     }
 }
 
+fn sibling_layout_frame(
+    sibling: Entity,
+    windows: &NativeFrameWindows,
+    updated_resizes: &std::collections::HashMap<Entity, Option<Size>>,
+) -> Option<IRect> {
+    windows
+        .get(sibling)
+        .ok()
+        .map(|(_, _, pos, bounds, _, resize, ..)| {
+            let width = match updated_resizes.get(&sibling) {
+                Some(Some(target)) => target.x,
+                Some(None) => bounds.0.x,
+                None => resize.map_or(bounds.0.x, |resize| resize.0.x),
+            };
+            IRect::from_corners(pos.0, pos.0 + bounds.0.with_x(width))
+        })
+}
+
+fn sibling_width_limits(
+    sibling: Entity,
+    windows: &NativeFrameWindows,
+    updated_limits: &std::collections::HashMap<Entity, WidthLimits>,
+) -> WidthLimits {
+    updated_limits
+        .get(&sibling)
+        .copied()
+        .or_else(|| {
+            windows
+                .get(sibling)
+                .ok()
+                .and_then(|(.., (_, _, sibling_limits, _))| sibling_limits.copied())
+        })
+        .unwrap_or_default()
+}
+
+fn column_effective_width(
+    column: Option<&Column>,
+    windows: &NativeFrameWindows,
+    updated_limits: &std::collections::HashMap<Entity, WidthLimits>,
+    updated_resizes: &std::collections::HashMap<Entity, Option<Size>>,
+) -> Option<i32> {
+    column
+        .filter(|col| !matches!(col, Column::Maximized(_) | Column::Fullscreen(_)))
+        .and_then(|col| {
+            col.effective_width(
+                0,
+                &|member| sibling_layout_frame(member, windows, updated_resizes),
+                &|member| sibling_width_limits(member, windows, updated_limits),
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn adopt_refused_frame(
     entity: Entity,
+    expected_size: Size,
     new_frame: IRect,
     windows: &mut NativeFrameWindows,
     workspaces: &Query<(Entity, &mut LayoutStrip, &mut Position)>,
+    updated_limits: &mut std::collections::HashMap<Entity, WidthLimits>,
+    updated_resizes: &mut std::collections::HashMap<Entity, Option<Size>>,
     commands: &mut Commands,
 ) {
-    let wider = windows.get_mut(entity).is_ok_and(
-        |(_, window, mut position, mut bounds, .., (_, _, limits, _))| {
+    let column = workspaces.iter().find_map(|(_, strip, _)| {
+        strip
+            .index_of(entity)
+            .ok()
+            .and_then(|index| strip.get(index).ok())
+    });
+    let old_col_width =
+        column_effective_width(column.as_ref(), windows, updated_limits, updated_resizes);
+    let refusal = windows.get_mut(entity).ok().map(
+        |(_, window, mut position, mut bounds, _, resize, .., (_, _, limits, _))| {
             if position.0 != new_frame.min {
                 position.0 = new_frame.min;
             }
-            adopt_refused_size(
+            let old_limits = updated_limits
+                .get(&entity)
+                .copied()
+                .or_else(|| limits.copied());
+            let refused = adopt_refused_size(
                 entity,
                 &window,
                 &mut bounds,
+                expected_size,
                 new_frame.size(),
-                limits.copied(),
+                old_limits,
                 commands,
-            )
+            );
+            if resize.is_some()
+                && !matches!(updated_resizes.get(&entity), Some(None))
+                && bounds.0 != new_frame.size()
+            {
+                bounds.0 = new_frame.size();
+            }
+            let effective_limits = refused
+                .width_change
+                .map_or_else(|| old_limits.unwrap_or_default(), |(_, _, limits)| limits);
+            (refused, bounds.0, effective_limits)
         },
     );
-    if wider
-        && let Some(column) = workspaces.iter().find_map(|(_, strip, _)| {
-            strip
-                .index_of(entity)
-                .ok()
-                .and_then(|index| strip.get(index).ok())
-        })
+    let Some((refused, adopted_bounds, effective_limits)) = refusal else {
+        updated_resizes.insert(entity, None);
+        return;
+    };
+    if let Some((_, _, new_limits)) = refused.width_change {
+        updated_limits.insert(entity, new_limits);
+    }
+    crate::ecs::triggers::reconcile_queued_widening(
+        entity,
+        adopted_bounds,
+        effective_limits,
+        None,
+        true,
+        updated_resizes,
+        commands,
+    );
+    if refused.wider
+        && let Some(column) = &column
     {
-        widen_column_siblings(
+        let widened = widen_column_siblings(
             entity,
-            &column,
-            |sibling| {
-                windows
+            column,
+            |sibling| sibling_layout_frame(sibling, windows, updated_resizes),
+            |sibling| match updated_resizes.get(&sibling) {
+                Some(Some(target)) => Some(target.y),
+                Some(None) => None,
+                None => windows
                     .get(sibling)
                     .ok()
-                    .map(|(_, _, position, bounds, ..)| {
-                        IRect::from_corners(position.0, position.0 + bounds.0)
-                    })
+                    .and_then(|(.., resize, _, _, _)| resize.map(|resize| resize.0.y)),
             },
-            |sibling| {
-                windows
-                    .get(sibling)
-                    .ok()
-                    .and_then(|(.., resize, _, _, _)| resize.map(|resize| resize.0.y))
-            },
+            commands,
+        );
+        for (sibling, target) in widened {
+            updated_resizes.insert(sibling, Some(target));
+        }
+    }
+    if let Some(old_col_width) = old_col_width
+        && let Some(new_col_width) =
+            column_effective_width(column.as_ref(), windows, updated_limits, updated_resizes)
+    {
+        crate::ecs::triggers::queue_column_width_delta(
+            entity,
+            old_col_width,
+            new_col_width,
             commands,
         );
     }

@@ -1337,6 +1337,100 @@ pub(crate) fn ease_speed(ease: &SettleEase, target: f64, config: &Config) -> f64
     }
 }
 
+/// Shifts a strip, and/or any animation or scroll under way, by `-delta_width`
+/// points so columns after `column_index` keep their place on screen (`shift_current`)
+/// and any pending swipe settle target after `column_index` tracks its shifted slot.
+///
+/// When `delta_width < 0` (rightward shift) and `clamp_rightward` is `Some(viewport_min_x)`,
+/// caps rightward strip movement like `compensate_left_removal` so off-screen left columns
+/// slide in without opening a blank left gap.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn absorb_column_delta(
+    strip: &LayoutStrip,
+    column_index: usize,
+    delta_width: i32,
+    shift_current: bool,
+    clamp_rightward: Option<i32>,
+    position: &mut Position,
+    reposition: Option<&mut RepositionMarker>,
+    scrolling: Option<&mut Scrolling>,
+    config: &Config,
+) {
+    if delta_width == 0 {
+        return;
+    }
+    let delta = -f64::from(delta_width);
+    let shift_px = |x: i32| {
+        if delta_width < 0
+            && let Some(viewport_min_x) = clamp_rightward
+        {
+            crate::ecs::layout::shift_origin_after_left_removal(
+                x,
+                -delta_width,
+                viewport_min_x,
+                true,
+            )
+        } else {
+            x - delta_width
+        }
+    };
+    let shift_scroll = |x: f64| {
+        let shifted = x + delta;
+        if delta_width < 0
+            && let Some(viewport_min_x) = clamp_rightward
+        {
+            shifted.min(f64::from(viewport_min_x).max(x))
+        } else {
+            shifted
+        }
+    };
+    if shift_current {
+        position.0.x = shift_px(position.0.x);
+        if let Some(target) = reposition {
+            target.0.x = shift_px(target.0.x);
+        }
+    }
+    let Some(scrolling) = scrolling else {
+        return;
+    };
+    let old_pos = scrolling.position;
+    let old_settle = scrolling.settle;
+    if shift_current {
+        scrolling.position = shift_scroll(old_pos);
+        scrolling.anchor = shift_scroll(scrolling.anchor);
+        scrolling.origin = shift_scroll(scrolling.origin);
+    }
+    // A pending settle whose destination column sits before `column_index` did
+    // not shift in slot coordinates. It keeps its target, while the ease
+    // retargets whenever either current position or destination target shifted.
+    let dest_shifted = scrolling
+        .landing_focus
+        .and_then(|dest| strip.index_of(dest).ok())
+        .map_or(shift_current, |dest_idx| dest_idx > column_index);
+    if dest_shifted && let Some(settle) = &mut scrolling.settle {
+        *settle = shift_scroll(*settle);
+    }
+    let new_pos = scrolling.position;
+    let new_settle = scrolling.settle;
+    if (shift_current || dest_shifted)
+        && let (Some(old_target), Some(new_target)) = (old_settle, new_settle)
+    {
+        if let Some(ease) = &mut scrolling.ease {
+            retarget_settle_ease(ease, old_pos, old_target, new_pos, new_target, config);
+        } else if (new_target - new_pos).abs() < 0.5
+            && ((new_pos - old_pos) - (new_target - old_target)).abs() >= 1e-6
+        {
+            scrolling.ease = Some(SettleEase {
+                from: new_target,
+                start: 1.0,
+                elapsed: 0.0,
+                animation_speed: config.animation_speed(),
+                flick: None,
+            });
+        }
+    }
+}
+
 /// Shifts a strip, and any animation or scroll under way, `width` points
 /// left, so the columns after the column of `width` that `strip` just took at
 /// `insertion` keep their place on screen.
@@ -1349,36 +1443,9 @@ pub(crate) fn absorb_inserted_column(
     scrolling: Option<&mut Scrolling>,
     config: &Config,
 ) {
-    position.0.x -= width;
-    if let Some(target) = reposition {
-        target.0.x -= width;
-    }
-    let Some(scrolling) = scrolling else {
-        return;
-    };
-    let delta = -f64::from(width);
-    let old_pos = scrolling.position;
-    let old_settle = scrolling.settle;
-    scrolling.position += delta;
-    scrolling.anchor += delta;
-    scrolling.origin += delta;
-    // A pending settle whose destination column sits before `insertion` did
-    // not shift in slot coordinates. It keeps its target, and the ease
-    // retargets from the shifted position.
-    let dest_shifted = scrolling
-        .landing_focus
-        .and_then(|dest| strip.index_of(dest).ok())
-        .is_none_or(|dest_idx| dest_idx > insertion);
-    if dest_shifted && let Some(settle) = &mut scrolling.settle {
-        *settle += delta;
-    }
-    let new_pos = scrolling.position;
-    let new_settle = scrolling.settle;
-    if let (Some(ease), Some(old_target), Some(new_target)) =
-        (&mut scrolling.ease, old_settle, new_settle)
-    {
-        retarget_settle_ease(ease, old_pos, old_target, new_pos, new_target, config);
-    }
+    absorb_column_delta(
+        strip, insertion, width, true, None, position, reposition, scrolling, config,
+    );
 }
 
 /// Updates a running settle ease after the strip's position and/or target moved.

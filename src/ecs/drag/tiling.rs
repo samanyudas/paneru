@@ -617,7 +617,7 @@ pub(crate) enum NativeFrame {
     Deferred,
     Restored(Option<i32>),
     Settled,
-    Refused,
+    Refused(IVec2),
     KeptRefusal,
 }
 
@@ -708,10 +708,7 @@ impl TilingRestore<'_, '_> {
             && self.dropped.snaps(entity, now, frame.size(), None);
         let target =
             (engine || echo_at_slot).then(|| resize.map_or(managed.size(), |resize| resize.0));
-        let tile = self.displays.iter().any(|(display, dock)| {
-            is_macos_tile(margins.shown(frame), display.visible_bounds(dock))
-        }) || (frame.size() != managed.size()
-            && self.dropped.snaps(entity, now, frame.size(), target));
+        let tile = self.is_tile(entity, frame, managed, target, margins);
         let strip_x = strip.map(|(_, x)| x);
         let moving = reposition.is_some() || self.drags(entity, strip.map(|(strip, _)| strip));
         if let Some(refused) = start.and_then(NativeResizeStart::refused) {
@@ -795,7 +792,7 @@ impl TilingRestore<'_, '_> {
                 }
                 entity_commands.try_remove::<(ResizeMarker, RepositionMarker, VerifyWindowSize)>();
                 entity_commands.try_insert(start.with_phase(Phase::Refused { frame }));
-                return NativeFrame::Refused;
+                return NativeFrame::Refused(start.size);
             }
             // A size check of the restore can still be pending when the app
             // shows a frame beside the slot, so the wait starts then and
@@ -900,6 +897,77 @@ impl TilingRestore<'_, '_> {
             });
         }
         NativeFrame::Deferred
+    }
+
+    fn is_tile(
+        &self,
+        entity: Entity,
+        frame: IRect,
+        managed: IRect,
+        target: Option<IVec2>,
+        margins: Margins,
+    ) -> bool {
+        let now = self.time.elapsed();
+        self.displays.iter().any(|(display, dock)| {
+            is_macos_tile(margins.shown(frame), display.visible_bounds(dock))
+        }) || (frame.size() != managed.size()
+            && self.dropped.snaps(entity, now, frame.size(), target))
+    }
+
+    /// Checks whether a window whose `NativeResizeStart` was just superseded by
+    /// a sibling's same-pass widening is itself refusing that original restore
+    /// in this same update. Non-refusal frames preserve move-only outcomes
+    /// (`NativeFrame::Moved`, or `NativeFrame::Ordinary` when no active native
+    /// resize exists) so cross-display moves still trigger a Space membership
+    /// refresh while keeping the queued widening intact.
+    pub(crate) fn observe_superseded_refusal(
+        &self,
+        entity: Entity,
+        frame: IRect,
+        managed: IRect,
+        margins: Margins,
+        commands: &mut Commands,
+    ) -> NativeFrame {
+        let now = self.time.elapsed();
+        let Ok((_, resize, reposition, verifying, start)) = self.presented.get(entity) else {
+            return NativeFrame::Deferred;
+        };
+        let fallback = || {
+            if frame.size() == managed.size() {
+                NativeFrame::Moved
+            } else if start.is_none_or(|start| start.refused().is_some()) {
+                NativeFrame::Ordinary
+            } else {
+                NativeFrame::Deferred
+            }
+        };
+        if self.gesture.resizes(entity, now) {
+            return fallback();
+        }
+        let Some(&start) = start.filter(|start| start.refused().is_none()) else {
+            return fallback();
+        };
+        if !matches!(start.settlement(now), Some(Settlement::Refused))
+            || Self::blocks(&start, now, resize, reposition, verifying)
+            || (verifying && start.misses_only_height(frame))
+        {
+            return fallback();
+        }
+        let engine = resize.is_some() || verifying;
+        let echo_at_slot =
+            !engine && (frame.min - managed.min).abs().max_element() <= RESIZE_STEP_TOLERANCE;
+        let target =
+            (engine || echo_at_slot).then(|| resize.map_or(managed.size(), |resize| resize.0));
+        let tile = self.is_tile(entity, frame, managed, target, margins)
+            || start.tile == Some(frame.size());
+        if start.retile(tile, frame, now).is_some() || start.catching_up(frame, now).is_some() {
+            return fallback();
+        }
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<(ResizeMarker, RepositionMarker, VerifyWindowSize)>();
+            entity_commands.try_insert(start.with_phase(Phase::Refused { frame }));
+        }
+        NativeFrame::Refused(start.size)
     }
 
     pub(crate) fn retry(&self, entity: Entity, commands: &mut Commands) {
