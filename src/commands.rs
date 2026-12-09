@@ -32,9 +32,9 @@ use crate::ecs::scroll::{PageFocusRequest, PageGestureState, PageInFlight};
 use crate::ecs::tile_overrides::TileOverrides;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, FocusedMarker, ManualStripOffset,
-    MinimumHeight, NativeFullscreenMarker, PendingWidthSettlement, Position, RaiseWindow,
-    RepositionMarker, ResizeMotion, SelectedVirtualMarker, SpawnCommandsExt, StepPartners, Timeout,
-    Unmanaged, VerifyWindowSize, WidthAnchor, WidthRun, WindowProperties,
+    MinimumHeight, NativeFullscreenMarker, OversizedWidth, PendingWidthSettlement, Position,
+    RaiseWindow, RepositionMarker, ResizeMotion, SelectedVirtualMarker, SpawnCommandsExt,
+    StepPartners, Timeout, Unmanaged, VerifyWindowSize, WidthAnchor, WidthRun, WindowProperties,
 };
 use crate::events::{Event, InputEvent};
 use crate::manager::{Application, Display, Origin, Size, Window, WindowManager, origin_from};
@@ -1426,18 +1426,28 @@ fn resize_window(
 
     let strip = active_display.strip();
     let strip_entity = active_display.active_strip_entity();
+    let column_members = strip
+        .index_of(entity)
+        .ok()
+        .and_then(|idx| strip.get(idx).ok())
+        .map(|column| column.window_iter().collect::<Vec<_>>());
     if size.x > 0
         && size.y > 0
-        && let Some(column) = strip
-            .index_of(entity)
-            .ok()
-            .and_then(|idx| strip.get(idx).ok())
+        && let Some(members) = column_members.as_deref()
     {
         if let Some(ref mut undo) = drop_undo {
             undo.clear_for_strip(strip_entity);
         }
-        for member in column.window_iter() {
+        let oversized = next_ratio > 1.0;
+        for &member in members {
             clear_native_resize_start(&mut commands, member);
+            if let Ok(mut cmds) = commands.get_entity(member) {
+                if oversized {
+                    cmds.try_insert(OversizedWidth);
+                } else {
+                    cmds.try_remove::<OversizedWidth>();
+                }
+            }
         }
     }
     let anchor = width_anchor(
@@ -2513,10 +2523,12 @@ fn equalize_column(
 }
 
 /// Makes all columns in the active strip the same width as the focused window.
+#[allow(clippy::too_many_arguments)]
 fn balance_strip(
     mut messages: MessageReader<Event>,
     windows: Windows,
     active_display: ActiveDisplay,
+    oversized: Query<(), With<OversizedWidth>>,
     config: Res<Config>,
     mut drop_undo: Option<ResMut<crate::ecs::drag::DropUndo>>,
     mut commands: Commands,
@@ -2532,14 +2544,24 @@ fn balance_strip(
         return;
     };
     let strip = active_display.active_strip();
+    let viewport_width = active_display.actual_bounds(&config).width();
+    let allow_oversized =
+        strip.maximized(focused_entity).is_none() && oversized.contains(focused_entity);
     // A maximized window counts with the width it returns to.
     let focused_width = match strip.maximized(focused_entity) {
         Some(before) => Some(
             before
                 .width()
-                .of_viewport(active_display.actual_bounds(&config).width()),
+                .of_viewport(viewport_width)
+                .min(viewport_width),
         ),
-        None => windows.size(focused_entity).map(|s| s.x),
+        None => windows.size(focused_entity).map(|s| {
+            if allow_oversized {
+                s.x
+            } else {
+                s.x.min(viewport_width)
+            }
+        }),
     };
     let Some(focused_width) = focused_width else {
         return;
@@ -2554,6 +2576,13 @@ fn balance_strip(
         for entity in column.window_iter() {
             if let Some(size) = windows.size(entity).map(|size| size.with_x(focused_width)) {
                 resize_and_clear_native(&mut commands, entity, size);
+                if let Ok(mut cmds) = commands.get_entity(entity) {
+                    if allow_oversized {
+                        cmds.try_insert(OversizedWidth);
+                    } else {
+                        cmds.try_remove::<OversizedWidth>();
+                    }
+                }
                 resized_any = true;
             }
         }

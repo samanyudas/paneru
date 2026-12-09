@@ -692,6 +692,13 @@ pub struct WidthLimits {
     pub max: Option<i32>,
 }
 
+/// Marks a tiled window whose width was explicitly set wider than its
+/// display's tiling area (for example via `SetWidth(2.0)` or a width preset
+/// above `1.0`). Layout keeps such columns unclamped to the viewport width
+/// until a `<= 1.0` width command, display transfer, or unmanage clears it.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OversizedWidth;
+
 /// The stacked windows that took part in a height step with this window, the
 /// window that stepped or one it took height from or gave height to, each with
 /// the height it received, negative when it gave. A part of the step this

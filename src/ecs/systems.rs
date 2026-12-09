@@ -41,10 +41,10 @@ use crate::ecs::shared_edge::Slide;
 use crate::ecs::state::{PaneruState, SaveSession, StateFile};
 use crate::ecs::triggers::{adopt_refused_size, widen_column_siblings};
 use crate::ecs::{
-    ActiveWorkspaceMarker, Bounds, BruteforceWindows, FlashMessage, FocusedMarker, Initializing,
-    LowPowerMode, MaximumHeight, MinimumHeight, MissionControlActive, Position, PreLaunchFrame,
-    PresentedOrigin, ReadDisplayProperties, RestoreWindowState, Scrolling, SpawnCommandsExt,
-    SystemTheme, Unmanaged, WidthLimits, WidthRatio, WindowProperties,
+    ActiveWorkspaceMarker, Bounds, BruteforceWindows, DockPosition, FlashMessage, FocusedMarker,
+    Initializing, LowPowerMode, MaximumHeight, MinimumHeight, MissionControlActive, Position,
+    PreLaunchFrame, PresentedOrigin, ReadDisplayProperties, RestoreWindowState, Scrolling,
+    SpawnCommandsExt, SystemTheme, Unmanaged, WidthLimits, WidthRatio, WindowProperties,
 };
 use crate::events::{Event, InputEvent};
 use crate::manager::{
@@ -120,6 +120,7 @@ type NativeFrameWindows<'w, 's> = Query<
             Option<&'static MaximumHeight>,
             Option<&'static WidthLimits>,
             Option<&'static MaximizeRefused>,
+            Has<crate::ecs::OversizedWidth>,
         ),
     ),
     (
@@ -1253,13 +1254,14 @@ fn answer_foreign_move(
 pub(crate) fn window_frame_update(
     mut messages: MessageReader<Event>,
     mut windows: NativeFrameWindows,
-    mut workspaces: Query<(Entity, &mut LayoutStrip, &mut Position)>,
+    mut workspaces: Query<(Entity, &mut LayoutStrip, &mut Position, Option<&ChildOf>)>,
     rechecks: FrameRechecks,
     swipes: Query<&Scrolling>,
     tiling: TilingRestore,
     window_manager: Res<WindowManager>,
     drag: Res<DragState>,
-    displays: Query<&Display>,
+    displays: Query<(&Display, Option<&DockPosition>)>,
+    config: Res<Config>,
     mut native: ResMut<NativeMembership>,
     mut answers: Query<&mut ForeignMoveAnswers>,
     presented: Query<(&PresentedOrigin, Has<Slide>)>,
@@ -1312,10 +1314,10 @@ pub(crate) fn window_frame_update(
         };
         let strip = workspaces
             .iter()
-            .find(|(_, strip, _)| strip.contains(entity));
-        let strip_space = strip.map(|(_, strip, _)| strip.id());
+            .find(|(_, strip, _, _)| strip.contains(entity));
+        let strip_space = strip.map(|(_, strip, _, _)| strip.id());
         let tiled =
-            unmanaged.is_none() && strip.is_some_and(|(_, strip, _)| tiled_in(strip, entity));
+            unmanaged.is_none() && strip.is_some_and(|(_, strip, _, _)| tiled_in(strip, entity));
         let (native_resize, deferred, asked) =
             rechecks
                 .get(entity)
@@ -1345,7 +1347,7 @@ pub(crate) fn window_frame_update(
             || !(moved
                 || resized
                 || asked
-                || (tiled && tiling.due(entity, strip.map(|(_, strip, _)| strip))))
+                || (tiled && tiling.due(entity, strip.map(|(_, strip, _, _)| strip))))
         {
             continue;
         }
@@ -1409,7 +1411,7 @@ pub(crate) fn window_frame_update(
                 entity,
                 new_frame,
                 managed,
-                strip.map(|(_, strip, position)| (strip, position.0.x)),
+                strip.map(|(_, strip, position, _)| (strip, position.0.x)),
                 window.margins(),
                 &mut commands,
             )
@@ -1420,9 +1422,9 @@ pub(crate) fn window_frame_update(
             NativeFrame::Deferred => false,
             NativeFrame::Restored(strip_x) => {
                 if let Some(x) = strip_x
-                    && let Some((_, _, mut strip_position)) = workspaces
+                    && let Some((_, _, mut strip_position, _)) = workspaces
                         .iter_mut()
-                        .find(|(_, strip, _)| strip.contains(entity))
+                        .find(|(_, strip, _, _)| strip.contains(entity))
                 {
                     strip_position.0.x = x;
                 }
@@ -1451,6 +1453,8 @@ pub(crate) fn window_frame_update(
                     new_frame,
                     &mut windows,
                     &mut workspaces,
+                    &displays,
+                    &config,
                     &mut commands,
                 ) && let Some(ref mut undo) = drop_undo
                 {
@@ -1466,16 +1470,17 @@ pub(crate) fn window_frame_update(
                     // The user's edge resize of a maximized window ends
                     // maximize, and the window keeps the width it was given.
                     if tiling.user_resizes(entity) {
-                        if let Some((strip_entity, _, _)) = workspaces
-                            .iter()
-                            .find(|(_, strip, _)| strip.contains(entity) && tiled_in(strip, entity))
+                        if let Some((strip_entity, _, _, _)) =
+                            workspaces.iter().find(|(_, strip, _, _)| {
+                                strip.contains(entity) && tiled_in(strip, entity)
+                            })
                             && let Some(ref mut undo) = drop_undo
                         {
                             undo.clear_for_strip(strip_entity);
                         }
-                        if let Some((_, mut strip, _)) = workspaces
+                        if let Some((_, mut strip, _, _)) = workspaces
                             .iter_mut()
-                            .find(|(_, strip, _)| strip.maximized(entity).is_some())
+                            .find(|(_, strip, _, _)| strip.maximized(entity).is_some())
                         {
                             strip.unmaximize(entity, RestoreTo::Here);
                             commands.write_message(SaveSession);
@@ -1486,6 +1491,8 @@ pub(crate) fn window_frame_update(
                         new_frame,
                         &mut windows,
                         &mut workspaces,
+                        &displays,
+                        &config,
                         &mut commands,
                     ) && let Some(ref mut undo) = drop_undo
                     {
@@ -1523,8 +1530,8 @@ pub(crate) fn window_frame_update(
             let display_of = |frame: IRect| {
                 displays
                     .iter()
-                    .find(|display| display.bounds().contains(frame.center()))
-                    .map(Display::id)
+                    .find(|(display, _)| display.bounds().contains(frame.center()))
+                    .map(|(display, _)| display.id())
             };
             // Whether the engine has read the arrangement macOS has now. While
             // a display moves, macOS carries its windows before the engine
@@ -1538,7 +1545,7 @@ pub(crate) fn window_frame_update(
                     .collect();
                 let mut known: Vec<_> = displays
                     .iter()
-                    .map(|display| (display.id(), display.physical_bounds()))
+                    .map(|(display, _)| (display.id(), display.physical_bounds()))
                     .collect();
                 present.sort_by_key(|(id, _)| *id);
                 known.sort_by_key(|(id, _)| *id);
@@ -1659,98 +1666,186 @@ fn notified_windows(
     notified
 }
 
+#[allow(clippy::too_many_arguments)]
 fn adopt_native_size(
     entity: Entity,
     new_frame: IRect,
     windows: &mut NativeFrameWindows,
-    workspaces: &mut Query<(Entity, &mut LayoutStrip, &mut Position)>,
+    workspaces: &mut Query<(Entity, &mut LayoutStrip, &mut Position, Option<&ChildOf>)>,
+    displays: &Query<(&Display, Option<&DockPosition>)>,
+    config: &Config,
     commands: &mut Commands,
 ) -> Option<Entity> {
-    let Ok((
-        _,
-        _,
-        position,
-        mut bounds,
-        ..,
-        (minimum_height, maximum_height, width_limits, maximize_refused),
-    )) = windows.get_mut(entity)
-    else {
-        return None;
-    };
-    let active_strip = workspaces
-        .iter_mut()
-        .find(|(_, strip, _)| strip.contains(entity));
-    let tabbed = active_strip
-        .as_ref()
-        .is_some_and(|(_, strip, _)| strip.tabbed(entity));
+    let tabbed = workspaces
+        .iter()
+        .find(|(_, strip, _, _)| strip.contains(entity))
+        .is_some_and(|(_, strip, _, _)| strip.tabbed(entity));
 
-    // The window now has less height than its recorded minimum, so the
-    // app accepts less than it once refused.
-    if minimum_height.is_some_and(|minimum| new_frame.height() < minimum.0)
-        && let Ok(mut entity_commands) = commands.get_entity(entity)
-    {
-        entity_commands.try_remove::<MinimumHeight>();
-    }
-    if maximum_height.is_some_and(|maximum| new_frame.height() > maximum.0)
-        && let Ok(mut entity_commands) = commands.get_entity(entity)
-    {
-        entity_commands.try_remove::<MaximumHeight>();
-    }
-    // Likewise for a width past either recorded limit.
-    if let Some(limits) = width_limits
-        && (limits.min.is_some_and(|min| new_frame.width() < min)
-            || limits.max.is_some_and(|max| new_frame.width() > max))
-        && let Ok(mut entity_commands) = commands.get_entity(entity)
-    {
-        entity_commands.try_remove::<WidthLimits>();
-    }
-    if maximize_refused.is_some_and(|refused| refused.cleared_by(new_frame.width()))
-        && let Ok(mut entity_commands) = commands.get_entity(entity)
-    {
-        entity_commands.try_remove::<MaximizeRefused>();
-    }
-    let old_frame = IRect::from_corners(position.0, position.0 + bounds.0);
-    let size_changed = old_frame.size() != new_frame.size();
-    if size_changed {
-        if tabbed {
-            bounds.bypass_change_detection().0 = new_frame.size();
-        } else {
-            bounds.0 = new_frame.size();
+    let (old_frame, width_changed, size_changed, limits_cleared, active_entity_max) = {
+        let Ok((
+            _,
+            _,
+            position,
+            mut bounds,
+            ..,
+            (minimum_height, maximum_height, width_limits, maximize_refused, _),
+        )) = windows.get_mut(entity)
+        else {
+            return None;
+        };
+
+        let limits_cleared = width_limits.is_some_and(|limits| {
+            limits.min.is_some_and(|min| new_frame.width() < min)
+                || limits.max.is_some_and(|max| new_frame.width() > max)
+        });
+        let old_frame = IRect::from_corners(position.0, position.0 + bounds.0);
+        let width_changed = old_frame.width() != new_frame.width();
+        let size_changed = old_frame.size() != new_frame.size();
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            if minimum_height.is_some_and(|minimum| new_frame.height() < minimum.0) {
+                entity_commands.try_remove::<MinimumHeight>();
+            }
+            if maximum_height.is_some_and(|maximum| new_frame.height() > maximum.0) {
+                entity_commands.try_remove::<MaximumHeight>();
+            }
+            if limits_cleared {
+                entity_commands.try_remove::<WidthLimits>();
+            }
+            if maximize_refused.is_some_and(|refused| refused.cleared_by(new_frame.width())) {
+                entity_commands.try_remove::<MaximizeRefused>();
+            }
+            if width_changed {
+                entity_commands.try_remove::<crate::ecs::OversizedWidth>();
+            }
         }
-    }
+        if size_changed {
+            if tabbed {
+                bounds.bypass_change_detection().0 = new_frame.size();
+            } else {
+                bounds.0 = new_frame.size();
+            }
+        }
+        let active_entity_max = (!limits_cleared)
+            .then(|| width_limits.and_then(|limits| limits.max))
+            .flatten();
+        (
+            old_frame,
+            width_changed,
+            size_changed,
+            limits_cleared,
+            active_entity_max,
+        )
+    };
 
     // If the window was resized, shift LayoutStrip slightly to avoid moving right corner.
-    let Some((strip_entity, strip, mut strip_position)) = active_strip else {
+    let Some((strip_entity, strip, mut strip_position, strip_child)) = workspaces
+        .iter_mut()
+        .find(|(_, strip, _, _)| strip.contains(entity))
+    else {
         // Floating window, don't nudge the strip.
         return None;
     };
     let tiled_strip = (size_changed && tiled_in(&strip, entity)).then_some(strip_entity);
     if tabbed {
+        if width_changed && let Some(group) = strip.tab_group(entity) {
+            for member in group {
+                if let Ok(mut entity_commands) = commands.get_entity(member) {
+                    entity_commands.try_remove::<crate::ecs::OversizedWidth>();
+                }
+            }
+        }
         // Native tabs share a single layout slot. Keep the strip anchored
         // and let the tab sync/layout systems propagate the new size.
         return tiled_strip;
     }
 
-    if old_frame.min.x != new_frame.min.x {
-        let shift = (old_frame.size() - new_frame.size()).with_y(0);
+    if old_frame.min.x != new_frame.min.x && width_changed {
+        let viewport_width = strip_child
+            .and_then(|child| displays.get(child.parent()).ok())
+            .map_or(0, |(d, dock)| d.actual_display_bounds(dock, config).width());
+        let effective_width = adopted_row_width(
+            entity,
+            &strip,
+            windows,
+            viewport_width,
+            new_frame.width(),
+            limits_cleared,
+            active_entity_max,
+        );
         // Search marke: reposition_entity - Updating position directly to reduce jitter.
-        strip_position.0.x += shift.x;
+        strip_position.0.x += old_frame.width() - effective_width;
     }
 
     // When the user drags the top edge of a stacked window, we adjust the window above to
     // accomodate.
     let diff = old_frame.min.y - new_frame.min.y;
     if diff.abs() > 0
-        && let Some(above_entity) = workspaces
-            .iter()
-            .find(|(_, strip, _)| strip.contains(entity))
-            .and_then(|(_, strip, _)| strip.above(entity))
+        && let Some(above_entity) = strip.above(entity)
         && let Ok((_, _, _, mut above_bounds, ..)) = windows.get_mut(above_entity)
         && above_bounds.0.y - diff > 200
     {
         above_bounds.0.y -= diff;
     }
     tiled_strip
+}
+
+/// The width layout will render `entity` at after `adopt_native_size` adopts a
+/// native width change, using the same column sizing rules as layout so a
+/// left-edge resize keeps the right edge anchored.
+fn adopted_row_width(
+    entity: Entity,
+    strip: &LayoutStrip,
+    windows: &NativeFrameWindows,
+    viewport_width: i32,
+    new_width: i32,
+    limits_cleared: bool,
+    active_entity_max: Option<i32>,
+) -> i32 {
+    let column_width = strip
+        .index_of(entity)
+        .ok()
+        .and_then(|index| strip.get(index).ok())
+        .and_then(|column| {
+            column.effective_width(
+                viewport_width,
+                &|member| {
+                    windows
+                        .get(member)
+                        .ok()
+                        .map(|(_, _, pos, bounds, _, resize, ..)| {
+                            let size = resize.map_or(bounds.0, |r| bounds.0.with_x(r.0.x));
+                            IRect::from_corners(pos.0, pos.0 + size)
+                        })
+                },
+                &|member| {
+                    if member == entity && limits_cleared {
+                        WidthLimits::default()
+                    } else {
+                        windows
+                            .get(member)
+                            .ok()
+                            .and_then(|(.., (_, _, limits, _, _))| limits.copied())
+                            .unwrap_or_default()
+                    }
+                },
+                &|member| {
+                    member != entity
+                        && windows
+                            .get(member)
+                            .is_ok_and(|(.., (_, _, _, _, oversized))| oversized)
+                },
+            )
+        });
+    column_width.map_or_else(
+        || {
+            if viewport_width > 0 {
+                new_width.min(viewport_width)
+            } else {
+                new_width
+            }
+        },
+        |col_w| active_entity_max.map_or(col_w, |max| col_w.min(max)),
+    )
 }
 
 fn keep_refused_height(
@@ -1803,7 +1898,7 @@ fn sibling_width_limits(
             windows
                 .get(sibling)
                 .ok()
-                .and_then(|(.., (_, _, sibling_limits, _))| sibling_limits.copied())
+                .and_then(|(.., (_, _, sibling_limits, _, _))| sibling_limits.copied())
         })
         .unwrap_or_default()
 }
@@ -1821,6 +1916,7 @@ fn column_effective_width(
                 0,
                 &|member| sibling_layout_frame(member, windows, updated_resizes),
                 &|member| sibling_width_limits(member, windows, updated_limits),
+                &|_| false,
             )
         })
 }
@@ -1831,12 +1927,12 @@ fn adopt_refused_frame(
     expected_size: Size,
     new_frame: IRect,
     windows: &mut NativeFrameWindows,
-    workspaces: &Query<(Entity, &mut LayoutStrip, &mut Position)>,
+    workspaces: &Query<(Entity, &mut LayoutStrip, &mut Position, Option<&ChildOf>)>,
     updated_limits: &mut std::collections::HashMap<Entity, WidthLimits>,
     updated_resizes: &mut std::collections::HashMap<Entity, Option<Size>>,
     commands: &mut Commands,
 ) {
-    let column = workspaces.iter().find_map(|(_, strip, _)| {
+    let column = workspaces.iter().find_map(|(_, strip, _, _)| {
         strip
             .index_of(entity)
             .ok()
@@ -1845,7 +1941,7 @@ fn adopt_refused_frame(
     let old_col_width =
         column_effective_width(column.as_ref(), windows, updated_limits, updated_resizes);
     let refusal = windows.get_mut(entity).ok().map(
-        |(_, window, mut position, mut bounds, _, resize, .., (_, _, limits, _))| {
+        |(_, window, mut position, mut bounds, _, resize, .., (_, _, limits, _, _))| {
             if position.0 != new_frame.min {
                 position.0 = new_frame.min;
             }

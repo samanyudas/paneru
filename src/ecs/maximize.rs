@@ -527,7 +527,10 @@ pub(crate) fn restore_tiled(
     debug!("restoring maximized window {entity}");
     commands.write_message(SaveSession);
     let size = Size::new(
-        restored.width.of_viewport(viewport.width()),
+        restored
+            .width
+            .of_viewport(viewport.width())
+            .min(viewport.width()),
         restored.height.map_or(viewport.height(), |height| {
             height.of_viewport(viewport.height())
         }),
@@ -535,7 +538,7 @@ pub(crate) fn restore_tiled(
     for member in members {
         if let Ok(mut entity_commands) = commands.get_entity(member) {
             entity_commands
-                .try_remove::<ResizeMarker>()
+                .try_remove::<(ResizeMarker, crate::ecs::OversizedWidth)>()
                 .try_insert(Bounds(size));
         }
     }

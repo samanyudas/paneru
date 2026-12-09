@@ -2493,3 +2493,41 @@ fn test_startup_restore_respects_stack_width_limits_for_view_offset() {
         "restored column after capped/uncapped stack must keep saved view x=400 instead of measuring the stack at 300px"
     );
 }
+
+/// Restoring a session whose saved width share exceeds 1.0 (for example from a
+/// wider display or prior un-clamped save) must clamp the restored column to
+/// the target display's tiling width instead of resizing it past the display.
+#[test]
+fn restoring_an_oversized_saved_width_clamps_to_the_display_tiling_width() {
+    use crate::ecs::layout::ViewportShare;
+
+    let options = MainOptions {
+        padding_left: Some(3),
+        padding_right: Some(3),
+        ..MainOptions::default()
+    };
+    let config: Config = (options, vec![]).into();
+    let expected_width = TEST_DISPLAY_WIDTH - 6;
+    let mut harness = TestHarness::new().with_config(config).with_window(0, |w| {
+        w.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, 600, 700);
+    });
+    harness.settle();
+
+    let state = state_with_strips(vec![SavedStrip {
+        view: None,
+        virtual_index: 0,
+        columns: vec![SavedColumn::Single(SavedWindow {
+            width: Some(ViewportShare::of(2042, 1914)),
+            ..saved_window(0)
+        })],
+    }]);
+    harness.world().insert_resource(state);
+    harness.world().trigger(RestoreWindowState);
+    harness.advance(Duration::from_secs(2));
+
+    assert_eq!(
+        harness.mock_state.ax_frame(0).width(),
+        expected_width,
+        "restored window must clamp saved >1.0 share to display tiling width {expected_width}"
+    );
+}

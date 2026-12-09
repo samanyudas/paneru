@@ -785,7 +785,9 @@ pub(crate) fn plan(home: CGDirectDisplayID, remembered: &Home, now: &Topology) -
             let Some(target) = target else {
                 return Plan::Wait;
             };
-            let width = width.of_viewport(display.viewport.width());
+            let width = width
+                .of_viewport(display.viewport.width())
+                .min(display.viewport.width());
             let owns_width = crosses || remembered.returning;
             let resize = owns_width
                 && windows
@@ -1365,5 +1367,29 @@ mod tests {
             .windows(Some(strip), &[b], HALF);
         assert!(!home(&[&[a]]).has_live_windows(&now));
         assert!(home(&[&[a], &[b]]).has_live_windows(&now));
+    }
+
+    #[test]
+    fn plan_clamps_an_oversized_remembered_width_to_the_target_viewport() {
+        let [a, strip, other_strip] = entities(3)[..] else {
+            panic!()
+        };
+        let mut remembered = home(&[&[a]]);
+        remembered.strips[0].columns[0].width = ViewportShare::of(2042, 1914);
+        let now = Topology::default()
+            .display(HOME, Some(strip))
+            .display(OTHER, Some(other_strip))
+            .strip(strip, HOME, OTHER_SPACE)
+            .strip(other_strip, OTHER, SPACE)
+            .windows(Some(other_strip), &[a], HALF);
+
+        let Plan::Apply(arrivals) = plan(HOME, &remembered, &now) else {
+            panic!("expected Plan::Apply");
+        };
+        assert_eq!(arrivals.len(), 1);
+        assert_eq!(
+            arrivals[0].size,
+            Some(Size::new(viewport().width(), viewport().height()))
+        );
     }
 }

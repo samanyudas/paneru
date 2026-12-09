@@ -167,6 +167,7 @@ fn check_strip_invariants(
         &|_| None,
         &|_| FALLBACK_TOP_BAR_HEIGHT,
         &|_| WidthLimits::default(),
+        &|_| false,
     );
     if frames.len() != all.len() {
         return Err(format!(
@@ -1152,6 +1153,7 @@ fn bug_repro_stack_wider_under_narrower_leaves_horizontal_gap() {
             &|_| None,
             &|_| FALLBACK_TOP_BAR_HEIGHT,
             &|_| WidthLimits::default(),
+            &|_| false,
         )
         .into_iter()
         .collect();
@@ -1180,6 +1182,7 @@ fn bug_repro_binpack_heights_drops_remainder_pixels() {
         &|_| None,
         &|_| FALLBACK_TOP_BAR_HEIGHT,
         &|_| WidthLimits::default(),
+        &|_| false,
     );
     let total_height: i32 = frames.iter().map(|(_, f)| f.height()).sum();
     assert_eq!(total_height, 800);
