@@ -251,9 +251,17 @@ fn apply(
                 .ok()
                 .and_then(|index| strip.get(index).ok())
                 .map_or_else(|| vec![entity], |column| column.window_iter().collect());
+            let oversized = ratio > 1.0;
             for member in members {
                 if let Some(size) = windows.size(member) {
                     commands.resize_entity(member, size.with_x(width));
+                }
+                if let Ok(mut entity_commands) = commands.get_entity(member) {
+                    if oversized {
+                        entity_commands.try_insert(crate::ecs::OversizedWidth);
+                    } else {
+                        entity_commands.try_remove::<crate::ecs::OversizedWidth>();
+                    }
                 }
             }
             commands.reshuffle_around(entity);

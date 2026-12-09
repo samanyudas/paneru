@@ -352,7 +352,7 @@ pub(crate) fn size_for_arrival(member: Entity, bounds: Size, commands: &mut Comm
     // height would mislead every reader of the moving frame.
     if let Ok(mut entity_commands) = commands.get_entity(member) {
         entity_commands
-            .try_remove::<crate::ecs::ResizeMarker>()
+            .try_remove::<(crate::ecs::ResizeMarker, crate::ecs::OversizedWidth)>()
             .try_insert((
                 crate::ecs::Bounds(bounds),
                 crate::ecs::VerifyWindowSize::default(),
@@ -518,6 +518,9 @@ pub(crate) fn apply_width_ratios(
     for (entity, ratio) in ratios {
         if world.get::<Unmanaged>(entity).is_some() {
             continue;
+        }
+        if let Ok(mut entity_commands) = world.commands().get_entity(entity) {
+            entity_commands.try_remove::<crate::ecs::OversizedWidth>();
         }
         let Some(size) = pending_size(world, entity) else {
             continue;

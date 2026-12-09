@@ -623,14 +623,18 @@ pub(super) fn restore_window_state(
             let frame = |entity| {
                 let mut frame = ctx.windows.moving_frame(entity)?;
                 if let Some(width) = plan.widths.get(&entity) {
-                    frame.max.x = frame.min.x + width.of_viewport(viewport.width());
+                    frame.max.x =
+                        frame.min.x + width.of_viewport(viewport.width()).min(viewport.width());
                 }
                 Some(frame)
             };
             let (_, x) = strip
-                .column_positions_with_limits(&frame, viewport.width(), |entity| {
-                    width_limits.get(entity).copied().unwrap_or_default()
-                })
+                .column_positions_with_limits(
+                    &frame,
+                    viewport.width(),
+                    |entity| width_limits.get(entity).copied().unwrap_or_default(),
+                    |_| false,
+                )
                 .find(|(column, _)| column.position_of(anchor).is_some())?;
             Some((anchor, display.bounds().min.x + view.x - x))
         });
@@ -667,7 +671,10 @@ pub(super) fn restore_window_state(
             {
                 ctx.commands.resize_entity(
                     entity,
-                    Size::new(width.of_viewport(viewport.width()), frame.height()),
+                    Size::new(
+                        width.of_viewport(viewport.width()).min(viewport.width()),
+                        frame.height(),
+                    ),
                 );
             }
         }

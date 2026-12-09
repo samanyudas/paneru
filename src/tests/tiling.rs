@@ -4543,3 +4543,347 @@ floating = false
         .sum();
     assert_eq!(total_columns, 5);
 }
+
+/// A window already wider than its display's tiling area when the engine starts
+/// (for example a 2042-pt window from a 2048-pt display landing on a 1920-pt
+/// display with 3-pt padding) must clamp to the display's tiling width.
+#[test]
+fn a_window_wider_than_its_display_at_startup_fits_the_tiling_area() {
+    let options = MainOptions {
+        padding_left: Some(3),
+        padding_right: Some(3),
+        ..MainOptions::default()
+    };
+    let config: Config = (options, vec![]).into();
+    let mut harness = TestHarness::new().with_config(config).with_window(0, |w| {
+        w.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, TEST_DISPLAY_WIDTH + 128, 700);
+    });
+    harness.advance(Duration::from_secs(2));
+
+    let expected_width = TEST_DISPLAY_WIDTH - 6;
+    assert_eq!(
+        harness.mock_state.ax_frame(0).width(),
+        expected_width,
+        "startup tiled window must not exceed display tiling width {expected_width}"
+    );
+}
+
+/// A tiled window whose app widens it past the display's tiling area via a
+/// native resize must be clamped back to the display's tiling width.
+#[test]
+fn an_app_widening_a_tiled_window_past_the_display_is_clamped_back() {
+    let options = MainOptions {
+        padding_left: Some(3),
+        padding_right: Some(3),
+        ..MainOptions::default()
+    };
+    let config: Config = (options, vec![]).into();
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_windows(1)
+        .with_focused_window(0);
+    harness.advance(Duration::from_secs(2));
+
+    let expected_width = TEST_DISPLAY_WIDTH - 6;
+    harness.mock_state.update_window(0, |window| {
+        window.frame = IRect::new(3, TEST_MENUBAR_HEIGHT, 3 + TEST_DISPLAY_WIDTH + 128, 700);
+    });
+    harness.run(vec![Event::WindowResized { window_id: 0 }]);
+    harness.advance(Duration::from_secs(2));
+
+    assert_eq!(
+        harness.mock_state.ax_frame(0).width(),
+        expected_width,
+        "app-driven widen past the tiling area must clamp back to {expected_width}"
+    );
+}
+
+/// A window whose own minimum width exceeds the display's tiling area records
+/// `WidthLimits.min` after refusing the viewport clamp and settles without
+/// looping.
+#[test]
+fn a_window_refusing_to_shrink_below_viewport_width_settles_without_looping() {
+    let min_width = TEST_DISPLAY_WIDTH + 100;
+    let options = MainOptions {
+        padding_left: Some(3),
+        padding_right: Some(3),
+        ..MainOptions::default()
+    };
+    let config: Config = (options, vec![]).into();
+    let mut harness = TestHarness::new().with_config(config).with_window(0, |w| {
+        w.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, min_width, 700);
+        w.minimum_size = Some(crate::manager::Size::new(min_width, 300));
+    });
+    harness.advance(Duration::from_secs(3));
+
+    let entity = find_window_entity(0, harness.world());
+    assert_eq!(
+        harness.mock_state.ax_frame(0).width(),
+        min_width,
+        "window must keep its app-enforced minimum width"
+    );
+    assert_eq!(
+        harness
+            .world()
+            .get::<crate::ecs::WidthLimits>(entity)
+            .and_then(|limits| limits.min),
+        Some(min_width),
+        "refused viewport clamp must record WidthLimits.min"
+    );
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::VerifyWindowSize>(entity)
+            .is_none(),
+        "size verification must settle instead of retrying forever"
+    );
+}
+
+/// A window opening on an inactive narrower display while a wider display is
+/// active must be clamped to the narrower display's tiling width, not the
+/// active display's.
+#[test]
+fn a_new_window_opening_on_an_inactive_narrower_display_fits_that_display() {
+    const WIDE_WIDTH: i32 = 2048;
+    const NARROW_WIDTH: i32 = 1920;
+    const NARROW_DISPLAY_ID: u32 = 2;
+    const NARROW_SPACE_ID: u64 = 200;
+
+    let options = MainOptions {
+        padding_left: Some(3),
+        padding_right: Some(3),
+        ..MainOptions::default()
+    };
+    let config: Config = (options, vec![]).into();
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_display(
+            TEST_DISPLAY_ID,
+            IRect::new(0, 0, WIDE_WIDTH, 1286),
+            vec![TEST_WORKSPACE_ID],
+        )
+        .with_display(
+            NARROW_DISPLAY_ID,
+            IRect::new(-NARROW_WIDTH, 0, 0, 1050),
+            vec![NARROW_SPACE_ID],
+        )
+        .with_windows(1)
+        .with_focused_window(0);
+    harness.advance(Duration::from_secs(2));
+
+    let opened = IRect::new(
+        -NARROW_WIDTH,
+        TEST_MENUBAR_HEIGHT,
+        -NARROW_WIDTH + (WIDE_WIDTH - 6),
+        700,
+    );
+    let window = harness
+        .mock_state
+        .spawn_window(TEST_PROCESS_ID, NARROW_SPACE_ID, 1, opened);
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.advance(Duration::from_secs(2));
+
+    let expected_width = NARROW_WIDTH - 6;
+    assert_eq!(
+        harness.mock_state.ax_frame(1).width(),
+        expected_width,
+        "window on inactive narrower display must clamp to {expected_width}, not the active display's {}",
+        WIDE_WIDTH - 6
+    );
+}
+
+/// Sol R1 S1: a settled `SetWidth(>1.0)` keeps its oversized exemption through
+/// height-only changes, but an unsolicited native width resize clears the
+/// exemption and clamps the column back to the display's tiling width.
+#[test]
+fn an_app_widening_after_explicit_oversized_width_is_clamped_back() {
+    let options = MainOptions {
+        padding_left: Some(3),
+        padding_right: Some(3),
+        animation_speed: Some(10000.0),
+        ..MainOptions::default()
+    };
+    let config: Config = (options, vec![]).into();
+    let tiling_width = TEST_DISPLAY_WIDTH - 6;
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_windows(1)
+        .with_focused_window(0);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::SetWidth(1.25)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(2));
+    let settled = harness.mock_state.ax_frame(0);
+    assert!(
+        settled.width() > tiling_width,
+        "explicit SetWidth(1.25) should settle wider than {tiling_width}, got {}",
+        settled.width()
+    );
+
+    // An app-driven native width widening must clear OversizedWidth and clamp.
+    harness.mock_state.update_window(0, |window| {
+        window.frame = IRect::new(
+            settled.min.x,
+            settled.min.y,
+            settled.min.x + settled.width() + 256,
+            settled.max.y,
+        );
+    });
+    harness.run(vec![Event::WindowResized { window_id: 0 }]);
+    harness.advance(Duration::from_secs(2));
+
+    assert_eq!(
+        harness.mock_state.ax_frame(0).width(),
+        tiling_width,
+        "native width resize after SetWidth(1.25) must clear OversizedWidth and clamp to {tiling_width}"
+    );
+}
+
+/// Sol R1 S2: a new window with a fixed width rule opening on an inactive
+/// narrower display gets that ratio of the target display's tiling width, not
+/// the active display's.
+#[test]
+fn a_width_rule_on_an_inactive_narrower_display_uses_that_displays_width() {
+    const WIDE_WIDTH: i32 = 2048;
+    const NARROW_WIDTH: i32 = 1920;
+    const NARROW_DISPLAY_ID: u32 = 2;
+    const NARROW_SPACE_ID: u64 = 200;
+
+    let options = MainOptions {
+        padding_left: Some(3),
+        padding_right: Some(3),
+        ..MainOptions::default()
+    };
+    let mut rule = WindowParams::new("^Window 1$", None);
+    rule.width = Some(InitialWindowWidth::Ratio(0.5));
+    let config: Config = (options, vec![rule]).into();
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_display(
+            TEST_DISPLAY_ID,
+            IRect::new(0, 0, WIDE_WIDTH, 1286),
+            vec![TEST_WORKSPACE_ID],
+        )
+        .with_display(
+            NARROW_DISPLAY_ID,
+            IRect::new(-NARROW_WIDTH, 0, 0, 1050),
+            vec![NARROW_SPACE_ID],
+        )
+        .with_windows(1)
+        .with_focused_window(0);
+    harness.advance(Duration::from_secs(2));
+
+    let opened = IRect::new(-NARROW_WIDTH, TEST_MENUBAR_HEIGHT, -NARROW_WIDTH + 600, 700);
+    let window = harness
+        .mock_state
+        .spawn_window(TEST_PROCESS_ID, NARROW_SPACE_ID, 1, opened);
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.advance(Duration::from_secs(2));
+
+    assert_eq!(
+        harness.mock_state.ax_frame(1).width(),
+        (NARROW_WIDTH - 6) / 2,
+        "width = 0.5 rule on inactive 1914-pt display must yield 957 pt, not 1021 pt"
+    );
+}
+
+/// Sol R1 S3: widening a viewport-wide tiled window from its left edge must not
+/// leave the strip shifted left after layout clamps the width back to the
+/// viewport.
+#[test]
+fn dragging_the_left_edge_past_the_viewport_keeps_the_right_edge_anchored() {
+    let options = MainOptions {
+        padding_left: Some(3),
+        padding_right: Some(3),
+        animation_speed: Some(10000.0),
+        ..MainOptions::default()
+    };
+    let config: Config = (options, vec![]).into();
+    let tiling_width = TEST_DISPLAY_WIDTH - 6;
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_window(0, |w| {
+            w.frame = IRect::new(3, TEST_MENUBAR_HEIGHT, 3 + tiling_width, 700);
+        })
+        .with_focused_window(0);
+    harness.advance(Duration::from_secs(2));
+    let before = harness.mock_state.ax_frame(0);
+    assert_eq!(before.min.x, 3);
+    assert_eq!(before.width(), tiling_width);
+
+    // Move left edge 128 pt outward while keeping the right edge fixed.
+    harness.mock_state.update_window(0, |window| {
+        window.frame = IRect::new(before.min.x - 128, before.min.y, before.max.x, before.max.y);
+    });
+    harness.run(vec![Event::WindowResized { window_id: 0 }]);
+    harness.advance(Duration::from_secs(2));
+
+    let after = harness.mock_state.ax_frame(0);
+    assert_eq!(after.width(), tiling_width);
+    assert_eq!(
+        after.min.x, before.min.x,
+        "left edge must stay at {} instead of shifting left to {}",
+        before.min.x, after.min.x
+    );
+    assert_eq!(after.max.x, before.max.x);
+
+    // Lower row in a stack widened past the viewport from its left edge must
+    // also keep its right edge anchored when layout restores it to the top
+    // row's narrower column width (Sol R2 S3).
+    let options = MainOptions {
+        padding_left: Some(3),
+        padding_right: Some(3),
+        animation_speed: Some(10000.0),
+        ..MainOptions::default()
+    };
+    let stack_width = 600;
+    let mut stack_harness = TestHarness::new()
+        .with_config((options, vec![]).into())
+        .with_window(0, |w| {
+            w.frame = IRect::new(3, TEST_MENUBAR_HEIGHT, 3 + stack_width, 700);
+        })
+        .with_window(1, |w| {
+            w.frame = IRect::new(
+                3 + stack_width,
+                TEST_MENUBAR_HEIGHT,
+                3 + 2 * stack_width,
+                700,
+            );
+        });
+    stack_harness.settle();
+    stack_harness.mock_state.focus_window(1);
+    stack_harness.settle();
+    stack_harness.run(vec![Event::Command {
+        command: Command::Window(Operation::Stack(Side::West)),
+    }]);
+    stack_harness.advance(Duration::from_secs(2));
+    let before_upper = stack_harness.mock_state.ax_frame(0);
+    let before_lower = stack_harness.mock_state.ax_frame(1);
+    assert!(
+        before_lower.min.y > before_upper.min.y,
+        "window 1 must be the lower row in the stack ({before_upper:?} vs {before_lower:?})"
+    );
+    assert_eq!(before_lower.width(), stack_width);
+
+    stack_harness.mock_state.update_window(1, |window| {
+        window.frame = IRect::new(
+            before_lower.max.x - (tiling_width + 128),
+            before_lower.min.y,
+            before_lower.max.x,
+            before_lower.max.y,
+        );
+    });
+    stack_harness.run(vec![Event::WindowResized { window_id: 1 }]);
+    stack_harness.advance(Duration::from_secs(2));
+
+    let after_lower = stack_harness.mock_state.ax_frame(1);
+    assert_eq!(after_lower.width(), stack_width);
+    assert_eq!(
+        after_lower.max.x, before_lower.max.x,
+        "lower stack row right edge must stay at {} instead of shifting left to {}",
+        before_lower.max.x, after_lower.max.x
+    );
+}

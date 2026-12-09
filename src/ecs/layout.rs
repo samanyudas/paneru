@@ -27,10 +27,10 @@ use crate::ecs::workspace::{PreviousStripPosition, RestoreFocusMarker, SnapStrip
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, DockPosition, EnsureVisibleMarker, FocusedMarker, Initializing,
     LayoutPosition, ManualStripOffset, MaximumHeight, MinimumHeight, MouseHeldMarker,
-    PlaceAfterArrival, Position, PresentedOrigin, RefitAfterRemoval, RepositionMarker,
-    ReshuffleAroundMarker, ResizeMarker, Scrolling, SelectedVirtualMarker, SkipReshuffle,
-    SpawnCommandsExt, TopBarHeight, TopBarRetry, Unmanaged, VerifyWindowSize, ViewportMoved,
-    WidthAnchor, WidthLimits, WidthRun,
+    OversizedWidth, PlaceAfterArrival, Position, PresentedOrigin, RefitAfterRemoval,
+    RepositionMarker, ReshuffleAroundMarker, ResizeMarker, Scrolling, SelectedVirtualMarker,
+    SkipReshuffle, SpawnCommandsExt, TopBarHeight, TopBarRetry, Unmanaged, VerifyWindowSize,
+    ViewportMoved, WidthAnchor, WidthLimits, WidthRun,
 };
 use crate::errors::{Error, Result};
 use crate::events::Event;
@@ -920,34 +920,45 @@ impl Column {
 
     /// The horizontal width `self` occupies when laid out with
     /// `get_width_limits`: `viewport_width` for a maximized column, otherwise
-    /// the widest rendered member after applying [`column_width`] and
-    /// per-member maximum width caps. Returns `None` when no top member has a
-    /// frame.
-    pub(crate) fn effective_width<W, L>(
+    /// the widest rendered member after clamping non-oversized, non-fullscreen
+    /// columns to `viewport_width` (when `viewport_width > 0`), applying
+    /// [`column_width`], and per-member maximum width caps. Returns `None`
+    /// when no top member has a frame.
+    pub(crate) fn effective_width<W, L, O>(
         &self,
         viewport_width: i32,
         get_window_frame: &W,
         get_width_limits: &L,
+        allow_oversized: &O,
     ) -> Option<i32>
     where
         W: Fn(Entity) -> Option<IRect>,
         L: Fn(Entity) -> WidthLimits,
+        O: Fn(Entity) -> bool,
     {
         match self {
             Column::Maximized(_) => Some(viewport_width),
             Column::Single(entity) | Column::Fullscreen(entity) => {
                 let width = get_window_frame(*entity)?.width();
                 let limits = get_width_limits(*entity);
-                let col_w = width.max(limits.min.unwrap_or(0));
+                let cap = if matches!(self, Column::Fullscreen(_)) {
+                    0
+                } else {
+                    viewport_width
+                };
+                let base = clamp_column_base_width(width, cap, allow_oversized(*entity));
+                let col_w = base.max(limits.min.unwrap_or(0));
                 Some(limits.max.map_or(col_w, |max| max.min(col_w)))
             }
             Column::Tabs(tabs) => {
                 let top = *tabs.first()?;
                 let width = get_window_frame(top)?.width();
+                let oversized = tabs.iter().any(|entity| allow_oversized(*entity));
+                let base = clamp_column_base_width(width, viewport_width, oversized);
                 let col_w = tabs
                     .iter()
                     .filter_map(|entity| get_width_limits(*entity).min)
-                    .fold(width, i32::max);
+                    .fold(base, i32::max);
                 Some(
                     get_width_limits(top)
                         .max
@@ -955,7 +966,13 @@ impl Column {
                 )
             }
             Column::Stack(items) => {
-                let col_w = column_width(items, get_window_frame, get_width_limits)?;
+                let col_w = column_width(
+                    items,
+                    viewport_width,
+                    get_window_frame,
+                    get_width_limits,
+                    allow_oversized,
+                )?;
                 items
                     .iter()
                     .filter_map(StackItem::top)
@@ -1927,6 +1944,7 @@ impl LayoutStrip {
             &|_| None,
             &|_| FALLBACK_TOP_BAR_HEIGHT,
             &|_| WidthLimits::default(),
+            &|_| false,
         )
         .into_iter()
     }
@@ -1935,10 +1953,12 @@ impl LayoutStrip {
     /// height below which a stacked window must not be squeezed, and
     /// `get_top_bar_height` the top bar a stack too tall for its column keeps
     /// visible. See [`overlapping_rows`]. A maximized column takes the whole
-    /// `viewport`, whatever its window's frame.
-    #[allow(clippy::too_many_lines)]
+    /// `viewport`, whatever its window's frame. Non-fullscreen columns that
+    /// have not opted into an oversized width are capped at `viewport.x`
+    /// before per-window minimum widths apply.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     #[instrument(level = Level::TRACE, skip_all, fields(viewport))]
-    pub fn relative_positions_with_minimums<W, M, X, T, L>(
+    pub fn relative_positions_with_minimums<W, M, X, T, L, O>(
         &self,
         viewport: Size,
         get_window_frame: &W,
@@ -1946,6 +1966,7 @@ impl LayoutStrip {
         get_maximum_height: &X,
         get_top_bar_height: &T,
         get_width_limits: &L,
+        allow_oversized: &O,
     ) -> Vec<(Entity, IRect)>
     where
         W: Fn(Entity) -> Option<IRect>,
@@ -1953,6 +1974,7 @@ impl LayoutStrip {
         X: Fn(Entity) -> Option<i32>,
         T: Fn(Entity) -> i32,
         L: Fn(Entity) -> WidthLimits,
+        O: Fn(Entity) -> bool,
     {
         let layout_strip_height = viewport.y;
         let mut output = Vec::with_capacity(self.columns.len());
@@ -1969,8 +1991,15 @@ impl LayoutStrip {
                 if effective_floor <= layout_strip_height {
                     if let Some(mut frame) = get_window_frame(*entity) {
                         let limits = get_width_limits(*entity);
+                        let cap = if matches!(column, Column::Fullscreen(_)) {
+                            0
+                        } else {
+                            viewport.x
+                        };
+                        let base =
+                            clamp_column_base_width(frame.width(), cap, allow_oversized(*entity));
                         // Apply minimum first (matching `column_width`), then maximum cap.
-                        let col_w = frame.width().max(limits.min.unwrap_or(0));
+                        let col_w = base.max(limits.min.unwrap_or(0));
                         let width = limits.max.map_or(col_w, |max| max.min(col_w));
                         let height = max_h
                             .map_or(layout_strip_height, |max| layout_strip_height.min(max))
@@ -2122,8 +2151,18 @@ impl LayoutStrip {
                 stacked_rows(&heights)
             };
 
-            let Some(column_width) = column_width(&items, get_window_frame, get_width_limits)
-            else {
+            let cap = if matches!(column, Column::Fullscreen(_)) {
+                0
+            } else {
+                viewport.x
+            };
+            let Some(column_width) = column_width(
+                &items,
+                cap,
+                get_window_frame,
+                get_width_limits,
+                allow_oversized,
+            ) else {
                 continue;
             };
 
@@ -2159,21 +2198,27 @@ impl LayoutStrip {
     /// matches [`Self::relative_positions_with_minimums`]. A maximized column
     /// is `viewport_width` wide.
     #[instrument(level = Level::TRACE, skip_all)]
-    pub fn column_positions_with_limits<W, L>(
+    pub fn column_positions_with_limits<W, L, O>(
         &self,
         get_window_frame: &W,
         viewport_width: i32,
         get_width_limits: L,
+        allow_oversized: O,
     ) -> impl Iterator<Item = (&Column, i32)>
     where
         W: Fn(Entity) -> Option<IRect>,
         L: Fn(Entity) -> WidthLimits,
+        O: Fn(Entity) -> bool,
     {
         let mut left_edge = 0;
 
         self.columns().filter_map(move |column| {
-            let width =
-                column.effective_width(viewport_width, get_window_frame, &get_width_limits)?;
+            let width = column.effective_width(
+                viewport_width,
+                get_window_frame,
+                &get_width_limits,
+                &allow_oversized,
+            )?;
             let position = left_edge;
             left_edge += width;
             Some((column, position))
@@ -2439,6 +2484,16 @@ impl std::fmt::Display for LayoutStrip {
     }
 }
 
+/// Caps `width` at `viewport_width` when `viewport_width > 0` and the column
+/// has not opted into an oversized width.
+fn clamp_column_base_width(width: i32, viewport_width: i32, allow_oversized: bool) -> i32 {
+    if viewport_width > 0 && !allow_oversized {
+        width.min(viewport_width)
+    } else {
+        width
+    }
+}
+
 /// The width every window in a column shares: the master's (top item's), so a
 /// window stacked onto a master of a different width resizes to match it
 /// instead of keeping its own width. [`Column::effective_width`] and
@@ -2446,16 +2501,20 @@ impl std::fmt::Display for LayoutStrip {
 /// widest rendered member after applying this width and per-member maximum
 /// caps. A member at the widest width it accepts does not set the column width,
 /// and keeps its own width at the left edge, leaving the rest of the column
-/// empty. A member that refused anything narrower widens the column to its
-/// minimum.
-fn column_width<W, L>(
+/// empty. Non-oversized columns are capped at `viewport_width` (when positive)
+/// before folding member minimums, so a member that refused anything narrower
+/// widens the column to its minimum.
+fn column_width<W, L, O>(
     items: &[StackItem],
+    viewport_width: i32,
     get_window_frame: &W,
     get_width_limits: &L,
+    allow_oversized: &O,
 ) -> Option<i32>
 where
     W: Fn(Entity) -> Option<IRect>,
     L: Fn(Entity) -> WidthLimits,
+    O: Fn(Entity) -> bool,
 {
     let widths = items
         .iter()
@@ -2463,21 +2522,26 @@ where
         .filter_map(|entity| {
             let width = get_window_frame(entity)?.width();
             let at_widest = get_width_limits(entity).max.is_some_and(|max| width >= max);
-            Some((width, at_widest))
+            Some((entity, width, at_widest))
         })
         .collect::<Vec<_>>();
-    let width = widths
+    let (width_owner, width) = widths
         .iter()
-        .find(|(_, at_widest)| !at_widest)
+        .find(|(_, _, at_widest)| !at_widest)
         .or_else(|| widths.first())
-        .map(|(width, _)| *width)?;
+        .map(|(entity, width, _)| (*entity, *width))?;
+    let oversized = items
+        .iter()
+        .find(|item| item.top() == Some(width_owner))
+        .is_some_and(|item| item.window_iter().any(allow_oversized));
+    let base = clamp_column_base_width(width, viewport_width, oversized);
     Some(
         items
             .iter()
             .filter(|item| item.top().and_then(get_window_frame).is_some())
             .flat_map(StackItem::window_iter)
             .filter_map(|entity| get_width_limits(entity).min)
-            .fold(width, i32::max),
+            .fold(base, i32::max),
     )
 }
 
@@ -2866,17 +2930,24 @@ fn refresh_top_bars(
     }
 }
 
+type SizeLimits<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static MinimumHeight>,
+        Option<&'static MaximumHeight>,
+        Option<&'static WidthLimits>,
+        Has<OversizedWidth>,
+    ),
+>;
+
 /// Watches for changes to `LayoutStrip` (i.e. a window added or window order changed) and
 /// re-calculates the logical positions of all the windows in the layout strip.
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(super) fn layout_strip_changed(
     mut changed_strips: Populated<(&mut LayoutStrip, &ChildOf), Changed<LayoutStrip>>,
     mut windows: WindowFrames,
-    size_limits: Query<(
-        Option<&MinimumHeight>,
-        Option<&MaximumHeight>,
-        Option<&WidthLimits>,
-    )>,
+    size_limits: SizeLimits,
     top_bars: Query<(&Window, Option<&TopBarHeight>, Has<TopBarRetry>)>,
     displays: DisplayViewports,
     config: Res<Config>,
@@ -2898,21 +2969,22 @@ pub(super) fn layout_strip_changed(
         size_limits
             .get(entity)
             .ok()
-            .and_then(|(minimum, _, _)| minimum.map(|m| m.0))
+            .and_then(|(m, _, _, _)| m.map(|m| m.0))
     };
     let get_maximum_height = |entity| {
         size_limits
             .get(entity)
             .ok()
-            .and_then(|(_, maximum, _)| maximum.map(|m| m.0))
+            .and_then(|(_, m, _, _)| m.map(|m| m.0))
     };
     let get_width_limits = |entity| {
         size_limits
             .get(entity)
             .ok()
-            .and_then(|(_, _, limits)| limits.copied())
+            .and_then(|(_, _, limits, _)| limits.copied())
             .unwrap_or_default()
     };
+    let allow_oversized = |entity| size_limits.get(entity).is_ok_and(|(_, _, _, o)| o);
     let measured = RefCell::new(Vec::new());
     // A window waiting to retry an unreadable top bar keeps the fallback until
     // `refresh_top_bars` reads it.
@@ -2934,14 +3006,20 @@ pub(super) fn layout_strip_changed(
             continue;
         };
         let viewport = display.actual_display_bounds(dock, &config).size();
-        changed.extend(layout_strip.relative_positions_with_minimums(
-            viewport,
-            &get_window_frame,
-            &get_minimum_height,
-            &get_maximum_height,
-            &get_top_bar_height,
-            &get_width_limits,
-        ));
+        changed.extend(
+            layout_strip
+                .relative_positions_with_minimums(
+                    viewport,
+                    &get_window_frame,
+                    &get_minimum_height,
+                    &get_maximum_height,
+                    &get_top_bar_height,
+                    &get_width_limits,
+                    &allow_oversized,
+                )
+                .into_iter()
+                .map(|(entity, frame)| (entity, frame, viewport.x)),
+        );
         // Applied now, so later passes keep the heights it set. Clearing it
         // is bookkeeping, not a layout change.
         layout_strip.bypass_change_detection().take_even_splits();
@@ -2960,10 +3038,17 @@ pub(super) fn layout_strip_changed(
         }
     }
 
-    for (entity, frame) in changed {
+    for (entity, frame, viewport_width) in changed {
         if let Ok((_, mut bounds, mut layout_position, resize)) = windows.get_mut(entity) {
             if layout_position.0 != frame.min {
                 layout_position.0 = frame.min;
+            }
+            if resize.is_none()
+                && allow_oversized(entity)
+                && frame.width() <= viewport_width
+                && let Ok(mut entity_commands) = commands.get_entity(entity)
+            {
+                entity_commands.try_remove::<OversizedWidth>();
             }
             if resize.is_none() && bounds.0 != frame.size() {
                 // A smaller height is checked once the window settles, so an
@@ -3002,6 +3087,7 @@ type ViewportStrips<'w, 's> = Query<
 /// Lays every strip out again when the display edge padding changes, as a
 /// config reload can do: the viewport, and with it every maximized window,
 /// depends on it.
+#[allow(clippy::too_many_arguments)]
 fn relayout_on_edge_padding_change(
     config: Res<Config>,
     mut last: Local<Option<(i32, i32, i32, i32)>>,
@@ -3009,6 +3095,7 @@ fn relayout_on_edge_padding_change(
     displays: DisplayViewports,
     windows: Windows,
     width_limits: Query<&WidthLimits>,
+    oversized: Query<(), With<OversizedWidth>>,
     mut commands: Commands,
 ) {
     let padding = config.edge_padding();
@@ -3025,12 +3112,14 @@ fn relayout_on_edge_padding_change(
         &config,
         &windows,
         &width_limits,
+        &oversized,
         &mut commands,
     );
 }
 
 /// Lays a display's strips out again when its usable area changed, such as
 /// when its Dock moved.
+#[allow(clippy::too_many_arguments)]
 fn relayout_on_viewport_move(
     moved: Query<(Entity, &ViewportMoved)>,
     config: Res<Config>,
@@ -3038,6 +3127,7 @@ fn relayout_on_viewport_move(
     displays: DisplayViewports,
     windows: Windows,
     width_limits: Query<&WidthLimits>,
+    oversized: Query<(), With<OversizedWidth>>,
     mut commands: Commands,
 ) {
     if moved.is_empty() {
@@ -3051,6 +3141,7 @@ fn relayout_on_viewport_move(
         &config,
         &windows,
         &width_limits,
+        &oversized,
         &mut commands,
     );
     for (display, _) in &moved {
@@ -3064,6 +3155,7 @@ fn relayout_on_viewport_move(
 /// `shift(display)`. Each strip in view moves with its viewport, so it keeps
 /// where the user scrolled it, unless the column the user sees there is
 /// maximized: then that column is placed to fill the new viewport.
+#[allow(clippy::too_many_arguments)]
 fn follow_viewport(
     strips: &mut ViewportStrips,
     shift: impl Fn(Entity) -> Option<IVec2>,
@@ -3071,6 +3163,7 @@ fn follow_viewport(
     config: &Config,
     windows: &Windows,
     width_limits: &Query<&WidthLimits>,
+    oversized: &Query<(), With<OversizedWidth>>,
     commands: &mut Commands,
 ) {
     let focused = windows.focused().map(|(_, entity)| entity);
@@ -3098,6 +3191,7 @@ fn follow_viewport(
                     focused,
                     windows,
                     width_limits,
+                    oversized,
                 )
             })
             .unwrap_or(destination + shift);
@@ -3112,6 +3206,7 @@ fn follow_viewport(
 /// with the focused window, or else the one most on `display` with the strip
 /// at `destination`. Columns are placed at the width of `viewport`, since a
 /// maximized column before the one seen changes its place.
+#[allow(clippy::too_many_arguments)]
 fn origin_filling_viewport(
     strip: &LayoutStrip,
     destination: Origin,
@@ -3120,6 +3215,7 @@ fn origin_filling_viewport(
     focused: Option<Entity>,
     windows: &Windows,
     width_limits: &Query<&WidthLimits>,
+    oversized: &Query<(), With<OversizedWidth>>,
 ) -> Option<Origin> {
     let frame = |entity| windows.moving_frame(entity);
     let anchor = focused
@@ -3138,9 +3234,12 @@ fn origin_filling_viewport(
                 .map(|(entity, _)| entity)
         })?;
     let (column, x) = strip
-        .column_positions_with_limits(&frame, viewport.width(), |entity| {
-            width_limits.get(entity).copied().unwrap_or_default()
-        })
+        .column_positions_with_limits(
+            &frame,
+            viewport.width(),
+            |entity| width_limits.get(entity).copied().unwrap_or_default(),
+            |entity| oversized.contains(entity),
+        )
         .find(|(column, _)| column.position_of(anchor).is_some())?;
     matches!(column, Column::Maximized(_)).then(|| Origin::new(viewport.min.x - x, viewport.min.y))
 }
@@ -4940,6 +5039,7 @@ mod tests {
             &maximum,
             &|_| FALLBACK_TOP_BAR_HEIGHT,
             &|_| WidthLimits::default(),
+            &|_| false,
         );
         let rows = frames
             .iter()
@@ -6156,6 +6256,7 @@ mod tests {
             &max_h,
             &|_| FALLBACK_TOP_BAR_HEIGHT,
             &|_| WidthLimits::default(),
+            &|_| false,
         );
         let heights: Vec<_> = frames.iter().map(|(_, f)| f.height()).collect();
         assert_eq!(heights, vec![100, 250]);
@@ -6170,7 +6271,7 @@ mod tests {
         let get_frame = |entity| widths.get(&entity).map(|&w| IRect::new(0, 0, w, 600));
         let get_limits = |entity| limits.get(&entity).copied().unwrap_or_default();
         let positions: Vec<_> = strip
-            .column_positions_with_limits(&get_frame, 1200, get_limits)
+            .column_positions_with_limits(&get_frame, 1200, get_limits, |_| false)
             .map(|(_, x)| x)
             .collect();
         assert_eq!(positions, expected_positions);
@@ -6182,6 +6283,7 @@ mod tests {
                 &|_| None,
                 &|_| FALLBACK_TOP_BAR_HEIGHT,
                 &get_limits,
+                &|_| false,
             )
             .into_iter()
             .collect()
@@ -6365,15 +6467,16 @@ mod tests {
                 &|_| None,
                 &|_| 30,
                 &get_limits,
+                &|_| false,
             )
             .into_iter()
             .collect();
         let positions: Vec<(i32, i32)> = ordered
-            .column_positions_with_limits(&get_frame, DISPLAY_WIDTH, get_limits)
+            .column_positions_with_limits(&get_frame, DISPLAY_WIDTH, get_limits, |_| false)
             .map(|(col, x)| {
                 (
                     x,
-                    col.effective_width(DISPLAY_WIDTH, &get_frame, &get_limits)
+                    col.effective_width(DISPLAY_WIDTH, &get_frame, &get_limits, &|_| false)
                         .unwrap(),
                 )
             })
@@ -6388,5 +6491,80 @@ mod tests {
         assert_eq!(frames[&s[2]].width(), 512);
         assert_eq!(positions, vec![(0, 512), (512, 400)]);
         assert_eq!(frames[&s[3]].min.x, 512);
+    }
+
+    #[test]
+    fn layout_clamps_non_oversized_columns_to_viewport_before_minimums() {
+        const VIEWPORT_W: i32 = 1914;
+        const VIEWPORT_H: i32 = 1044;
+
+        let mut world = World::new();
+        let e: Vec<Entity> = (0..6).map(|_| world.spawn_empty().id()).collect();
+
+        // col 0: Single(e[0]) oversized (2042) -> clamps to 1914
+        // col 1: Stack([e[1], e[2]]) oversized (2042) -> clamps to 1914
+        // col 2: Single(e[3]) oversized with WidthLimits.min = 2000 -> widens to 2000
+        // col 3: Single(e[4]) oversized with allow_oversized = true -> stays 2400
+        // col 4: Fullscreen(e[5]) at 2048 -> stays 2048 (native fullscreen)
+        let mut strip = LayoutStrip::new(0, 0);
+        strip.append(e[0]);
+        strip.append(e[1]);
+        strip.append(e[2]);
+        strip.stack(e[2], Side::West).unwrap();
+        strip.append(e[3]);
+        strip.append(e[4]);
+        strip.append(e[5]);
+        *strip.get_column_mut(4).unwrap() = Column::Fullscreen(e[5]);
+
+        let widths = std::collections::HashMap::from([
+            (e[0], 2042),
+            (e[1], 2042),
+            (e[2], 2042),
+            (e[3], 2000),
+            (e[4], 2400),
+            (e[5], 2048),
+        ]);
+        let limits = std::collections::HashMap::from([(
+            e[3],
+            WidthLimits {
+                min: Some(2000),
+                max: None,
+            },
+        )]);
+        let get_frame = |entity: Entity| {
+            widths
+                .get(&entity)
+                .map(|w| IRect::new(0, 0, *w, VIEWPORT_H / 2))
+        };
+        let get_limits = |entity: Entity| limits.get(&entity).copied().unwrap_or_default();
+        let allow_oversized = |entity: Entity| entity == e[4];
+
+        let frames: std::collections::HashMap<Entity, IRect> = strip
+            .relative_positions_with_minimums(
+                Size::new(VIEWPORT_W, VIEWPORT_H),
+                &get_frame,
+                &|_| None,
+                &|_| None,
+                &|_| FALLBACK_TOP_BAR_HEIGHT,
+                &get_limits,
+                &allow_oversized,
+            )
+            .into_iter()
+            .collect();
+        let col_widths: Vec<i32> = strip
+            .columns()
+            .map(|col| {
+                col.effective_width(VIEWPORT_W, &get_frame, &get_limits, &allow_oversized)
+                    .unwrap()
+            })
+            .collect();
+
+        assert_eq!(frames[&e[0]].width(), VIEWPORT_W);
+        assert_eq!(frames[&e[1]].width(), VIEWPORT_W);
+        assert_eq!(frames[&e[2]].width(), VIEWPORT_W);
+        assert_eq!(frames[&e[3]].width(), 2000);
+        assert_eq!(frames[&e[4]].width(), 2400);
+        assert_eq!(frames[&e[5]].width(), 2048);
+        assert_eq!(col_widths, vec![VIEWPORT_W, VIEWPORT_W, 2000, 2400, 2048]);
     }
 }

@@ -42,10 +42,11 @@ use crate::ecs::tile_overrides::TileOverrides;
 use crate::ecs::workspace::{PreviousStripPosition, RestoreFocusMarker};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, DockPosition, EnsureVisibleMarker, Initializing, LaunchWindows,
-    LayoutPosition, ManualStripOffset, MaximumHeight, MinimumHeight, PendingWidthSettlement,
-    Position, PreLaunchFrame, Release, RepositionMarker, ResizeMarker, RestoreWindowState,
-    Scrolling, SendMessageTrigger, SpawnCommandsExt, StepPartners, VerifyWindowPosition,
-    VerifyWindowSize, WidthLimits, WidthRatio, WidthRun, WidthSettlementPhase, WindowProperties,
+    LayoutPosition, ManualStripOffset, MaximumHeight, MinimumHeight, OversizedWidth,
+    PendingWidthSettlement, Position, PreLaunchFrame, Release, RepositionMarker, ResizeMarker,
+    RestoreWindowState, Scrolling, SendMessageTrigger, SpawnCommandsExt, StepPartners,
+    VerifyWindowPosition, VerifyWindowSize, WidthLimits, WidthRatio, WidthRun,
+    WidthSettlementPhase, WindowProperties,
 };
 use crate::events::{DestroySource, Event};
 use crate::manager::{
@@ -1714,6 +1715,7 @@ type ManagedStrips<'w, 's> = Query<
         Option<&'static mut Scrolling>,
         Has<ActiveWorkspaceMarker>,
         Has<PreviousStripPosition>,
+        Option<&'static ChildOf>,
     ),
     Without<Window>,
 >;
@@ -1759,7 +1761,7 @@ fn insert_preserving_focus(
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 pub(super) fn window_managed_trigger(
     trigger: On<Remove<Unmanaged>>,
-    active_display: Single<(&Display, Option<&DockPosition>), With<ActiveDisplayMarker>>,
+    displays: Query<(&Display, Option<&DockPosition>, Has<ActiveDisplayMarker>)>,
     apps: Query<(Entity, &Application)>,
     mut workspaces: ManagedStrips,
     previous_strips: Query<&PreviousManagedStrip>,
@@ -1795,8 +1797,13 @@ pub(super) fn window_managed_trigger(
     }
 
     debug!("Entity {entity} is managed again.");
-    let (display, dock) = *active_display;
-    let display_bounds = display.actual_display_bounds(dock, &ctx.config);
+    if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
+        entity_commands.try_remove::<OversizedWidth>();
+    }
+    let Some((active_display, active_dock, _)) = displays.iter().find(|(_, _, active)| *active)
+    else {
+        return;
+    };
     let previous = previous_strips
         .get(entity)
         .ok()
@@ -1805,8 +1812,20 @@ pub(super) fn window_managed_trigger(
             previous.rejoin == Rejoin::AnyRow
                 || workspaces
                     .iter()
-                    .any(|(_, strip, _, _, _, active, _)| active && previous.left(strip))
+                    .any(|(_, strip, _, _, _, active, _, _)| active && previous.left(strip))
         });
+    let target_display = previous
+        .and_then(|previous| {
+            workspaces
+                .iter()
+                .find(|(_, strip, ..)| previous.left(strip))
+                .and_then(|(.., child)| child.map(ChildOf::parent))
+                .and_then(|parent| displays.get(parent).ok())
+                .map(|(display, dock, _)| (display, dock))
+        })
+        .unwrap_or((active_display, active_dock));
+    let (display, dock) = target_display;
+    let display_bounds = display.actual_display_bounds(dock, &ctx.config);
     let mut insert_at = previous.map(|previous| previous.index);
     let mut resized_width = None;
 
@@ -1859,6 +1878,7 @@ pub(super) fn window_managed_trigger(
                     app,
                     ctx.windows.frame(entity),
                     (display, dock),
+                    None,
                     launch_windows.as_deref(),
                     restore.as_deref(),
                     &ctx.config,
@@ -1884,7 +1904,12 @@ pub(super) fn window_managed_trigger(
         .filter(|&width| width > 0)
         .or_else(|| ctx.windows.moving_frame(entity).map(|frame| frame.width()))
         .map(|width| {
-            let clamped = min_width.map_or(width, |min| width.max(min));
+            let base = if display_bounds.width() > 0 {
+                width.min(display_bounds.width())
+            } else {
+                width
+            };
+            let clamped = min_width.map_or(base, |min| base.max(min));
             max_width.map_or(clamped, |max| clamped.min(max))
         })
         .filter(|&width| width > 0);
@@ -1901,6 +1926,7 @@ pub(super) fn window_managed_trigger(
             scrolling,
             active,
             has_previous_position,
+            _,
         ) in &mut workspaces
         {
             if previous.left(&strip) {
@@ -1931,9 +1957,10 @@ pub(super) fn window_managed_trigger(
             scrolling,
             _,
             has_previous_position,
+            _,
         )) = workspaces
             .iter_mut()
-            .find(|(_, _, _, _, _, active, _)| *active)
+            .find(|(_, _, _, _, _, active, _, _)| *active)
     {
         let target_index = if let Some(index) = insert_at {
             index
@@ -2856,6 +2883,7 @@ pub(super) fn recheck_window_level(
                         app,
                         windows.frame(entity),
                         display,
+                        None,
                         launch_windows.as_deref(),
                         restore.as_deref(),
                         &config,
@@ -2955,6 +2983,7 @@ pub(super) fn size_windows_restore_did_not_match(
             app,
             frame,
             display,
+            None,
             launch_windows.as_deref(),
             None,
             &config,
@@ -3002,6 +3031,7 @@ fn size_new_column(
     app: &Application,
     frame: Option<IRect>,
     (display, dock): (&Display, Option<&DockPosition>),
+    target_rule_width: Option<f64>,
     launch_windows: Option<&LaunchWindows>,
     restore: Option<&crate::ecs::restore::SessionRestore>,
     config: &Config,
@@ -3020,8 +3050,8 @@ fn size_new_column(
     let width = starting_width(
         frame.width(),
         display.actual_display_bounds(dock, config).width(),
-        new_window_width,
-        rule_sets_width,
+        target_rule_width.or(new_window_width),
+        rule_sets_width && target_rule_width.is_none(),
     );
     if awaits_title_match && let Ok(mut entity_commands) = commands.get_entity(entity) {
         entity_commands.try_insert(AwaitsTitleMatch {
@@ -3112,6 +3142,7 @@ type SpawnStrips<'w, 's> = Query<
         Option<&'static mut crate::ecs::Scrolling>,
         Has<ActiveWorkspaceMarker>,
         Has<SelectedVirtualMarker>,
+        Option<&'static ChildOf>,
     ),
     Without<Window>,
 >;
@@ -3121,7 +3152,12 @@ type SpawnStrips<'w, 's> = Query<
 pub(super) fn apply_window_positions(
     added: Populated<Entity, Added<Window>>,
     mut workspaces: SpawnStrips,
-    displays: ActiveDisplays,
+    displays: Query<(
+        Entity,
+        &Display,
+        Option<&DockPosition>,
+        Has<ActiveDisplayMarker>,
+    )>,
     window_manager: Res<WindowManager>,
     apps: Query<&Application>,
     initializing: Option<Res<Initializing>>,
@@ -3134,7 +3170,7 @@ pub(super) fn apply_window_positions(
     for entity in added {
         if workspaces
             .iter()
-            .any(|(_, strip, _, _, _, _, _)| strip.tabbed(entity))
+            .any(|(_, strip, _, _, _, _, _, _)| strip.tabbed(entity))
         {
             debug!("Ignoring tabbed {entity} attributes.");
             continue;
@@ -3161,7 +3197,7 @@ pub(super) fn apply_window_positions(
         if properties.floating() && !overrides.contains(window, app) {
             if let Some(mut strip) = workspaces
                 .iter_mut()
-                .find_map(|(_, strip, _, _, _, _, _)| strip.contains(entity).then_some(strip))
+                .find_map(|(_, strip, _, _, _, _, _, _)| strip.contains(entity).then_some(strip))
             {
                 strip.remove(entity);
             }
@@ -3219,7 +3255,7 @@ pub(super) fn apply_window_positions(
         // During startup, the window is already inserted into some strip by finish_setup.
         let allready_inserted = workspaces
             .iter()
-            .any(|(_, strip, _, _, _, _, _)| strip.contains(entity));
+            .any(|(_, strip, _, _, _, _, _, _)| strip.contains(entity));
         let mut on_hidden_space = false;
         if initializing.is_none()
             && !allready_inserted
@@ -3227,20 +3263,40 @@ pub(super) fn apply_window_positions(
                 window.id(),
                 &workspaces
                     .iter()
-                    .map(|(e, s, _, _, _, active, sel)| (e, s, active, sel))
+                    .map(|(e, s, _, _, _, active, sel, _)| (e, s, active, sel))
                     .collect::<Vec<_>>(),
                 &window_manager,
             )
-            && let Ok((_, mut strip, mut strip_position, strip_reposition, strip_scrolling, _, _)) =
-                workspaces.get_mut(target)
+            && let Ok((
+                _,
+                mut strip,
+                mut strip_position,
+                strip_reposition,
+                strip_scrolling,
+                _,
+                _,
+                target_child,
+            )) = workspaces.get_mut(target)
         {
-            let resized_width = displays.single().ok().and_then(|display| {
+            let active_display_entity = displays
+                .iter()
+                .find_map(|(display_entity, _, _, active)| active.then_some(display_entity));
+            let target_display = target_child
+                .map(ChildOf::parent)
+                .and_then(|parent| displays.get(parent).ok())
+                .or_else(|| displays.iter().find(|(_, _, _, active)| *active))
+                .map(|(display_entity, display, dock, _)| (display_entity, display, dock));
+            let resized_width = target_display.and_then(|(display_entity, display, dock)| {
+                let target_rule_width = (Some(display_entity) != active_display_entity)
+                    .then(|| properties.fixed_width_ratio())
+                    .flatten();
                 size_new_column(
                     entity,
                     window,
                     app,
                     ctx.windows.frame(entity),
-                    display,
+                    (display, dock),
+                    target_rule_width,
                     launch_windows.as_deref(),
                     restore.as_deref(),
                     &ctx.config,
@@ -3320,9 +3376,12 @@ pub(super) fn apply_window_positions(
                     // Re-asserting OS focus on `prev` echoes a repeat
                     // `WindowFocused` event that would otherwise call
                     // `ensure_visible(prev)` and abort an in-flight settle.
-                    if workspaces.iter().any(|(_, strip, _, _, scrolling, _, _)| {
-                        scrolling.is_some() && strip.contains(prev)
-                    }) {
+                    if workspaces
+                        .iter()
+                        .any(|(_, strip, _, _, scrolling, _, _, _)| {
+                            scrolling.is_some() && strip.contains(prev)
+                        })
+                    {
                         crate::ecs::workspace::spawn_restore_focus_guard(prev, &mut ctx.commands);
                     }
                     ctx.commands.focus_entity(prev, true);
@@ -3842,6 +3901,7 @@ impl SizeVerification<'_, '_> {
                     0,
                     &|member| self.layout_frame(member, updated_resizes),
                     &|member| self.member_limits(member, updated_limits),
+                    &|_| false,
                 )
             });
         let limits = updated_limits
@@ -3906,6 +3966,7 @@ impl SizeVerification<'_, '_> {
                 0,
                 &|member| self.layout_frame(member, updated_resizes),
                 &|member| self.member_limits(member, updated_limits),
+                &|_| false,
             )
         {
             queue_column_width_delta(entity, old_col_width, new_col_width, commands);
