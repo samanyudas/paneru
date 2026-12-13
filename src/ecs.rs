@@ -56,6 +56,7 @@ pub mod mouse;
 pub(crate) mod native_membership;
 pub(crate) mod pacing;
 pub mod params;
+pub(crate) mod refusal;
 pub(crate) mod restore;
 pub mod script_state;
 pub mod scroll;
@@ -696,8 +697,11 @@ pub struct WidthLimits {
 /// display's tiling area (for example via `SetWidth(2.0)` or a width preset
 /// above `1.0`). Layout keeps such columns unclamped to the viewport width
 /// until a `<= 1.0` width command, display transfer, or unmanage clears it.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OversizedWidth;
+///
+/// Mutate only through [`SpawnCommandsExt::set_oversized_width`] so width
+/// intent and the marker cannot drift out of sync.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OversizedWidth(());
 
 /// The stacked windows that took part in a height step with this window, the
 /// window that stepped or one it took height from or gave height to, each with
@@ -1206,6 +1210,10 @@ pub trait SpawnCommandsExt {
 
     fn resize_entity(&mut self, entity: Entity, size: Size);
 
+    /// Sets or clears [`OversizedWidth`] on `entity` so explicit width intent
+    /// and the marker stay synchronized through one helper.
+    fn set_oversized_width(&mut self, entity: Entity, oversized: bool);
+
     fn reshuffle_around(&mut self, entity: Entity);
 
     fn refit_after_removal(&mut self, entity: Entity);
@@ -1253,6 +1261,17 @@ impl SpawnCommandsExt for Commands<'_, '_> {
         }
         if let Ok(mut entity_commands) = self.get_entity(entity) {
             entity_commands.try_insert((ResizeMarker(size), VerifyWindowSize::default()));
+        }
+    }
+
+    #[instrument(level = Level::TRACE, skip(self))]
+    fn set_oversized_width(&mut self, entity: Entity, oversized: bool) {
+        if let Ok(mut entity_commands) = self.get_entity(entity) {
+            if oversized {
+                entity_commands.try_insert(OversizedWidth(()));
+            } else {
+                entity_commands.try_remove::<OversizedWidth>();
+            }
         }
     }
 

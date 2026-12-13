@@ -46,11 +46,12 @@ use crate::ecs::layout::{
 use crate::ecs::maximize::restore_tiled;
 use crate::ecs::native_membership::NativeMembership;
 use crate::ecs::{
-    Bounds, DockPosition, FocusedMarker, Initializing, LayoutPosition, ManualStripOffset, Position,
-    PresentedOrigin, RepositionMarker, Scrolling, SpawnCommandsExt, TopBarHeight, Unmanaged,
+    Bounds, DockPosition, FocusedMarker, Initializing, LayoutPosition, ManualStripOffset,
+    OversizedWidth, Position, PresentedOrigin, RepositionMarker, ResizeMarker, Scrolling,
+    SpawnCommandsExt, TopBarHeight, Unmanaged,
 };
 use crate::events::{Event, MouseButton};
-use crate::manager::{Display, Origin, Window, WindowManager, origin_from};
+use crate::manager::{Display, Origin, Size, Window, WindowManager, origin_from};
 
 /// How far the pointer must move from the press before a drag can start.
 const DRAG_THRESHOLD: i32 = 4;
@@ -685,14 +686,10 @@ impl DropUndo {
         self.fresh = false;
     }
 
-    pub(crate) fn clear_for_strip(&mut self, strip: Entity) {
-        if self
-            .pending
+    fn needs_snapshot(&self) -> bool {
+        self.pending
             .as_ref()
-            .is_some_and(|undo| undo.strip == strip)
-        {
-            self.clear();
-        }
+            .is_some_and(|undo| undo.after_sizes.is_none())
     }
 
     #[cfg(test)]
@@ -710,6 +707,10 @@ struct Undo {
     strip: Entity,
     layout: LayoutStrip,
     after_layout: LayoutStrip,
+    /// Post-layout effective sizes `(entity, size, oversized)` captured once the
+    /// drop's layout pass finishes, so any later resize, width/height command,
+    /// or native size adoption invalidates the undo centrally.
+    after_sizes: Option<Vec<(Entity, Size, bool)>>,
     sizes: Vec<(Entity, IVec2)>,
     /// The window's layout position inside `layout` before the drop.
     layout_position: Origin,
@@ -1304,6 +1305,9 @@ impl Plugin for DragEventsPlugin {
                         resource_exists_and_changed::<super::SystemTheme>
                             .or_eager(resource_changed::<Config>),
                     ),
+                    // Runs after `UpdateSet::Layout` so deferred `OversizedWidth`
+                    // updates and post-drop `Bounds` have both landed.
+                    snapshot_drop_undo.run_if(|undo: Res<DropUndo>| undo.needs_snapshot()),
                 )
                     .in_set(super::UpdateSet::Housekeeping)
                     .run_if(not(resource_exists::<Initializing>)),
@@ -2037,10 +2041,86 @@ fn undo_for(
         strip,
         layout: layout.clone(),
         after_layout,
+        after_sizes: None,
         sizes,
         layout_position,
         strip_position,
     })
+}
+
+fn strip_sizes(
+    strip: &LayoutStrip,
+    mut read: impl FnMut(Entity) -> Option<(Size, bool)>,
+) -> Option<Vec<(Entity, Size, bool)>> {
+    strip
+        .all_windows()
+        .into_iter()
+        .map(|entity| {
+            let (size, oversized) = read(entity)?;
+            Some((entity, size, oversized))
+        })
+        .collect()
+}
+
+type SnapshotWindowSizes<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Bounds,
+        Option<&'static ResizeMarker>,
+        Has<OversizedWidth>,
+    ),
+    With<Window>,
+>;
+
+type UndoWindowState<'w, 's> =
+    Query<'w, 's, (Option<&'static ResizeMarker>, Has<OversizedWidth>), With<Window>>;
+
+impl Undo {
+    fn matches_strip(
+        &self,
+        current: &LayoutStrip,
+        placements: &Placements,
+        window_state: &UndoWindowState,
+    ) -> bool {
+        if !current.same_arrangement(&self.after_layout) {
+            return false;
+        }
+        let Some(expected) = self.after_sizes.as_ref() else {
+            return true;
+        };
+        let actual = strip_sizes(current, |entity| {
+            let (_, bounds) = placements.get(entity).ok()?;
+            let (resize, oversized) = window_state.get(entity).ok()?;
+            Some((resize.map_or(bounds.0, |resize| resize.0), oversized))
+        });
+        actual.as_deref() == Some(expected.as_slice())
+    }
+}
+
+fn snapshot_drop_undo(
+    mut undo: ResMut<DropUndo>,
+    strips: Query<&LayoutStrip>,
+    windows: SnapshotWindowSizes,
+) {
+    let Some(pending) = undo.pending.as_mut() else {
+        return;
+    };
+    let snapshot = strips
+        .get(pending.strip)
+        .ok()
+        .filter(|current| current.same_arrangement(&pending.after_layout))
+        .and_then(|current| {
+            strip_sizes(current, |entity| {
+                let (bounds, resize, oversized) = windows.get(entity).ok()?;
+                Some((resize.map_or(bounds.0, |resize| resize.0), oversized))
+            })
+        });
+    if let Some(sizes) = snapshot {
+        pending.after_sizes = Some(sizes);
+    } else {
+        undo.clear();
+    }
 }
 
 /// Undoes a drop when macOS tiles the dropped window instead: the strip and
@@ -2056,6 +2136,7 @@ pub(super) fn undo_tiled_drop(
     displays: Query<(&Display, Option<&DockPosition>)>,
     config: Res<Config>,
     mut placements: Placements,
+    window_state: UndoWindowState,
     mut commands: Commands,
 ) {
     if drag_state.is_dragging() {
@@ -2071,7 +2152,7 @@ pub(super) fn undo_tiled_drop(
     let strip_changed = strips
         .get(pending.strip)
         .ok()
-        .is_none_or(|(current, ..)| !current.same_arrangement(&pending.after_layout));
+        .is_none_or(|(current, ..)| !pending.matches_strip(current, &placements, &window_state));
     if strip_changed {
         undo.clear();
         return;
