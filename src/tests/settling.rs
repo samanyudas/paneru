@@ -990,8 +990,13 @@ fn wheel_scroll_moves_the_strip_under_the_pointer() {
         harness.advance(ONE_FRAME);
     }
     assert!(
-        window_x(harness.world(), 100) < TEST_DISPLAY_WIDTH,
+        window_x(harness.world(), 102) < TEST_DISPLAY_WIDTH + 1200,
         "the strip under the pointer moves"
+    );
+    assert_eq!(
+        window_x(harness.world(), 100),
+        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH - 1,
+        "window 100 tucks 1 point past the external display's free bottom-right corner"
     );
     harness.advance(SETTLE);
 
@@ -1071,8 +1076,13 @@ fn swipe_on_another_display_leaves_a_settle_to_finish() {
     assert!(!is_scrolling(harness.world()), "both settles have finished");
     assert_eq!(window_x(harness.world(), 4), TEST_DISPLAY_WIDTH - 400);
     assert!(
-        window_x(harness.world(), 100) < TEST_DISPLAY_WIDTH,
+        window_x(harness.world(), 101) < TEST_DISPLAY_WIDTH + 600,
         "the second swipe moved the other strip"
+    );
+    assert_eq!(
+        window_x(harness.world(), 100),
+        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH - 1,
+        "window 100 tucks 1 point past the external display's free bottom-right corner"
     );
 }
 

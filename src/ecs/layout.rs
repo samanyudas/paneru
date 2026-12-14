@@ -4083,7 +4083,10 @@ fn keep_on_own_display(
 /// `frame` tucked below the bottom edge of `own`, with `sliver` points of the
 /// window showing above that edge. It hangs past the first free bottom
 /// corner of `own` with 1 point showing, trying the side it hangs past
-/// first. A corner is free when no other display is there. With neither
+/// first. A corner is free when no other display overlaps the vertical band
+/// from the top of `own` down through the tucked frame (macOS clamps tucked
+/// windows upward toward `own.min.y`, which would push a window hanging
+/// under a shorter side-by-side display onto that display). With neither
 /// corner free it shows flush inside the side it hangs past. `None` when a
 /// display below `own` takes most of that flush frame.
 fn bottom_tuck(
@@ -4104,9 +4107,16 @@ fn bottom_tuck(
     };
     let at = |x: i32| IRect::from_corners(IVec2::new(x, y), IVec2::new(x, y) + size);
     if let Some(corner) = corners.into_iter().map(at).find(|corner| {
+        let shown = margins.shown(*corner);
+        let vertical_band = IRect::new(
+            shown.min.x,
+            shown.min.y.min(own.min.y),
+            shown.max.x,
+            shown.max.y,
+        );
         others
             .iter()
-            .all(|other| overlap_area(margins.shown(*corner), *other) == 0)
+            .all(|other| overlap_area(vertical_band, *other) == 0)
     }) {
         return Some(corner);
     }

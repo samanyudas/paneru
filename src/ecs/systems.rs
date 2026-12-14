@@ -28,7 +28,7 @@ use super::{
 };
 
 use crate::config::{Config, decorations::BorderRadiusOption};
-use crate::ecs::display::FloatingLayer;
+use crate::ecs::display::{DisplayReconcileState, FloatingLayer};
 use crate::ecs::drag::{
     DragOverlayHandle, DragState, NativeFrame, NativeResizeStart, TilingRestore, tiled_in,
 };
@@ -1261,7 +1261,7 @@ pub(crate) fn window_frame_update(
     window_manager: Res<WindowManager>,
     drag: Res<DragState>,
     displays: Query<(&Display, Option<&DockPosition>)>,
-    config: Res<Config>,
+    (config, display_reconcile): (Res<Config>, Res<DisplayReconcileState>),
     mut native: ResMut<NativeMembership>,
     mut answers: Query<&mut ForeignMoveAnswers>,
     presented: Query<(&PresentedOrigin, Has<Slide>)>,
@@ -1351,10 +1351,13 @@ pub(crate) fn window_frame_update(
         {
             continue;
         }
-        // The engine's own write is still on its way. A tile restore or a
-        // native resize is checked again next frame anyway. A notification
-        // waits for the write to land.
-        if window.write_pending() {
+        // The engine's own write is still on its way, or a display change is
+        // still settling before `reconcile_displays` reads the new bounds.
+        // A notification waits in `DeferredFrameRead` instead of being dropped
+        // or evaluated against stale pre-reconcile display geometry.
+        if window.write_pending()
+            || (tiled && display_reconcile.is_settling() && !tiling.user_resizes(entity))
+        {
             if (moved || resized)
                 && let Ok(mut entity_commands) = commands.get_entity(entity)
             {

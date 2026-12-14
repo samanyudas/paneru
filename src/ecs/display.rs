@@ -26,10 +26,10 @@ use crate::ecs::layout::{Before, Column, LayoutStrip, PARKED_STRIP_SLIVER};
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, EnsureVisibleMarker,
-    FocusedMarker, LayoutPosition, ManualStripOffset, NativeFullscreenMarker, Position,
-    ReadDisplayProperties, RefreshWindowSizeOnFocus, RepositionMarker, ResizeMarker,
-    SelectedVirtualMarker, SendMessageTrigger, SetDock, SpawnCommandsExt, Timeout, Unmanaged,
-    ViewportMoved,
+    FocusedMarker, LayoutPosition, ManualStripOffset, MaximumHeight, MinimumHeight,
+    NativeFullscreenMarker, Position, ReadDisplayProperties, RefreshWindowSizeOnFocus,
+    RepositionMarker, ResizeMarker, SelectedVirtualMarker, SendMessageTrigger, SetDock,
+    SpawnCommandsExt, Timeout, Unmanaged, ViewportMoved,
 };
 use crate::events::Event;
 use crate::manager::{Display, Size, Window, WindowManager, irect_from};
@@ -381,8 +381,8 @@ pub(crate) fn pending_size(world: &World, entity: Entity) -> Option<Size> {
         .or_else(|| world.get::<Bounds>(entity).map(|bounds| bounds.0))
 }
 
-/// The width of the strip viewport of `display_entity`.
-fn viewport_width(world: &World, display_entity: Entity) -> Option<i32> {
+/// The size of the strip viewport of `display_entity`.
+fn viewport_size(world: &World, display_entity: Entity) -> Option<Size> {
     let display = world.get::<Display>(display_entity)?;
     Some(
         display
@@ -390,8 +390,13 @@ fn viewport_width(world: &World, display_entity: Entity) -> Option<i32> {
                 world.get::<DockPosition>(display_entity),
                 world.resource::<Config>(),
             )
-            .width(),
+            .size(),
     )
+}
+
+/// The width of the strip viewport of `display_entity`.
+fn viewport_width(world: &World, display_entity: Entity) -> Option<i32> {
+    Some(viewport_size(world, display_entity)?.x)
 }
 
 /// Each tiled window's width in `strip` as a share of a viewport `width`
@@ -503,17 +508,33 @@ pub(crate) fn take_migrating_widths(
 }
 
 /// Gives each window of `ratios` its share of the viewport of
-/// `display_entity`, at most the whole viewport.
+/// `display_entity`, at most the whole viewport, while bringing single-row
+/// heights to the display's viewport height and capping stacked row heights at
+/// the viewport height so a display shrink does not queue a height taller than
+/// the display in `ResizeMarker` (stacks are binpacked by layout once the
+/// resize finishes).
 pub(crate) fn apply_width_ratios(
     world: &mut World,
     display_entity: Entity,
     ratios: EntityHashMap<f64>,
 ) {
-    let Some(width) = viewport_width(world, display_entity) else {
+    let Some(viewport) = viewport_size(world, display_entity) else {
         return;
     };
-    if width <= 0 {
+    if viewport.x <= 0 {
         return;
+    }
+    let mut stacked = EntityHashSet::default();
+    for strip in world.query::<&LayoutStrip>().iter(world) {
+        for column in strip.columns() {
+            if matches!(column, Column::Stack(items) if items.len() > 1) {
+                for entity in column.window_iter() {
+                    if !strip.is_tabbed_display(entity) {
+                        stacked.insert(entity);
+                    }
+                }
+            }
+        }
     }
     for (entity, ratio) in ratios {
         if world.get::<Unmanaged>(entity).is_some() {
@@ -525,13 +546,27 @@ pub(crate) fn apply_width_ratios(
         let Some(size) = pending_size(world, entity) else {
             continue;
         };
-        let target_width = round_px(ratio * f64::from(width)).min(width);
-        if (target_width - size.x).abs() <= 1 {
+        let target_width = round_px(ratio * f64::from(viewport.x)).min(viewport.x);
+        let target_height = if viewport.y > 0 {
+            let min_h = world.get::<MinimumHeight>(entity).map_or(0, |min| min.0);
+            let max_h = world.get::<MaximumHeight>(entity).map(|max| max.0);
+            if stacked.contains(&entity) {
+                size.y.min(viewport.y).max(min_h)
+            } else {
+                max_h
+                    .map_or(viewport.y, |max| viewport.y.min(max))
+                    .max(min_h)
+            }
+        } else {
+            size.y
+        };
+        let has_resize = world.get::<ResizeMarker>(entity).is_some();
+        if (target_width - size.x).abs() <= 1 && (!has_resize || target_height == size.y) {
             continue;
         }
         world
             .commands()
-            .resize_entity(entity, size.with_x(target_width));
+            .resize_entity(entity, Size::new(target_width, target_height));
     }
 }
 
@@ -1149,6 +1184,28 @@ fn refresh_strip_layout(
     };
     let windows = strip.all_windows();
     strip.set_changed();
+    // Only strips whose display bounds changed (or that acquired a new display)
+    // drop stale native-resize and deferred-read state; wake bursts and
+    // untouched displays leave active edge-resizes, refusals, and deferred
+    // frame reads intact.
+    if previous_bounds != Some(display_bounds) {
+        let now = world.resource::<Time>().elapsed();
+        let stale: Vec<Entity> = windows
+            .iter()
+            .copied()
+            .filter(|&entity| {
+                !world
+                    .get_resource::<crate::ecs::drag::PointerResize>()
+                    .is_some_and(|gesture| gesture.resizes(entity, now))
+            })
+            .collect();
+        crate::ecs::drag::tiling::supersede_native_resize_in_world(world, &stale);
+        for entity in stale {
+            world
+                .entity_mut(entity)
+                .remove::<crate::ecs::systems::DeferredFrameRead>();
+        }
+    }
     if let Some(focused) = focused.filter(|focused| windows.contains(focused)) {
         world
             .entity_mut(focused)
