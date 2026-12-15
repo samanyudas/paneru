@@ -236,15 +236,28 @@ struct MockDisplayData {
     id: u32,
     bounds: IRect,
     workspaces: Vec<WorkspaceId>,
+    backing_scale: f64,
 }
 
 /// What macOS reports about a physical display, which stays the same while
 /// it is unplugged.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct MockDisplayIdentity {
     uuid: Option<String>,
     name: Option<String>,
     is_builtin: bool,
+    backing_scale: f64,
+}
+
+impl Default for MockDisplayIdentity {
+    fn default() -> Self {
+        Self {
+            uuid: None,
+            name: None,
+            is_builtin: false,
+            backing_scale: 1.0,
+        }
+    }
 }
 
 /// The internal state of our "Virtual macOS".
@@ -943,14 +956,39 @@ impl MockState {
         if inner.displays.is_empty() {
             inner.active_display_id = id;
         }
+        let previous_scale = inner
+            .displays
+            .get(&id)
+            .map(|display| display.backing_scale)
+            .or_else(|| {
+                inner
+                    .display_identities
+                    .get(&id)
+                    .map(|identity| identity.backing_scale)
+            })
+            .unwrap_or(1.0);
         inner.displays.insert(
             id,
             MockDisplayData {
                 id,
                 bounds,
                 workspaces,
+                backing_scale: previous_scale,
             },
         );
+    }
+
+    #[allow(unused)]
+    pub fn set_display_scale(&self, id: u32, backing_scale: f64) {
+        let mut inner = self.inner.force_write();
+        if let Some(display) = inner.displays.get_mut(&id) {
+            display.backing_scale = backing_scale;
+        }
+        inner
+            .display_identities
+            .entry(id)
+            .or_default()
+            .backing_scale = backing_scale;
     }
 
     /// Gives display `id` the identity macOS reports for a physical monitor:
@@ -964,14 +1002,11 @@ impl MockState {
         name: Option<&str>,
         is_builtin: bool,
     ) {
-        self.inner.force_write().display_identities.insert(
-            id,
-            MockDisplayIdentity {
-                uuid: uuid.map(str::to_owned),
-                name: name.map(str::to_owned),
-                is_builtin,
-            },
-        );
+        let mut inner = self.inner.force_write();
+        let entry = inner.display_identities.entry(id).or_default();
+        entry.uuid = uuid.map(str::to_owned);
+        entry.name = name.map(str::to_owned);
+        entry.is_builtin = is_builtin;
     }
 
     /// Makes display `id` show native Space `workspace`, without telling the
@@ -2336,7 +2371,8 @@ impl MockState {
                         Display::new(d.id, d.bounds, TEST_MENUBAR_HEIGHT)
                             .with_uuid(identity.uuid)
                             .with_builtin(identity.is_builtin)
-                            .with_name(identity.name),
+                            .with_name(identity.name)
+                            .with_backing_scale(d.backing_scale),
                         d.workspaces.clone(),
                     )
                 })

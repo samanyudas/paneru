@@ -3609,3 +3609,92 @@ fn moving_photo_held_by_pacing_eases_after_hold_releases() {
         "Slide::Moving eases smoothly once pacing hold releases: {move_xs:?}"
     );
 }
+
+/// On a 1x external monitor beside a 2x Retina built-in display with
+/// `shared_edge_slices = true`, a column sliding rightward across the shared
+/// edge must stop and hand off to its photo before crossing the 2x
+/// backing-pixel boundary (`x = -709` for a 988x1050 column at `y = -382`),
+/// rather than sliding the real window to `-657` where macOS flips its
+/// `NSWindow.screen`.
+#[test]
+fn a_1x_window_sliding_toward_a_2x_neighbor_tucks_at_the_backing_pixel_boundary() {
+    let external = IRect::new(-1920, -412, 0, 668);
+    let builtin = IRect::new(0, 0, 1470, 956);
+    let log = ScreenLog::default();
+    let mut harness = TestHarness::new()
+        .with_config(animated())
+        .with_display(EXT_DISPLAY_ID, external, vec![EXT_WORKSPACE_ID])
+        .with_display_scale(EXT_DISPLAY_ID, 1.0)
+        .with_display(TEST_DISPLAY_ID, builtin, vec![TEST_WORKSPACE_ID])
+        .with_display_scale(TEST_DISPLAY_ID, 2.0)
+        .with_workspace_window(10, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(-1920, -382, -1920 + 1263, 668);
+        })
+        .with_workspace_window(11, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(-988, -382, 0, 668);
+        });
+    harness
+        .world()
+        .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
+    harness.mock_state.os_activate_display(EXT_DISPLAY_ID);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 11 },
+        command(Operation::Focus(Direction::Last)),
+    ]);
+    harness.advance(SETTLE);
+    let os_frame = |harness: &TestHarness, id: WinID| {
+        let mut frame = None;
+        harness
+            .mock_state
+            .update_window(id, |window| frame = Some(window.frame));
+        frame.expect("window exists")
+    };
+    assert_eq!(os_frame(&harness, 11).min.x, -988);
+
+    // Focus column 0 (Beeper) so column 1 (Music, 988 pt wide) slides rightward
+    // toward target x = -657, which crosses the 2x backing-pixel boundary.
+    harness
+        .world()
+        .write_message(command(Operation::Focus(Direction::First)));
+
+    let mut max_live_x = i32::MIN;
+    let mut saw_tucking = false;
+    for _ in 0..80 {
+        harness.advance(Duration::from_millis(16));
+        paint_asked(&mut harness, &log, &[11]);
+        let current = os_frame(&harness, 11);
+        if current.min.y < external.max.y - 50 {
+            max_live_x = max_live_x.max(current.min.x);
+        }
+        let sliding = harness
+            .world()
+            .query::<(&Window, &crate::ecs::shared_edge::Slide)>()
+            .iter(harness.world())
+            .find(|(w, _)| w.id() == 11)
+            .map(|(_, s)| *s);
+        if matches!(
+            sliding,
+            Some(crate::ecs::shared_edge::Slide::Tucking { .. })
+        ) {
+            saw_tucking = true;
+        }
+    }
+
+    assert!(
+        max_live_x > -988 && max_live_x <= -710,
+        "real 1x window must slide toward and stop at or left of x = -710 (before the x = -709 2x backing-pixel flip boundary): max_live_x={max_live_x}"
+    );
+    assert!(
+        saw_tucking || panel_photo(&log, 11).is_some(),
+        "expected column 11 to hand off to its EdgeSlice photo when crossing the 2x boundary"
+    );
+    let final_frame = os_frame(&harness, 11);
+    assert!(
+        final_frame.intersect(builtin).is_empty(),
+        "final tucked frame must stay clear of 2x built-in display: {final_frame:?}"
+    );
+    let photo =
+        panel_photo(&log, 11).expect("EdgeSlice photo panel must remain shown on display 3");
+    assert_eq!(photo.max.x, external.max.x);
+    assert!(photo.width() > 600);
+}

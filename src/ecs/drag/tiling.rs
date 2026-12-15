@@ -550,24 +550,28 @@ impl NativeResizeStart {
     }
 }
 
+pub(crate) fn supersede_native_resize_in_world(world: &mut World, members: &[Entity]) {
+    for &member in members {
+        if world.get::<NativeResizeStart>(member).is_none() {
+            continue;
+        }
+        let accepted_size = world.get::<Bounds>(member).map(|bounds| bounds.0);
+        // Direct removal runs the adoption observer synchronously. Preserve
+        // the accepted Bounds after that observer, before layout can run.
+        world.entity_mut(member).remove::<NativeResizeStart>();
+        if let Some(size) = accepted_size
+            && let Some(mut bounds) = world.get_mut::<Bounds>(member)
+            && bounds.0 != size
+        {
+            bounds.0 = size;
+        }
+    }
+}
+
 pub(crate) fn supersede_native_resize(members: &[Entity], commands: &mut Commands) {
     let members = members.to_vec();
     commands.queue(move |world: &mut World| {
-        for member in members {
-            if world.get::<NativeResizeStart>(member).is_none() {
-                continue;
-            }
-            let accepted_size = world.get::<Bounds>(member).map(|bounds| bounds.0);
-            // Direct removal runs the adoption observer synchronously. Preserve
-            // the accepted Bounds after that observer, before layout can run.
-            world.entity_mut(member).remove::<NativeResizeStart>();
-            if let Some(size) = accepted_size
-                && let Some(mut bounds) = world.get_mut::<Bounds>(member)
-                && bounds.0 != size
-            {
-                bounds.0 = size;
-            }
-        }
+        supersede_native_resize_in_world(world, &members);
     });
 }
 
