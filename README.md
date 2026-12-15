@@ -437,6 +437,13 @@ Here are some other projects which implement a similar workflow:
 - [PaperWM.spoon]: scrollable tiling for MacOS on top of HammerSpoon.
 - [Nehir]: scrollable tiling for MacOS
 
+## License
+
+This fork of Paneru and its modifications are licensed under the GNU Affero General Public License version 3 or, at your option, any later version (`AGPL-3.0-or-later`).
+See [LICENSE](LICENSE) for the full text.
+
+Original upstream Paneru code remains copyright its original authors under the MIT License; its copyright and permission notice are preserved verbatim in [LICENSE-MIT.txt](LICENSE-MIT.txt).
+
 [Yabai]: https://github.com/koekeishiya/yabai
 [Niri]: https://github.com/YaLTeR/niri
 [PaperWM]: https://github.com/paperwm/PaperWM
