@@ -192,15 +192,29 @@ pub enum QueryCmd {
     },
 }
 
+fn exit_code_from_app_exit(exit: bevy::app::AppExit) -> std::process::ExitCode {
+    match exit {
+        bevy::app::AppExit::Success => std::process::ExitCode::SUCCESS,
+        bevy::app::AppExit::Error(code) => std::process::ExitCode::from(code.get()),
+    }
+}
+
 /// The main entry point of the `paneru` application.
 /// It sets up logging and dispatches commands accordingly.
-///
-/// # Returns
-///
-/// `Ok(())` if the application runs successfully, otherwise `Err(Error)`.
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    match run_main() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_main() -> Result<std::process::ExitCode> {
     if std::env::args().nth(1).as_deref() == Some("miri-ax-probe") {
-        return miri_ax_probe::run();
+        miri_ax_probe::run()?;
+        return Ok(std::process::ExitCode::SUCCESS);
     }
     tracing_subscriber::registry()
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
@@ -233,14 +247,16 @@ fn main() -> Result<()> {
             parent_watch::exit_with_parent(sender.clone());
             CommandReader::new(sender.clone()).start()?;
             if !check_ax_privilege() && !wait_for_accessibility(sender.clone(), &receiver) {
-                return Ok(());
+                return Ok(std::process::ExitCode::SUCCESS);
             }
             if !wait_for_unlock(&receiver, screen_is_locked, Duration::from_millis(500)) {
-                return Ok(());
+                return Ok(std::process::ExitCode::SUCCESS);
             }
             match objc2::rc::autoreleasepool(|_| setup_bevy_app(sender, receiver)) {
                 Ok(mut app) => {
-                    app.run();
+                    let exit = app.run();
+                    drop(app);
+                    return Ok(exit_code_from_app_exit(exit));
                 }
                 Err(err) => {
                     error!(
@@ -264,7 +280,7 @@ fn main() -> Result<()> {
         SubCmd::Subscribe { json: _ } => client::run(ClientCommand::Subscribe)?,
         SubCmd::State { state } => client::run(ClientCommand::ScriptState(state.request()?))?,
     }
-    Ok(())
+    Ok(std::process::ExitCode::SUCCESS)
 }
 
 fn wait_for_accessibility(sender: EventSender, receiver: &Receiver<Event>) -> bool {
@@ -421,5 +437,26 @@ fn maybe_warn_deprecated_options_for_service(subcmd: &SubCmd) {
                 path.display()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod exit_code_tests {
+    use super::exit_code_from_app_exit;
+    use crate::manager::PERMISSION_REVOKED_EXIT_CODE;
+    use bevy::app::AppExit;
+    use std::process::ExitCode;
+
+    #[test]
+    fn maps_success_and_permission_revoked_exit_codes() {
+        assert_eq!(exit_code_from_app_exit(AppExit::Success), ExitCode::SUCCESS);
+        assert_eq!(
+            exit_code_from_app_exit(AppExit::from_code(PERMISSION_REVOKED_EXIT_CODE)),
+            ExitCode::from(PERMISSION_REVOKED_EXIT_CODE)
+        );
+        assert_ne!(
+            exit_code_from_app_exit(AppExit::from_code(PERMISSION_REVOKED_EXIT_CODE)),
+            ExitCode::SUCCESS
+        );
     }
 }

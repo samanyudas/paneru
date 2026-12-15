@@ -279,6 +279,12 @@ impl MacResult for OSStatus {
             accessibility_sys::kAXErrorCannotComplete => {
                 Err(Error::CannotComplete(place.to_string()))
             }
+            accessibility_sys::kAXErrorAPIDisabled => {
+                crate::manager::note_ax_api_disabled();
+                Err(Error::PermissionDenied(format!(
+                    "{place}: MacOS Error Code: {self}"
+                )))
+            }
             err => Err(Error::Generic(format!("{place}: MacOS Error Code: {err}"))),
         }
     }

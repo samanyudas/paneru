@@ -28,6 +28,8 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::slice::from_raw_parts_mut;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use stdext::function_name;
@@ -158,6 +160,8 @@ pub trait WindowManagerApi: Send + Sync {
     /// Whether the screen is locked. While it is, every AX read from another
     /// process fails, so an AX answer is no evidence a window is gone.
     fn screen_locked(&self) -> bool;
+    /// Whether this process currently holds Accessibility permission.
+    fn accessibility_trusted(&self) -> bool;
     /// The Dock as the Dock itself shows it, or `None` when it cannot be read,
     /// as while the screen is locked.
     fn dock_frame(&self) -> Option<DockFrame>;
@@ -475,6 +479,10 @@ impl WindowManagerApi for WindowManagerOS {
             .get(&CFString::from_static_str("CGSSessionScreenIsLocked"))
             .and_then(|locked| locked.downcast::<CFBoolean>().ok())
             .is_some_and(|locked| locked.as_bool())
+    }
+
+    fn accessibility_trusted(&self) -> bool {
+        !is_active_ax_api_disabled() && check_ax_privilege()
     }
 
     fn dock_frame(&self) -> Option<DockFrame> {
@@ -1112,6 +1120,110 @@ fn claim_unresolved_window<T>(
     let accepted = accept()?;
     window_list.remove(index);
     Some(accepted)
+}
+
+/// Exit status returned by `paneru launch` when Accessibility permission is
+/// revoked mid-session (POSIX `EX_NOPERM`). Miri uses this to distinguish a
+/// permission revocation from an engine crash, and `launchd`'s `KeepAlive`
+/// (`SuccessfulExit = false`) restarts standalone Paneru into its
+/// permission-wait flow.
+pub const PERMISSION_REVOKED_EXIT_CODE: u8 = 77;
+
+#[derive(Clone)]
+struct ActiveTrustSignal {
+    api_disabled: Arc<AtomicBool>,
+    waker: Arc<crate::platform::EventLoopWaker>,
+}
+
+static ACTIVE_TRUST_SIGNAL: Mutex<Option<ActiveTrustSignal>> = Mutex::new(None);
+
+/// Session-scoped Accessibility trust tracker shared between `PlatformCallbacks`
+/// and `InputHandler`. Latches `kAXErrorAPIDisabled` (`-25211`) for the life of
+/// the session so input taps cannot re-enable even if `AXIsProcessTrusted()`
+/// lags behind an observed `-25211` error.
+#[derive(Clone)]
+pub struct AccessibilityTrust {
+    api_disabled: Arc<AtomicBool>,
+    waker: Option<Arc<crate::platform::EventLoopWaker>>,
+    check_os_trust: fn() -> bool,
+}
+
+impl AccessibilityTrust {
+    /// Creates a new session tracker and installs it as the active sink for
+    /// `kAXErrorAPIDisabled` notifications from Accessibility calls.
+    pub fn new(waker: Arc<crate::platform::EventLoopWaker>) -> Self {
+        let api_disabled = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = ACTIVE_TRUST_SIGNAL.lock() {
+            *guard = Some(ActiveTrustSignal {
+                api_disabled: Arc::clone(&api_disabled),
+                waker: Arc::clone(&waker),
+            });
+        }
+        Self {
+            api_disabled,
+            waker: Some(waker),
+            check_os_trust: check_ax_privilege,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(api_disabled: Arc<AtomicBool>, check_os_trust: fn() -> bool) -> Self {
+        Self {
+            api_disabled,
+            waker: None,
+            check_os_trust,
+        }
+    }
+
+    /// Latches Accessibility revocation for this session and wakes the main loop.
+    pub fn mark_api_disabled(&self) {
+        self.api_disabled.store(true, Ordering::Release);
+        if let Some(waker) = &self.waker {
+            waker.wake();
+        }
+    }
+
+    /// Returns whether `kAXErrorAPIDisabled` has been latched in this session.
+    pub fn api_disabled(&self) -> bool {
+        self.api_disabled.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if either `kAXErrorAPIDisabled` was latched or macOS
+    /// currently reports `AXIsProcessTrusted() == false`.
+    pub fn is_revoked(&self) -> bool {
+        self.api_disabled() || !(self.check_os_trust)()
+    }
+}
+
+/// Returns whether the active session has latched `kAXErrorAPIDisabled`.
+pub fn is_active_ax_api_disabled() -> bool {
+    ACTIVE_TRUST_SIGNAL
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|signal| signal.api_disabled.load(Ordering::Acquire))
+        })
+        .unwrap_or(false)
+}
+
+/// Records that an Accessibility call returned `kAXErrorAPIDisabled` (`-25211`),
+/// latching the active session's trust tracker and waking the event loop.
+pub fn note_ax_api_disabled() {
+    if let Ok(guard) = ACTIVE_TRUST_SIGNAL.lock()
+        && let Some(signal) = guard.as_ref()
+    {
+        signal.api_disabled.store(true, Ordering::Release);
+        signal.waker.wake();
+    }
+}
+
+/// Records `kAXErrorAPIDisabled` when an `AXError` reports revoked trust.
+pub fn note_ax_error(code: accessibility_sys::AXError) {
+    if code == accessibility_sys::kAXErrorAPIDisabled {
+        note_ax_api_disabled();
+    }
 }
 
 /// Checks if the application has Accessibility privileges without showing UI.

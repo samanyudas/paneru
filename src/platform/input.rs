@@ -895,6 +895,7 @@ pub(crate) enum TapHealth {
     Reenabled,
     Rebuilt,
     Failed,
+    PermissionRevoked,
 }
 
 struct EventTap {
@@ -1001,6 +1002,7 @@ pub(super) struct InputHandler {
     last_swipe_time: Option<Instant>,
     last_window_scroll: Option<(Instant, Direction)>,
     invalid_device_size_warned: bool,
+    trust: crate::manager::AccessibilityTrust,
     // Prevents from being Unpin automatically
     _pin: PhantomPinned,
 }
@@ -1015,11 +1017,16 @@ impl InputHandler {
     ///
     /// * `events` - An `EventSender` to send input-related events.
     /// * `config` - The `Config` object for looking up keybindings.
+    /// * `trust` - Session-scoped Accessibility trust tracker.
     ///
     /// # Returns
     ///
     /// A new `InputHandler`.
-    pub(super) fn new(events: EventSender, config: Config) -> Self {
+    pub(super) fn new(
+        events: EventSender,
+        config: Config,
+        trust: crate::manager::AccessibilityTrust,
+    ) -> Self {
         InputHandler {
             events: Some(events),
             config,
@@ -1029,6 +1036,7 @@ impl InputHandler {
             last_swipe_time: None,
             last_window_scroll: None,
             invalid_device_size_warned: false,
+            trust,
             _pin: PhantomPinned,
         }
     }
@@ -1107,6 +1115,42 @@ impl InputHandler {
         self.taps = None;
     }
 
+    /// Releases the event taps without sending another exit event, used when
+    /// the main loop is already exiting (for example after trust revocation).
+    pub(super) fn disable_taps(&mut self) {
+        self.uninstall_tap();
+        self.events = None;
+    }
+
+    /// Releases the event taps immediately and asks the daemon to exit once
+    /// Accessibility permission is no longer granted. Called outside the tap
+    /// callback (from `ensure_tap_alive`), where dropping the ports is safe.
+    fn revoke_taps_and_exit(&mut self) {
+        self.trust.mark_api_disabled();
+        self.uninstall_tap();
+        if let Some(events) = self.events.take() {
+            warn!("Accessibility permission revoked; releasing input taps and exiting");
+            let _ = events.send(Event::Exit);
+        }
+    }
+
+    /// Disables the event taps from inside the tap callback without destroying
+    /// the run-loop source or mach port while the callback is still on the
+    /// stack, then wakes the main loop to finish tearing them down and exit.
+    fn disable_taps_in_callback_and_exit(&mut self) {
+        self.trust.mark_api_disabled();
+        self.reset_tap_state();
+        for tap in self.taps.iter().flatten() {
+            if tap.port.is_valid() {
+                CGEvent::tap_enable(&tap.port, false);
+            }
+        }
+        if let Some(events) = self.events.take() {
+            warn!("Accessibility permission revoked; disabling input taps and exiting");
+            let _ = events.send(Event::Exit);
+        }
+    }
+
     /// Verifies the tap still delivers events, and revives it when it does not.
     ///
     /// macOS can invalidate the tap's mach port across a sleep cycle without
@@ -1115,6 +1159,10 @@ impl InputHandler {
     /// tap stays dead until the daemon restarts. Re-enabling an invalid port is
     /// a no-op, so that case needs a full rebuild.
     pub(super) fn ensure_tap_alive(&mut self) -> TapHealth {
+        if self.trust.is_revoked() {
+            self.revoke_taps_and_exit();
+            return TapHealth::PermissionRevoked;
+        }
         let Some(taps) = self
             .taps
             .as_ref()
@@ -1176,6 +1224,10 @@ impl InputHandler {
     }
 
     fn rearm_taps(&mut self) {
+        if self.trust.is_revoked() {
+            self.disable_taps_in_callback_and_exit();
+            return;
+        }
         warn!("Tap Disabled, re-enabling");
         self.reset_tap_state();
         for tap in self.taps.iter().flatten() {
@@ -2716,7 +2768,11 @@ mod tests {
         )
         .expect("valid keyboard config");
         let (sender, receiver) = EventSender::new();
-        let handler = InputHandler::new(sender, config);
+        let trust = crate::manager::AccessibilityTrust::for_test(
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            || true,
+        );
+        let handler = InputHandler::new(sender, config, trust);
         let flags = if verb == "swap" {
             0x00ae_0023
         } else {
@@ -3162,5 +3218,78 @@ mod tests {
         assert!(swipe.is_active());
         assert!(swipe.end(now));
         assert!(!swipe.is_active());
+    }
+
+    #[test]
+    fn rearm_taps_exits_once_without_looping_when_accessibility_is_revoked() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let (sender, receiver) = EventSender::new();
+        let config = Config::defaults().expect("default config should parse");
+        let trust =
+            crate::manager::AccessibilityTrust::for_test(Arc::new(AtomicBool::new(false)), || {
+                false
+            });
+        let mut handler = InputHandler::new(sender, config, trust.clone());
+
+        handler.rearm_taps();
+        assert!(matches!(receiver.try_recv(), Ok(Event::Exit)));
+        assert!(handler.events.is_none());
+        assert!(trust.api_disabled());
+
+        // Subsequent tap-disabled or health-check callbacks must not resend or loop.
+        handler.rearm_taps();
+        assert_eq!(handler.ensure_tap_alive(), TapHealth::PermissionRevoked);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn rearm_taps_does_not_reenable_after_api_disabled_even_when_trust_probe_is_still_true() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let (sender, receiver) = EventSender::new();
+        let config = Config::defaults().expect("default config should parse");
+        let trust =
+            crate::manager::AccessibilityTrust::for_test(Arc::new(AtomicBool::new(false)), || true);
+        trust.mark_api_disabled();
+        let mut handler = InputHandler::new(sender, config, trust);
+
+        handler.rearm_taps();
+        assert!(matches!(receiver.try_recv(), Ok(Event::Exit)));
+        assert!(handler.events.is_none());
+        assert_eq!(handler.ensure_tap_alive(), TapHealth::PermissionRevoked);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn ensure_tap_alive_returns_permission_revoked_and_exits_when_untrusted() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let (sender, receiver) = EventSender::new();
+        let config = Config::defaults().expect("default config should parse");
+        let trust =
+            crate::manager::AccessibilityTrust::for_test(Arc::new(AtomicBool::new(false)), || {
+                false
+            });
+        let mut handler = InputHandler::new(sender, config, trust);
+
+        assert_eq!(handler.ensure_tap_alive(), TapHealth::PermissionRevoked);
+        assert!(matches!(receiver.try_recv(), Ok(Event::Exit)));
+        assert!(handler.taps.is_none());
+        assert!(handler.events.is_none());
+    }
+
+    #[test]
+    fn api_disabled_error_maps_to_permission_denied() {
+        use crate::errors::Error;
+        use crate::util::MacResult;
+
+        let err = accessibility_sys::kAXErrorAPIDisabled
+            .to_result("test")
+            .expect_err("kAXErrorAPIDisabled must fail");
+        assert!(matches!(err, Error::PermissionDenied(_)));
     }
 }

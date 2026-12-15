@@ -429,6 +429,7 @@ impl WriteSink for AxApp {
 
     fn set_position(&mut self, window: &AxWindow, origin: Origin) {
         let result = set_ax_position(&window.element, origin + window.margins.min);
+        crate::manager::note_ax_error(result);
         self.unanswered |= result == kAXErrorCannotComplete;
     }
 
@@ -437,6 +438,7 @@ impl WriteSink for AxApp {
             &window.element,
             size - window.margins.min - window.margins.max,
         );
+        crate::manager::note_ax_error(result);
         self.unanswered |= result == kAXErrorCannotComplete;
     }
 
@@ -463,6 +465,7 @@ impl WriteSink for AxApp {
 fn ax_raise(element: &AXUIWrapper) {
     let action = CFString::from_static_str(kAXRaiseAction);
     let result = unsafe { AXUIElementPerformAction(element.as_ptr(), &action) };
+    crate::manager::note_ax_error(result);
     if result != kAXErrorSuccess {
         debug!("AXRaise answered {result}");
     }
