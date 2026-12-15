@@ -28,6 +28,15 @@ use crate::types::argv::parse_command;
 
 use super::*;
 
+/// Scales randomized property-test seed budgets when `PANERU_PROP_MULTIPLIER` is set
+/// (e.g., nightly CI sets `PANERU_PROP_MULTIPLIER=10` for 10x coverage).
+fn prop_multiplier() -> u64 {
+    std::env::var("PANERU_PROP_MULTIPLIER")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .map_or(1, |value| value.clamp(1, 100))
+}
+
 #[derive(Clone)]
 struct SplitMix64(u64);
 
@@ -316,7 +325,7 @@ fn prop_layout_strip_structural_and_geometry_invariants() {
         .map(|(i, e)| (*e, 300 + i32::try_from(i).unwrap() * 50))
         .collect();
 
-    for seed in 0..200_u64 {
+    for seed in 0..(200_u64 * prop_multiplier()) {
         let mut rng = SplitMix64::new(0x5354_5249_5000 ^ seed);
         let ops: Vec<StripOp> = (0..45)
             .map(|_| match rng.usize(9) {
@@ -507,7 +516,7 @@ fn prop_drag_fsm_eligibility_and_release_termination() {
         display: TEST_DISPLAY_ID,
         index: usize::try_from(p.x.max(0) / 200).unwrap_or(0),
     };
-    for seed in 0..400_u64 {
+    for seed in 0..(400_u64 * prop_multiplier()) {
         run_drag_fsm_seed(seed, window, &hit);
     }
 }
@@ -531,8 +540,9 @@ fn prop_argv_round_trip_and_unknown_binding_tolerance() {
     ];
     let sides = [Side::West, Side::East];
 
-    // 250 randomized valid commands must survive `to_argv -> parse_command` identically.
-    for i in 0..250 {
+    let mult = usize::try_from(prop_multiplier()).unwrap_or(1);
+    // Randomized valid commands must survive `to_argv -> parse_command` identically.
+    for i in 0..(250 * mult) {
         let cmd = match rng.usize(18) {
             0 => Command::PrintState,
             1 => Command::Quit,
@@ -913,7 +923,7 @@ fn prop_ecs_random_action_sequences_preserve_world_invariants() {
     ];
     let sides = [Side::West, Side::East];
 
-    for seed in 0..16_u64 {
+    for seed in 0..(16_u64 * prop_multiplier()) {
         let mut rng = SplitMix64::new(0x4543_5300_0000 ^ seed);
         let actions: Vec<WorldAction> = (0..18)
             .map(|_| match rng.usize(21) {
@@ -2567,4 +2577,125 @@ fn bug_repro_same_pass_widening_preserves_cross_display_move() {
             .next()
             .is_none()
     );
+}
+
+#[test]
+fn prop_toml_config_parser_totality_and_no_panics() {
+    let mut rng = SplitMix64::new(0x544F_4D4C_F001);
+    let fragments = [
+        "[options]\n",
+        "[bindings]\n",
+        "[windows.a]\n",
+        "[swipe]\n",
+        "[swipe.gesture]\n",
+        "title = \".*\"\n",
+        "title = \"[unclosed\"\n",
+        "bundle_id = \"com.example.App\"\n",
+        "width = \"complement_focused\"\n",
+        "width = -1.0\n",
+        "width = 999999999999\n",
+        "floating = true\n",
+        "manage = false\n",
+        "display = \"built-in\"\n",
+        "display_layout_policy = \"restore\"\n",
+        "window_focus_west = \"ctrl+alt-h\"\n",
+        "window_focus_0 = \"ctrl+alt-0\"\n",
+        "unknown_action = [\"ctrl+alt-z\", \"bad-key\"]\n",
+        "preset_column_widths = [0.25, 0.5, 0.75]\n",
+        "preset_column_widths = []\n",
+        "default_workspaces = 0\n",
+        "stack_limit = \"fit\"\n",
+        "padding_top = -5\n",
+        "dim_inactive_opacity = 99.0\n",
+        "focus_on_close = \"left\"\n",
+        "[[broken]]\n",
+        "= \"orphan\"\n",
+        "\"日本語\" = \"é\u{0301}\"\n",
+        "\0\r\n# comment\n",
+    ];
+    let cases = 300 * usize::try_from(prop_multiplier()).unwrap_or(1);
+    for _ in 0..cases {
+        let lines = 1 + rng.usize(10);
+        let mut doc = String::new();
+        for _ in 0..lines {
+            doc.push_str(rng.pick(&fragments));
+        }
+        // Totality: must never panic regardless of malformed TOML, regexes, or numeric ranges.
+        let _ = Config::try_from(doc.as_str());
+    }
+}
+
+#[test]
+fn prop_argv_parser_totality_and_canonical_round_trip() {
+    let mut rng = SplitMix64::new(0x4152_4756_F002);
+    let tokens = [
+        "",
+        "window",
+        "mouse",
+        "quit",
+        "restart",
+        "printstate",
+        "showmenu",
+        "hidemenu",
+        "focus",
+        "swap",
+        "center",
+        "resize",
+        "grow",
+        "shrink",
+        "maximize",
+        "fullwidth",
+        "stack",
+        "unstack",
+        "consume",
+        "expel",
+        "float",
+        "id",
+        "west",
+        "east",
+        "north",
+        "south",
+        "first",
+        "last",
+        "back",
+        "forward",
+        "previous",
+        "managed",
+        "raise",
+        "floating",
+        "displaymove",
+        "displaysend",
+        "display",
+        "virtual",
+        "virtualnum",
+        "0",
+        "1",
+        "42",
+        "+7",
+        "-1",
+        "999999999999999999999",
+        "0.5",
+        "NaN",
+        "inf",
+        "日本語",
+        "a\u{0301}",
+        "unknown_token",
+    ];
+    let cases = 600 * usize::try_from(prop_multiplier()).unwrap_or(1);
+    for case in 0..cases {
+        let len = rng.usize(6);
+        let argv: Vec<&str> = (0..len).map(|_| *rng.pick(&tokens)).collect();
+        if let Ok(cmd) = parse_command(&argv)
+            && let Some(encoded) = cmd.to_argv()
+        {
+            let refs: Vec<&str> = encoded.iter().map(String::as_str).collect();
+            let reparsed = parse_command(&refs).unwrap_or_else(|err| {
+                panic!("case {case}: canonical argv {encoded:?} for {cmd:?} (from {argv:?}) failed to reparse: {err}")
+            });
+            assert_eq!(
+                reparsed, cmd,
+                "case {case}: canonical round-trip diverged for {argv:?} -> {encoded:?}"
+            );
+        }
+    }
 }
