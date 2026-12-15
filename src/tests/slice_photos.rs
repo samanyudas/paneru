@@ -20,7 +20,8 @@ use crate::commands::{Direction, Operation, Side};
 use crate::config::{Config, MainOptions};
 use crate::ecs::shared_edge::{EdgeSlice, showing_edge_slices};
 use crate::ecs::slice_photos::{
-    Digest, Lookup, Photo, PhotoError, REFRESH, SliceScreen, SliceScreenHandle, Ticket,
+    Digest, Lookup, Photo, PhotoError, QUEUED_SPACING, REFRESH, SliceScreen, SliceScreenHandle,
+    Ticket,
 };
 use crate::platform::WinID;
 
@@ -396,6 +397,13 @@ fn the_refresh_photographs_one_window_at_a_time() {
     let (id, generation) = asked[0];
     arrive(&mut harness, id, generation, Ok(photo(7)));
     harness.advance(Duration::from_millis(20));
+    assert_eq!(
+        log.borrow().asked.len(),
+        before + 1,
+        "next queued photo waits for QUEUED_SPACING"
+    );
+
+    harness.advance(QUEUED_SPACING);
     let next: Vec<_> = log.borrow().asked[before + 1..]
         .iter()
         .map(|(id, _, _)| *id)
@@ -403,7 +411,7 @@ fn the_refresh_photographs_one_window_at_a_time() {
     assert_eq!(
         next.len(),
         1,
-        "the next photo once the first answers: {next:?}"
+        "the next photo once QUEUED_SPACING elapses: {next:?}"
     );
     assert_ne!(next[0], id, "of the other window");
 }
@@ -638,6 +646,82 @@ fn a_refused_photo_closes_every_panel_until_the_config_changes() {
 }
 
 #[test]
+fn a_refused_renewal_stops_queued_and_future_photos_until_config_changes() {
+    let (mut harness, log) = revealed(painted_beside_with(animated()), 3, Direction::Last);
+    // Start a refresh that queues a renewal of window 3's kept photo.
+    let before = log.borrow().asked.len();
+    harness.advance(REFRESH);
+    assert!(
+        asks_for(&log, 3).len() > 1,
+        "refresh asks to renew window 3's kept photo"
+    );
+    let renewal = last_ask(&log, 3);
+    let asks = log.borrow().asked.len();
+    assert!(asks > before);
+
+    arrive(&mut harness, 3, renewal, Err(PhotoError::Refused));
+    harness.advance(REFRESH * 2);
+    assert_eq!(
+        log.borrow().asked.len(),
+        asks,
+        "refused renewal stops further queued and refresh captures"
+    );
+
+    harness.world().insert_resource(switch(true));
+    harness.advance(REFRESH);
+    assert!(
+        log.borrow().asked.len() > asks,
+        "config reload lets captures resume"
+    );
+}
+
+#[test]
+fn a_refused_photo_does_not_reopen_when_preflight_flaps_false_then_true() {
+    let (mut harness, log) = between();
+    let one = last_ask(&log, 1);
+    let asks = log.borrow().asked.len();
+
+    // Simulate transient tccd EMFILE where preflight also answers false during refusal.
+    log.borrow_mut().denied = true;
+    arrive(&mut harness, 1, one, Err(PhotoError::Refused));
+    assert_eq!(log.borrow().placed, [] as [(WinID, EdgeSlice); 0]);
+
+    // Simulate tccd recovering on the next check without any config change.
+    log.borrow_mut().denied = false;
+    harness.advance(REFRESH * 3);
+    assert_eq!(
+        log.borrow().placed,
+        [] as [(WinID, EdgeSlice); 0],
+        "preflight flapping false -> true does not reopen slices"
+    );
+    assert_eq!(
+        log.borrow().asked.len(),
+        asks,
+        "preflight flapping false -> true triggers no new captures"
+    );
+
+    harness.world().insert_resource(switch(true));
+    harness.app.update();
+    assert_eq!(placed_ids(&log), vec![0, 1, 6, 5]);
+}
+
+#[test]
+fn kept_photo_on_inactive_space_is_not_renewed_during_refresh() {
+    let (mut harness, log) = revealed(painted_beside_with(animated()), 3, Direction::Last);
+    let asks = asks_for(&log, 3).len();
+
+    // Switch the display to another Space so window 3's strip is inactive.
+    harness.mock_state.show_space(TEST_DISPLAY_ID, 99);
+    harness.advance(REFRESH * 2);
+
+    assert_eq!(
+        asks_for(&log, 3).len(),
+        asks,
+        "window on an inactive Space is not re-photographed during refresh"
+    );
+}
+
+#[test]
 fn turning_the_switch_off_calls_off_a_photo_on_its_way() {
     let (mut harness, log) = beside(switch(true), Screen::default());
     let asked = last_ask(&log, 3);
@@ -688,8 +772,17 @@ fn a_slice_that_moves_while_no_one_can_see_its_panel_waits_to_be_seen() {
     log.borrow_mut().unseen.clear();
     harness.advance(REFRESH);
     let moved = showing(harness.world())[0].1;
+    assert!(
+        asks_for(&log, 3).len() > asks,
+        "seen again, window 3 is photographed"
+    );
     assert_eq!(
-        log.borrow().asked.last().map(|(id, crop, _)| (*id, *crop)),
+        log.borrow()
+            .asked
+            .iter()
+            .rev()
+            .find(|(id, _, _)| *id == 3)
+            .map(|(id, crop, _)| (*id, *crop)),
         Some((3, moved.in_window)),
         "seen again, a photo of the moved slice"
     );
