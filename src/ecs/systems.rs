@@ -157,6 +157,7 @@ const LOOP_MAX_TIMEOUT_LOWPOWER_MS: u32 = 2000;
 // Kept well under both: with no genuine work to do, this used to run the
 // whole schedule 20 times a second.
 const LOOP_MAX_TIMEOUT_MS: u32 = 500;
+const AX_TRUST_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const TAP_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const LOOP_TIMEOUT_STEP: u32 = 1;
 
@@ -176,6 +177,21 @@ fn next_pump_timeout(timeout: u32, limit: u32) -> u32 {
     timeout
         .saturating_add((timeout / 2).max(LOOP_TIMEOUT_STEP))
         .min(limit)
+}
+
+/// Bounds the Cocoa event-loop wait so Accessibility trust is still rechecked
+/// within [`AX_TRUST_CHECK_INTERVAL`] even when Low Power Mode stretches the
+/// idle backoff to 2 seconds.
+fn cocoa_wait_timeout_secs(
+    timeout_ms: u32,
+    last_trust_check: Option<Instant>,
+    now: Instant,
+) -> f64 {
+    let requested = Duration::from_millis(u64::from(timeout_ms));
+    let until_trust_check = last_trust_check.map_or(Duration::ZERO, |last| {
+        AX_TRUST_CHECK_INTERVAL.saturating_sub(now.saturating_duration_since(last))
+    });
+    requested.min(until_trust_check).as_secs_f64()
 }
 
 /// How long [`pump_events`] may spend draining the incoming channel before it
@@ -1080,6 +1096,7 @@ pub(crate) fn pump_events(
     platform: Option<NonSendMut<Pin<Box<PlatformCallbacks>>>>,
     activity: FrameActivity,
     mut timeout: Local<u32>,
+    mut last_trust_check: Local<Option<Instant>>,
     mut last_tap_check: Local<Option<Instant>>,
 ) {
     let Some((ref mut platform, incoming_events)) = platform.zip(incoming_events) else {
@@ -1087,11 +1104,24 @@ pub(crate) fn pump_events(
         return;
     };
 
+    if platform.accessibility_api_disabled() {
+        warn!("Accessibility API disabled; releasing input taps and exiting");
+        platform.disable_input_tap();
+        exit.write(AppExit::from_code(
+            crate::manager::PERMISSION_REVOKED_EXIT_CODE,
+        ));
+        return;
+    }
+
     // Deliberately not paced to a frame period: waiting a full period put a
     // floor under how soon a pump could start, so an event landing right after
     // one returned had to wait out the rest of it. That latency is worse than
     // the redundant work skipping the wait costs.
-    platform.pump_cocoa_event_loop(f64::from(*timeout) / 1000.0);
+    platform.pump_cocoa_event_loop(cocoa_wait_timeout_secs(
+        *timeout,
+        *last_trust_check,
+        Instant::now(),
+    ));
 
     let deadline = Instant::now() + PUMP_BUDGET;
     let mut received_events = Vec::new();
@@ -1117,7 +1147,13 @@ pub(crate) fn pump_events(
         // without paying an extra millisecond of wait latency.
         match incoming_events.try_recv() {
             Ok(Event::Exit) | Err(TryRecvError::Disconnected) => {
-                exit.write(AppExit::Success);
+                platform.disable_input_tap();
+                let code = if platform.accessibility_revoked() {
+                    AppExit::from_code(crate::manager::PERMISSION_REVOKED_EXIT_CODE)
+                } else {
+                    AppExit::Success
+                };
+                exit.write(code);
                 return;
             }
             Ok(event) => {
@@ -1155,6 +1191,21 @@ pub(crate) fn pump_events(
         *timeout = LOOP_TIMEOUT_STEP;
     }
 
+    if platform.accessibility_api_disabled()
+        || woke
+        || last_trust_check.is_none_or(|last| last.elapsed() >= AX_TRUST_CHECK_INTERVAL)
+    {
+        *last_trust_check = Some(Instant::now());
+        if platform.accessibility_revoked() {
+            warn!("Accessibility permission revoked; releasing input taps and exiting");
+            platform.disable_input_tap();
+            exit.write(AppExit::from_code(
+                crate::manager::PERMISSION_REVOKED_EXIT_CODE,
+            ));
+            return;
+        }
+    }
+
     // macOS can invalidate the event tap while the machine sleeps without ever
     // notifying the callback, which kills every keybinding, click and swipe
     // while the socket and the layout engine carry on as normal. Waking is the
@@ -1163,6 +1214,12 @@ pub(crate) fn pump_events(
         *last_tap_check = Some(Instant::now());
         match platform.ensure_input_tap_alive() {
             TapHealth::Healthy => {}
+            TapHealth::PermissionRevoked => {
+                platform.disable_input_tap();
+                exit.write(AppExit::from_code(
+                    crate::manager::PERMISSION_REVOKED_EXIT_CODE,
+                ));
+            }
             health => warn!("input tap not healthy (woke={woke}), recovery: {health:?}"),
         }
     }
@@ -2361,6 +2418,11 @@ pub(crate) fn cleanup_on_exit(
             overlay_mgr.remove_all();
         }
 
+        if !window_manager.accessibility_trusted() {
+            info!("exit cleanup: Accessibility permission revoked; skipping window placement");
+            continue;
+        }
+
         let display_bounds = displays.iter().map(Display::bounds).collect::<Vec<_>>();
         let strip_display = |entity: Entity| {
             strips
@@ -3316,6 +3378,29 @@ mod pump_timeout_tests {
                 assert!(timeout <= idle, "waiting {timeout} ms after {idle} ms idle");
             }
         }
+    }
+
+    #[test]
+    fn cocoa_wait_is_bounded_by_trust_check_interval_in_low_power_mode() {
+        use super::{AX_TRUST_CHECK_INTERVAL, cocoa_wait_timeout_secs};
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        // Before the first trust check, do not block.
+        assert!(cocoa_wait_timeout_secs(LOOP_MAX_TIMEOUT_LOWPOWER_MS, None, now).abs() < 1e-9);
+        // Right after a trust check, low-power backoff (2000ms) is capped at AX_TRUST_CHECK_INTERVAL (500ms).
+        let capped = cocoa_wait_timeout_secs(LOOP_MAX_TIMEOUT_LOWPOWER_MS, Some(now), now);
+        assert!((capped - AX_TRUST_CHECK_INTERVAL.as_secs_f64()).abs() < 1e-9);
+        // Halfway through the interval, only the remaining window is waited.
+        let half = cocoa_wait_timeout_secs(
+            LOOP_MAX_TIMEOUT_LOWPOWER_MS,
+            Some(now),
+            now + Duration::from_millis(300),
+        );
+        assert!((half - 0.2).abs() < 1e-9);
+        // Short active timeouts stay untouched.
+        let active = cocoa_wait_timeout_secs(16, Some(now), now);
+        assert!((active - 0.016).abs() < 1e-9);
     }
 
     #[test]

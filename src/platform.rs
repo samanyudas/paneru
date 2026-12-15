@@ -18,7 +18,7 @@ use tracing::error;
 use crate::config::{CONFIGURATION_FILE, Config};
 use crate::errors::{Error, Result};
 use crate::events::{Event, EventSender};
-use crate::manager::{check_ax_privilege, check_separate_spaces};
+use crate::manager::{AccessibilityTrust, check_ax_privilege, check_separate_spaces};
 use crate::platform::display::PinnedDisplayHandler;
 use crate::platform::input::{PinnedInputHandler, TapHealth};
 use crate::platform::notify::{NotifyHandler, PinnedNotifyHandler};
@@ -259,6 +259,7 @@ pub struct PlatformCallbacks {
     /// Handler for Core Graphics display reconfiguration events.
     display_handler: Option<PinnedDisplayHandler>,
     notify_handler: Option<PinnedNotifyHandler>,
+    trust: AccessibilityTrust,
 }
 
 impl PlatformCallbacks {
@@ -288,6 +289,7 @@ impl PlatformCallbacks {
         events.waker().install(&cocoa_app);
 
         let workspace_observer = WorkspaceObserver::new(events.clone());
+        let trust = AccessibilityTrust::new(events.waker().clone());
         Box::pin(PlatformCallbacks {
             main_thread_marker,
             cocoa_app,
@@ -297,6 +299,7 @@ impl PlatformCallbacks {
             mission_control_observer: MissionControlHandler::new(events.clone()),
             display_handler: None,
             notify_handler: None,
+            trust,
             events,
         })
     }
@@ -330,7 +333,9 @@ impl PlatformCallbacks {
         }
 
         let config = Config::load(CONFIGURATION_FILE.as_deref())?;
-        self.event_handler = Some(InputHandler::new(self.events.clone(), config.clone()).start()?);
+        self.event_handler = Some(
+            InputHandler::new(self.events.clone(), config.clone(), self.trust.clone()).start()?,
+        );
 
         self.notify_handler = Some(NotifyHandler::new(self.events.clone()).start()?);
         self.display_handler = Some(DisplayHandler::new(self.events.clone()).start()?);
@@ -353,6 +358,24 @@ impl PlatformCallbacks {
         // Safety: the handler is pinned in its Box for the life of the daemon,
         // and reviving the tap does not move it.
         unsafe { handler.as_mut().get_unchecked_mut() }.ensure_tap_alive()
+    }
+
+    /// Releases the event taps immediately without attempting to revive them.
+    pub fn disable_input_tap(&mut self) {
+        if let Some(handler) = self.event_handler.as_mut() {
+            // Safety: disabling the taps does not move the pinned handler.
+            unsafe { handler.as_mut().get_unchecked_mut() }.disable_taps();
+        }
+    }
+
+    /// Returns whether `kAXErrorAPIDisabled` has been latched in this session.
+    pub fn accessibility_api_disabled(&self) -> bool {
+        self.trust.api_disabled()
+    }
+
+    /// Returns `true` if Accessibility permission has been revoked for this session.
+    pub fn accessibility_revoked(&self) -> bool {
+        self.trust.is_revoked()
     }
 
     /// Returns `true` when at least one event was dispatched this pass.

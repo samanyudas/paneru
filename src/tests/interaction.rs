@@ -3219,6 +3219,30 @@ fn exit_cleanup_restores_the_frame_a_window_had_before_management() {
     assert_eq!(exit_frame_of(world, 1), before[1]);
 }
 
+/// When Accessibility permission was revoked before shutdown, exit cleanup
+/// still clears dimming/overlays but skips AX placement writes that would fail
+/// with `kAXErrorAPIDisabled`.
+#[test]
+fn exit_cleanup_skips_ax_placement_when_accessibility_is_revoked() {
+    let before = IRect::new(100, 120, 100 + 300, 120 + 400);
+    let mut harness = TestHarness::new().with_window(0, move |window| window.frame = before);
+    harness.settle();
+
+    let state = harness.mock_state.clone();
+    let world = harness.world();
+    let tiled_frame = exit_frame_of(world, 0);
+    assert_ne!(tiled_frame, before, "tiling has moved the window");
+
+    state.os_set_accessibility_trusted(false);
+    run_exit_cleanup(world);
+
+    assert_eq!(
+        exit_frame_of(world, 0),
+        tiled_frame,
+        "exit cleanup must not attempt AX window moves after Accessibility revocation"
+    );
+}
+
 /// A window opened during the session that is fully on screen stays exactly
 /// where the strip left it.
 #[test]

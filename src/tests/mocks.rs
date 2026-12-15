@@ -287,6 +287,7 @@ struct MockStateInner {
     /// While locked, every AX read from another process fails as an invalid
     /// element and every app's window list is empty, as on a real lock screen.
     screen_locked: bool,
+    accessibility_trusted: bool,
     /// How many more role reads of each window go unanswered, like an app
     /// still waking up that answers the next read as an invalid element.
     unanswered_role_reads: HashMap<WinID, u32>,
@@ -618,6 +619,7 @@ impl MockState {
             stale_window_ids: HashMap::new(),
             unordered_windows: HashSet::new(),
             screen_locked: false,
+            accessibility_trusted: true,
             unanswered_role_reads: HashMap::new(),
             dock_frame: None,
             background_tabs: HashSet::new(),
@@ -1282,6 +1284,10 @@ impl MockState {
 
     pub fn os_lock_screen(&self, locked: bool) {
         self.inner.force_write().screen_locked = locked;
+    }
+
+    pub fn os_set_accessibility_trusted(&self, trusted: bool) {
+        self.inner.force_write().accessibility_trusted = trusted;
     }
 
     /// Lets the app's window list catch up with reality after a close.
@@ -2290,6 +2296,10 @@ impl MockState {
         let s = self.clone();
         wm.expect_screen_locked()
             .returning(move || s.inner.force_read().screen_locked);
+
+        let s = self.clone();
+        wm.expect_accessibility_trusted()
+            .returning(move || s.inner.force_read().accessibility_trusted);
 
         let s = self.clone();
         wm.expect_dock_frame()
