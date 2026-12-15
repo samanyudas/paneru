@@ -29,15 +29,15 @@ use tracing::{debug, warn};
 use crate::config::Config;
 use crate::ecs::ease::SlideEase;
 use crate::ecs::focus::FocusHistory;
-use crate::ecs::layout::{LayoutStrip, lies_mostly_elsewhere};
+use crate::ecs::layout::{DisplayFootprint, LayoutStrip, lies_mostly_elsewhere};
 use crate::ecs::pacing::{self, SlideHolds};
 use crate::ecs::shared_edge::{
     EdgeSlice, Hold, PhotoWait, Slide, showing_edge_slices, showing_may_change, shown_in,
 };
 use crate::ecs::systems::{self, ease_step};
 use crate::ecs::{
-    Position, PostUpdateSet, PresentedOrigin, RepositionMarker, Scrolling, SelectedVirtualMarker,
-    UpdateSet,
+    DockPosition, Position, PostUpdateSet, PresentedOrigin, RepositionMarker, Scrolling,
+    SelectedVirtualMarker, UpdateSet,
 };
 use crate::events::Event;
 use crate::manager::window_writer::LANDING_TIMEOUT;
@@ -46,7 +46,12 @@ use crate::platform::WinID;
 use crate::types::commands::Side;
 
 /// How often a shown slice is photographed again.
-pub(crate) const REFRESH: Duration = Duration::from_secs(2);
+pub(crate) const REFRESH: Duration = Duration::from_secs(6);
+
+/// Minimum spacing between starting consecutive queued refresh photos so
+/// background refreshes do not flood macOS `tccd` with bursts of
+/// `ScreenCaptureKit` authorization checks.
+pub(crate) const QUEUED_SPACING: Duration = Duration::from_millis(500);
 
 /// How long a window heading for a tuck waits for its photo before it tucks
 /// without one. Most photos arrive within 150 ms, but the first photo after
@@ -210,11 +215,10 @@ enum SliceAccess {
     #[default]
     Off,
     On,
-    /// macOS refused a photo while `may_photograph` answered `preflight`.
-    /// Shared edges stay empty until the config or that answer changes.
-    Refused {
-        preflight: bool,
-    },
+    /// macOS refused a photo. Shared edges stay empty until the config changes,
+    /// so transient `tccd` failures cannot flap back to `On` and repeat
+    /// permission prompts.
+    Refused,
 }
 
 /// The photo of one slice with a panel.
@@ -294,6 +298,8 @@ struct Slices {
     /// The generation of the refresh photo on its way, and the engine time
     /// of the frame after it started, as [`PhotoWait`] explains.
     in_flight: Option<(u32, Option<Duration>)>,
+    /// When the last queued refresh photo started, to pace consecutive asks.
+    last_queued_start: Option<Duration>,
 }
 
 impl Slices {
@@ -403,6 +409,7 @@ fn start_queued_photos(
     if *access != SliceAccess::On {
         slices.queued.clear();
         slices.in_flight = None;
+        slices.last_queued_start = None;
         return;
     }
     let now = time.elapsed();
@@ -415,6 +422,12 @@ fn start_queued_photos(
         }
         Some((_, Some(since))) if now < *since + QUEUED_TIMEOUT => return,
         _ => slices.in_flight = None,
+    }
+    if slices
+        .last_queued_start
+        .is_some_and(|started| now < started + QUEUED_SPACING)
+    {
+        return;
     }
     while let Some(next) = slices.queued.pop_front() {
         if next.ticket.called_off() {
@@ -432,6 +445,7 @@ fn start_queued_photos(
             next.window, next.generation
         );
         slices.in_flight = Some((next.generation, None));
+        slices.last_queued_start = Some(now);
         return;
     }
 }
@@ -441,19 +455,19 @@ fn update_access(
     mut access: ResMut<SliceAccess>,
     screen: Option<NonSend<SliceScreenHandle>>,
 ) {
-    let next = if config.shared_edge_slices() {
-        let may = screen.is_some_and(|screen| screen.0.may_photograph());
-        match *access {
-            SliceAccess::Refused { preflight } if !config.is_changed() && may == preflight => {
-                return;
-            }
-            _ if may => SliceAccess::On,
-            _ => SliceAccess::Off,
-        }
+    if !config.shared_edge_slices() {
+        access.set_if_neq(SliceAccess::Off);
+        return;
+    }
+    if *access == SliceAccess::Refused && !config.is_changed() {
+        return;
+    }
+    let may = screen.is_some_and(|screen| screen.0.may_photograph());
+    access.set_if_neq(if may {
+        SliceAccess::On
     } else {
         SliceAccess::Off
-    };
-    access.set_if_neq(next);
+    });
 }
 
 /// Gives each showing slice a panel, photographs the slices that are new or
@@ -589,9 +603,25 @@ fn refresh_slices(
     }
     // The panels someone sees go before the kept photos of windows in view.
     if *access == SliceAccess::On {
-        let next = next.find(&in_view);
-        renew_kept(None, &mut slices, &in_view, &next);
+        let (visible, next) = next.find(&in_view);
+        renew_kept(None, &mut slices, &in_view, &visible, &next);
     }
+}
+
+/// Latches a Screen Recording refusal and drops every queued or kept capture
+/// so no further screenshot requests go to macOS until the config changes.
+fn refuse_slice_access(window_id: WinID, access: &mut ResMut<SliceAccess>, slices: &mut Slices) {
+    if **access == SliceAccess::On {
+        warn!(
+            "macOS refused a photo of window {window_id}: shared edges show nothing until the config changes"
+        );
+    }
+    access.set_if_neq(SliceAccess::Refused);
+    slices.queued.clear();
+    slices.in_flight = None;
+    slices.last_queued_start = None;
+    slices.kept.clear();
+    slices.renewing.clear();
 }
 
 /// Paints each photo that differs from the one its panel shows, and keeps it.
@@ -628,11 +658,15 @@ fn receive_photos(
         {
             slices.in_flight = None;
         }
+        if *access != SliceAccess::On {
+            continue;
+        }
         if receive_renewal(
             *window_id,
             *generation,
             result,
             &mut slices,
+            &mut access,
             screen.0.as_mut(),
         ) {
             continue;
@@ -709,15 +743,9 @@ fn receive_photos(
                 )
             }
             (Err(PhotoError::Refused), _) => {
-                if *access == SliceAccess::On {
-                    warn!(
-                        "macOS refused a photo of window {window_id}: shared edges show nothing until the config or the Screen Recording permission changes"
-                    );
-                }
-                access.set_if_neq(SliceAccess::Refused {
-                    preflight: screen.0.may_photograph(),
-                });
-                SlicePhoto::Ended
+                *photo = SlicePhoto::Ended;
+                refuse_slice_access(*window_id, &mut access, &mut slices);
+                continue;
             }
             (Err(error), _) => {
                 debug!("edge slice photo failed: window {window_id}: {error:?}, closing its panel");
@@ -746,6 +774,7 @@ fn renew_kept(
     mut screen: Option<&mut dyn SliceScreen>,
     slices: &mut Slices,
     in_view: &InView,
+    visible: &[WinID],
     next: &[(WinID, EdgeSlice)],
 ) {
     let Slices {
@@ -758,7 +787,7 @@ fn renew_kept(
     } = slices;
     for window in in_view {
         let id = window.id();
-        if showing.iter().any(|(showing, _, _)| *showing == id) {
+        if !visible.contains(&id) || showing.iter().any(|(showing, _, _)| *showing == id) {
             continue;
         }
         // A photo a swipe asked for is on its way, and a queued one would
@@ -815,13 +844,15 @@ struct NextToCross<'w, 's> {
 }
 
 impl NextToCross<'_, '_> {
-    /// On the strip each display shows, the windows of the last column in
-    /// view when the display shares its east edge with another display, and
-    /// of the first one when it shares its west edge. A tabbed column counts
-    /// only its front tab, which hides the rest. Each comes with the
-    /// slice a first photo of it is for. Until the window crosses, only the
-    /// slice's size and display matter: a photo shows the whole window.
-    fn find(&self, in_view: &InView) -> Vec<(WinID, EdgeSlice)> {
+    /// On the strip each display shows, returns:
+    /// - every visible front-tab window on displays that share a vertical edge,
+    /// - the windows of the column immediately beside each shared edge, each
+    ///   with the slice a first photo of it is for.
+    ///
+    /// Until a window crosses, only the slice's size and display matter: a
+    /// photo shows the whole window.
+    fn find(&self, in_view: &InView) -> (Vec<WinID>, Vec<(WinID, EdgeSlice)>) {
+        let mut visible = Vec::new();
         let mut found = Vec::new();
         for (strip, child_of) in &self.strips {
             let Ok((display, own)) = self.displays.get(child_of.parent()) else {
@@ -862,6 +893,11 @@ impl NextToCross<'_, '_> {
                         .then_some(windows)
                 })
                 .collect::<Vec<_>>();
+            for window in columns.iter().flatten() {
+                if !visible.contains(&window.id()) {
+                    visible.push(window.id());
+                }
+            }
             let ends = [
                 west.then(|| columns.first()).flatten(),
                 east.then(|| columns.last()).flatten(),
@@ -875,7 +911,7 @@ impl NextToCross<'_, '_> {
                 }
             }
         }
-        found
+        (visible, found)
     }
 }
 
@@ -896,8 +932,14 @@ fn renew_kept_on_swipe(
         && *access == SliceAccess::On
         && let Some(mut screen) = screen
     {
-        let next = next.find(&in_view);
-        renew_kept(Some(screen.0.as_mut()), &mut slices, &in_view, &next);
+        let (visible, next) = next.find(&in_view);
+        renew_kept(
+            Some(screen.0.as_mut()),
+            &mut slices,
+            &in_view,
+            &visible,
+            &next,
+        );
     }
     *was_swiping = swiping;
 }
@@ -905,13 +947,15 @@ fn renew_kept_on_swipe(
 /// Takes the answer to a renewal of `window`'s kept photo, and returns
 /// whether it was one. A new photo replaces the kept one, and repaints the
 /// window's slice if the slice shows the kept photo, as when the window
-/// crossed the edge before the photo arrived. A blank or failed one
-/// leaves the kept photo as it is.
+/// crossed the edge before the photo arrived. A refusal stops slice captures
+/// until the config changes. A blank or failed one leaves the kept photo as it
+/// is.
 fn receive_renewal(
     window: WinID,
     generation: u32,
     result: &Result<Photo, PhotoError>,
     slices: &mut Slices,
+    access: &mut ResMut<SliceAccess>,
     screen: &mut dyn SliceScreen,
 ) -> bool {
     if slices
@@ -924,6 +968,10 @@ fn receive_renewal(
     let Some(renewal) = slices.renewing.remove(&window) else {
         return true;
     };
+    if matches!(result, Err(PhotoError::Refused)) {
+        refuse_slice_access(window, access, slices);
+        return true;
+    }
     let Ok(taken) = result else {
         debug!("edge slice kept photo not renewed: window {window}");
         return true;
@@ -1115,7 +1163,7 @@ fn slide_photos(
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn slide_photos_out(
     mut sliding: Sliding,
-    displays: Query<&Display>,
+    displays: Query<(&Display, Option<&DockPosition>)>,
     slices: Res<Slices>,
     holds: Res<SlideHolds>,
     access: Res<SliceAccess>,
@@ -1172,8 +1220,8 @@ fn slide_photos_out(
                             PhotoWait::Asked => on_its_way,
                             PhotoWait::Until(until) => now < until && on_its_way,
                         };
-                let own = displays.get(slice.slice.display).map(Display::bounds);
-                let (true, Ok(own)) = (waits, own) else {
+                let own_display = displays.get(slice.slice.display);
+                let (true, Ok((own_display, own_dock))) = (waits, own_display) else {
                     let waited = match wait {
                         PhotoWait::Until(until) => Some((now + PHOTO_WAIT).saturating_sub(until)),
                         PhotoWait::Unasked | PhotoWait::Asked => None,
@@ -1188,12 +1236,22 @@ fn slide_photos_out(
                         .try_remove::<Slide>();
                     continue;
                 };
-                let all = displays.iter().map(Display::bounds).collect::<Vec<_>>();
+                let own = own_display.bounds();
+                let own_footprint = DisplayFootprint::of(own_display, own_dock);
+                let others = displays
+                    .iter()
+                    .filter(|(other, _)| {
+                        other.id() != own_display.id()
+                            && other.physical_bounds() != own_footprint.bounds
+                    })
+                    .map(|(other, dock)| DisplayFootprint::of(other, dock))
+                    .collect::<Vec<_>>();
                 let out = Out::of(&slide);
-                let (at, moved, stopped) = step_in_view(&slice, at, to, t, own, &all, |next| {
-                    let next = out.map_or(next, |out| out.beside(&moved_out, next, true));
-                    holds.limit(entity, at, next)
-                });
+                let (at, moved, stopped) =
+                    step_in_view(&slice, at, to, t, own, own_footprint, &others, |next| {
+                        let next = out.map_or(next, |out| out.beside(&moved_out, next, true));
+                        holds.limit(entity, at, next)
+                    });
                 if no_photos && stopped {
                     debug!("edge slice: window {id} reached the edge with no photo and tucks");
                     position.0 = presented.0;
@@ -1243,7 +1301,7 @@ fn slide_photos_out(
                 let moved = displays
                     .get(slice.display)
                     .ok()
-                    .and_then(|own| hold.photo(next, own.bounds()))
+                    .and_then(|(own, _)| hold.photo(next, own.bounds()))
                     .filter(|moved| !arrived && *moved != slice);
                 if let Some(moved) = moved {
                     entity_commands.try_insert(moved);
@@ -1375,28 +1433,26 @@ impl Out {
 }
 
 /// One step of the row's ease for a window at `at` heading for `to`, where
-/// it shows `slice`, on the display with bounds `own`, among the displays
-/// with bounds `all`. Stays at `at` when the step would put most of the
-/// window on another display. Returns where the window is, with its slice
-/// there, and whether the step stopped because of that.
+/// it shows `slice`, on the display with bounds `own` and `own_footprint`,
+/// among the neighboring displays `others`. Stays at `at` when the step would
+/// put the window on another display by point area or backing-pixel area.
+/// Returns where the window is, with its slice there, and whether the step
+/// stopped because of that.
+#[allow(clippy::too_many_arguments)]
 fn step_in_view(
     slice: &Hold,
     at: IVec2,
     to: IVec2,
     t: f32,
     own: IRect,
-    all: &[IRect],
+    own_footprint: DisplayFootprint,
+    others: &[DisplayFootprint],
     held: impl Fn(IVec2) -> IVec2,
 ) -> (IVec2, EdgeSlice, bool) {
-    let others = all
-        .iter()
-        .copied()
-        .filter(|other| *other != own)
-        .collect::<Vec<_>>();
     let shows_at = |origin: IVec2| {
         slice
             .photo(origin, own)
-            .filter(|moved| !lies_mostly_elsewhere(moved.shown(), own, &others))
+            .filter(|moved| !lies_mostly_elsewhere(moved.shown(), own_footprint, others))
     };
     let (next, _) = ease_step(at, to, t);
     let next = held(next);

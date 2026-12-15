@@ -41,6 +41,10 @@ pub struct Display {
     is_builtin: bool,
     /// The localized name macOS shows for the display, read on the main thread.
     name: Option<String>,
+    /// Backing pixel scale factor (`pixel_width / width`, e.g. `2.0` on Retina,
+    /// `1.0` on non-HiDPI external monitors). `AppKit`'s `NSWindow.screen`
+    /// weighs overlap by `backing_scale^2`.
+    backing_scale: f64,
 }
 
 impl Display {
@@ -54,6 +58,7 @@ impl Display {
             uuid: None,
             is_builtin: false,
             name: None,
+            backing_scale: 1.0,
         }
     }
 
@@ -73,6 +78,18 @@ impl Display {
     pub fn with_name(mut self, name: Option<String>) -> Self {
         self.name = name;
         self
+    }
+
+    #[must_use]
+    pub fn with_backing_scale(mut self, scale: f64) -> Self {
+        if scale.is_finite() && scale > 0.0 {
+            self.backing_scale = scale;
+        }
+        self
+    }
+
+    pub fn backing_scale(&self) -> f64 {
+        self.backing_scale
     }
 
     pub fn set_name(&mut self, name: Option<String>) {
@@ -196,6 +213,21 @@ impl Display {
     /// The macOS work area, without the engine's configured edge padding.
     pub fn visible_bounds(&self, dock: Option<&DockPosition>) -> IRect {
         let mut visible = self.bounds();
+        match dock {
+            Some(DockPosition::Bottom(size)) => visible.max.y -= size,
+            Some(DockPosition::Left(size)) => visible.min.x += size,
+            Some(DockPosition::Right(size)) => visible.max.x -= size,
+            _ => {}
+        }
+        visible
+    }
+
+    /// The macOS screen work area (`NSScreen.visibleFrame`), using the real
+    /// menu bar / notch height rather than any configured `menubar_height`
+    /// override, minus any visible Dock.
+    pub(crate) fn os_visible_bounds(&self, dock: Option<&DockPosition>) -> IRect {
+        let mut visible = self.bounds;
+        visible.min.y += self.menubar_height.max(self.notch_height);
         match dock {
             Some(DockPosition::Bottom(size)) => visible.max.y -= size,
             Some(DockPosition::Left(size)) => visible.min.x += size,

@@ -36,16 +36,16 @@ use crate::ecs::maximize::EDGE_RELEASE;
 use crate::ecs::maximize::FloatingMaximized;
 use crate::ecs::native_membership::{NativeMembership, NativeScope};
 use crate::ecs::params::{ActiveDisplay, GlobalState, WindowCtx, Windows};
+use crate::ecs::refusal::{MemberSizing, RefusalAccess, RefusalBatch, RefusalContext, fuzzy_equal};
 use crate::ecs::state::PaneruState;
 use crate::ecs::systems::{app_listing_watch, launch_watch};
 use crate::ecs::tile_overrides::TileOverrides;
 use crate::ecs::workspace::{PreviousStripPosition, RestoreFocusMarker};
 use crate::ecs::{
-    ActiveWorkspaceMarker, Bounds, DockPosition, EnsureVisibleMarker, Initializing, LaunchWindows,
-    LayoutPosition, ManualStripOffset, MaximumHeight, MinimumHeight, OversizedWidth,
-    PendingWidthSettlement, Position, PreLaunchFrame, Release, RepositionMarker, ResizeMarker,
-    RestoreWindowState, Scrolling, SendMessageTrigger, SpawnCommandsExt, StepPartners,
-    VerifyWindowPosition, VerifyWindowSize, WidthLimits, WidthRatio, WidthRun,
+    ActiveWorkspaceMarker, Bounds, DockPosition, Initializing, LaunchWindows, LayoutPosition,
+    MinimumHeight, PendingWidthSettlement, Position, PreLaunchFrame, Release, RepositionMarker,
+    ResizeMarker, RestoreWindowState, Scrolling, SendMessageTrigger, SpawnCommandsExt,
+    StepPartners, VerifyWindowPosition, VerifyWindowSize, WidthLimits, WidthRatio, WidthRun,
     WidthSettlementPhase, WindowProperties,
 };
 use crate::events::{DestroySource, Event};
@@ -1797,9 +1797,7 @@ pub(super) fn window_managed_trigger(
     }
 
     debug!("Entity {entity} is managed again.");
-    if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
-        entity_commands.try_remove::<OversizedWidth>();
-    }
+    ctx.commands.set_oversized_width(entity, false);
     let Some((active_display, active_dock, _)) = displays.iter().find(|(_, _, active)| *active)
     else {
         return;
@@ -3606,8 +3604,7 @@ pub(super) fn window_resize_verifier(
     mut verification: SizeVerification,
     mut commands: Commands,
 ) {
-    let mut updated_limits = std::collections::HashMap::new();
-    let mut updated_resizes = std::collections::HashMap::new();
+    let mut batch = RefusalBatch::default();
     for (entity, mut request) in &mut requested {
         let Ok((mut window, position, bounds)) = verification.windows.get_mut(entity) else {
             if let Ok(mut entity_commands) = commands.get_entity(entity) {
@@ -3633,7 +3630,7 @@ pub(super) fn window_resize_verifier(
         if step_release(&mut request, &mut window, bounds.0, now) {
             continue;
         }
-        if !matches!(updated_resizes.get(&entity), Some(Some(_)))
+        if !batch.has_queued_resize(entity)
             && retire_during_native_restore(
                 entity,
                 &mut window,
@@ -3697,7 +3694,7 @@ pub(super) fn window_resize_verifier(
                 entity,
                 &mut request,
                 frame.size(),
-                &mut updated_resizes,
+                &mut batch,
                 &mut commands,
             )
         {
@@ -3707,14 +3704,12 @@ pub(super) fn window_resize_verifier(
             entity_commands.try_remove::<VerifyWindowSize>();
         }
         if let Ok(frame) = frame {
-            verification.reconcile(
-                entity,
-                frame.size(),
-                &mut updated_limits,
-                &mut updated_resizes,
+            batch.reconcile(
+                &mut verification,
+                RefusalContext::from_verifier(entity, frame.size()),
                 &mut commands,
             );
-        } else if let Some(Some(queued)) = updated_resizes.get(&entity).copied() {
+        } else if let Some(queued) = batch.queued_resize(entity) {
             commands.resize_entity(entity, queued);
         }
     }
@@ -3809,7 +3804,7 @@ impl SizeVerification<'_, '_> {
         entity: Entity,
         request: &mut VerifyWindowSize,
         actual_size: Size,
-        updated_resizes: &mut std::collections::HashMap<Entity, Option<Size>>,
+        batch: &mut RefusalBatch,
         commands: &mut Commands,
     ) -> bool {
         if request.retried_width {
@@ -3826,12 +3821,12 @@ impl SizeVerification<'_, '_> {
         }
         let asked_height = bounds.0.y;
         bounds.0.y = actual_size.y;
-        if let Some(Some(queued)) = updated_resizes.get(&entity).copied()
+        if let Some(queued) = batch.queued_resize(entity)
             && queued.y != actual_size.y
         {
             let next = queued.with_y(actual_size.y);
             commands.resize_entity(entity, next);
-            updated_resizes.insert(entity, Some(next));
+            batch.set_resize(entity, Some(next));
         }
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_insert(MinimumHeight(actual_size.y));
@@ -3839,138 +3834,8 @@ impl SizeVerification<'_, '_> {
         request.retried_width = true;
         request.mismatched_since = None;
         request.release = Release::Done;
-        self.return_refused_step(
-            entity,
-            actual_size.y - asked_height,
-            updated_resizes,
-            commands,
-        );
+        self.return_refused_step(entity, actual_size.y - asked_height, batch, commands);
         true
-    }
-
-    fn layout_frame(
-        &self,
-        member: Entity,
-        updated_resizes: &std::collections::HashMap<Entity, Option<Size>>,
-    ) -> Option<IRect> {
-        self.windows.get(member).ok().map(|(_, position, bounds)| {
-            let width = match updated_resizes.get(&member) {
-                Some(Some(target)) => target.x,
-                Some(None) => bounds.0.x,
-                None => self
-                    .resizes
-                    .get(member)
-                    .ok()
-                    .map_or(bounds.0.x, |resize| resize.0.x),
-            };
-            IRect::from_corners(position.0, position.0 + bounds.0.with_x(width))
-        })
-    }
-
-    fn member_limits(
-        &self,
-        member: Entity,
-        updated_limits: &std::collections::HashMap<Entity, WidthLimits>,
-    ) -> WidthLimits {
-        updated_limits
-            .get(&member)
-            .copied()
-            .or_else(|| self.width_limits.get(member).ok().copied())
-            .unwrap_or_default()
-    }
-
-    fn reconcile(
-        &mut self,
-        entity: Entity,
-        actual_size: Size,
-        updated_limits: &mut std::collections::HashMap<Entity, WidthLimits>,
-        updated_resizes: &mut std::collections::HashMap<Entity, Option<Size>>,
-        commands: &mut Commands,
-    ) {
-        let column = self.layout_strips.iter().find_map(|strip| {
-            strip
-                .index_of(entity)
-                .ok()
-                .and_then(|idx| strip.get(idx).ok())
-        });
-        let old_col_width = column
-            .as_ref()
-            .filter(|col| !matches!(col, Column::Maximized(_) | Column::Fullscreen(_)))
-            .and_then(|col| {
-                col.effective_width(
-                    0,
-                    &|member| self.layout_frame(member, updated_resizes),
-                    &|member| self.member_limits(member, updated_limits),
-                    &|_| false,
-                )
-            });
-        let limits = updated_limits
-            .get(&entity)
-            .copied()
-            .or_else(|| self.width_limits.get(entity).ok().copied());
-        let (refused, asked, refused_height, adopted_bounds) = {
-            let Ok((window, _, mut bounds)) = self.windows.get_mut(entity) else {
-                return;
-            };
-            let asked = bounds.0.y;
-            let expected_size = bounds.0;
-            let refused = adopt_refused_size(
-                entity,
-                &window,
-                &mut bounds,
-                expected_size,
-                actual_size,
-                limits,
-                commands,
-            );
-            (refused, asked, bounds.0.y - asked, bounds.0)
-        };
-        self.return_refused_step(entity, refused_height, updated_resizes, commands);
-        if let Some((_, _, new_limits)) = refused.width_change {
-            updated_limits.insert(entity, new_limits);
-        }
-        let effective_limits = refused.width_change.map_or_else(
-            || limits.unwrap_or_default(),
-            |(_, _, new_limits)| new_limits,
-        );
-        reconcile_queued_widening(
-            entity,
-            adopted_bounds,
-            effective_limits,
-            (!refused.height_refused).then_some(asked),
-            false,
-            updated_resizes,
-            commands,
-        );
-        if refused.wider
-            && let Some(column) = &column
-        {
-            let widened = widen_column_siblings(
-                entity,
-                column,
-                |sibling| self.layout_frame(sibling, updated_resizes),
-                |sibling| match updated_resizes.get(&sibling) {
-                    Some(Some(target)) => Some(target.y),
-                    Some(None) => None,
-                    None => self.resizes.get(sibling).ok().map(|resize| resize.0.y),
-                },
-                commands,
-            );
-            for (sibling, target) in widened {
-                updated_resizes.insert(sibling, Some(target));
-            }
-        }
-        if let Some(old_col_width) = old_col_width
-            && let Some(column) = &column
-            && let Some(new_col_width) = column.effective_width(
-                0,
-                &|member| self.layout_frame(member, updated_resizes),
-                &|member| self.member_limits(member, updated_limits),
-                &|_| false,
-            )
-        {
-            queue_column_width_delta(entity, old_col_width, new_col_width, commands);
-        }
     }
 
     /// Gives the `refused` part of a height step on `entity` back to the
@@ -3979,7 +3844,7 @@ impl SizeVerification<'_, '_> {
         &mut self,
         entity: Entity,
         mut refused: i32,
-        updated_resizes: &mut std::collections::HashMap<Entity, Option<Size>>,
+        batch: &mut RefusalBatch,
         commands: &mut Commands,
     ) {
         let Ok(partners) = self.step_partners.get(entity) else {
@@ -3995,15 +3860,12 @@ impl SizeVerification<'_, '_> {
                 continue;
             }
             refused -= back;
-            let pending = match updated_resizes.get(&partner).copied() {
-                Some(Some(target)) => Some(target),
-                Some(None) => None,
-                None => self.resizes.get(partner).ok().map(|resize| resize.0),
-            };
+            let pending =
+                batch.pending_resize(partner, self.resizes.get(partner).ok().map(|r| r.0));
             if let Some(target) = pending {
                 let next = target.with_y(target.y - back);
                 commands.resize_entity(partner, next);
-                updated_resizes.insert(partner, Some(next));
+                batch.set_resize(partner, Some(next));
             } else if let Ok((_, _, mut bounds)) = self.windows.get_mut(partner) {
                 bounds.0.y -= back;
                 if back > 0
@@ -4027,14 +3889,11 @@ impl SizeVerification<'_, '_> {
         if frames.len() != members.len() {
             return false;
         }
-        let mut updated_limits = std::collections::HashMap::new();
-        let mut updated_resizes = std::collections::HashMap::new();
+        let mut batch = RefusalBatch::default();
         for (member, frame) in frames {
-            self.reconcile(
-                member,
-                frame.size(),
-                &mut updated_limits,
-                &mut updated_resizes,
+            batch.reconcile(
+                self,
+                RefusalContext::from_verifier(member, frame.size()),
                 commands,
             );
         }
@@ -4042,230 +3901,46 @@ impl SizeVerification<'_, '_> {
     }
 }
 
-pub(crate) struct RefusedSize {
-    pub(crate) wider: bool,
-    pub(crate) height_refused: bool,
-    pub(crate) width_change: Option<(i32, i32, WidthLimits)>,
-}
-
-pub(crate) fn adopt_refused_size(
-    entity: Entity,
-    window: &Window,
-    bounds: &mut Mut<Bounds>,
-    expected_size: Size,
-    actual_size: Size,
-    window_limits: Option<WidthLimits>,
-    commands: &mut Commands,
-) -> RefusedSize {
-    let width_ord = fuzzy_equal(actual_size.x, expected_size.x);
-    let height_ord = fuzzy_equal(actual_size.y, expected_size.y);
-    if width_ord == Ordering::Equal && height_ord == Ordering::Equal {
-        return RefusedSize {
-            wider: false,
-            height_refused: false,
-            width_change: None,
-        };
-    }
-    debug!(
-        "window '{}'({}) did not fully resize to {}, was {} instead",
-        window.title().unwrap_or_default(),
-        window.id(),
-        expected_size,
-        actual_size
-    );
-    bounds.0 = actual_size;
-    let mut width_change = None;
-    if let Ok(mut entity_commands) = commands.get_entity(entity) {
-        // A window that cannot be resized has one height, whichever way it
-        // refused. Only such a window gets a maximum: a resizable one can
-        // come back shorter for a moment, such as at the screen's bottom edge.
-        if height_ord != Ordering::Equal && !window.is_resizable() {
-            entity_commands
-                .try_insert((MinimumHeight(actual_size.y), MaximumHeight(actual_size.y)));
-        } else if height_ord == Ordering::Less {
-            entity_commands.try_insert(MinimumHeight(actual_size.y));
-        }
-        if width_ord != Ordering::Equal {
-            let mut limits = window_limits.unwrap_or_default();
-            if width_ord == Ordering::Less {
-                limits.min = Some(actual_size.x);
-                // The strip scrolled for the narrower width. Only the focused
-                // window pulls the view along, so another window's refusal
-                // leaves what the user looks at alone.
-                entity_commands.queue(|mut entity: EntityWorldMut| {
-                    if entity.contains::<FocusedMarker>() {
-                        entity.insert(EnsureVisibleMarker { snap: false });
-                    }
-                });
-            } else {
-                limits.max = Some(actual_size.x);
-            }
-            entity_commands.try_insert(limits);
-            width_change = Some((expected_size.x, actual_size.x, limits));
-        }
-    }
-    RefusedSize {
-        wider: width_ord == Ordering::Less,
-        height_refused: height_ord != Ordering::Equal,
-        width_change,
-    }
-}
-
-/// Queues strip compensation when an adopted refusal changes a column's
-/// effective width.
-pub(crate) fn queue_column_width_delta(
-    entity: Entity,
-    old_col_width: i32,
-    new_col_width: i32,
-    commands: &mut Commands,
-) {
-    let delta = new_col_width - old_col_width;
-    if delta == 0 {
-        return;
-    }
-    commands.queue(move |world: &mut World| {
-        compensate_refused_column_width(world, entity, delta);
-    });
-}
-
-/// Shifts an active strip (or retargets a swipe settle) when a column left of
-/// the focused window or swipe destination adopts a refused width so the
-/// focused column stays anchored in its viewport slot.
-fn compensate_refused_column_width(world: &mut World, entity: Entity, delta: i32) {
-    if delta == 0 {
-        return;
-    }
-    let focused = world
-        .query_filtered::<Entity, With<FocusedMarker>>()
-        .iter(world)
-        .next();
-    let Some((strip_entity, col_idx, parent_display)) = world
-        .query_filtered::<(Entity, &LayoutStrip, &ChildOf), (
-            With<ActiveWorkspaceMarker>,
-            Without<PreviousStripPosition>,
-        )>()
-        .iter(world)
-        .find_map(|(strip_entity, strip, child_of)| {
-            let col_idx = strip.index_of(entity).ok()?;
-            let column = strip.get(col_idx).ok()?;
-            if matches!(column, Column::Maximized(_) | Column::Fullscreen(_)) {
-                return None;
-            }
-            Some((strip_entity, col_idx, child_of.parent()))
+impl RefusalAccess for SizeVerification<'_, '_> {
+    fn column_of(&self, entity: Entity) -> Option<Column> {
+        self.layout_strips.iter().find_map(|strip| {
+            strip
+                .index_of(entity)
+                .ok()
+                .and_then(|idx| strip.get(idx).ok())
         })
-    else {
-        return;
-    };
-    let Some(viewport_min_x) = world.get::<Display>(parent_display).map(|display| {
-        display
-            .actual_display_bounds(
-                world.get::<DockPosition>(parent_display),
-                world.resource::<Config>(),
-            )
-            .min
-            .x
-    }) else {
-        return;
-    };
-
-    world.resource_scope::<Config, _>(|world, config| {
-        if let Ok((strip, mut position, reposition, scrolling, has_manual_offset)) = world
-            .query::<(
-                &LayoutStrip,
-                &mut Position,
-                Option<&mut RepositionMarker>,
-                Option<&mut Scrolling>,
-                Has<ManualStripOffset>,
-            )>()
-            .get_mut(world, strip_entity)
-        {
-            let shift_current = focused
-                .and_then(|focused| strip.index_of(focused).ok())
-                .is_some_and(|focused_idx| col_idx < focused_idx);
-            let clamp_rightward =
-                (!config.auto_center() && !has_manual_offset).then_some(viewport_min_x);
-            crate::ecs::scroll::absorb_column_delta(
-                strip,
-                col_idx,
-                delta,
-                shift_current,
-                clamp_rightward,
-                &mut position,
-                reposition.map(Mut::into_inner),
-                scrolling.map(Mut::into_inner),
-                &config,
-            );
-        }
-    });
-}
-
-pub(crate) fn widen_column_siblings(
-    entity: Entity,
-    column: &Column,
-    frame: impl Fn(Entity) -> Option<IRect>,
-    resizing_height: impl Fn(Entity) -> Option<i32>,
-    commands: &mut Commands,
-) -> Vec<(Entity, Size)> {
-    let Some(column_width) = column.width(&frame) else {
-        return Vec::new();
-    };
-    let mut widened = Vec::new();
-    for sibling in column.window_iter().filter(|sibling| *sibling != entity) {
-        if let Some(frame) = frame(sibling)
-            && frame.width() < column_width
-        {
-            let height = resizing_height(sibling).unwrap_or(frame.height());
-            if column_width > 0 && height > 0 {
-                let target = Size::new(column_width, height);
-                commands.resize_entity(sibling, target);
-                widened.push((sibling, target));
-            }
-        }
     }
-    if !widened.is_empty() {
-        let members: Vec<Entity> = widened.iter().map(|(sibling, _)| *sibling).collect();
-        crate::ecs::drag::tiling::supersede_native_resize(&members, commands);
-    }
-    widened
-}
 
-pub(crate) fn reconcile_queued_widening(
-    entity: Entity,
-    adopted_bounds: Size,
-    effective_limits: WidthLimits,
-    asked_height: Option<i32>,
-    marker_removed: bool,
-    updated_resizes: &mut std::collections::HashMap<Entity, Option<Size>>,
-    commands: &mut Commands,
-) {
-    let Some(queued) = updated_resizes.get(&entity).copied().flatten() else {
-        if marker_removed {
-            updated_resizes.insert(entity, None);
-        }
-        return;
-    };
-    let target_x = effective_limits
-        .max
-        .map_or(queued.x, |max| max.min(queued.x))
-        .max(adopted_bounds.x);
-    let target_y = if asked_height.is_some_and(|asked| queued.y != asked) {
-        queued.y
-    } else {
-        adopted_bounds.y
-    };
-    let target = Size::new(target_x, target_y);
-    if (target.x > adopted_bounds.x || target.y != adopted_bounds.y) && target.x > 0 && target.y > 0
-    {
-        commands.resize_entity(entity, target);
-        if marker_removed && let Ok(mut entity_commands) = commands.get_entity(entity) {
-            entity_commands.try_remove::<crate::ecs::drag::NativeResizeStart>();
-        }
-        updated_resizes.insert(entity, Some(target));
-    } else {
-        updated_resizes.insert(entity, None);
-        if !marker_removed && let Ok(mut entity_commands) = commands.get_entity(entity) {
-            entity_commands.try_remove::<ResizeMarker>();
-        }
+    fn member_sizing(&self, entity: Entity) -> Option<MemberSizing> {
+        self.windows
+            .get(entity)
+            .ok()
+            .map(|(_, position, bounds)| MemberSizing {
+                origin: position.0,
+                bounds: bounds.0,
+                resize: self.resizes.get(entity).ok().map(|resize| resize.0),
+                limits: self.width_limits.get(entity).ok().copied(),
+            })
+    }
+
+    fn with_window_mut<R>(
+        &mut self,
+        entity: Entity,
+        f: impl FnOnce(&Window, Option<&mut Mut<Position>>, &mut Mut<Bounds>, bool) -> R,
+    ) -> Option<R> {
+        let has_resize = self.resizes.contains(entity);
+        let (window, _, mut bounds) = self.windows.get_mut(entity).ok()?;
+        Some(f(&window, None, &mut bounds, has_resize))
+    }
+
+    fn on_height_refused(
+        &mut self,
+        entity: Entity,
+        refused_height: i32,
+        batch: &mut RefusalBatch,
+        commands: &mut Commands,
+    ) {
+        self.return_refused_step(entity, refused_height, batch, commands);
     }
 }
 
@@ -4395,21 +4070,6 @@ pub(super) fn settle_width_requests(
                 commands.reshuffle_around(entity);
             }
         }
-    }
-}
-
-fn fuzzy_equal<N>(actual_size: N, expected_size: N) -> Ordering
-where
-    N: std::ops::Sub<Output = N> + Ord + From<i8>,
-{
-    let diff = expected_size - actual_size;
-
-    if diff < N::from(-1) {
-        Ordering::Less
-    } else if diff > N::from(1) {
-        Ordering::Greater
-    } else {
-        Ordering::Equal
     }
 }
 
