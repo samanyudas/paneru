@@ -7,7 +7,7 @@ description = "A sliding, tiling window manager for MacOS."
 homepage = "https://github.com/karinushka/paneru"
 repository = "https://github.com/karinushka/paneru"
 readme = "README.md"
-license = "MIT"
+license = "AGPL-3.0-or-later AND MIT"
 categories = ["os::macos-apis"]
 keywords = ["macos", "windowmanager", "window", "manager"]
 
