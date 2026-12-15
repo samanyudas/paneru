@@ -222,6 +222,21 @@ impl Display {
         visible
     }
 
+    /// The macOS screen work area (`NSScreen.visibleFrame`), using the real
+    /// menu bar / notch height rather than any configured `menubar_height`
+    /// override, minus any visible Dock.
+    pub(crate) fn os_visible_bounds(&self, dock: Option<&DockPosition>) -> IRect {
+        let mut visible = self.bounds;
+        visible.min.y += self.menubar_height.max(self.notch_height);
+        match dock {
+            Some(DockPosition::Bottom(size)) => visible.max.y -= size,
+            Some(DockPosition::Left(size)) => visible.min.x += size,
+            Some(DockPosition::Right(size)) => visible.max.x -= size,
+            _ => {}
+        }
+        visible
+    }
+
     #[instrument(level = Level::TRACE, skip_all, ret)]
     pub fn actual_display_bounds(&self, dock: Option<&DockPosition>, config: &Config) -> IRect {
         let (pad_top, pad_right, pad_bottom, pad_left) = config.edge_padding();

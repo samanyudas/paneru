@@ -777,10 +777,12 @@ fn mixed_scale_backing_pixel_threshold_matches_macos_screen_ownership() {
 
     let external_1x = DisplayFootprint {
         bounds: IRect::new(-1920, -412, 0, 668),
+        visible: IRect::new(-1920, -382, 0, 668),
         scale: 1.0,
     };
     let builtin_2x = DisplayFootprint {
         bounds: IRect::new(0, 0, 1470, 956),
+        visible: IRect::new(0, 33, 1470, 956),
         scale: 2.0,
     };
 
@@ -818,10 +820,12 @@ fn mixed_scale_backing_pixel_threshold_matches_macos_screen_ownership() {
     let equal_left = DisplayFootprint::of(
         &crate::manager::Display::new(EXT_DISPLAY_ID, IRect::new(-1920, -412, 0, 668), 30)
             .with_backing_scale(2.0),
+        None,
     );
     let builtin_with_menubar = DisplayFootprint::of(
         &crate::manager::Display::new(TEST_DISPLAY_ID, IRect::new(0, 0, 1470, 956), 33)
             .with_backing_scale(2.0),
+        None,
     );
     assert_eq!(builtin_with_menubar.bounds, IRect::new(0, 0, 1470, 956));
     assert!(lies_mostly_elsewhere(
@@ -1083,4 +1087,220 @@ fn mirrored_displays_with_same_bounds_do_not_tuck_columns() {
             "mirrored display must not tuck column {id}"
         );
     }
+}
+
+/// On a taller display (`2048x1332`) beside a shorter, vertically offset
+/// neighbor (`(-1920, -408)..(0, 672)`), a tall column whose titlebar crosses
+/// halfway onto the shorter neighbor is lifted and shrunk into the neighbor's
+/// Space by `AppKit` even though total point area still favors the home
+/// display. The engine must tuck that column before its titlebar crosses
+/// halfway onto the shorter neighbor (both on swipe and on animated focus
+/// slide-out), and untuck it once less than half overhangs.
+#[test]
+fn tall_column_tucks_before_shorter_side_by_side_neighbor_claims_titlebar() {
+    let external = IRect::new(-1920, -434, 0, 646);
+    let laptop = IRect::new(0, 0, 2048, 1332);
+    let mut harness = TestHarness::new()
+        .with_display(EXT_DISPLAY_ID, external, vec![EXT_WORKSPACE_ID])
+        .with_display_scale(EXT_DISPLAY_ID, 1.0)
+        .with_display(TEST_DISPLAY_ID, laptop, vec![TEST_WORKSPACE_ID])
+        .with_display_scale(TEST_DISPLAY_ID, 1.0)
+        .with_workspace_window(10, TEST_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, 1347, 1332);
+        })
+        .with_workspace_window(11, TEST_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(1347, TEST_MENUBAR_HEIGHT, 1347 + 1933, 1332);
+        });
+    harness.mock_state.os_activate_display(TEST_DISPLAY_ID);
+    harness.run(vec![Event::MenuOpened { window_id: 11 }]);
+    harness.advance(SETTLE);
+
+    // Move strip so column 10 (width 1347, height 1312) sits at x = -800
+    // (800 pt on Display 3, 547 pt on Display 1): center.y = 676 > 646 and
+    // total point area still favors Display 1 (717,664 vs 500,800), yet more
+    // than half of column 10's titlebar is on Display 3 and 1312 > 1060.
+    let (strip, strip_y) = harness
+        .world()
+        .query_filtered::<(Entity, &LayoutStrip, &crate::ecs::Position), With<SelectedVirtualMarker>>()
+        .iter(harness.world())
+        .find(|(_, s, _)| s.id() == TEST_WORKSPACE_ID)
+        .map(|(e, _, p)| (e, p.0.y))
+        .unwrap();
+    harness
+        .world()
+        .entity_mut(strip)
+        .insert(crate::ecs::Position(bevy::math::IVec2::new(-800, strip_y)));
+    harness.advance(SETTLE);
+
+    let in_dead_zone = frame(harness.world(), 10);
+    assert_eq!(in_dead_zone.width(), 1347);
+    assert!(
+        in_dead_zone.intersect(external).is_empty(),
+        "tall column at x=-800 must tuck clear of shorter neighbor before AppKit lifts it onto Display 3: {in_dead_zone:?}"
+    );
+    let entity10 = find_window_entity(10, harness.world());
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::shared_edge::EdgeSlice>(entity10)
+            .is_some(),
+        "tucked tall column at x=-800 must expose an EdgeSlice"
+    );
+
+    // Moving the strip slightly right to x = -600 (600 pt on Display 3 vs 747 pt
+    // on Display 1) keeps the titlebar mostly on Display 1: column 10 stays visible.
+    harness
+        .world()
+        .entity_mut(strip)
+        .insert(crate::ecs::Position(bevy::math::IVec2::new(-600, strip_y)));
+    harness.advance(SETTLE);
+    let visible = frame(harness.world(), 10);
+    assert_eq!(visible.min.x, -600);
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::shared_edge::EdgeSlice>(entity10)
+            .is_none(),
+        "column with <50% overhang onto shorter neighbor must stay visible"
+    );
+}
+
+/// Exact thresholds measured against `AppKit` (`NSWindow.setFrameOrigin:` and
+/// `SLSCopySpacesForWindows`) on a `2048x1332` display beside a vertically
+/// offset `1920x1080` (`visible` height `1050`) neighbor:
+/// - a tall window (`h > 1050`) flips once its top edge crosses halfway onto
+///   the shorter neighbor (`-669` stays, `-670` flips for width `1339`;
+///   `-505` stays, `-506` flips for even width `1012`),
+/// - a window that fits within the neighbor's visible height (`h == 1050`) or
+///   whose titlebar sits below the neighbor's bottom edge is not claimed early,
+/// - `os_visible_bounds` ignores `menubar_height_override` and accounts for a
+///   visible Dock on the neighbor.
+#[test]
+fn titlebar_constraint_threshold_matches_macos_for_taller_beside_shorter() {
+    use crate::ecs::DockPosition;
+    use crate::ecs::layout::{DisplayFootprint, lies_mostly_elsewhere};
+
+    let laptop = DisplayFootprint::of(
+        &crate::manager::Display::new(TEST_DISPLAY_ID, IRect::new(0, 0, 2048, 1332), 46),
+        None,
+    );
+    let mut external_display =
+        crate::manager::Display::new(EXT_DISPLAY_ID, IRect::new(-1920, -408, 0, 672), 30);
+    // Even if the user overrides Paneru's menubar height to 0, macOS still
+    // constrains windows to the real 1050 pt visible work area.
+    external_display.set_menubar_height_override(Some(0));
+    let external = DisplayFootprint::of(&external_display, None);
+    assert_eq!(external.visible, IRect::new(-1920, -378, 0, 672));
+
+    let at = |x: i32, y: i32, w: i32, h: i32| IRect::new(x, y, x + w, y + h);
+
+    // Cape (1339x1272 at y=53): flips at x=-670 (-ceil(1339/2)).
+    assert!(!lies_mostly_elsewhere(
+        at(-669, 53, 1339, 1272),
+        laptop,
+        &[external],
+    ));
+    assert!(lies_mostly_elsewhere(
+        at(-670, 53, 1339, 1272),
+        laptop,
+        &[external],
+    ));
+    assert!(lies_mostly_elsewhere(
+        at(-800, 53, 1339, 1272),
+        laptop,
+        &[external],
+    ));
+
+    // Notes (1012x1272 at y=53): exact 50/50 tie at x=-506 breaks safely toward
+    // tucking so it holds even if the neighbor is primary.
+    assert!(!lies_mostly_elsewhere(
+        at(-505, 53, 1012, 1272),
+        laptop,
+        &[external],
+    ));
+    assert!(lies_mostly_elsewhere(
+        at(-506, 53, 1012, 1272),
+        laptop,
+        &[external],
+    ));
+
+    // Isolate the height > neighbor.visible.height() threshold in the dead zone
+    // (y=200 so center.y >= 690 > 672 and full-window area still favors laptop):
+    // height == 1050 stays false, height == 1051 flips to true.
+    assert!(!lies_mostly_elsewhere(
+        at(-600, 200, 1100, 1050),
+        laptop,
+        &[external],
+    ));
+    assert!(lies_mostly_elsewhere(
+        at(-600, 200, 1100, 1051),
+        laptop,
+        &[external],
+    ));
+
+    // A bottom Dock on the neighbor reduces its visible height further
+    // (1050 - 70 = 980): height == 980 stays false, height == 981 flips to true.
+    let external_with_dock =
+        DisplayFootprint::of(&external_display, Some(&DockPosition::Bottom(70)));
+    assert_eq!(external_with_dock.visible.height(), 980);
+    assert!(!lies_mostly_elsewhere(
+        at(-600, 200, 1100, 980),
+        laptop,
+        &[external_with_dock],
+    ));
+    assert!(lies_mostly_elsewhere(
+        at(-600, 200, 1100, 981),
+        laptop,
+        &[external_with_dock],
+    ));
+
+    // Titlebar below the neighbor's bottom edge (y=675 >= 672): unaffected.
+    assert!(!lies_mostly_elsewhere(
+        at(-600, 675, 1100, 1100),
+        laptop,
+        &[external],
+    ));
+}
+
+/// During an animated focus scroll (`Slide::Leaving` with `shared_edge_slices`
+/// off), `step_in_view` must stop stepping a tall column before its titlebar
+/// crosses halfway onto a shorter neighbor and tuck it cleanly instead of
+/// stepping into the `AppKit` lift dead zone.
+#[test]
+fn leaving_slide_tucks_tall_column_before_titlebar_dead_zone() {
+    let external = IRect::new(-1920, -434, 0, 646);
+    let laptop = IRect::new(0, 0, 2048, 1332);
+    let mut harness = TestHarness::new()
+        .with_display(EXT_DISPLAY_ID, external, vec![EXT_WORKSPACE_ID])
+        .with_display_scale(EXT_DISPLAY_ID, 1.0)
+        .with_display(TEST_DISPLAY_ID, laptop, vec![TEST_WORKSPACE_ID])
+        .with_display_scale(TEST_DISPLAY_ID, 1.0)
+        .with_workspace_window(10, TEST_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, 1347, 1332);
+        })
+        .with_workspace_window(11, TEST_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(1347, TEST_MENUBAR_HEIGHT, 1347 + 1933, 1332);
+        });
+    harness.mock_state.os_activate_display(TEST_DISPLAY_ID);
+    harness.run(vec![Event::MenuOpened { window_id: 10 }]);
+    harness.advance(SETTLE);
+    assert_eq!(frame(harness.world(), 10).min.x, 0);
+
+    // Focus east to window 11 so window 10 slides left off Display 1.
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::East)),
+    });
+    for _ in 0..80 {
+        harness.advance(Duration::from_millis(16));
+        let rect = frame(harness.world(), 10);
+        assert!(
+            !(rect.min.x <= -674 && rect.min.y < external.max.y),
+            "window 10 must never step untucked into the AppKit titlebar-lift zone: {rect:?}"
+        );
+    }
+    let settled = frame(harness.world(), 10);
+    assert!(
+        settled.intersect(external).is_empty(),
+        "window 10 must settle tucked clear of shorter neighbor: {settled:?}"
+    );
 }

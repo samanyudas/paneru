@@ -3962,6 +3962,7 @@ fn position_layout_windows(
         let (frame, slice) = keep_on_own_display(
             frame,
             display,
+            dock,
             context.display_entity,
             &displays,
             offscreen_sliver_width,
@@ -3986,7 +3987,9 @@ fn position_layout_windows(
                 tucked.map(|tucked| Hold::of(*tucked, margins)),
                 sliding,
                 slides,
-                shown_at(position.0, frame, margins, park_row, display, &displays),
+                shown_at(
+                    position.0, frame, margins, park_row, display, dock, &displays,
+                ),
                 row,
             ) {
                 continue;
@@ -4216,19 +4219,21 @@ fn overlap_area(a: IRect, b: IRect) -> i64 {
     }
 }
 
-/// A display's full-screen rectangle and backing scale factor, matching what
-/// `AppKit`'s `NSWindow.screen` compares when deciding which display owns a
-/// window across a shared edge.
+/// A display's full-screen rectangle, macOS work area, and backing scale
+/// factor, matching what `AppKit` compares when deciding which display owns or
+/// constrains a window across a shared edge.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DisplayFootprint {
     pub bounds: IRect,
+    pub visible: IRect,
     pub scale: f64,
 }
 
 impl DisplayFootprint {
-    pub(crate) fn of(display: &Display) -> Self {
+    pub(crate) fn of(display: &Display, dock: Option<&DockPosition>) -> Self {
         Self {
             bounds: display.physical_bounds(),
+            visible: display.os_visible_bounds(dock),
             scale: display.backing_scale(),
         }
     }
@@ -4240,35 +4245,58 @@ impl DisplayFootprint {
     }
 }
 
+/// Whether `rect` has more point area or backing-pixel area
+/// (`points * backing_scale^2`) on `other` than on `own`. When `break_tie` is
+/// true, or when `other` has a higher backing scale, exact ties break toward
+/// `other` so the engine stays on the safe side regardless of which display is
+/// primary.
+fn favors_other(
+    rect: IRect,
+    own: DisplayFootprint,
+    other: DisplayFootprint,
+    break_tie: bool,
+) -> bool {
+    let other_points = overlap_area(rect, other.bounds);
+    if other_points == 0 {
+        return false;
+    }
+    let home = overlap_area(rect, own.bounds);
+    if other_points > home || (break_tie && other_points == home) {
+        return true;
+    }
+    let home_pixels = own.pixel_area(rect);
+    let other_pixels = other.pixel_area(rect);
+    other_pixels > home_pixels
+        || ((break_tie || other.scale > own.scale) && other_pixels >= home_pixels)
+}
+
 /// Whether `shown`, the frame a window shows, has its center, more point area,
 /// or more backing-pixel area (`points * backing_scale^2`) on another display
-/// than on `own`. macOS (`NSWindow.screen` and `WindowServer`) then moves or
-/// constrains the window toward that display, bouncing it off its strip slot.
+/// than on `own` - or has its top edge (titlebar) mostly on another display
+/// whose macOS work area would constrain `shown` (shrinking and lifting a
+/// taller window into that display, or pushing its titlebar out of that
+/// display's menu bar or Dock). macOS (`NSWindow.screen`, `constrainFrameRect`,
+/// and `WindowServer`) then moves, lifts, or refiles the window onto that
+/// display.
 pub(crate) fn lies_mostly_elsewhere(
     shown: IRect,
     own: DisplayFootprint,
     others: &[DisplayFootprint],
 ) -> bool {
-    let home = overlap_area(shown, own.bounds);
-    let home_pixels = own.pixel_area(shown);
+    let top_edge = IRect::new(
+        shown.min.x,
+        shown.min.y,
+        shown.max.x,
+        (shown.min.y + 1).min(shown.max.y),
+    );
     others.iter().any(|other| {
-        if other.bounds.contains(shown.center()) {
+        if other.bounds.contains(shown.center()) || favors_other(shown, own, *other, false) {
             return true;
         }
-        let other_points = overlap_area(shown, other.bounds);
-        if other_points > home {
-            return true;
-        }
-        if other_points == 0 {
-            return false;
-        }
-        let other_pixels = other.pixel_area(shown);
-        // When another display has a higher backing scale (e.g. a 2x Retina
-        // screen beside a 1x external monitor), `AppKit`'s `NSWindow.screen`
-        // compares backing-pixel overlap and breaks exact ties toward the
-        // primary display. Breaking ties in favor of the higher-scale neighbor
-        // stays on the safe side even if the lower-scale display is primary.
-        other_pixels > home_pixels || (other.scale > own.scale && other_pixels >= home_pixels)
+        let other_would_constrain = shown.height() > other.visible.height()
+            || shown.min.y < other.visible.min.y
+            || shown.min.y >= other.visible.max.y;
+        other_would_constrain && favors_other(top_edge, own, *other, true)
     })
 }
 
@@ -4280,6 +4308,7 @@ fn shown_at(
     margins: Margins,
     park_row: i32,
     display: &Display,
+    dock: Option<&DockPosition>,
     displays: &DisplayViewports,
 ) -> Option<Origin> {
     let own = display.bounds();
@@ -4288,7 +4317,7 @@ fn shown_at(
         && !shown.intersect(own).is_empty()
         && !lies_mostly_elsewhere(
             shown,
-            DisplayFootprint::of(display),
+            DisplayFootprint::of(display, dock),
             &other_footprints(display, displays),
         ))
     .then_some(origin)
@@ -4301,7 +4330,7 @@ fn other_footprints(own: &Display, displays: &DisplayViewports) -> Vec<DisplayFo
     displays
         .iter()
         .filter(|(other, _)| other.id() != own.id() && other.physical_bounds() != own_bounds)
-        .map(|(other, _)| DisplayFootprint::of(other))
+        .map(|(other, dock)| DisplayFootprint::of(other, dock))
         .collect()
 }
 
@@ -4310,13 +4339,14 @@ fn other_footprints(own: &Display, displays: &DisplayViewports) -> Vec<DisplayFo
 fn keep_on_own_display(
     frame: IRect,
     display: &Display,
+    dock: Option<&DockPosition>,
     display_entity: Entity,
     displays: &DisplayViewports,
     sliver: i32,
     margins: Margins,
 ) -> (IRect, Option<EdgeSlice>) {
     let own = display.bounds();
-    let own_footprint = DisplayFootprint::of(display);
+    let own_footprint = DisplayFootprint::of(display, dock);
     let others = other_footprints(display, displays);
     let shown = margins.shown(frame);
     if !lies_mostly_elsewhere(shown, own_footprint, &others) {

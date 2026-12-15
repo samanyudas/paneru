@@ -36,8 +36,8 @@ use crate::ecs::shared_edge::{
 };
 use crate::ecs::systems::{self, ease_step};
 use crate::ecs::{
-    Position, PostUpdateSet, PresentedOrigin, RepositionMarker, Scrolling, SelectedVirtualMarker,
-    UpdateSet,
+    DockPosition, Position, PostUpdateSet, PresentedOrigin, RepositionMarker, Scrolling,
+    SelectedVirtualMarker, UpdateSet,
 };
 use crate::events::Event;
 use crate::manager::window_writer::LANDING_TIMEOUT;
@@ -1115,7 +1115,7 @@ fn slide_photos(
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn slide_photos_out(
     mut sliding: Sliding,
-    displays: Query<&Display>,
+    displays: Query<(&Display, Option<&DockPosition>)>,
     slices: Res<Slices>,
     holds: Res<SlideHolds>,
     access: Res<SliceAccess>,
@@ -1173,7 +1173,7 @@ fn slide_photos_out(
                             PhotoWait::Until(until) => now < until && on_its_way,
                         };
                 let own_display = displays.get(slice.slice.display);
-                let (true, Ok(own_display)) = (waits, own_display) else {
+                let (true, Ok((own_display, own_dock))) = (waits, own_display) else {
                     let waited = match wait {
                         PhotoWait::Until(until) => Some((now + PHOTO_WAIT).saturating_sub(until)),
                         PhotoWait::Unasked | PhotoWait::Asked => None,
@@ -1189,14 +1189,14 @@ fn slide_photos_out(
                     continue;
                 };
                 let own = own_display.bounds();
-                let own_footprint = DisplayFootprint::of(own_display);
+                let own_footprint = DisplayFootprint::of(own_display, own_dock);
                 let others = displays
                     .iter()
-                    .filter(|other| {
+                    .filter(|(other, _)| {
                         other.id() != own_display.id()
                             && other.physical_bounds() != own_footprint.bounds
                     })
-                    .map(DisplayFootprint::of)
+                    .map(|(other, dock)| DisplayFootprint::of(other, dock))
                     .collect::<Vec<_>>();
                 let out = Out::of(&slide);
                 let (at, moved, stopped) =
@@ -1253,7 +1253,7 @@ fn slide_photos_out(
                 let moved = displays
                     .get(slice.display)
                     .ok()
-                    .and_then(|own| hold.photo(next, own.bounds()))
+                    .and_then(|(own, _)| hold.photo(next, own.bounds()))
                     .filter(|moved| !arrived && *moved != slice);
                 if let Some(moved) = moved {
                     entity_commands.try_insert(moved);
