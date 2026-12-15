@@ -15,8 +15,9 @@ use objc2_core_foundation::{
     CGPoint, CGRect, CGSize, kCFBooleanTrue,
 };
 use objc2_core_graphics::{
-    CGAssociateMouseAndMouseCursorPosition, CGDirectDisplayID, CGDisplayBounds, CGDisplayIsBuiltin,
-    CGEventSource, CGEventSourceStateID, CGGetActiveDisplayList, CGMouseButton,
+    CGAssociateMouseAndMouseCursorPosition, CGDirectDisplayID, CGDisplayBounds,
+    CGDisplayCopyDisplayMode, CGDisplayIsBuiltin, CGDisplayMode, CGEventSource,
+    CGEventSourceStateID, CGGetActiveDisplayList, CGMouseButton,
     CGRectMakeWithDictionaryRepresentation, CGSessionCopyCurrentDictionary,
     CGWarpMouseCursorPosition, CGWindowLevelForKey, CGWindowLevelKey, CGWindowListCopyWindowInfo,
     CGWindowListCreateDescriptionFromArray, CGWindowListOption, kCGNullWindowID, kCGWindowBounds,
@@ -89,6 +90,24 @@ pub fn size_from(size: CGSize) -> Size {
 pub fn irect_from(rect: CGRect) -> IRect {
     let origin = origin_from(rect.origin);
     IRect::from_corners(origin, origin + size_from(rect.size))
+}
+
+fn display_backing_scale(id: CGDirectDisplayID) -> f64 {
+    let Some(mode) = CGDisplayCopyDisplayMode(id) else {
+        return 1.0;
+    };
+    let width = CGDisplayMode::width(Some(&mode));
+    let pixel_width = CGDisplayMode::pixel_width(Some(&mode));
+    if width == 0 || pixel_width == 0 {
+        return 1.0;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let scale = (pixel_width as f64) / (width as f64);
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
 }
 
 #[cfg(test)]
@@ -306,7 +325,8 @@ impl WindowManagerApi for WindowManagerOS {
                 let workspaces = self.display_space_list(uuid.as_ref()).ok()?;
                 let display = Display::new(id, irect_from(bounds), menubar_height.cast_signed())
                     .with_uuid(Some(uuid.to_string()))
-                    .with_builtin(CGDisplayIsBuiltin(id));
+                    .with_builtin(CGDisplayIsBuiltin(id))
+                    .with_backing_scale(display_backing_scale(id));
                 Some((display, workspaces))
             })
             .collect()

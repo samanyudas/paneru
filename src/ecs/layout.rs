@@ -4216,14 +4216,60 @@ fn overlap_area(a: IRect, b: IRect) -> i64 {
     }
 }
 
-/// Whether `shown`, the frame a window shows, has its center or more of
-/// itself on another display than on `own`. macOS then moves the window into
-/// that display's space and draws it there.
-pub(crate) fn lies_mostly_elsewhere(shown: IRect, own: IRect, others: &[IRect]) -> bool {
-    let home = overlap_area(shown, own);
-    others
-        .iter()
-        .any(|other| other.contains(shown.center()) || overlap_area(shown, *other) > home)
+/// A display's full-screen rectangle and backing scale factor, matching what
+/// `AppKit`'s `NSWindow.screen` compares when deciding which display owns a
+/// window across a shared edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DisplayFootprint {
+    pub bounds: IRect,
+    pub scale: f64,
+}
+
+impl DisplayFootprint {
+    pub(crate) fn of(display: &Display) -> Self {
+        Self {
+            bounds: display.physical_bounds(),
+            scale: display.backing_scale(),
+        }
+    }
+
+    fn pixel_area(self, shown: IRect) -> f64 {
+        #[allow(clippy::cast_precision_loss)]
+        let points = overlap_area(shown, self.bounds) as f64;
+        points * self.scale * self.scale
+    }
+}
+
+/// Whether `shown`, the frame a window shows, has its center, more point area,
+/// or more backing-pixel area (`points * backing_scale^2`) on another display
+/// than on `own`. macOS (`NSWindow.screen` and `WindowServer`) then moves or
+/// constrains the window toward that display, bouncing it off its strip slot.
+pub(crate) fn lies_mostly_elsewhere(
+    shown: IRect,
+    own: DisplayFootprint,
+    others: &[DisplayFootprint],
+) -> bool {
+    let home = overlap_area(shown, own.bounds);
+    let home_pixels = own.pixel_area(shown);
+    others.iter().any(|other| {
+        if other.bounds.contains(shown.center()) {
+            return true;
+        }
+        let other_points = overlap_area(shown, other.bounds);
+        if other_points > home {
+            return true;
+        }
+        if other_points == 0 {
+            return false;
+        }
+        let other_pixels = other.pixel_area(shown);
+        // When another display has a higher backing scale (e.g. a 2x Retina
+        // screen beside a 1x external monitor), `AppKit`'s `NSWindow.screen`
+        // compares backing-pixel overlap and breaks exact ties toward the
+        // primary display. Breaking ties in favor of the higher-scale neighbor
+        // stays on the safe side even if the lower-scale display is primary.
+        other_pixels > home_pixels || (other.scale > own.scale && other_pixels >= home_pixels)
+    })
 }
 
 /// `origin` when a window with the size of `frame` there shows on `display`
@@ -4240,21 +4286,27 @@ fn shown_at(
     let shown = margins.shown(IRect::from_corners(origin, origin + frame.size()));
     (origin.y < park_row
         && !shown.intersect(own).is_empty()
-        && !lies_mostly_elsewhere(shown, own, &other_bounds(own, displays)))
+        && !lies_mostly_elsewhere(
+            shown,
+            DisplayFootprint::of(display),
+            &other_footprints(display, displays),
+        ))
     .then_some(origin)
 }
 
-/// The bounds of each of `displays` other than `own`.
-fn other_bounds(own: IRect, displays: &DisplayViewports) -> Vec<IRect> {
+/// The full-screen footprint of each of `displays` other than `own` (and any
+/// mirrored display sharing `own`'s physical bounds).
+fn other_footprints(own: &Display, displays: &DisplayViewports) -> Vec<DisplayFootprint> {
+    let own_bounds = own.physical_bounds();
     displays
         .iter()
-        .map(|(other, _)| other.bounds())
-        .filter(|other| *other != own)
+        .filter(|(other, _)| other.id() != own.id() && other.physical_bounds() != own_bounds)
+        .map(|(other, _)| DisplayFootprint::of(other))
         .collect()
 }
 
-/// `frame`, or its bottom tuck when more of it lies on another of `displays`
-/// than on `display`. A tuck also returns the slice `frame` would show.
+/// `frame`, or its bottom tuck when macOS would assign it to another of
+/// `displays`. A tuck also returns the slice `frame` would show.
 fn keep_on_own_display(
     frame: IRect,
     display: &Display,
@@ -4264,12 +4316,13 @@ fn keep_on_own_display(
     margins: Margins,
 ) -> (IRect, Option<EdgeSlice>) {
     let own = display.bounds();
-    let others = other_bounds(own, displays);
+    let own_footprint = DisplayFootprint::of(display);
+    let others = other_footprints(display, displays);
     let shown = margins.shown(frame);
-    if !lies_mostly_elsewhere(shown, own, &others) {
+    if !lies_mostly_elsewhere(shown, own_footprint, &others) {
         return (frame, None);
     }
-    match bottom_tuck(frame, own, sliver, margins, &others) {
+    match bottom_tuck(frame, own, own_footprint, sliver, margins, &others) {
         Some(tucked) => (tucked, EdgeSlice::new(shown, own, display_entity)),
         None => (frame, None),
     }
@@ -4278,18 +4331,20 @@ fn keep_on_own_display(
 /// `frame` tucked below the bottom edge of `own`, with `sliver` points of the
 /// window showing above that edge. It hangs past the first free bottom
 /// corner of `own` with 1 point showing, trying the side it hangs past
-/// first. A corner is free when no other display overlaps the vertical band
-/// from the top of `own` down through the tucked frame (macOS clamps tucked
-/// windows upward toward `own.min.y`, which would push a window hanging
-/// under a shorter side-by-side display onto that display). With neither
-/// corner free it shows flush inside the side it hangs past. `None` when a
-/// display below `own` takes most of that flush frame.
+/// first. A corner is free when no other display's full physical bounds
+/// (including its menu bar row) overlap the vertical band from the physical
+/// top of `own` down through the tucked frame (macOS clamps tucked windows
+/// upward toward the top of `own`, which would push a window hanging under a
+/// shorter side-by-side display onto that display). With neither corner free
+/// it shows flush inside the side it hangs past. `None` when a display below
+/// `own` takes most of that flush frame.
 fn bottom_tuck(
     frame: IRect,
     own: IRect,
+    own_footprint: DisplayFootprint,
     sliver: i32,
     margins: Margins,
-    others: &[IRect],
+    others: &[DisplayFootprint],
 ) -> Option<IRect> {
     let size = frame.size();
     let y = own.max.y - sliver - margins.min.y;
@@ -4305,18 +4360,18 @@ fn bottom_tuck(
         let shown = margins.shown(*corner);
         let vertical_band = IRect::new(
             shown.min.x,
-            shown.min.y.min(own.min.y),
+            shown.min.y.min(own_footprint.bounds.min.y),
             shown.max.x,
             shown.max.y,
         );
         others
             .iter()
-            .all(|other| overlap_area(vertical_band, *other) == 0)
+            .all(|other| overlap_area(vertical_band, other.bounds) == 0)
     }) {
         return Some(corner);
     }
     let flush = at(flush);
-    (!lies_mostly_elsewhere(margins.shown(flush), own, others)).then_some(flush)
+    (!lies_mostly_elsewhere(margins.shown(flush), own_footprint, others)).then_some(flush)
 }
 
 /// Where a column of `size` goes for `anchor`, kept inside `viewport`.

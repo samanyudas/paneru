@@ -29,7 +29,7 @@ use tracing::{debug, warn};
 use crate::config::Config;
 use crate::ecs::ease::SlideEase;
 use crate::ecs::focus::FocusHistory;
-use crate::ecs::layout::{LayoutStrip, lies_mostly_elsewhere};
+use crate::ecs::layout::{DisplayFootprint, LayoutStrip, lies_mostly_elsewhere};
 use crate::ecs::pacing::{self, SlideHolds};
 use crate::ecs::shared_edge::{
     EdgeSlice, Hold, PhotoWait, Slide, showing_edge_slices, showing_may_change, shown_in,
@@ -1172,8 +1172,8 @@ fn slide_photos_out(
                             PhotoWait::Asked => on_its_way,
                             PhotoWait::Until(until) => now < until && on_its_way,
                         };
-                let own = displays.get(slice.slice.display).map(Display::bounds);
-                let (true, Ok(own)) = (waits, own) else {
+                let own_display = displays.get(slice.slice.display);
+                let (true, Ok(own_display)) = (waits, own_display) else {
                     let waited = match wait {
                         PhotoWait::Until(until) => Some((now + PHOTO_WAIT).saturating_sub(until)),
                         PhotoWait::Unasked | PhotoWait::Asked => None,
@@ -1188,12 +1188,22 @@ fn slide_photos_out(
                         .try_remove::<Slide>();
                     continue;
                 };
-                let all = displays.iter().map(Display::bounds).collect::<Vec<_>>();
+                let own = own_display.bounds();
+                let own_footprint = DisplayFootprint::of(own_display);
+                let others = displays
+                    .iter()
+                    .filter(|other| {
+                        other.id() != own_display.id()
+                            && other.physical_bounds() != own_footprint.bounds
+                    })
+                    .map(DisplayFootprint::of)
+                    .collect::<Vec<_>>();
                 let out = Out::of(&slide);
-                let (at, moved, stopped) = step_in_view(&slice, at, to, t, own, &all, |next| {
-                    let next = out.map_or(next, |out| out.beside(&moved_out, next, true));
-                    holds.limit(entity, at, next)
-                });
+                let (at, moved, stopped) =
+                    step_in_view(&slice, at, to, t, own, own_footprint, &others, |next| {
+                        let next = out.map_or(next, |out| out.beside(&moved_out, next, true));
+                        holds.limit(entity, at, next)
+                    });
                 if no_photos && stopped {
                     debug!("edge slice: window {id} reached the edge with no photo and tucks");
                     position.0 = presented.0;
@@ -1375,28 +1385,26 @@ impl Out {
 }
 
 /// One step of the row's ease for a window at `at` heading for `to`, where
-/// it shows `slice`, on the display with bounds `own`, among the displays
-/// with bounds `all`. Stays at `at` when the step would put most of the
-/// window on another display. Returns where the window is, with its slice
-/// there, and whether the step stopped because of that.
+/// it shows `slice`, on the display with bounds `own` and `own_footprint`,
+/// among the neighboring displays `others`. Stays at `at` when the step would
+/// put the window on another display by point area or backing-pixel area.
+/// Returns where the window is, with its slice there, and whether the step
+/// stopped because of that.
+#[allow(clippy::too_many_arguments)]
 fn step_in_view(
     slice: &Hold,
     at: IVec2,
     to: IVec2,
     t: f32,
     own: IRect,
-    all: &[IRect],
+    own_footprint: DisplayFootprint,
+    others: &[DisplayFootprint],
     held: impl Fn(IVec2) -> IVec2,
 ) -> (IVec2, EdgeSlice, bool) {
-    let others = all
-        .iter()
-        .copied()
-        .filter(|other| *other != own)
-        .collect::<Vec<_>>();
     let shows_at = |origin: IVec2| {
         slice
             .photo(origin, own)
-            .filter(|moved| !lies_mostly_elsewhere(moved.shown(), own, &others))
+            .filter(|moved| !lies_mostly_elsewhere(moved.shown(), own_footprint, others))
     };
     let (next, _) = ease_step(at, to, t);
     let next = held(next);

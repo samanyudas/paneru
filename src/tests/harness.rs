@@ -179,6 +179,12 @@ impl TestHarness {
     }
 
     #[allow(unused)]
+    pub(crate) fn with_display_scale(self, id: u32, backing_scale: f64) -> Self {
+        self.mock_state.set_display_scale(id, backing_scale);
+        self
+    }
+
+    #[allow(unused)]
     pub(crate) fn with_app<F>(mut self, pid: Pid, bundle_id: &str, name: &str, f: F) -> Self
     where
         F: FnOnce(&mut MockAppData),

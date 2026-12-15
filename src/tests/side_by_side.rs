@@ -764,3 +764,323 @@ fn rescaling_left_display_shifts_right_sibling_and_keeps_tucked_column_clear() {
         );
     }
 }
+
+/// `AppKit`'s `NSWindow.screen` weighs display overlap by `backing_scale^2`
+/// against each screen's full physical frame (including its menu bar row).
+/// Verify the exact flip points measured against macOS on a 1x external
+/// monitor beside a 2x Retina built-in display, that higher scale wins exact
+/// ties, that the neighbor's menu bar row counts in physical overlap, and that
+/// the point-area rule still applies for 2x -> 1x.
+#[test]
+fn mixed_scale_backing_pixel_threshold_matches_macos_screen_ownership() {
+    use crate::ecs::layout::{DisplayFootprint, lies_mostly_elsewhere};
+
+    let external_1x = DisplayFootprint {
+        bounds: IRect::new(-1920, -412, 0, 668),
+        scale: 1.0,
+    };
+    let builtin_2x = DisplayFootprint {
+        bounds: IRect::new(0, 0, 1470, 956),
+        scale: 2.0,
+    };
+
+    // Music-sized 980x1036 window at y=-375 on 1x external beside 2x built-in:
+    // flips at x=-704 (729,344 px^2 on 1x vs 729,744 px^2 on 2x). Note that
+    // y=0..33 is built-in's menu bar row; omitting that row would leave 2x
+    // overlap at 693,312 px^2 and falsely return false at x=-704.
+    let at = |x: i32, y: i32, w: i32, h: i32| IRect::new(x, y, x + w, y + h);
+    assert!(!lies_mostly_elsewhere(
+        at(-705, -375, 980, 1036),
+        external_1x,
+        &[builtin_2x],
+    ));
+    assert!(lies_mostly_elsewhere(
+        at(-704, -375, 980, 1036),
+        external_1x,
+        &[builtin_2x],
+    ));
+
+    // Exact 4:1 backing-pixel tie (240,000 == 240,000) goes to the higher-scale
+    // neighbor so the engine stays on the safe side.
+    assert!(!lies_mostly_elsewhere(
+        at(-481, 100, 600, 500),
+        external_1x,
+        &[builtin_2x],
+    ));
+    assert!(lies_mostly_elsewhere(
+        at(-480, 100, 600, 500),
+        external_1x,
+        &[builtin_2x],
+    ));
+
+    // On equal-scale displays, `DisplayFootprint::of` uses `physical_bounds()`
+    // rather than menubar-trimmed `bounds()`, matching `screen.frame`.
+    let equal_left = DisplayFootprint::of(
+        &crate::manager::Display::new(EXT_DISPLAY_ID, IRect::new(-1920, -412, 0, 668), 30)
+            .with_backing_scale(2.0),
+    );
+    let builtin_with_menubar = DisplayFootprint::of(
+        &crate::manager::Display::new(TEST_DISPLAY_ID, IRect::new(0, 0, 1470, 956), 33)
+            .with_backing_scale(2.0),
+    );
+    assert_eq!(builtin_with_menubar.bounds, IRect::new(0, 0, 1470, 956));
+    assert!(lies_mostly_elsewhere(
+        at(-100, -10, 400, 40),
+        equal_left,
+        &[builtin_with_menubar],
+    ));
+
+    // Reverse direction (2x -> 1x): still tucks once center/point area crosses
+    // onto the 1x neighbor so WindowServer does not refile the window's Space.
+    assert!(!lies_mostly_elsewhere(
+        at(-299, 100, 600, 500),
+        builtin_2x,
+        &[external_1x],
+    ));
+    assert!(lies_mostly_elsewhere(
+        at(-301, 100, 600, 500),
+        builtin_2x,
+        &[external_1x],
+    ));
+}
+
+/// On a 1x non-HiDPI external display to the left of a 2x Retina built-in
+/// display, a partially visible column that hangs ~33% across the shared edge
+/// has more backing pixels on the 2x display than on its own 1x display. The
+/// engine must tuck it cleanly (and emit its `EdgeSlice`) instead of leaving
+/// it straddling the edge where macOS flips its screen and bounces it onto
+/// its neighbor. A column with only ~90 pt of overhang still stays visible.
+#[test]
+fn a_column_on_a_1x_display_tucks_when_a_2x_neighbor_has_more_backing_pixels() {
+    let external = IRect::new(-1920, -412, 0, 668);
+    let builtin = IRect::new(0, 0, 1470, 956);
+    let mut harness = TestHarness::new()
+        .with_display(EXT_DISPLAY_ID, external, vec![EXT_WORKSPACE_ID])
+        .with_display_scale(EXT_DISPLAY_ID, 1.0)
+        .with_display(TEST_DISPLAY_ID, builtin, vec![TEST_WORKSPACE_ID])
+        .with_display_scale(TEST_DISPLAY_ID, 2.0)
+        .with_workspace_window(10, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(-1920, -382, -1920 + 1263, 668);
+        })
+        .with_workspace_window(11, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(-657, -382, -657 + 988, 668);
+        });
+    harness.mock_state.os_activate_display(EXT_DISPLAY_ID);
+    harness.run(vec![Event::MenuOpened { window_id: 10 }]);
+    harness.advance(SETTLE);
+
+    let music = frame(harness.world(), 11);
+    assert!(
+        music.intersect(builtin).is_empty(),
+        "1x column overhanging 33% into 2x neighbor must tuck clear of 2x display: {music:?}"
+    );
+    assert_eq!(
+        (
+            music.intersect(external).min.x,
+            music.intersect(external).width(),
+        ),
+        (external.min.x, 1),
+        "tucked column should sit 1 pt inside the free bottom-left corner: {music:?}"
+    );
+    let entity = find_window_entity(11, harness.world());
+    let slice = harness
+        .world()
+        .get::<crate::ecs::shared_edge::EdgeSlice>(entity)
+        .expect("tucked column must expose an EdgeSlice for its visible portion on the 1x display");
+    assert_eq!(slice.on_screen.max.x, external.max.x);
+    assert!(slice.on_screen.width() > 600);
+
+    // Now test a column whose overhang onto the 2x display is small enough
+    // (~90 pt) that the 1x display still owns more backing pixels: it stays
+    // visible on-screen without tucking.
+    let mut narrow_overhang = TestHarness::new()
+        .with_display(EXT_DISPLAY_ID, external, vec![EXT_WORKSPACE_ID])
+        .with_display_scale(EXT_DISPLAY_ID, 1.0)
+        .with_display(TEST_DISPLAY_ID, builtin, vec![TEST_WORKSPACE_ID])
+        .with_display_scale(TEST_DISPLAY_ID, 2.0)
+        .with_workspace_window(20, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(-1920, -382, -1920 + 748, 668);
+        })
+        .with_workspace_window(21, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(-1172, -382, -1172 + 1263, 668);
+        });
+    narrow_overhang
+        .mock_state
+        .os_activate_display(EXT_DISPLAY_ID);
+    narrow_overhang.run(vec![Event::MenuOpened { window_id: 20 }]);
+    narrow_overhang.advance(SETTLE);
+
+    let beeper = frame(narrow_overhang.world(), 21);
+    assert_eq!(beeper.min.x, -1172);
+    let entity21 = find_window_entity(21, narrow_overhang.world());
+    assert!(
+        narrow_overhang
+            .world()
+            .get::<crate::ecs::shared_edge::EdgeSlice>(entity21)
+            .is_none(),
+        "small overhang that keeps more backing pixels on 1x display should stay visible"
+    );
+}
+
+/// Switching a side-by-side external display from 2x `HiDPI` to 1x `LoDPI` at the
+/// same logical resolution updates its backing scale and tucks an overhanging
+/// column that now has more backing pixels on the 2x built-in neighbor.
+#[test]
+fn switching_display_from_2x_to_1x_at_same_resolution_tucks_overhanging_column() {
+    let external = IRect::new(-1920, -412, 0, 668);
+    let builtin = IRect::new(0, 0, 1470, 956);
+    let mut harness = TestHarness::new()
+        .with_display(EXT_DISPLAY_ID, external, vec![EXT_WORKSPACE_ID])
+        .with_display_scale(EXT_DISPLAY_ID, 2.0)
+        .with_display(TEST_DISPLAY_ID, builtin, vec![TEST_WORKSPACE_ID])
+        .with_display_scale(TEST_DISPLAY_ID, 2.0)
+        .with_workspace_window(10, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(-1920, -382, -1920 + 1263, 668);
+        })
+        .with_workspace_window(11, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(-657, -382, -657 + 988, 668);
+        });
+    harness.mock_state.os_activate_display(EXT_DISPLAY_ID);
+    harness.run(vec![Event::MenuOpened { window_id: 10 }]);
+    harness.advance(SETTLE);
+
+    // At 2x beside 2x, 657 pt on external beats 331 pt on built-in: stays visible.
+    let before = frame(harness.world(), 11);
+    assert_eq!(before.min.x, -657);
+
+    // Switch external display from 2x to 1x without changing logical bounds.
+    harness.mock_state.set_display_scale(EXT_DISPLAY_ID, 1.0);
+    harness
+        .world()
+        .write_message::<Event>(Event::DisplayConfigured {
+            display_id: EXT_DISPLAY_ID,
+        });
+    harness.advance(SETTLE);
+
+    let after = frame(harness.world(), 11);
+    assert!(
+        after.intersect(builtin).is_empty(),
+        "after switching to 1x, overhanging column must tuck clear of 2x neighbor: {after:?}"
+    );
+    assert_eq!(
+        (
+            after.intersect(external).min.x,
+            after.intersect(external).width(),
+        ),
+        (external.min.x, 1)
+    );
+
+    // Switching back from 1x to 2x brings the tucked column back on screen.
+    harness.mock_state.set_display_scale(EXT_DISPLAY_ID, 2.0);
+    harness
+        .world()
+        .write_message::<Event>(Event::DisplayConfigured {
+            display_id: EXT_DISPLAY_ID,
+        });
+    harness.advance(SETTLE);
+
+    let restored = frame(harness.world(), 11);
+    assert_eq!(restored.min.x, -657);
+    let entity11 = find_window_entity(11, harness.world());
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::shared_edge::EdgeSlice>(entity11)
+            .is_none(),
+        "returning external display to 2x should untuck the column"
+    );
+}
+
+/// Before `reconcile_displays` reads a scale-only change (2x -> 1x at the same
+/// logical bounds), `arrangement_read()` sees the backing-scale mismatch and
+/// suppresses `answer_foreign_move` so the engine does not fight a macOS bounce
+/// back and forth; once `DisplayConfigured` reconciles, the column tucks cleanly.
+#[test]
+fn stale_backing_scale_skips_foreign_move_answers_until_reconcile() {
+    let external = IRect::new(-1920, -412, 0, 668);
+    let builtin = IRect::new(0, 0, 1470, 956);
+    let mut harness = TestHarness::new()
+        .with_display(EXT_DISPLAY_ID, external, vec![EXT_WORKSPACE_ID])
+        .with_display_scale(EXT_DISPLAY_ID, 2.0)
+        .with_display(TEST_DISPLAY_ID, builtin, vec![TEST_WORKSPACE_ID])
+        .with_display_scale(TEST_DISPLAY_ID, 2.0)
+        .with_workspace_window(10, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(-1920, -382, -1920 + 1263, 668);
+        })
+        .with_workspace_window(11, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(-657, -382, -657 + 988, 668);
+        });
+    harness.mock_state.os_activate_display(EXT_DISPLAY_ID);
+    harness.run(vec![Event::MenuOpened { window_id: 10 }]);
+    harness.advance(SETTLE);
+    assert_eq!(frame(harness.world(), 11).min.x, -657);
+
+    // OS switches external display from 2x to 1x at the same bounds and bounces
+    // window 11 leftward before `DisplayConfigured` reconciles.
+    harness.mock_state.set_display_scale(EXT_DISPLAY_ID, 1.0);
+    harness
+        .mock_state
+        .os_move_window(11, bevy::math::IVec2::new(-722, -382));
+    harness.run(vec![Event::WindowMoved { window_id: 11 }]);
+    harness.advance(Duration::from_millis(200));
+
+    // Must NOT have answered the foreign move back to -657 while scale is stale.
+    let mut os_after_move = None;
+    harness
+        .mock_state
+        .update_window(11, |window| os_after_move = Some(window.frame));
+    assert_eq!(
+        os_after_move.unwrap().min.x,
+        -722,
+        "engine must not bounce window back to -657 while stored backing_scale is stale"
+    );
+
+    // Once DisplayConfigured settles, the engine reads 1x and tucks window 11.
+    harness
+        .world()
+        .write_message::<Event>(Event::DisplayConfigured {
+            display_id: EXT_DISPLAY_ID,
+        });
+    harness.advance(SETTLE);
+    let tucked = frame(harness.world(), 11);
+    assert!(
+        tucked.intersect(builtin).is_empty(),
+        "reconciling 1x scale must tuck window 11 clear of 2x display: {tucked:?}"
+    );
+}
+
+/// Mirrored displays share the same physical bounds under distinct display IDs.
+/// They must be excluded from `other_footprints` so tiled columns on the display
+/// stay visible instead of tucking against their own mirror.
+#[test]
+fn mirrored_displays_with_same_bounds_do_not_tuck_columns() {
+    let shared = IRect::new(0, 0, 1440, 900);
+    let mut harness = TestHarness::new()
+        .with_display(TEST_DISPLAY_ID, shared, vec![TEST_WORKSPACE_ID])
+        .with_display_scale(TEST_DISPLAY_ID, 2.0)
+        .with_display(EXT_DISPLAY_ID, shared, vec![EXT_WORKSPACE_ID])
+        .with_display_scale(EXT_DISPLAY_ID, 2.0)
+        .with_window(0, |window| {
+            window.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, 720, 900);
+        })
+        .with_window(1, |window| {
+            window.frame = IRect::new(720, TEST_MENUBAR_HEIGHT, 1440, 900);
+        });
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(SETTLE);
+
+    let first = frame(harness.world(), 0);
+    let second = frame(harness.world(), 1);
+    assert_eq!(first.min, bevy::math::IVec2::new(0, TEST_MENUBAR_HEIGHT));
+    assert_eq!(second.min, bevy::math::IVec2::new(720, TEST_MENUBAR_HEIGHT));
+    for id in [0, 1] {
+        let entity = find_window_entity(id, harness.world());
+        assert!(
+            harness
+                .world()
+                .get::<crate::ecs::shared_edge::EdgeSlice>(entity)
+                .is_none(),
+            "mirrored display must not tuck column {id}"
+        );
+    }
+}

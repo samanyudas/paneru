@@ -1537,14 +1537,26 @@ pub(crate) fn window_frame_update(
                 let mut present: Vec<_> = window_manager
                     .present_displays()
                     .into_iter()
-                    .map(|(display, _)| (display.id(), display.physical_bounds()))
+                    .map(|(display, _)| {
+                        (
+                            display.id(),
+                            display.physical_bounds(),
+                            display.backing_scale().to_bits(),
+                        )
+                    })
                     .collect();
                 let mut known: Vec<_> = displays
                     .iter()
-                    .map(|(display, _)| (display.id(), display.physical_bounds()))
+                    .map(|(display, _)| {
+                        (
+                            display.id(),
+                            display.physical_bounds(),
+                            display.backing_scale().to_bits(),
+                        )
+                    })
                     .collect();
-                present.sort_by_key(|(id, _)| *id);
-                known.sort_by_key(|(id, _)| *id);
+                present.sort_by_key(|(id, _, _)| *id);
+                known.sort_by_key(|(id, _, _)| *id);
                 present == known
             };
             // Whether the window's strip is the Space its display shows. macOS
