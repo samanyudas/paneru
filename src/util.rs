@@ -33,7 +33,7 @@ use crate::{
 /// layout math. Clamped to `i32`'s range first, so the cast below cannot
 /// truncate.
 #[must_use]
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     reason = "clamped to i32's range and rounded above, so the cast is exact"
 )]

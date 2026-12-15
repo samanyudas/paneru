@@ -163,7 +163,10 @@ const MUTATE_ATTEMPTS: usize = 8;
 /// Installs the `paneru` API into `lua`, wiring the Rust-backed functions to the
 /// shared `outbox` (queued commands/flashes) and `registry` (registered handlers
 /// and chords).
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential state-machine or test logic kept cohesive in one function"
+)]
 pub(super) fn install(
     lua: &Lua,
     outbox: &Rc<RefCell<Outbox>>,
@@ -622,7 +625,10 @@ fn install_script_state(
 /// Uses exhaustive destructuring of the option structs (without `..`) so adding a
 /// new field to `MainOptions`, `PaddingOptions`, `SwipeOptions`, `GestureOptions`,
 /// `ScrollOptions`, or `RestoreOptions` fails to compile until handled here.
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential state-machine or test logic kept cohesive in one function"
+)]
 fn config_to_lua_table(lua: &Lua, config: &Config) -> mlua::Result<Table> {
     use crate::config::{
         MainOptions, MaximizedWindowSide, RestoreOptions, StackLimit, format_modifiers,
@@ -913,7 +919,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::float_cmp)]
     fn config_to_lua_table_covers_every_struct_field() {
         // Build a config where optional fields without built-in scalar defaults
         // are populated, so every mapped key in the Lua table is non-nil.

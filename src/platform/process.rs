@@ -340,11 +340,14 @@ impl ProcessHandler {
         if let Some(this) = NonNull::new(this.cast_mut())
             .map(|this| unsafe { this.cast::<ProcessHandler>().as_ref() })
         {
-            const PARAM: &str = "psn "; // kEventParamProcessID and typeProcessSerialNumber
-            let param_name = u32::from_be_bytes(PARAM.as_bytes().try_into().unwrap());
+            const PARAM: [u8; 4] = *b"psn "; // kEventParamProcessID and typeProcessSerialNumber
+            let param_name = u32::from_be_bytes(PARAM);
             let param_type = param_name; // Uses the same FourCharCode as param_name
 
             let mut psn = ProcessSerialNumber::default();
+            let Ok(psn_size) = u32::try_from(std::mem::size_of::<ProcessSerialNumber>()) else {
+                return 0;
+            };
 
             let res = unsafe {
                 GetEventParameter(
@@ -352,9 +355,7 @@ impl ProcessHandler {
                     param_name,
                     param_type,
                     std::ptr::null_mut(),
-                    std::mem::size_of::<ProcessSerialNumber>()
-                        .try_into()
-                        .unwrap(),
+                    psn_size,
                     std::ptr::null_mut(),
                     NonNull::from(&mut psn).as_ptr().cast(),
                 )

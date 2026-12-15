@@ -261,18 +261,22 @@ fn verify_enhanced_ui_write(
 }
 
 fn set_enhanced_ui(app_element: &CFRetained<AXUIWrapper>, enabled: bool, pid: Pid) -> Result<()> {
-    let value = unsafe {
+    let Some(value) = (unsafe {
         if enabled {
             kCFBooleanTrue
         } else {
             kCFBooleanFalse
         }
+    }) else {
+        return Err(Error::Generic(
+            "CoreFoundation boolean singleton missing".into(),
+        ));
     };
     let ax_error = unsafe {
         AXUIElementSetAttributeValue(
             app_element.as_ptr(),
             CFString::from_static_str("AXEnhancedUserInterface").as_ref(),
-            value.unwrap(),
+            value,
         )
     };
     trace!(
@@ -1676,7 +1680,10 @@ impl WindowApi for WindowOS {
     // Based on:
     // - https://github.com/y3owk1n/rift/blob/cca067145f0282b532e848bb63d26a38c61f3c14/src/sys/window_server.rs#L175
     // - https://github.com/FelixKratz/JankyBorders/blob/a56a76a8a6ed77325f03655b23fcf525144d120b/src/windows.c#L67
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "screen coordinates and counts fit well within floating-point precision"
+    )]
     fn border_radius(&self) -> Option<f64> {
         *self.border_radius.get_or_init(|| {
             let iterator = super::window_iterator_for_id(self.id)?;
@@ -1709,7 +1716,7 @@ impl WindowApi for WindowOS {
         measure_top_bar(&AxTopBarTree, &self.ax_element)
     }
 
-    #[allow(
+    #[expect(
         clippy::cast_precision_loss,
         reason = "screen coordinates are far below f32's exact integer range"
     )]

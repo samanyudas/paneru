@@ -74,7 +74,10 @@ impl Reframe {
     }
 
     fn at(&self, share: f64) -> IRect {
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "screen coordinates and pixel values are bounded within target integer range"
+        )]
         let mix = |from: i32, to: i32| {
             (f64::from(from) + (f64::from(to) - f64::from(from)) * share).round() as i32
         };
@@ -293,11 +296,15 @@ impl CoverMorph {
 
     /// The share at each [`PATH_STEP`] of the morph, ending on 1.
     fn shares(&self) -> Vec<f64> {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "bounded non-negative pixel cast"
+        )]
         let steps = (self.length() / PATH_STEP).ceil().max(1.0) as usize;
         let mut shares = (0..steps)
             .map(|step| {
-                #[allow(clippy::cast_precision_loss)]
+                #[expect(clippy::cast_precision_loss, reason = "screen coordinates and counts fit well within floating-point precision")]
                 let at = step as f64 * PATH_STEP;
                 self.share_at(at)
             })
@@ -459,7 +466,11 @@ fn snap(
 
 /// Starts a cover for each eligible resize, turns a covered resize that
 /// gets new frames, and ends one the cover can no longer show.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Bevy ECS system parameters; cohesive sequential logic"
+)]
 pub(super) fn cover_resizes(
     mut strips: MorphStrips,
     shown_strips: ShownStrips,
@@ -995,7 +1006,10 @@ fn shows_new_frame(
 /// Starts each waiting morph once the windows it waits for show their new
 /// frames, with their frames open onto them. One that has waited
 /// [`OPEN_WAIT`] starts as any other resize does, onto pictures and a fill.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(super) fn start_waiting_morphs(
     mut morphs: Query<&mut CoverMorph>,
     frames: Query<(&Window, &Position, &Bounds)>,
@@ -1207,7 +1221,10 @@ pub(super) fn uncommitted_frames(
 /// frames (or hit `deadline`), returning the updated settled count when it must
 /// keep waiting, or `None` once the cover should lift (after logging any
 /// timeout mismatches).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(super) fn check_landing(
     label: &str,
     entity: Entity,
@@ -1248,7 +1265,10 @@ pub(super) fn check_landing(
 /// and its windows rest at their new frames, or when it has waited
 /// [`LANDING_TIMEOUT`]. It never fades: a fade over the real windows shows
 /// the old picture and the new layout as one blurred double image.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(super) fn lift_morphs(
     mut strips: Query<(Entity, &LayoutStrip, &mut CoverMorph)>,
     windows: CoverWindows,
@@ -1297,7 +1317,10 @@ pub(super) fn lift_morphs(
 /// the fill. It asks once a window and size, and the picture arrives
 /// through [`keep_cover_photos`](super::keep_cover_photos), which hands it
 /// to [`unveil`].
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(super) fn refresh_morph_pictures(
     mut morphs: Query<&mut CoverMorph>,
     slides: Query<&CoverSlide>,

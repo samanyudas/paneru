@@ -32,7 +32,6 @@ pub enum ScriptValue {
 /// Treats all `NaN` values as equal and keeps `-0.0 == 0.0`, so `Eq` holds for
 /// compare-and-set without diverging from Lua/JSON numeric equality.
 impl PartialEq for ScriptValue {
-    #[allow(clippy::float_cmp)]
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Null, Self::Null) => true,

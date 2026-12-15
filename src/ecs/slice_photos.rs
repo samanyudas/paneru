@@ -631,7 +631,10 @@ fn refuse_slice_access(window_id: WinID, access: &mut ResMut<SliceAccess>, slice
 /// that is still starting may not have drawn yet. A failed photo, or another
 /// blank one for a panel that shows none, closes its panel, and a refused one
 /// closes them all.
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential state-machine or test logic kept cohesive in one function"
+)]
 fn receive_photos(
     mut messages: MessageReader<Event>,
     mut slices: ResMut<Slices>,
@@ -1080,7 +1083,6 @@ type Sliding<'w, 's> = Query<
 /// after [`LANDING_TIMEOUT`] if it does not. Until then the window holds
 /// under the photo, and then it moves on to where layout puts it. A window
 /// whose photo does not show moves at once.
-#[allow(clippy::too_many_arguments)]
 fn slide_photos(
     mut sliding: Sliding,
     displays: Query<&Display>,
@@ -1160,7 +1162,11 @@ fn slide_photos(
 /// beside a nearer window that waits, so no wallpaper shows between them, or
 /// further than a window of its own column that waits, so a stack leaves as
 /// one column (#503).
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "cohesive sequential logic; Bevy ECS system parameters"
+)]
 fn slide_photos_out(
     mut sliding: Sliding,
     displays: Query<(&Display, Option<&DockPosition>)>,
@@ -1438,7 +1444,10 @@ impl Out {
 /// put the window on another display by point area or backing-pixel area.
 /// Returns where the window is, with its slice there, and whether the step
 /// stopped because of that.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn step_in_view(
     slice: &Hold,
     at: IVec2,

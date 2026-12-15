@@ -472,7 +472,10 @@ mod tests {
 
         // Fallible to match what the worker hands the runtime, which reads over
         // a channel that can be gone.
-        #[allow(clippy::unnecessary_wraps)]
+        #[expect(
+            clippy::unnecessary_wraps,
+            reason = "callback or API contract requires Result return type"
+        )]
         fn read(&self) -> Result<ScriptState, String> {
             Ok(self.store.borrow().clone())
         }
@@ -547,7 +550,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::float_cmp)]
     fn setup_accepts_complement_focused_width() {
         let world = TestWorld::default();
         let runtime = world

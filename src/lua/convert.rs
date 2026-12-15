@@ -113,7 +113,10 @@ impl TryFrom<&Event> for LuaEvent {
 
     /// Exhaustive on purpose: a new [`Event`] variant must decide here whether
     /// scripts can see it.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential state-machine or test logic kept cohesive in one function"
+    )]
     fn try_from(event: &Event) -> Result<Self, Self::Error> {
         let mouse = |point: &objc2_core_foundation::CGPoint, modifiers: Modifiers| MousePayload {
             x: point.x,

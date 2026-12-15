@@ -1702,9 +1702,11 @@ impl<'de> Deserialize<'de> for Keybinding {
     {
         let input = String::deserialize(deserializer)?;
         let mut parts = input.split('-').map(str::trim).collect::<Vec<_>>();
-        let key = parts.pop();
+        let Some(key) = parts.pop() else {
+            return Err(de::Error::custom(format!("Missing key: {input:?}")));
+        };
 
-        if parts.len() > 1 || key.is_none() {
+        if parts.len() > 1 {
             return Err(de::Error::custom(format!("Too many dashes: {input:?}")));
         }
 
@@ -1714,7 +1716,7 @@ impl<'de> Deserialize<'de> for Keybinding {
         };
 
         Ok(Keybinding {
-            key: key.unwrap().to_string(),
+            key: key.to_string(),
             code: 0,
             modifiers,
             command: Command::Quit,
@@ -1851,7 +1853,6 @@ impl InitialWindowWidth {
 }
 
 #[test]
-#[allow(clippy::float_cmp)]
 fn test_initial_window_width_config() {
     let config = Config::try_from(
         r#"
@@ -1935,10 +1936,10 @@ pub struct WindowParams {
 }
 
 impl WindowParams {
-    #![allow(unused)]
+    #[cfg(test)]
     pub fn new(title: &str, bundle_id: Option<String>) -> Self {
         Self {
-            title: Regex::new(title).unwrap(),
+            title: Regex::new(title).expect("valid test regex"),
             bundle_id,
             role: None,
             subrole: None,
@@ -2061,7 +2062,11 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::ref_option, clippy::trivially_copy_pass_by_ref)]
+#[expect(
+    clippy::ref_option,
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if signature"
+)]
 pub(crate) fn serialize_modifier<S: serde::Serializer>(
     val: &Option<Modifiers>,
     serializer: S,
@@ -2608,8 +2613,10 @@ fn test_virtual_keymap() -> Vec<(String, u8)> {
 }
 
 #[test]
-#[allow(clippy::float_cmp)]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential state-machine or test logic kept cohesive in one function"
+)]
 fn test_config_parsing() {
     let input = r#"
 [options]
@@ -3087,7 +3094,6 @@ fn test_default_workspaces() {
 }
 
 #[test]
-#[allow(clippy::float_cmp)]
 fn test_grid_ratios() {
     use regex::Regex;
 
@@ -3216,7 +3222,6 @@ fn test_border_color_night_fallback() {
 }
 
 #[test]
-#[allow(clippy::float_cmp)]
 fn test_config_defaults() {
     let config = Config::default();
     assert_eq!(config.dim_inactive_opacity(), 0.0);
@@ -3797,7 +3802,6 @@ fn a_missing_explicit_configuration_is_created_at_that_path() {
 }
 
 #[test]
-#[allow(clippy::float_cmp)]
 fn gesture_paging_defaults_and_overrides_are_resolved() {
     let defaults = Config::default();
     assert!(!defaults.swipe_gesture_paging());
@@ -3850,7 +3854,6 @@ fn gesture_page_distance_rejects_nonpositive_and_nonfinite_values() {
 }
 
 #[test]
-#[allow(clippy::float_cmp)]
 fn new_window_width_reads_a_ratio_above_zero_and_up_to_one() {
     let width = |value: &str| {
         Config::try_from(format!("[options]\nnew_window_width = {value}\n").as_str())

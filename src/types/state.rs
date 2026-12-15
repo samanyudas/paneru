@@ -116,7 +116,10 @@ pub struct Frame {
 }
 
 /// A window, as reported by queries and subscription events.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat flags mirror serialized state or configuration fields"
+)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WindowState {
     pub window_id: i32,

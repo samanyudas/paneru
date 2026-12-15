@@ -423,7 +423,10 @@ pub(crate) fn remove_left_column_width(
 /// stay at the same screen `x`. When `shift_settle` is false (a window-landing
 /// settle targets a column left of the removed one, so its slot did not move),
 /// `scrolling.settle` is kept and the ease retargets from the shifted position.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(crate) fn compensate_left_removal(
     removed_width: i32,
     shift_settle: bool,
@@ -645,7 +648,11 @@ impl Plugin for LayoutEventsPlugin {
 #[derive(Component)]
 pub(super) struct ExposeFocusedSurvivorAfterRemoval;
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "Bevy ECS system parameters; Bevy query filter tuple"
+)]
 fn expose_focused_survivor_after_removal(
     pending: Populated<
         (
@@ -1471,7 +1478,12 @@ impl LayoutStrip {
     pub fn convert_to_tabs(&mut self, leader: Entity, follower: Entity) -> Result<()> {
         self.remove(follower);
         let index = self.index_of(leader)?;
-        let column = self.columns.remove(index).unwrap();
+        let Some(column) = self.columns.remove(index) else {
+            return Err(Error::NotFound(format!(
+                "{}: column at index {index} missing.",
+                function_name!()
+            )));
+        };
         match column {
             Column::Single(id) | Column::Fullscreen(id) => {
                 self.columns.insert(index, Column::Tabs(vec![follower, id]));
@@ -2109,7 +2121,10 @@ impl LayoutStrip {
     /// window's frame. Non-fullscreen columns that have not opted into an
     /// oversized width are capped at `viewport.x` before per-window minimum
     /// widths apply.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential state-machine or test logic kept cohesive in one function"
+    )]
     #[instrument(level = Level::TRACE, skip_all, fields(viewport))]
     pub fn relative_positions_with(
         &self,
@@ -2334,7 +2349,10 @@ impl LayoutStrip {
     }
 
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Bevy ECS system or helper passes explicit queries and resources"
+    )]
     pub fn relative_positions_with_minimums<W, M, X, T, L, O>(
         &self,
         viewport: Size,
@@ -3518,7 +3536,10 @@ fn resolve_strip_scroll_context<'a>(
     })
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential state-machine or test logic kept cohesive in one function"
+)]
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(super) fn reshuffle_layout_strip(
     markers: ReshuffleRequests,
@@ -3718,7 +3739,7 @@ pub(crate) fn is_mostly_visible(
 /// the per-window animator slides the entity into its slot. Only when the new
 /// slot would fall past an edge does the strip translate, and only by the
 /// shortfall — never to anchor the entity to a particular position.
-#[allow(clippy::type_complexity)]
+#[expect(clippy::type_complexity, reason = "Bevy ECS query filter tuple")]
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(crate) fn ensure_visible_in_strip(
     markers: Query<(Entity, &LayoutPosition, &EnsureVisibleMarker)>,
@@ -3861,7 +3882,11 @@ struct PositionScratch {
 /// Reacts to changes of logical window layout in the strip and any have been changed, reposition
 /// the layout strip against the current display viewport.
 #[instrument(level = Level::DEBUG, skip_all)]
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "cohesive sequential logic; Bevy ECS system parameters"
+)]
 fn position_layout_windows(
     positioned_windows: RepositionedWindows,
     workspaces: StripsForWindowPositioning,
@@ -4239,7 +4264,10 @@ impl DisplayFootprint {
     }
 
     fn pixel_area(self, shown: IRect) -> f64 {
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "screen coordinates and counts fit well within floating-point precision"
+        )]
         let points = overlap_area(shown, self.bounds) as f64;
         points * self.scale * self.scale
     }
@@ -6379,7 +6407,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential state-machine or test logic kept cohesive in one function"
+    )]
     fn test_compensate_left_removal_preserves_and_retargets_settle_ease() {
         let config: Config = (
             crate::config::MainOptions {

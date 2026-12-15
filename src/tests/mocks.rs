@@ -23,7 +23,10 @@ use std::task::Poll;
 use super::*;
 
 /// Data for a mocked application.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat flags mirror serialized state or configuration fields"
+)]
 pub(crate) struct MockAppData {
     pub(crate) psn: ProcessSerialNumber,
     pub(crate) bundle_id: String,
@@ -58,7 +61,10 @@ pub(crate) struct MockAppData {
 }
 
 /// Data for a mocked window.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat flags mirror serialized state or configuration fields"
+)]
 pub(crate) struct MockWindowData {
     pub(crate) id: WinID,
     pub(crate) pid: Pid,
@@ -261,7 +267,10 @@ impl Default for MockDisplayIdentity {
 }
 
 /// The internal state of our "Virtual macOS".
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat flags mirror serialized state or configuration fields"
+)]
 struct MockStateInner {
     apps: HashMap<Pid, MockAppData>,
     windows: HashMap<WinID, MockWindowData>,
@@ -1800,7 +1809,10 @@ impl MockState {
         });
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential state-machine or test logic kept cohesive in one function"
+    )]
     pub fn create_window(&self, id: WinID) -> Window {
         let mut mw = MockWindowApi::new();
         let ax_generation = self
@@ -2115,12 +2127,14 @@ impl MockState {
         Window::new(Box::new(mw))
     }
 
-    #[allow(clippy::too_many_lines)]
     pub fn create_application(&self, pid: Pid) -> Application {
         self.create_application_with_observer(pid, || Ok(true))
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential state-machine or test logic kept cohesive in one function"
+    )]
     pub fn create_application_with_observer(
         &self,
         pid: Pid,
@@ -2298,7 +2312,10 @@ impl MockState {
         Application::new(Box::new(ma))
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential state-machine or test logic kept cohesive in one function"
+    )]
     pub fn create_window_manager(&self) -> MockWindowManagerApi {
         let mut wm = MockWindowManagerApi::new();
 

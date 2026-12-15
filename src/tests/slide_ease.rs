@@ -217,7 +217,7 @@ fn a_spring_back_eases_in_and_out() {
     // 237 ms of 16 ms passes, after the pass the fingers lifted on.
     assert_eq!(left.len(), 15, "the settle lasts {duration} s: {left:?}");
     for (pass, at) in left.iter().enumerate().skip(1) {
-        #[allow(clippy::cast_precision_loss, reason = "a few dozen passes")]
+        #[expect(clippy::cast_precision_loss, reason = "a few dozen passes")]
         let progress = ease::curve(pass as f64 * frame / duration);
         let want = left[0] * (1.0 - progress);
         assert!(

@@ -339,7 +339,10 @@ impl SavedWindow {
 }
 
 impl PaneruState {
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential state-machine or test logic kept cohesive in one function"
+    )]
     pub(crate) fn extract(
         workspaces: &SessionStrips,
         displays: &Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
@@ -847,7 +850,11 @@ fn column_kind(column: &Column) -> crate::types::windowset::ColumnKind {
 }
 
 /// Builds the query/subscribe state document from the ECS world.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "cohesive sequential logic; Bevy ECS system parameters"
+)]
 fn extract_query_state(
     workspaces: &Query<(
         &ChildOf,
@@ -1034,7 +1041,10 @@ pub fn periodic_state_save(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub fn cleanup_on_exit(
     mut exit_events: MessageReader<AppExit>,
     file: Option<Res<StateFile>>,

@@ -525,7 +525,10 @@ fn clear_visit_batch_suppressed(mut history: ResMut<FocusHistory>) {
 }
 
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn maintain_focus_singleton(
     trigger: On<Add<FocusedMarker>>,
     windows: Query<(Entity, &Window, Option<&ChildOf>, Has<FocusedMarker>)>,
@@ -669,7 +672,11 @@ fn maintain_verify_focus_singleton(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Bevy ECS system parameters; cohesive sequential logic"
+)]
 #[instrument(level = Level::DEBUG, skip_all)]
 fn detect_focus_rejection(
     mut pending: Populated<(Entity, &Window, &ChildOf, &mut Timeout, &mut VerifyFocus)>,
@@ -846,7 +853,10 @@ fn detect_focus_rejection(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn autocenter_window_on_focus(
     focused: Single<(Entity, Has<PointerFollowsFocus>), Added<FocusedMarker>>,
@@ -944,7 +954,6 @@ fn autocenter_window_on_focus(
 }
 
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
-#[allow(clippy::too_many_arguments)]
 fn mouse_follows_focus(
     focused: Single<(Entity, Has<PointerFollowsFocus>), Added<FocusedMarker>>,
     windows: Windows,
@@ -1050,7 +1059,11 @@ struct WindowDimState {
 /// Reconciles per-window `WindowServer` brightness (`SLSSetWindowListBrightness`)
 /// across all displays whenever focus, floating state, theme, or dimming
 /// settings change.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Bevy ECS system parameters; cohesive sequential logic"
+)]
 fn sync_window_dimming(
     windows: Query<(&Window, Option<&Unmanaged>, Has<FocusedMarker>)>,
     mut events: MessageReader<Event>,
@@ -1205,7 +1218,10 @@ fn sync_window_dimming(
 
 /// Reconciles untracked floating/PiP overlay windows (such as Chromium or
 /// `PIPAgent` Picture-in-Picture windows) that are not ECS entities.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn reconcile_extra_floating_dimming(
     window_manager: &WindowManager,
     active_ratio: Option<f32>,
@@ -1510,8 +1526,14 @@ fn overlapping_stack_order(
 /// can move an app's focus and emit focus notifications, so raising an
 /// ordered stack again on each of them would never settle.
 #[instrument(level = Level::DEBUG, skip_all)]
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential state-machine or test logic kept cohesive in one function"
+)]
 fn order_overlapping_stacks(
     mut changes: FocusChanges,
     strips: Query<(Ref<LayoutStrip>, Has<ActiveWorkspaceMarker>)>,
@@ -2632,7 +2654,10 @@ bindings_passthrough = ["ctrl-h"]
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential state-machine or test logic kept cohesive in one function"
+    )]
     fn sync_window_dimming_reconciles_focus_floating_and_disable() {
         use std::sync::{Arc, Mutex};
         type DimCalls = Arc<Mutex<Vec<(Vec<WinID>, f32)>>>;

@@ -656,7 +656,10 @@ type RowWindows<'w, 's> = Query<
 /// from its target as the column behind it, in the direction of motion, is
 /// from its own. Runs between the animation step and the frame write, and
 /// before the photos at shared edges step.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(super) fn pace_rows(
     focused: Query<Entity, Added<FocusedMarker>>,
     mut unfocused: RemovedComponents<FocusedMarker>,

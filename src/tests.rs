@@ -1,4 +1,5 @@
 mod app_quit;
+mod arch_invariants;
 mod column_moves;
 mod consume_expel;
 mod crossing_focus;

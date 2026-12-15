@@ -1,13 +1,15 @@
 use std::sync::OnceLock;
 
 use accessibility_sys::{AXError, AXObserverRef, AXUIElementRef};
+use bevy::math::IRect;
 use objc2::MainThreadMarker;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventType,
+    NSEventType, NSScreen,
 };
 use objc2_core_foundation::CFString;
+use objc2_core_graphics::CGDirectDisplayID;
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo};
 use std::ffi::{c_short, c_void};
 use std::pin::Pin;
@@ -18,11 +20,12 @@ use tracing::error;
 use crate::config::{CONFIGURATION_FILE, Config};
 use crate::errors::{Error, Result};
 use crate::events::{Event, EventSender};
-use crate::manager::{AccessibilityTrust, check_ax_privilege, check_separate_spaces};
+use crate::manager::{AccessibilityTrust, check_ax_privilege, check_separate_spaces, irect_from};
 use crate::platform::display::PinnedDisplayHandler;
 use crate::platform::input::{PinnedInputHandler, TapHealth};
 use crate::platform::notify::{NotifyHandler, PinnedNotifyHandler};
 use crate::platform::process::PinnedProcessHandler;
+use crate::util::{read_screen_property, round_px};
 use display::DisplayHandler;
 use input::InputHandler;
 use mission_control::MissionControlHandler;
@@ -279,7 +282,8 @@ impl PlatformCallbacks {
         // NSWorkspaceActiveSpaceDidChangeNotification and
         // NSWorkspaceActiveDisplayDidChangeNotification
         // Found on: https://stackoverflow.com/questions/68893386/unable-to-receive-nsworkspaceactivespacedidchangenotification-specifically-but
-        let main_thread_marker = MainThreadMarker::new().unwrap();
+        let main_thread_marker =
+            MainThreadMarker::new().expect("PlatformCallbacks::new must run on the main thread");
         let cocoa_app = NSApplication::sharedApplication(main_thread_marker);
         cocoa_app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         cocoa_app.finishLaunching();
@@ -468,6 +472,35 @@ pub fn macos_major_version() -> u32 {
         let version = NSProcessInfo::processInfo().operatingSystemVersion();
         u32::try_from(version.majorVersion).unwrap_or(16)
     })
+}
+
+/// Main-thread `AppKit` screen properties resolved for a display.
+pub(crate) struct ScreenProperties {
+    pub notch_height: i32,
+    pub name: String,
+    pub visible_frame: IRect,
+}
+
+impl PlatformCallbacks {
+    pub(crate) fn read_screen_properties(
+        &self,
+        display_id: CGDirectDisplayID,
+    ) -> Option<ScreenProperties> {
+        let screens = NSScreen::screens(self.main_thread_marker);
+        read_screen_property(&screens, display_id, |screen| ScreenProperties {
+            notch_height: round_px(screen.safeAreaInsets().top),
+            name: screen.localizedName().to_string(),
+            visible_frame: irect_from(screen.visibleFrame()),
+        })
+    }
+}
+
+pub(crate) fn is_low_power_mode_enabled() -> bool {
+    NSProcessInfo::processInfo().isLowPowerModeEnabled()
+}
+
+pub(crate) fn with_autoreleasepool<R>(f: impl FnOnce() -> R) -> R {
+    autoreleasepool(|_| f())
 }
 
 #[cfg(test)]

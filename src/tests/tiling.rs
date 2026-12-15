@@ -182,7 +182,6 @@ fn configured_width_uses_the_tiling_area_inside_edge_padding() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn test_window_shuffle() {
     const PADDING_LEFT: u16 = 3;
     const PADDING_RIGHT: u16 = 5;

@@ -293,7 +293,10 @@ fn subscribe(
 }
 
 /// `paneru.set_service_name(name)` — override the daemon's Mach service name.
-#[allow(clippy::unnecessary_wraps)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "callback or API contract requires Result return type"
+)]
 fn set_service_name(_: &Lua, name: String) -> LuaResult<()> {
     if let Ok(mut guard) = SERVICE.lock() {
         *guard = name;
@@ -302,7 +305,10 @@ fn set_service_name(_: &Lua, name: String) -> LuaResult<()> {
 }
 
 /// `paneru.service_name()` — the service name currently in use.
-#[allow(clippy::unnecessary_wraps)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "callback or API contract requires Result return type"
+)]
 fn service_name_fn(_: &Lua, (): ()) -> LuaResult<String> {
     Ok(service_name())
 }

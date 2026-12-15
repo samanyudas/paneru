@@ -21,7 +21,8 @@ name = "paneru"
 path = "src/main.rs"
 
 [lints.clippy]
-pedantic = "warn"
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
 
 # `lua` builds in the `init.lua` scripting runtime (`paneru.on`/
 # `paneru.bind`). On by default alongside `vendored`. Exactly one ABI feature

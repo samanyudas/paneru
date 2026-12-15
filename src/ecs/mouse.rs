@@ -98,7 +98,10 @@ fn is_in_corner_dead_zone(
 /// * `focused_window` - A query for the currently focused window.
 /// * `main_cid` - The main connection ID resource.
 /// * `config` - The optional configuration resource.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn mouse_moved_trigger(
     mut messages: MessageReader<InputEvent>,
     windows: Windows,
@@ -354,7 +357,10 @@ fn mouse_down_trigger(
 /// window that lost focus while held leaves the strip to the window that has
 /// it, and a release outside the pressed window's shown bounds (such as
 /// dragging content into a neighbor) leaves the strip where the user dropped.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(super) fn mouse_up_trigger(
     mut messages: MessageReader<InputEvent>,
     mouse_held: Query<(Entity, &MouseHeldMarker)>,

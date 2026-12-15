@@ -86,7 +86,10 @@ fn reveal_pressed(
 
 /// Posts the press once its window rests on a display where the window
 /// server sends the press to it, with no photo of it sliding or over it.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn deliver_press(
     pending: Res<PendingPress>,
     windows: Query<(&Window, Has<RepositionMarker>, Has<ResizeMarker>)>,

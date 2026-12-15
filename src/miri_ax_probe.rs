@@ -44,6 +44,10 @@ pub fn run() -> Result<()> {
         let messaging_timeout_code = unsafe {
             AXUIElementSetMessagingTimeout(CFRetained::as_ptr(&element).as_ptr().cast(), 1.0)
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "one-shot standalone Accessibility probe CLI targeting a single fixture PID"
+        )]
         let read_code = unsafe {
             AXUIElementCopyAttributeValue(
                 CFRetained::as_ptr(&element).as_ptr().cast(),
