@@ -6283,3 +6283,141 @@ fn refused_maximize_rollback_invalidates_pending_drop_undo() {
     );
     assert_eq!(layout(harness.world()), vec![vec![0], vec![1, 2]]);
 }
+
+/// Self-validating `DropUndo`: vertical resize, tabbed-display, and balance
+/// commands on the dropped strip must clear pending `DropUndo` centrally
+/// without caller-side hooks.
+#[test]
+fn self_validating_drop_undo_clears_on_strip_mutations() {
+    for op in [
+        Operation::ResizeVertical(crate::commands::ResizeDirection::Grow),
+        Operation::ToggleTabbedDisplay,
+    ] {
+        let mut harness = three_columns();
+        let target = middle_of(harness.world(), 0, 600);
+        press_and_drag(&mut harness, 2, target);
+        release(&mut harness, target);
+        harness.advance(ms(100));
+        assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+        assert!(
+            harness
+                .world()
+                .resource::<crate::ecs::drag::DropUndo>()
+                .is_pending(),
+            "dropping window 2 onto column 0 must arm DropUndo"
+        );
+
+        harness.mock_state.focus_window(0);
+        harness.settle();
+        harness.world().write_message(command(op.clone()));
+        harness.settle();
+        assert!(
+            !harness
+                .world()
+                .resource::<crate::ecs::drag::DropUndo>()
+                .is_pending(),
+            "{op:?} on the dropped strip must centrally clear pending DropUndo"
+        );
+    }
+
+    let mut harness = three_columns();
+    let mut f1 = frame(harness.world(), 1);
+    f1.max.x = f1.min.x + 500;
+    harness.mock_state.update_window(1, |w| w.frame = f1);
+    let w1 = window_entity(&mut harness, 1);
+    harness
+        .world()
+        .get_mut::<crate::ecs::Bounds>(w1)
+        .unwrap()
+        .0
+        .x = 500;
+    harness.advance(SETTLE);
+
+    let target = middle_of(harness.world(), 0, 600);
+    press_and_drag(&mut harness, 2, target);
+    release(&mut harness, target);
+    harness.advance(ms(100));
+    assert!(
+        harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending()
+    );
+
+    harness.mock_state.focus_window(0);
+    harness.settle();
+    harness.world().write_message(command(Operation::Balance));
+    harness.settle();
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "Balance changing another column's width must centrally clear pending DropUndo"
+    );
+}
+
+/// Self-validating `DropUndo`: a pre-existing animated `ResizeMarker`
+/// completing on an unrelated column after a drop must not falsely invalidate
+/// pending `DropUndo`.
+#[test]
+fn self_validating_drop_undo_survives_preexisting_resize() {
+    let mut harness = harness_with(
+        "[options]\nanimation_speed = 5.0\nfocus_follows_mouse = false\n",
+        TEST_DISPLAY_HEIGHT,
+        3,
+    );
+    // Start an animated width resize on rightmost window 2 so columns 0 and 1
+    // stay stationary for dragging window 0 onto column 1.
+    harness.mock_state.focus_window(2);
+    harness.settle();
+    let initial_width = frame(harness.world(), 2).width();
+    harness
+        .world()
+        .write_message(command(Operation::SetWidth(0.4)));
+    harness.advance(FRAME);
+    let w2 = window_entity(&mut harness, 2);
+    assert_ne!(initial_width, 410);
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::ResizeMarker>(w2)
+            .is_some(),
+        "window 2 must have an in-flight ResizeMarker before the drop"
+    );
+
+    let target = middle_of(harness.world(), 1, 600);
+    press_and_drag(&mut harness, 0, target);
+    release(&mut harness, target);
+    assert_eq!(layout(harness.world()), vec![vec![1, 0], vec![2]]);
+    assert!(
+        harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "dropping window 0 onto column 1 must arm DropUndo"
+    );
+    harness.advance(ms(400));
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::ResizeMarker>(w2)
+            .is_none(),
+        "window 2's pre-existing ResizeMarker should have finished animating"
+    );
+    assert!(
+        harness
+            .world()
+            .resource::<crate::ecs::drag::DropUndo>()
+            .is_pending(),
+        "completion of a pre-existing ResizeMarker must not falsely clear DropUndo"
+    );
+
+    macos_tile(&mut harness, 0, IRect::new(0, 20, 512, 768));
+    harness.advance(SETTLE);
+    assert_eq!(
+        layout(harness.world()),
+        vec![vec![0], vec![1], vec![2]],
+        "late snap must still undo the drop after an unrelated pre-existing resize completed"
+    );
+}

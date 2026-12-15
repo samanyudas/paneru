@@ -7,12 +7,13 @@ use bevy::ecs::observer::On;
 use bevy::ecs::query::Has;
 use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{Commands, Query, Res, ResMut};
+use bevy::math::IRect;
 use bevy::time::{Time, Timer, TimerMode, Virtual};
 use objc2_core_graphics::CGDirectDisplayID;
 use tracing::{Level, info, instrument, warn};
 
 use crate::config::{Config, MissingWindowBehavior};
-use crate::ecs::layout::{LayoutStrip, PARKED_STRIP_SLIVER, ViewportShare};
+use crate::ecs::layout::{ColumnWidthSource, LayoutStrip, PARKED_STRIP_SLIVER, ViewportShare};
 use crate::ecs::params::{WindowCtx, Windows};
 use crate::ecs::state::{
     PaneruState, SavedColumn, SavedMaximize, SavedStackItem, SavedStrip, SavedView, SavedWindow,
@@ -470,7 +471,7 @@ pub(super) fn restore_window_state(
     )>,
     displays: Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
     docks: Query<&DockPosition>,
-    width_limits: Query<&WidthLimits>,
+    width_limits: Query<&'static WidthLimits>,
     apps: Query<&Application>,
     session: Option<Res<SessionRestore>>,
     restoration: Option<Res<PaneruState>>,
@@ -618,23 +619,40 @@ pub(super) fn restore_window_state(
         let viewport = display.actual_display_bounds(docks.get(display_entity).ok(), &ctx.config);
         // The saved window in view goes back where it was on the display.
         let view = planned.view.and_then(|view| {
+            struct RestoreColumnSizing<'a, 'w1, 's1, 'w2, 's2> {
+                windows: &'a Windows<'w1, 's1>,
+                widths: &'a HashMap<Entity, ViewportShare>,
+                limits: &'a Query<'w2, 's2, &'static WidthLimits>,
+                viewport_width: i32,
+            }
+
+            impl ColumnWidthSource for RestoreColumnSizing<'_, '_, '_, '_, '_> {
+                fn window_frame(&self, entity: Entity) -> Option<IRect> {
+                    let mut frame = self.windows.moving_frame(entity)?;
+                    if let Some(width) = self.widths.get(&entity) {
+                        frame.max.x = frame.min.x
+                            + width
+                                .of_viewport(self.viewport_width)
+                                .min(self.viewport_width);
+                    }
+                    Some(frame)
+                }
+
+                fn width_limits(&self, entity: Entity) -> WidthLimits {
+                    self.limits.get(entity).copied().unwrap_or_default()
+                }
+            }
+
             let anchor = *plan.matched.get(&view.window_id)?;
             // Columns get their saved widths below, so measure them at those.
-            let frame = |entity| {
-                let mut frame = ctx.windows.moving_frame(entity)?;
-                if let Some(width) = plan.widths.get(&entity) {
-                    frame.max.x =
-                        frame.min.x + width.of_viewport(viewport.width()).min(viewport.width());
-                }
-                Some(frame)
+            let sizing = RestoreColumnSizing {
+                windows: &ctx.windows,
+                widths: &plan.widths,
+                limits: &width_limits,
+                viewport_width: viewport.width(),
             };
             let (_, x) = strip
-                .column_positions_with_limits(
-                    &frame,
-                    viewport.width(),
-                    |entity| width_limits.get(entity).copied().unwrap_or_default(),
-                    |_| false,
-                )
+                .column_positions(viewport.width(), &sizing)
                 .find(|(column, _)| column.position_of(anchor).is_some())?;
             Some((anchor, display.bounds().min.x + view.x - x))
         });
