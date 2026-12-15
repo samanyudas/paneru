@@ -1304,3 +1304,215 @@ fn leaving_slide_tucks_tall_column_before_titlebar_dead_zone() {
         "window 10 must settle tucked clear of shorter neighbor: {settled:?}"
     );
 }
+
+/// Rescaling an unfocused display (for example shrinking the laptop from
+/// `2048x1332` to `1280x800`, or growing it to `2560x1664`, while System
+/// Settings stays focused on the neighboring display) must scale that
+/// display's strip scroll offset along with its column widths. Without scaling
+/// the scroll offset, shrinking leaves the rightmost column clipped on the
+/// left with empty desktop on the right, and growing shifts the columns away
+/// from the right edge.
+#[test]
+fn rescaling_unfocused_display_scales_strip_scroll_offset() {
+    let external = IRect::new(-1920, -408, 0, 672);
+    let laptop_2048 = IRect::new(0, 0, 2048, 1332);
+    let laptop_1280 = IRect::new(0, 0, 1280, 800);
+    let laptop_2560 = IRect::new(0, 0, 2560, 1664);
+
+    let mut harness = TestHarness::new()
+        .with_display(EXT_DISPLAY_ID, external, vec![EXT_WORKSPACE_ID])
+        .with_display(TEST_DISPLAY_ID, laptop_2048, vec![TEST_WORKSPACE_ID])
+        .with_workspace_window(10, TEST_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, 1087, 1332);
+        })
+        .with_workspace_window(11, TEST_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(1087, TEST_MENUBAR_HEIGHT, 1087 + 1558, 1332);
+        })
+        .with_workspace_window(12, TEST_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(1087 + 1558, TEST_MENUBAR_HEIGHT, 1087 + 1558 + 1085, 1332);
+        })
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(-1920, -388, -1172, 672);
+        });
+
+    // Focus the rightmost column (window 12, Finder) on Display 1 so the strip
+    // is scrolled to its right end (Cape + Finder visible, Notes tucked), then
+    // focus System Settings (window 100) on Display 3 so Display 1 is unfocused.
+    harness.mock_state.os_activate_display(TEST_DISPLAY_ID);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 10 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::Last)),
+        },
+    ]);
+    harness.advance(SETTLE);
+    assert_eq!(frame(harness.world(), 12).max.x, 2048);
+
+    harness.mock_state.os_activate_display(EXT_DISPLAY_ID);
+    harness
+        .world()
+        .write_message(Event::MenuOpened { window_id: 100 });
+    harness.advance(SETTLE);
+
+    // Shrink unfocused Display 1 from 2048x1332 -> 1280x800.
+    harness
+        .mock_state
+        .add_display(TEST_DISPLAY_ID, laptop_1280, vec![TEST_WORKSPACE_ID]);
+    harness.world().write_message(Event::DisplayResized {
+        display_id: TEST_DISPLAY_ID,
+    });
+    harness.advance(SETTLE);
+
+    let finder_1280 = frame(harness.world(), 12);
+    let cape_1280 = frame(harness.world(), 11);
+    assert!(
+        finder_1280.min.x >= 0,
+        "rightmost column must not clip past left edge after shrink: {finder_1280:?}"
+    );
+    assert!(
+        (finder_1280.max.x - 1280).abs() <= 2,
+        "rightmost column must stay flush with right edge (no empty desktop gap): {finder_1280:?}"
+    );
+    assert!(
+        !cape_1280.intersect(laptop_1280).is_empty() && cape_1280.max.x == finder_1280.min.x,
+        "neighboring column Cape must stay visible beside Finder at 1280x800: cape={cape_1280:?} finder={finder_1280:?}"
+    );
+
+    // Now grow unfocused Display 1 from 1280x800 -> 2560x1664.
+    harness
+        .mock_state
+        .add_display(TEST_DISPLAY_ID, laptop_2560, vec![TEST_WORKSPACE_ID]);
+    harness.world().write_message(Event::DisplayResized {
+        display_id: TEST_DISPLAY_ID,
+    });
+    harness.advance(SETTLE);
+
+    let finder_2560 = frame(harness.world(), 12);
+    let cape_2560 = frame(harness.world(), 11);
+    assert!(
+        (finder_2560.max.x - 2560).abs() <= 4,
+        "rightmost column must stay flush with right edge after growing to 2560x1664: {finder_2560:?}"
+    );
+    assert_eq!(
+        cape_2560.max.x, finder_2560.min.x,
+        "Cape and Finder must remain adjacent after growing to 2560x1664"
+    );
+}
+
+/// Hiding a side Dock during a display reconcile pass on an unchanged-width
+/// display settles the leftmost column cleanly at `x = 0` without clipping.
+#[test]
+fn side_dock_change_during_display_reconcile_does_not_double_shift_strip() {
+    use crate::manager::DockFrame;
+
+    let display = IRect::new(0, 0, 1920, 1080);
+    let left_dock = DockFrame::Shown(IRect::new(10, 200, 74, 880));
+    let mut harness = TestHarness::new()
+        .with_display(TEST_DISPLAY_ID, display, vec![TEST_WORKSPACE_ID])
+        .with_workspace_window(10, TEST_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(70, TEST_MENUBAR_HEIGHT, 970, 1080);
+        })
+        .with_workspace_window(11, TEST_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(970, TEST_MENUBAR_HEIGHT, 1920, 1080);
+        });
+    harness.mock_state.os_set_dock_frame(Some(left_dock));
+    harness.run(vec![Event::MenuOpened { window_id: 10 }]);
+    harness.advance(SETTLE);
+    assert_eq!(frame(harness.world(), 10).min.x, 70);
+
+    // Hide the left Dock and trigger a display reconcile on the unchanged 1920x1080 display.
+    harness
+        .mock_state
+        .os_set_dock_frame(Some(DockFrame::AutoHidden));
+    harness.world().write_message(Event::DisplayConfigured {
+        display_id: TEST_DISPLAY_ID,
+    });
+    harness.advance(SETTLE);
+
+    let left_after = frame(harness.world(), 10);
+    assert_eq!(
+        left_after.min.x, 0,
+        "hiding a left Dock during display reconcile must shift strip once to x=0, not double-shift: {left_after:?}"
+    );
+}
+
+/// When both the display width and a side Dock change in the same reconcile
+/// pass (e.g. `2048 -> 1280` while `Left(70)` hides) on an unfocused display
+/// whose rightmost column has a `WidthLimits` minimum wider than its scaled
+/// share, the strip scales cleanly and settles flush with the right edge.
+#[test]
+fn simultaneous_display_shrink_and_side_dock_hide_lands_without_double_shift_or_overflow() {
+    use crate::ecs::WidthLimits;
+    use crate::manager::DockFrame;
+
+    let external = IRect::new(-1920, -408, 0, 672);
+    let laptop_2048 = IRect::new(0, 0, 2048, 1332);
+    let laptop_1280 = IRect::new(0, 0, 1280, 800);
+    let left_dock = DockFrame::Shown(IRect::new(10, 200, 74, 880));
+
+    let mut harness = TestHarness::new()
+        .with_display(EXT_DISPLAY_ID, external, vec![EXT_WORKSPACE_ID])
+        .with_display(TEST_DISPLAY_ID, laptop_2048, vec![TEST_WORKSPACE_ID])
+        .with_workspace_window(10, TEST_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(70, TEST_MENUBAR_HEIGHT, 70 + 1000, 1332);
+        })
+        .with_workspace_window(11, TEST_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(70 + 1000, TEST_MENUBAR_HEIGHT, 70 + 1000 + 1000, 1332);
+        })
+        .with_workspace_window(12, TEST_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(70 + 2000, TEST_MENUBAR_HEIGHT, 70 + 2000 + 978, 1332);
+        })
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(-1920, -388, -1172, 672);
+        });
+    harness.mock_state.os_set_dock_frame(Some(left_dock));
+    harness.mock_state.os_activate_display(TEST_DISPLAY_ID);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 10 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::Last)),
+        },
+    ]);
+    harness.advance(SETTLE);
+    assert_eq!(frame(harness.world(), 12).max.x, 2048);
+
+    // Give column 12 a minimum width of 800 (wider than its ~630 pt scaled share at 1280).
+    let entity12 = find_window_entity(12, harness.world());
+    harness.world().entity_mut(entity12).insert(WidthLimits {
+        min: Some(800),
+        max: None,
+    });
+    harness.mock_state.update_window(12, |window| {
+        window.minimum_size = Some(bevy::math::IVec2::new(800, 200));
+    });
+
+    // Focus external display so Display 1 is unfocused.
+    harness.mock_state.os_activate_display(EXT_DISPLAY_ID);
+    harness
+        .world()
+        .write_message(Event::MenuOpened { window_id: 100 });
+    harness.advance(SETTLE);
+
+    // Shrink Display 1 to 1280x800 AND hide the left Dock in the same reconcile pass.
+    harness
+        .mock_state
+        .os_set_dock_frame(Some(DockFrame::AutoHidden));
+    harness
+        .mock_state
+        .add_display(TEST_DISPLAY_ID, laptop_1280, vec![TEST_WORKSPACE_ID]);
+    harness.world().write_message(Event::DisplayResized {
+        display_id: TEST_DISPLAY_ID,
+    });
+    harness.advance(SETTLE);
+
+    let right_col = frame(harness.world(), 12);
+    assert_eq!(right_col.width(), 800);
+    assert!(
+        (right_col.max.x - 1280).abs() <= 2,
+        "rightmost column with MinimumWidth must land flush with right edge without double shift or overflow: {right_col:?}"
+    );
+    assert!(
+        right_col.min.x >= 0,
+        "rightmost column must not clip past x=0: {right_col:?}"
+    );
+}
