@@ -5003,3 +5003,62 @@ fn edge_slice_press_waits_until_picture_cover_lifts() {
     );
     assert_eq!(posted[0].0.id, 42);
 }
+
+#[test]
+fn a_refused_cover_photo_does_not_reopen_when_preflight_flaps_false_then_true() {
+    let (mut harness, log) = harness(config(true, Some(14.0)));
+    harness.advance(Duration::from_millis(200));
+    let (window, _, generation) = *log
+        .borrow()
+        .window_asks
+        .last()
+        .expect("initial cover ask started");
+
+    // Simulate transient tccd EMFILE where preflight also answers false during refusal.
+    log.borrow_mut().denied = true;
+    send(
+        &mut harness,
+        Event::CoverPhoto {
+            subject: CoverSubject::Window(window),
+            generation,
+            result: Err(crate::ecs::slice_photos::PhotoError::Refused),
+            excluded: None,
+        },
+    );
+    harness.app.update();
+    let asks_after_refusal = log.borrow().window_asks.len();
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::strip_cover::CoverPhotos>()
+            .allows(),
+        "refusal turns cover capture access off"
+    );
+
+    // Simulate tccd recovering on subsequent checks without any config change.
+    log.borrow_mut().denied = false;
+    harness.advance(Duration::from_secs(6));
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::strip_cover::CoverPhotos>()
+            .allows(),
+        "preflight flapping false -> true does not reopen cover captures"
+    );
+    assert_eq!(
+        log.borrow().window_asks.len(),
+        asks_after_refusal,
+        "no new cover captures after refusal when preflight flaps"
+    );
+
+    // Reloading config allows recovery once preflight is true again.
+    harness.world().resource_mut::<Config>().set_changed();
+    harness.advance(Duration::from_millis(200));
+    assert!(
+        harness
+            .world()
+            .resource::<crate::ecs::strip_cover::CoverPhotos>()
+            .allows(),
+        "config reload lets cover captures resume"
+    );
+}

@@ -277,8 +277,9 @@ enum Access {
     Allowed,
     /// The switch is off, or macOS does not allow pictures.
     Off,
-    /// macOS refused a picture while the check said yes. The cover stays off
-    /// until the check's answer changes.
+    /// macOS refused a picture. The cover stays off until the config changes,
+    /// so transient `tccd` failures cannot flap back to `Allowed` and repeat
+    /// permission prompts.
     Refused,
 }
 
@@ -923,14 +924,7 @@ fn apply_cover_reply(
         }
         Err(PhotoError::Refused) => {
             debug!("cover pictures refused by macOS");
-            photos.access = if screen
-                .as_ref()
-                .is_some_and(|screen| screen.0.may_photograph())
-            {
-                Access::Refused
-            } else {
-                Access::Off
-            };
+            photos.access = Access::Refused;
             photos.clear();
             if let Some(screen) = screen {
                 screen.0.forget(None);
@@ -2095,10 +2089,11 @@ fn refresh_cover_photos(
         return;
     };
     let now = time.elapsed();
-    if config.is_changed() {
+    let config_changed = config.is_changed();
+    if config_changed {
         photos.checked_at = None;
     }
-    check_access(&mut photos, &config, screen.0.as_ref(), now);
+    check_access(&mut photos, &config, config_changed, screen.0.as_ref(), now);
     if photos.access != Access::Allowed || !cover_enabled(&config) {
         // A resize's cover forgets the fresh pictures it asked for or holds
         // until its frame fits, as the kept ones go.
@@ -2209,9 +2204,18 @@ fn forget_closed_windows(alive: &[WinID], photos: &mut CoverPhotos, screen: &mut
 fn check_access(
     photos: &mut CoverPhotos,
     config: &Config,
+    config_changed: bool,
     screen: &dyn CoverScreen,
     now: Duration,
 ) {
+    if !cover_enabled(config) {
+        photos.access = Access::Off;
+        photos.checked_at = Some(now);
+        return;
+    }
+    if photos.access == Access::Refused && !config_changed {
+        return;
+    }
     if photos
         .checked_at
         .is_some_and(|checked| now.saturating_sub(checked) < ACCESS_CHECK)
@@ -2219,11 +2223,10 @@ fn check_access(
         return;
     }
     photos.checked_at = Some(now);
-    let allowed = cover_enabled(config) && screen.may_photograph();
-    photos.access = match (photos.access, allowed) {
-        (Access::Refused, true) => Access::Refused,
-        (_, true) => Access::Allowed,
-        (_, false) => Access::Off,
+    photos.access = if screen.may_photograph() {
+        Access::Allowed
+    } else {
+        Access::Off
     };
 }
 
