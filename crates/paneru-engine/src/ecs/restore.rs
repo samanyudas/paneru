@@ -1,0 +1,1015 @@
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use bevy::ecs::entity::Entity;
+use bevy::ecs::hierarchy::ChildOf;
+use bevy::ecs::observer::On;
+use bevy::ecs::query::Has;
+use bevy::ecs::resource::Resource;
+use bevy::ecs::system::{Commands, Query, Res, ResMut};
+use bevy::math::IRect;
+use bevy::time::{Time, Timer, TimerMode, Virtual};
+use objc2_core_graphics::CGDirectDisplayID;
+use tracing::{Level, info, instrument, warn};
+
+use crate::config::{Config, MissingWindowBehavior};
+use crate::ecs::layout::{ColumnWidthSource, LayoutStrip, PARKED_STRIP_SLIVER, ViewportShare};
+use crate::ecs::params::{WindowCtx, Windows};
+use crate::ecs::state::{
+    PaneruState, SavedColumn, SavedMaximize, SavedStackItem, SavedStrip, SavedView, SavedWindow,
+    SavedWorkspace,
+};
+use crate::ecs::tile_overrides::TileOverrides;
+use crate::ecs::workspace::{PreviousStripPosition, RestoredActivation};
+use crate::ecs::{
+    ActiveDisplayMarker, ActiveWorkspaceMarker, AwaitsTitleMatch, DockPosition, Position,
+    RestoreWindowState, SelectedVirtualMarker, SpawnCommandsExt, Unmanaged, WidthLimits,
+    WindowProperties,
+};
+use crate::manager::{Application, Display, Size, Window};
+use crate::platform::{Pid, WinID, WorkspaceId};
+use crate::types::commands::Side;
+
+#[derive(Debug, Resource)]
+pub struct SessionRestore {
+    state: PaneruState,
+    timer: Timer,
+    saved_hard_keys: HashSet<WindowHardMatchKey>,
+}
+
+impl SessionRestore {
+    fn new(state: PaneruState, grace: Duration) -> Self {
+        let saved_hard_keys = saved_hard_match_keys(&state);
+        Self {
+            state,
+            timer: Timer::new(grace, TimerMode::Once),
+            saved_hard_keys,
+        }
+    }
+}
+
+pub(super) fn tick_restore_grace(
+    time: Res<Time<Virtual>>,
+    mut session: Option<ResMut<SessionRestore>>,
+    mut commands: Commands,
+) {
+    let Some(session) = session.as_mut() else {
+        return;
+    };
+
+    session.timer.tick(time.delta());
+    if session.timer.is_finished() {
+        info!("Session restore grace period ended");
+        commands.remove_resource::<SessionRestore>();
+        commands.remove_resource::<PaneruState>();
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CurrentWindowIdentity {
+    pub entity: Entity,
+    pub window_id: WinID,
+    pub pid: Pid,
+    pub bundle_id: String,
+    pub title: String,
+    pub identifier: String,
+    pub role: String,
+    pub subrole: String,
+    /// Space of the strip holding the window at restore time; `None` when it is in no strip yet.
+    pub workspace_id: Option<WorkspaceId>,
+}
+
+impl CurrentWindowIdentity {
+    fn hard_key(&self) -> WindowHardMatchKey {
+        WindowHardMatchKey::new(self.window_id, self.pid, self.bundle_id.clone())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn fallback_only(entity: Entity, bundle_id: &str, title: &str) -> Self {
+        Self {
+            entity,
+            window_id: -1,
+            pid: -1,
+            bundle_id: bundle_id.to_string(),
+            title: title.to_string(),
+            identifier: "main".to_string(),
+            role: "AXWindow".to_string(),
+            subrole: "AXStandardWindow".to_string(),
+            workspace_id: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct WindowHardMatchKey {
+    window_id: WinID,
+    pid: Pid,
+    bundle_id: String,
+}
+
+impl WindowHardMatchKey {
+    fn new(window_id: WinID, pid: Pid, bundle_id: String) -> Self {
+        Self {
+            window_id,
+            pid,
+            bundle_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlannedColumn {
+    Single(Entity),
+    Stack(Vec<PlannedStackItem>),
+    Tabs(Vec<Entity>),
+    Fullscreen(Entity),
+    /// A maximized window or native tab group, with what it returns to.
+    Maximized(PlannedStackItem, SavedMaximize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlannedStackItem {
+    Single(Entity),
+    Tabs(Vec<Entity>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlannedStrip {
+    pub workspace_id: WorkspaceId,
+    pub display_id: Option<CGDirectDisplayID>,
+    pub virtual_index: u32,
+    pub columns: Vec<PlannedColumn>,
+    pub view: Option<SavedView>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RestorePlan {
+    pub strips: Vec<PlannedStrip>,
+    pub active_virtual_by_workspace: HashMap<WorkspaceId, u32>,
+    pub consumed_entities: HashSet<Entity>,
+    /// The window each saved window id matched.
+    pub matched: HashMap<WinID, Entity>,
+    /// The saved width of each matched window that has one.
+    pub widths: HashMap<Entity, ViewportShare>,
+    pub ignored_missing_windows: usize,
+    pub skipped_ambiguous_matches: usize,
+}
+
+impl RestorePlan {
+    /// Records that `entity` is the window `saved` describes.
+    fn claim(&mut self, saved: &SavedWindow, entity: Entity) -> Entity {
+        self.consumed_entities.insert(entity);
+        self.matched.insert(saved.window_id, entity);
+        if let Some(width) = saved.width {
+            self.widths.insert(entity, width);
+        }
+        entity
+    }
+}
+
+pub struct RestorePlanner<'a> {
+    state: &'a PaneruState,
+    saved_hard_keys: HashSet<WindowHardMatchKey>,
+}
+
+impl<'a> RestorePlanner<'a> {
+    pub fn new(state: &'a PaneruState) -> Self {
+        Self {
+            state,
+            saved_hard_keys: saved_hard_match_keys(state),
+        }
+    }
+
+    pub fn plan(&self, current: &[CurrentWindowIdentity]) -> RestorePlan {
+        let mut plan = RestorePlan::default();
+
+        for workspace in &self.state.workspaces {
+            let surviving_strips = self.plan_workspace(workspace, current, &mut plan);
+            Self::record_active_virtual(workspace, &surviving_strips, &mut plan);
+            plan.strips.extend(surviving_strips);
+        }
+
+        plan
+    }
+
+    fn plan_workspace(
+        &self,
+        workspace: &SavedWorkspace,
+        current: &[CurrentWindowIdentity],
+        plan: &mut RestorePlan,
+    ) -> Vec<PlannedStrip> {
+        // When the saved Space still exists as a live Space, keep windows that
+        // currently live on another Space where they are. When the saved Space
+        // no longer exists (macOS renumbered Spaces across restarts), allow
+        // matching across Spaces so `follow_windows_to_their_spaces` can rebuild
+        // the strip on the new Space ID.
+        let saved_space_exists = current
+            .iter()
+            .any(|w| w.workspace_id == Some(workspace.workspace_id));
+        let candidates: Vec<CurrentWindowIdentity>;
+        let pool = if saved_space_exists {
+            candidates = current
+                .iter()
+                .filter(|w| w.workspace_id.is_none_or(|id| id == workspace.workspace_id))
+                .cloned()
+                .collect();
+            candidates.as_slice()
+        } else {
+            current
+        };
+        workspace
+            .strips
+            .iter()
+            .filter_map(|strip| self.plan_strip(workspace, strip, pool, plan))
+            .collect()
+    }
+
+    fn plan_strip(
+        &self,
+        workspace: &SavedWorkspace,
+        strip: &SavedStrip,
+        current: &[CurrentWindowIdentity],
+        plan: &mut RestorePlan,
+    ) -> Option<PlannedStrip> {
+        let columns = strip
+            .columns
+            .iter()
+            .filter_map(|column| self.plan_column(column, current, plan))
+            .collect::<Vec<_>>();
+
+        (!columns.is_empty()).then_some(PlannedStrip {
+            workspace_id: workspace.workspace_id,
+            display_id: workspace.display_id,
+            virtual_index: strip.virtual_index,
+            columns,
+            view: strip.view,
+        })
+    }
+
+    fn plan_column(
+        &self,
+        column: &SavedColumn,
+        current: &[CurrentWindowIdentity],
+        plan: &mut RestorePlan,
+    ) -> Option<PlannedColumn> {
+        match column {
+            SavedColumn::Single(saved) => self.match_window(saved, current, plan).map(|entity| {
+                planned_column(PlannedStackItem::Single(entity), saved.maximized.as_ref())
+            }),
+            SavedColumn::Fullscreen(saved) => self
+                .match_window(saved, current, plan)
+                .map(PlannedColumn::Fullscreen),
+            SavedColumn::Tabs(tabs) => compact_stack_tabs(
+                tabs.iter()
+                    .filter_map(|saved| self.match_window(saved, current, plan))
+                    .collect(),
+            )
+            .map(|item| planned_column(item, tabs.iter().find_map(|tab| tab.maximized.as_ref()))),
+            SavedColumn::Stack(items) => compact_stack_items(
+                items
+                    .iter()
+                    .filter_map(|item| self.plan_stack_item(item, current, plan))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn plan_stack_item(
+        &self,
+        item: &SavedStackItem,
+        current: &[CurrentWindowIdentity],
+        plan: &mut RestorePlan,
+    ) -> Option<PlannedStackItem> {
+        match item {
+            SavedStackItem::Single(saved) => self
+                .match_window(saved, current, plan)
+                .map(PlannedStackItem::Single),
+            SavedStackItem::Tabs(tabs) => compact_stack_tabs(
+                tabs.iter()
+                    .filter_map(|saved| self.match_window(saved, current, plan))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn match_window(
+        &self,
+        saved: &SavedWindow,
+        current: &[CurrentWindowIdentity],
+        plan: &mut RestorePlan,
+    ) -> Option<Entity> {
+        if let Some(window) = current.iter().find(|window| {
+            !plan.consumed_entities.contains(&window.entity)
+                && saved.hard_match(window.window_id, window.pid, &window.bundle_id)
+        }) {
+            return Some(plan.claim(saved, window.entity));
+        }
+
+        let fallback_matches = current
+            .iter()
+            .filter(|window| {
+                !plan.consumed_entities.contains(&window.entity)
+                    && saved.fallback_match(window)
+                    && !self.current_window_has_saved_hard_match(window)
+            })
+            .collect::<Vec<_>>();
+
+        match fallback_matches.as_slice() {
+            [window] => Some(plan.claim(saved, window.entity)),
+            [] => {
+                plan.ignored_missing_windows += 1;
+                None
+            }
+            _ => {
+                plan.skipped_ambiguous_matches += 1;
+                None
+            }
+        }
+    }
+
+    fn current_window_has_saved_hard_match(&self, current: &CurrentWindowIdentity) -> bool {
+        self.saved_hard_keys.contains(&current.hard_key())
+    }
+
+    fn record_active_virtual(
+        workspace: &SavedWorkspace,
+        surviving_strips: &[PlannedStrip],
+        plan: &mut RestorePlan,
+    ) {
+        let Some(saved_active) = workspace.active_virtual_index else {
+            if let Some(first_survivor) = surviving_strips
+                .iter()
+                .map(|strip| strip.virtual_index)
+                .min()
+            {
+                plan.active_virtual_by_workspace
+                    .insert(workspace.workspace_id, first_survivor);
+            }
+            return;
+        };
+        let Some(nearest_active) = surviving_strips
+            .iter()
+            .map(|strip| strip.virtual_index)
+            .min_by_key(|virtual_index| (virtual_index.abs_diff(saved_active), *virtual_index))
+        else {
+            return;
+        };
+
+        plan.active_virtual_by_workspace
+            .insert(workspace.workspace_id, nearest_active);
+    }
+}
+
+fn saved_windows_in_state(state: &PaneruState) -> impl Iterator<Item = &SavedWindow> {
+    state
+        .workspaces
+        .iter()
+        .flat_map(|workspace| &workspace.strips)
+        .flat_map(|strip| &strip.columns)
+        .flat_map(saved_windows_in_column)
+}
+
+fn saved_windows_in_column(column: &SavedColumn) -> Box<dyn Iterator<Item = &SavedWindow> + '_> {
+    match column {
+        SavedColumn::Single(saved) | SavedColumn::Fullscreen(saved) => {
+            Box::new(std::iter::once(saved))
+        }
+        SavedColumn::Tabs(tabs) => Box::new(tabs.iter()),
+        SavedColumn::Stack(items) => Box::new(items.iter().flat_map(saved_windows_in_stack_item)),
+    }
+}
+
+fn saved_windows_in_stack_item(
+    item: &SavedStackItem,
+) -> Box<dyn Iterator<Item = &SavedWindow> + '_> {
+    match item {
+        SavedStackItem::Single(saved) => Box::new(std::iter::once(saved)),
+        SavedStackItem::Tabs(tabs) => Box::new(tabs.iter()),
+    }
+}
+
+impl SavedWindow {
+    fn hard_key(&self) -> WindowHardMatchKey {
+        WindowHardMatchKey::new(self.window_id, self.pid, self.bundle_id.clone())
+    }
+
+    fn fallback_match(&self, current: &CurrentWindowIdentity) -> bool {
+        !self.title.is_empty()
+            && self.bundle_id == current.bundle_id
+            && self.title == current.title
+            && self.identifier == current.identifier
+            && self.role == current.role
+            && self.subrole == current.subrole
+    }
+}
+
+fn saved_hard_match_keys(state: &PaneruState) -> HashSet<WindowHardMatchKey> {
+    saved_windows_in_state(state)
+        .map(SavedWindow::hard_key)
+        .collect()
+}
+
+fn has_saved_fallback_windows(state: &PaneruState) -> bool {
+    saved_windows_in_state(state).any(|window| !window.title.is_empty())
+}
+
+/// Whether a later pass of the startup restore `session` may still match
+/// `window` by its title: the window has no title yet, and a saved window of
+/// its app has one.
+pub fn may_match_by_title_later(
+    window: &Window,
+    app: &Application,
+    session: Option<&SessionRestore>,
+) -> bool {
+    let Some(session) = session else {
+        return false;
+    };
+    if !window.title().unwrap_or_default().is_empty() {
+        return false;
+    }
+    let bundle_id = app.bundle_id().unwrap_or_default();
+    saved_windows_in_state(&session.state)
+        .any(|saved| !saved.title.is_empty() && saved.bundle_id == bundle_id)
+}
+
+pub fn matches_startup_restore_state(
+    window: &Window,
+    app: &Application,
+    session: Option<&SessionRestore>,
+    restoration: Option<&PaneruState>,
+    config: &Config,
+) -> bool {
+    if !config.restore_enabled() {
+        return false;
+    }
+
+    let Ok(pid) = window.pid() else {
+        return false;
+    };
+    let bundle_id = app.bundle_id().unwrap_or_default().clone();
+    let key = WindowHardMatchKey::new(window.id(), pid, bundle_id.clone());
+
+    if let Some(session) = session {
+        return session.saved_hard_keys.contains(&key);
+    }
+
+    let Some(state) = restoration else {
+        return false;
+    };
+    saved_windows_in_state(state).any(|saved| saved.hard_match(window.id(), pid, &bundle_id))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Bevy ECS system parameters; cohesive sequential logic"
+)]
+#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+pub(super) fn restore_window_state(
+    _: On<RestoreWindowState>,
+    mut workspaces: Query<(
+        Entity,
+        &mut LayoutStrip,
+        Option<&ChildOf>,
+        Has<ActiveWorkspaceMarker>,
+    )>,
+    displays: Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
+    docks: Query<&DockPosition>,
+    width_limits: Query<&'static WidthLimits>,
+    apps: Query<&Application>,
+    session: Option<Res<SessionRestore>>,
+    restoration: Option<Res<PaneruState>>,
+    overrides: Res<TileOverrides>,
+    mut ctx: WindowCtx,
+) {
+    let restoration = if let Some(session) = session.as_deref() {
+        &session.state
+    } else {
+        let Some(restoration) = restoration.as_deref() else {
+            return;
+        };
+        if !ctx.config.restore_enabled() {
+            info!("Session restore disabled by configuration");
+            ctx.commands.remove_resource::<PaneruState>();
+            return;
+        }
+        match ctx.config.restore_missing_windows() {
+            MissingWindowBehavior::Ignore => {}
+        }
+        ctx.commands.insert_resource(SessionRestore::new(
+            restoration.clone(),
+            ctx.config.restore_startup_grace(),
+        ));
+        restoration
+    };
+
+    let current_spaces = workspaces
+        .iter()
+        .flat_map(|(_, strip, _, _)| {
+            let id = strip.id();
+            strip
+                .all_windows()
+                .into_iter()
+                .map(move |entity| (entity, id))
+        })
+        .collect::<HashMap<_, _>>();
+    let current = current_window_identities(
+        &ctx.windows,
+        &apps,
+        restoration,
+        &ctx.config,
+        &overrides,
+        &current_spaces,
+    );
+    let mut plan = RestorePlanner::new(restoration).plan(&current);
+    follow_windows_to_their_spaces(&mut plan, &current_spaces);
+    merge_strips_per_space(&mut plan);
+
+    if plan.consumed_entities.is_empty() {
+        info!(
+            "Session restore matched 0 windows; missing={}, ambiguous={}",
+            plan.ignored_missing_windows, plan.skipped_ambiguous_matches
+        );
+        return;
+    }
+
+    let mut existing_workspace_parents = HashMap::new();
+    let mut active_workspace_ids = HashSet::new();
+    let mut emptied_existing_strips = HashSet::new();
+    for (entity, mut strip, child, active) in &mut workspaces {
+        if active {
+            active_workspace_ids.insert(strip.id());
+        }
+        if let Some(child) = child {
+            existing_workspace_parents
+                .entry(strip.id())
+                .or_insert_with(|| child.parent());
+        }
+
+        let had_consumed_window = plan
+            .consumed_entities
+            .iter()
+            .any(|entity| strip.contains(*entity));
+        for entity in &plan.consumed_entities {
+            strip.remove(*entity);
+        }
+
+        // Row 0 is the row every space is created with. Emptying it is normal
+        // (its windows move onto the restored rows), but despawning it leaves
+        // the space numbered from "2" with no row that any later switch or
+        // reap path recreates, so it is kept and reused instead.
+        if had_consumed_window && strip.all_windows().is_empty() && strip.virtual_index > 0 {
+            emptied_existing_strips.insert(entity);
+        }
+    }
+
+    for entity in &emptied_existing_strips {
+        if let Ok(mut entity_commands) = ctx.commands.get_entity(*entity) {
+            entity_commands.try_despawn();
+        }
+    }
+
+    for entity in &plan.consumed_entities {
+        if let Ok(mut entity_commands) = ctx.commands.get_entity(*entity) {
+            entity_commands
+                .try_remove::<Unmanaged>()
+                .try_remove::<AwaitsTitleMatch>();
+        }
+    }
+
+    let mut restored_strips = 0;
+    for planned in &plan.strips {
+        let Some((display_entity, display)) = select_display(
+            planned.workspace_id,
+            planned.display_id,
+            &existing_workspace_parents,
+            &displays,
+        ) else {
+            warn!(
+                "Skipping restore for workspace {} virtual {} because no display exists",
+                planned.workspace_id, planned.virtual_index
+            );
+            continue;
+        };
+
+        let mut strip = layout_strip_from_plan(planned, &plan.matched);
+        if strip.all_windows().is_empty() {
+            continue;
+        }
+
+        // Keep unmatched startup windows on the same normal row. Fullscreen
+        // strips must remain single-column, so leave those rows separate.
+        if !strip.is_fullscreen()
+            && let Some((entity, mut existing, _, _)) =
+                workspaces.iter_mut().find(|(entity, existing, _, _)| {
+                    !emptied_existing_strips.contains(entity)
+                        && existing.id() == planned.workspace_id
+                        && existing.virtual_index == planned.virtual_index
+                        && !existing.is_fullscreen()
+                })
+        {
+            strip.append_strip(&mut existing);
+            emptied_existing_strips.insert(entity);
+            if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
+                entity_commands.try_despawn();
+            }
+        }
+
+        let is_active = plan
+            .active_virtual_by_workspace
+            .get(&planned.workspace_id)
+            .is_some_and(|active| *active == planned.virtual_index);
+        let is_global_active = is_active && active_workspace_ids.contains(&planned.workspace_id);
+        let viewport = display.actual_display_bounds(docks.get(display_entity).ok(), &ctx.config);
+        // The saved window in view goes back where it was on the display.
+        let view = planned.view.and_then(|view| {
+            struct RestoreColumnSizing<'a, 'w1, 's1, 'w2, 's2> {
+                windows: &'a Windows<'w1, 's1>,
+                widths: &'a HashMap<Entity, ViewportShare>,
+                limits: &'a Query<'w2, 's2, &'static WidthLimits>,
+                viewport_width: i32,
+            }
+
+            impl ColumnWidthSource for RestoreColumnSizing<'_, '_, '_, '_, '_> {
+                fn window_frame(&self, entity: Entity) -> Option<IRect> {
+                    let mut frame = self.windows.moving_frame(entity)?;
+                    if let Some(width) = self.widths.get(&entity) {
+                        frame.max.x = frame.min.x
+                            + width
+                                .of_viewport(self.viewport_width)
+                                .min(self.viewport_width);
+                    }
+                    Some(frame)
+                }
+
+                fn width_limits(&self, entity: Entity) -> WidthLimits {
+                    self.limits.get(entity).copied().unwrap_or_default()
+                }
+            }
+
+            let anchor = *plan.matched.get(&view.window_id)?;
+            // Columns get their saved widths below, so measure them at those.
+            let sizing = RestoreColumnSizing {
+                windows: &ctx.windows,
+                widths: &plan.widths,
+                limits: &width_limits,
+                viewport_width: viewport.width(),
+            };
+            let (_, x) = strip
+                .column_positions(viewport.width(), &sizing)
+                .find(|(column, _)| column.position_of(anchor).is_some())?;
+            Some((anchor, display.bounds().min.x + view.x - x))
+        });
+        let shown = view.map_or(viewport.min, |(_, x)| viewport.min.with_x(x));
+        // macOS hides the windows of a Space that is not showing, so only the
+        // rows of a Space that are not selected get parked.
+        let origin = if is_active {
+            shown
+        } else {
+            display.bounds().max - PARKED_STRIP_SLIVER
+        };
+        if is_active {
+            let parked = display.bounds().max - PARKED_STRIP_SLIVER;
+            for (entity, strip, _, _) in &mut workspaces {
+                if strip.id() == planned.workspace_id
+                    && !emptied_existing_strips.contains(&entity)
+                    && let Ok(mut entity_commands) = ctx.commands.get_entity(entity)
+                {
+                    let existing_previous = PreviousStripPosition {
+                        origin: viewport.min,
+                        focus: strip.all_windows().first().copied(),
+                    };
+                    entity_commands
+                        .try_remove::<ActiveWorkspaceMarker>()
+                        .try_remove::<SelectedVirtualMarker>()
+                        .try_insert((Position(parked), existing_previous));
+                }
+            }
+        }
+
+        for entity in strip.all_windows() {
+            if let Some(width) = plan.widths.get(&entity)
+                && let Some(frame) = ctx.windows.frame(entity)
+            {
+                ctx.commands.resize_entity(
+                    entity,
+                    Size::new(
+                        width.of_viewport(viewport.width()).min(viewport.width()),
+                        frame.height(),
+                    ),
+                );
+            }
+        }
+
+        let previous = PreviousStripPosition {
+            origin: shown,
+            focus: view
+                .map(|(anchor, _)| anchor)
+                .or_else(|| strip.all_windows().first().copied()),
+        };
+
+        let focused = ctx
+            .windows
+            .focused()
+            .map(|(_, entity)| entity)
+            .filter(|entity| is_active && strip.contains(*entity));
+        if let Some(entity) = focused {
+            ctx.commands.ensure_visible(entity);
+        }
+
+        let mut spawned =
+            ctx.commands
+                .spawn_layout_strip(strip, origin, display_entity, is_global_active);
+
+        if is_global_active {
+            spawned.insert(RestoredActivation);
+        } else if is_active {
+            spawned.insert(SelectedVirtualMarker);
+        } else {
+            spawned.remove::<SelectedVirtualMarker>();
+            spawned.insert(previous);
+        }
+        restored_strips += 1;
+    }
+    info!(
+        "Session restore applied: matched={}, strips={}, missing={}, ambiguous={}",
+        plan.consumed_entities.len(),
+        restored_strips,
+        plan.ignored_missing_windows,
+        plan.skipped_ambiguous_matches
+    );
+}
+
+/// macOS can give a Space a new ID while its windows stay put. A saved Space
+/// is restored as the Space that now holds most of its windows.
+fn follow_windows_to_their_spaces(
+    plan: &mut RestorePlan,
+    current_spaces: &HashMap<Entity, WorkspaceId>,
+) {
+    let mut votes: HashMap<WorkspaceId, HashMap<WorkspaceId, usize>> = HashMap::new();
+    for planned in &plan.strips {
+        let tally = votes.entry(planned.workspace_id).or_default();
+        for entity in layout_strip_from_plan(planned, &plan.matched).all_windows() {
+            if let Some(space) = current_spaces.get(&entity) {
+                *tally.entry(*space).or_default() += 1;
+            }
+        }
+    }
+    let renumbered: HashMap<WorkspaceId, WorkspaceId> = votes
+        .into_iter()
+        .filter_map(|(saved, tally)| {
+            let (current, _) = tally
+                .into_iter()
+                .max_by_key(|&(space, count)| (count, space == saved, space))?;
+            (current != saved).then_some((saved, current))
+        })
+        .collect();
+    for planned in &mut plan.strips {
+        if let Some(current) = renumbered.get(&planned.workspace_id) {
+            planned.workspace_id = *current;
+        }
+    }
+    plan.active_virtual_by_workspace = plan
+        .active_virtual_by_workspace
+        .drain()
+        .map(|(saved, index)| (renumbered.get(&saved).copied().unwrap_or(saved), index))
+        .collect();
+}
+
+/// Each native Space has one strip. A Space's virtual workspace rows from an
+/// older session, and a saved Space that followed its windows onto another
+/// restored Space, join its first strip in saved order. Fullscreen strips stay
+/// on their own.
+fn merge_strips_per_space(plan: &mut RestorePlan) {
+    let mut merged: Vec<PlannedStrip> = Vec::new();
+    for mut planned in plan.strips.drain(..) {
+        planned.virtual_index = 0;
+        if !planned.is_fullscreen()
+            && let Some(first) = merged
+                .iter_mut()
+                .find(|first| first.workspace_id == planned.workspace_id && !first.is_fullscreen())
+        {
+            first.columns.append(&mut planned.columns);
+            first.view = first.view.or(planned.view);
+            continue;
+        }
+        merged.push(planned);
+    }
+    plan.strips = merged;
+    for index in plan.active_virtual_by_workspace.values_mut() {
+        *index = 0;
+    }
+}
+
+impl PlannedStrip {
+    fn is_fullscreen(&self) -> bool {
+        matches!(self.columns.as_slice(), [PlannedColumn::Fullscreen(_)])
+    }
+}
+
+fn layout_strip_from_plan(planned: &PlannedStrip, matched: &HashMap<WinID, Entity>) -> LayoutStrip {
+    if let [PlannedColumn::Fullscreen(entity)] = planned.columns.as_slice() {
+        return LayoutStrip::fullscreen(planned.workspace_id, *entity);
+    }
+
+    let mut strip = LayoutStrip::new(planned.workspace_id, planned.virtual_index);
+    apply_planned_columns(&mut strip, &planned.columns, matched);
+    // Rebuilding saved columns is not a stack membership change, so the
+    // windows keep the heights they have.
+    strip.take_even_splits();
+    strip
+}
+
+fn current_window_identities(
+    windows: &Windows,
+    apps: &Query<&Application>,
+    restoration: &PaneruState,
+    config: &Config,
+    overrides: &TileOverrides,
+    window_workspaces: &HashMap<Entity, WorkspaceId>,
+) -> Vec<CurrentWindowIdentity> {
+    let mut current = windows
+        .managed_iter()
+        .filter_map(|(window, entity, child)| {
+            let app = apps.get(child.parent()).ok()?;
+            // Windows that match a floating rule are never restored into a
+            // strip, unless the user tiled the window against the rule.
+            if WindowProperties::new(app, window, config).floating()
+                && !overrides.contains(window, app)
+            {
+                return None;
+            }
+            Some(CurrentWindowIdentity {
+                entity,
+                window_id: window.id(),
+                pid: window.pid().ok()?,
+                bundle_id: app.bundle_id().unwrap_or_default().clone(),
+                title: String::new(),
+                identifier: String::new(),
+                role: String::new(),
+                subrole: String::new(),
+                workspace_id: window_workspaces.get(&entity).copied(),
+            })
+        })
+        .collect::<Vec<_>>();
+
+    if has_saved_fallback_windows(restoration) {
+        let saved_hard_keys = saved_hard_match_keys(restoration);
+        hydrate_fallback_identities(&mut current, windows, &saved_hard_keys);
+    }
+
+    current
+}
+
+fn hydrate_fallback_identities(
+    current: &mut [CurrentWindowIdentity],
+    windows: &Windows,
+    saved_hard_keys: &HashSet<WindowHardMatchKey>,
+) {
+    for identity in current {
+        if saved_hard_keys.contains(&identity.hard_key()) {
+            continue;
+        }
+        let Some(window) = windows.get(identity.entity) else {
+            continue;
+        };
+        identity.title = window.title().unwrap_or_default();
+        if identity.title.is_empty() {
+            continue;
+        }
+        identity.identifier = window.identifier().unwrap_or_default();
+        identity.role = window.role().unwrap_or_default();
+        identity.subrole = window.subrole().unwrap_or_default();
+    }
+}
+
+fn select_display<'a>(
+    workspace_id: WorkspaceId,
+    planned_display_id: Option<CGDirectDisplayID>,
+    existing_workspace_parents: &HashMap<WorkspaceId, Entity>,
+    displays: &'a Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
+) -> Option<(Entity, &'a Display)> {
+    if let Some(display_entity) = existing_workspace_parents.get(&workspace_id)
+        && let Ok((entity, display, _)) = displays.get(*display_entity)
+    {
+        let current_display_id = display.id();
+        if planned_display_id.is_some_and(|display_id| display_id != current_display_id) {
+            info!(
+                "Session restore remapping workspace {} from saved display {:?} to current display {}",
+                workspace_id, planned_display_id, current_display_id
+            );
+            return Some((entity, display));
+        }
+    }
+
+    if let Some(display_id) = planned_display_id {
+        if let Some((entity, display, _)) = displays
+            .iter()
+            .find(|(_, display, _)| display.id() == display_id)
+        {
+            return Some((entity, display));
+        }
+        info!(
+            "Session restore remapping workspace {} from missing display {}",
+            workspace_id, display_id
+        );
+    }
+
+    if let Some(display_entity) = existing_workspace_parents.get(&workspace_id)
+        && let Ok((entity, display, _)) = displays.get(*display_entity)
+    {
+        return Some((entity, display));
+    }
+
+    displays
+        .iter()
+        .find(|(_, _, active)| *active)
+        .or_else(|| displays.iter().min_by_key(|(_, display, _)| display.id()))
+        .map(|(entity, display, _)| (entity, display))
+}
+
+/// Appends `columns` to `strip`. A maximized column's stack mates are the
+/// windows their saved ids `matched`, and one that matched none is dropped.
+fn apply_planned_columns(
+    strip: &mut LayoutStrip,
+    columns: &[PlannedColumn],
+    matched: &HashMap<WinID, Entity>,
+) {
+    for column in columns {
+        match column {
+            PlannedColumn::Single(entity) | PlannedColumn::Fullscreen(entity) => {
+                strip.append(*entity);
+            }
+            PlannedColumn::Tabs(entities) => {
+                append_tabs(strip, entities);
+            }
+            PlannedColumn::Stack(items) => {
+                append_stack(strip, items);
+            }
+            PlannedColumn::Maximized(item, maximize) => {
+                if let Some(top) = append_stack_item(strip, item) {
+                    strip.adopt_maximized(top, maximize.before(|id| matched.get(&id).copied()));
+                }
+            }
+        }
+    }
+}
+
+fn append_tabs(strip: &mut LayoutStrip, entities: &[Entity]) -> Option<Entity> {
+    let leader = *entities.first()?;
+    strip.append(leader);
+    for follower in &entities[1..] {
+        _ = strip.convert_to_tabs(leader, *follower);
+    }
+    Some(leader)
+}
+
+fn append_stack(strip: &mut LayoutStrip, items: &[PlannedStackItem]) {
+    let mut first = true;
+    for item in items {
+        let Some(leader) = append_stack_item(strip, item) else {
+            continue;
+        };
+        if first {
+            first = false;
+        } else {
+            _ = strip.stack(leader, Side::West);
+        }
+    }
+}
+
+fn append_stack_item(strip: &mut LayoutStrip, item: &PlannedStackItem) -> Option<Entity> {
+    match item {
+        PlannedStackItem::Single(entity) => {
+            strip.append(*entity);
+            Some(*entity)
+        }
+        PlannedStackItem::Tabs(entities) => append_tabs(strip, entities),
+    }
+}
+
+fn planned_column(item: PlannedStackItem, maximized: Option<&SavedMaximize>) -> PlannedColumn {
+    match (item, maximized) {
+        (item, Some(maximized)) => PlannedColumn::Maximized(item, maximized.clone()),
+        (PlannedStackItem::Single(entity), None) => PlannedColumn::Single(entity),
+        (PlannedStackItem::Tabs(entities), None) => PlannedColumn::Tabs(entities),
+    }
+}
+
+fn compact_stack_tabs(entities: Vec<Entity>) -> Option<PlannedStackItem> {
+    match entities.as_slice() {
+        [] => None,
+        [entity] => Some(PlannedStackItem::Single(*entity)),
+        _ => Some(PlannedStackItem::Tabs(entities)),
+    }
+}
+
+fn compact_stack_items(items: Vec<PlannedStackItem>) -> Option<PlannedColumn> {
+    match items.as_slice() {
+        [] => None,
+        [PlannedStackItem::Single(entity)] => Some(PlannedColumn::Single(*entity)),
+        [PlannedStackItem::Tabs(entities)] => Some(PlannedColumn::Tabs(entities.clone())),
+        _ => Some(PlannedColumn::Stack(items)),
+    }
+}

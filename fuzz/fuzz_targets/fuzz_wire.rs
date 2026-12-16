@@ -1,8 +1,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use paneru::types::state::{QueryState, StateEvent};
-use paneru::types::wire::{Request, Response};
+use paneru_types::types::state::{QueryState, StateEvent};
+use paneru_types::types::wire::{Request, Response};
 
 fuzz_target!(|data: &[u8]| {
     let _ = rmp_serde::from_slice::<Request>(data);
