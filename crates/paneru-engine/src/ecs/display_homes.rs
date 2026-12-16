@@ -319,6 +319,13 @@ impl DisplayHomes {
             match plan(id, &home, &now) {
                 Plan::Away => kept.push(home),
                 Plan::Wait if pass == Pass::First => kept.push(home),
+                Plan::Wait if now.showing_fullscreen(id) => {
+                    debug!(
+                        display = id,
+                        "The display shows a native fullscreen Space, so its home waits"
+                    );
+                    kept.push(home);
+                }
                 Plan::Wait => {
                     warn!(
                         display = id,
@@ -347,6 +354,67 @@ impl DisplayHomes {
         } else {
             kept.extend(waiting);
         }
+        Self::finish_settle(world, kept, emptied);
+        let focused = world
+            .query_filtered::<Entity, With<FocusedMarker>>()
+            .iter(world)
+            .next();
+        world.resource_mut::<ShownSpaceCheck>().arm(check, focused);
+        world.flush();
+    }
+
+    /// Settles any home that waited because its display was showing a native
+    /// fullscreen Space, once that display shows a regular desktop strip.
+    /// Leaves away displays and displays still in fullscreen untouched.
+    pub(crate) fn settle_deferred(world: &mut World) {
+        if world
+            .get_resource::<super::display::DisplayReconcileState>()
+            .is_some_and(super::display::DisplayReconcileState::is_reconciling)
+        {
+            return;
+        }
+        if world.resource::<Config>().display_layout_policy() != DisplayLayoutPolicy::Restore {
+            world.resource_mut::<Self>().forget();
+            return;
+        }
+        let homes = std::mem::take(&mut world.resource_mut::<Self>().homes);
+        if homes.is_empty() {
+            return;
+        }
+        let now = Topology::read(world);
+        let mut kept = Vec::new();
+        let mut emptied = HashSet::new();
+        for home in homes {
+            let Some(id) = now.present(&home.identity) else {
+                kept.push(home);
+                continue;
+            };
+            if !home.has_live_windows(&now) {
+                debug!(display = id, "The display's home holds no live window");
+                continue;
+            }
+            if now.showing_fullscreen(id) {
+                kept.push(home);
+                continue;
+            }
+            match plan(id, &home, &now) {
+                Plan::Away => kept.push(home),
+                Plan::Wait => {
+                    warn!(
+                        display = id,
+                        "The display shows no strip, so its windows stay where macOS put them"
+                    );
+                }
+                Plan::Apply(arrivals) => {
+                    emptied.extend(apply(world, arrivals));
+                }
+            }
+        }
+        Self::finish_settle(world, kept, emptied);
+        world.flush();
+    }
+
+    fn finish_settle(world: &mut World, kept: Vec<Home>, emptied: HashSet<WorkspaceId>) {
         for space in emptied {
             compact_workspace_strips(world, space);
         }
@@ -355,19 +423,11 @@ impl DisplayHomes {
             .flat_map(|home| &home.strips)
             .map(|strip| strip.space)
             .collect::<HashSet<_>>();
-        {
-            let mut resource = world.resource_mut::<Self>();
-            resource.homes = kept;
-            resource
-                .destroyed_spaces
-                .retain(|space| retained_spaces.contains(space));
-        }
-        let focused = world
-            .query_filtered::<Entity, With<FocusedMarker>>()
-            .iter(world)
-            .next();
-        world.resource_mut::<ShownSpaceCheck>().arm(check, focused);
-        world.flush();
+        let mut resource = world.resource_mut::<Self>();
+        resource.homes = kept;
+        resource
+            .destroyed_spaces
+            .retain(|space| retained_spaces.contains(space));
     }
 }
 
@@ -561,6 +621,9 @@ struct DisplayNow {
     /// The selected strip of the Space the display shows. A frame write
     /// moves a window into this Space and no other Space of the display.
     shown: Option<Entity>,
+    /// True when the display currently shows a native fullscreen Space, so
+    /// desktop windows cannot be moved back until the display shows a desktop.
+    showing_fullscreen: bool,
 }
 
 struct StripNow {
@@ -593,6 +656,7 @@ impl Topology {
         let mut strips = HashMap::new();
         let mut strip_of = HashMap::new();
         let mut fullscreen = EntityHashSet::default();
+        let mut fullscreen_spaces = HashSet::new();
         let mut selected = Vec::new();
         for (entity, strip, child, is_selected, is_fullscreen) in world
             .query::<(
@@ -606,6 +670,11 @@ impl Topology {
         {
             if is_fullscreen {
                 fullscreen.extend(strip.all_windows());
+                if let Some(display) =
+                    child.and_then(|child| display_ids.get(&child.parent()).copied())
+                {
+                    fullscreen_spaces.insert((display, strip.id()));
+                }
                 continue;
             }
             let display = child.and_then(|child| display_ids.get(&child.parent()).copied());
@@ -631,10 +700,10 @@ impl Topology {
             .iter()
             .filter_map(|(&entity, &id)| {
                 let viewport = viewport(world, entity)?;
-                let space = world
-                    .resource::<WindowManager>()
-                    .active_display_space(id)
-                    .ok();
+                let wm = world.resource::<WindowManager>();
+                let space = wm.active_display_space(id).ok();
+                let showing_fullscreen = wm.is_fullscreen_space(id)
+                    || space.is_some_and(|space_id| fullscreen_spaces.contains(&(id, space_id)));
                 let shown = selected
                     .iter()
                     .find(|(_, display, strip_space)| {
@@ -648,6 +717,7 @@ impl Topology {
                         identity,
                         viewport,
                         shown,
+                        showing_fullscreen,
                     },
                 ))
             })
@@ -679,6 +749,12 @@ impl Topology {
             .iter()
             .find(|(_, display)| display.identity.matches(identity))
             .map(|(id, _)| *id)
+    }
+
+    fn showing_fullscreen(&self, id: CGDirectDisplayID) -> bool {
+        self.displays
+            .get(&id)
+            .is_some_and(|display| display.showing_fullscreen)
     }
 
     /// Whether `window` is still managed, and in `space`, in no strip, or
@@ -975,6 +1051,7 @@ mod tests {
                     identity,
                     viewport,
                     shown,
+                    showing_fullscreen: false,
                 },
             );
             self

@@ -3328,3 +3328,327 @@ width = 0.5
     assert_shown_on_zeb(&mut harness, 50);
     assert_reachable(harness.world());
 }
+
+/// Enters native macOS fullscreen for `window_id` on `display_id` into `fs_space`.
+fn enter_native_fullscreen(
+    harness: &mut TestHarness,
+    display_id: u32,
+    bounds: IRect,
+    window_id: WinID,
+    fs_space: WorkspaceId,
+) {
+    harness.mock_state.update_window(window_id, |window| {
+        window.workspace_id = fs_space;
+        window.is_full_screen = true;
+        window.frame = bounds;
+    });
+    harness
+        .mock_state
+        .activate_workspace(display_id, fs_space, true);
+    harness.world().write_message(Event::SpaceChanged);
+    harness.advance(Duration::from_millis(200));
+
+    let entity = find_window_entity(window_id, harness.world());
+    let has_fs = harness
+        .world()
+        .query::<(&LayoutStrip, Option<&crate::ecs::NativeFullscreenMarker>)>()
+        .iter(harness.world())
+        .any(|(strip, marker)| {
+            strip.id() == fs_space && marker.is_some() && strip.contains(entity)
+        });
+    assert!(
+        has_fs,
+        "window {window_id} should move into NativeFullscreenMarker strip {fs_space}"
+    );
+}
+
+#[test]
+fn native_fullscreen_unplug_keeps_fullscreen_window_untouched_and_desktop_windows_reachable() {
+    const FS_SPACE: WorkspaceId = 900;
+    let mut harness = two_displays();
+    enter_native_fullscreen(&mut harness, EXT, ext_bounds(), 53, FS_SPACE);
+    assert_eq!(
+        layout_on(harness.world(), EXT_SPACE),
+        (EXT, vec![vec![50], vec![51, 52]])
+    );
+
+    // Unplug EXT while it shows FS_SPACE: macOS moves EXT_SPACE and FS_SPACE to BUILTIN
+    // (destroying BUILTIN_SPACE as seen on a physical cable unplug), keeps 53 fullscreen at
+    // builtin_alone_bounds, and fires SpaceChanged before reconcile_displays removes EXT.
+    harness
+        .world()
+        .write_message(Event::DisplayConfigured { display_id: EXT });
+    harness.advance(Duration::from_millis(20));
+    harness.mock_state.remove_display(EXT);
+    carry(
+        &harness,
+        &[50, 51, 52],
+        ext_bounds(),
+        builtin_alone_bounds(),
+    );
+    carry(
+        &harness,
+        &[10, 11, 12],
+        builtin_bounds(),
+        builtin_alone_bounds(),
+    );
+    harness.mock_state.update_window(53, |window| {
+        window.frame = builtin_alone_bounds();
+    });
+    for id in [10, 11, 12] {
+        harness
+            .mock_state
+            .update_window(id, |window| window.workspace_id = EXT_SPACE);
+    }
+    harness.world().write_message(Event::SpaceDestroyed {
+        space_id: BUILTIN_SPACE,
+    });
+    harness
+        .mock_state
+        .add_display(BUILTIN, builtin_alone_bounds(), vec![EXT_SPACE, FS_SPACE]);
+    harness.world().write_message(Event::SpaceDestroyed {
+        space_id: BUILTIN_EMPTY_SPACE,
+    });
+    // Early SpaceChanged while ActiveDisplayMarker still points to the removed EXT display.
+    harness.world().write_message(Event::SpaceChanged);
+    harness
+        .world()
+        .write_message(Event::DisplayRemoved { display_id: EXT });
+    harness.advance(SETTLE);
+
+    // The native fullscreen window must never be resized to tiled viewport height or repositioned.
+    let fs_entity = find_window_entity(53, harness.world());
+    let fs_frame = harness
+        .world()
+        .get::<Window>(fs_entity)
+        .expect("fullscreen window")
+        .frame();
+    assert_eq!(
+        fs_frame,
+        builtin_alone_bounds(),
+        "unplugging display must not rewrite native fullscreen window bounds (causes jitter)"
+    );
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::VerifyWindowSize>(fs_entity)
+            .is_none(),
+        "native fullscreen window must not receive VerifyWindowSize"
+    );
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::RepositionMarker>(fs_entity)
+            .is_none(),
+        "native fullscreen window must not receive RepositionMarker"
+    );
+    assert_reachable(harness.world());
+}
+
+/// Unplugs EXT after `53` entered native fullscreen on `fs_space`: macOS destroys `EXT_SPACE`,
+/// moves desktop windows `[50, 51, 52]` into `BUILTIN_SPACE`, and carries `fs_space` onto `BUILTIN`.
+fn unplug_external_with_fullscreen(harness: &mut TestHarness, fs_space: WorkspaceId) {
+    harness
+        .world()
+        .write_message(Event::DisplayConfigured { display_id: EXT });
+    harness.advance(Duration::from_millis(20));
+    harness.mock_state.remove_display(EXT);
+    carry(harness, &[50, 51, 52], ext_bounds(), builtin_alone_bounds());
+    carry(
+        harness,
+        &[10, 11, 12],
+        builtin_bounds(),
+        builtin_alone_bounds(),
+    );
+    harness.mock_state.update_window(53, |window| {
+        window.frame = builtin_alone_bounds();
+    });
+    for id in [50, 51, 52] {
+        harness
+            .mock_state
+            .update_window(id, |window| window.workspace_id = BUILTIN_SPACE);
+    }
+    harness.world().write_message(Event::SpaceDestroyed {
+        space_id: EXT_SPACE,
+    });
+    harness.mock_state.add_display(
+        BUILTIN,
+        builtin_alone_bounds(),
+        vec![BUILTIN_SPACE, fs_space],
+    );
+    harness.world().write_message(Event::SpaceDestroyed {
+        space_id: BUILTIN_EMPTY_SPACE,
+    });
+    harness
+        .world()
+        .write_message(Event::DisplayRemoved { display_id: EXT });
+    harness.advance(SETTLE);
+}
+
+#[test]
+fn native_fullscreen_replug_defers_home_restore_and_reattaches_window_on_exit() {
+    const FS_SPACE: WorkspaceId = 901;
+    const NEW_EXT_SPACE: WorkspaceId = 1500;
+    let mut harness = two_displays();
+    enter_native_fullscreen(&mut harness, EXT, ext_bounds(), 53, FS_SPACE);
+    unplug_external_with_fullscreen(&mut harness, FS_SPACE);
+    assert_reachable(harness.world());
+
+    // Replug EXT while macOS still shows FS_SPACE on EXT (and creates NEW_EXT_SPACE behind it).
+    harness
+        .world()
+        .write_message(Event::DisplayConfigured { display_id: EXT });
+    harness.advance(Duration::from_millis(20));
+    harness
+        .mock_state
+        .add_display(EXT, ext_bounds(), vec![NEW_EXT_SPACE, FS_SPACE]);
+    harness.mock_state.activate_workspace(EXT, FS_SPACE, true);
+    harness
+        .mock_state
+        .add_display(BUILTIN, builtin_bounds(), vec![BUILTIN_SPACE]);
+    carry(
+        &harness,
+        &[10, 11, 12, 50, 51, 52],
+        builtin_alone_bounds(),
+        builtin_bounds(),
+    );
+    harness.mock_state.update_window(53, |window| {
+        window.frame = ext_bounds();
+    });
+    harness.world().write_message(Event::SpaceCreated {
+        space_id: NEW_EXT_SPACE,
+    });
+    harness
+        .world()
+        .write_message(Event::DisplayAdded { display_id: EXT });
+    harness.advance(Duration::from_millis(100));
+    harness.mock_state.os_activate_display(EXT);
+    harness.advance(SETTLE);
+
+    // Exit native fullscreen on EXT: macOS switches EXT to NEW_EXT_SPACE, moves 53 there,
+    // and destroys FS_SPACE. EXT_SPACE no longer exists!
+    harness.mock_state.update_window(53, |window| {
+        window.workspace_id = NEW_EXT_SPACE;
+        window.is_full_screen = false;
+        window.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, WIDTH, TEST_MENUBAR_HEIGHT + HEIGHT);
+    });
+    harness
+        .mock_state
+        .activate_workspace(EXT, NEW_EXT_SPACE, false);
+    harness
+        .world()
+        .write_message(Event::SpaceDestroyed { space_id: FS_SPACE });
+    harness.world().write_message(Event::SpaceChanged);
+    harness.advance(SETTLE);
+
+    assert_reachable(harness.world());
+    let (ext_disp, ext_cols) = layout_on(harness.world(), NEW_EXT_SPACE);
+    assert_eq!(ext_disp, EXT);
+    let ext_windows: Vec<WinID> = ext_cols.iter().flatten().copied().collect();
+    assert!(
+        ext_windows.contains(&53),
+        "exiting fullscreen must re-attach window 53 to EXT's live desktop strip, got {ext_cols:?}"
+    );
+    assert!(
+        ext_windows.contains(&50) && ext_windows.contains(&51) && ext_windows.contains(&52),
+        "deferred DisplayHomes must restore EXT's windows [50, 51, 52] once fullscreen exits, got {ext_cols:?}"
+    );
+    assert_eq!(
+        layout_on(harness.world(), BUILTIN_SPACE),
+        (BUILTIN, vec![vec![10], vec![11, 12]]),
+        "BUILTIN keeps only its own windows after EXT's deferred home restores"
+    );
+}
+
+#[test]
+fn native_fullscreen_exit_while_original_display_unplugged_reattaches_to_remaining_display() {
+    const FS_SPACE: WorkspaceId = 902;
+    let mut harness = two_displays();
+    enter_native_fullscreen(&mut harness, EXT, ext_bounds(), 53, FS_SPACE);
+    unplug_external_with_fullscreen(&mut harness, FS_SPACE);
+
+    // Exit native fullscreen while EXT is still unplugged.
+    harness.mock_state.update_window(53, |window| {
+        window.workspace_id = BUILTIN_SPACE;
+        window.is_full_screen = false;
+        window.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, WIDTH, TEST_MENUBAR_HEIGHT + HEIGHT);
+    });
+    harness
+        .mock_state
+        .activate_workspace(BUILTIN, BUILTIN_SPACE, false);
+    harness
+        .world()
+        .write_message(Event::SpaceDestroyed { space_id: FS_SPACE });
+    harness.world().write_message(Event::SpaceChanged);
+    harness.advance(SETTLE);
+
+    assert_reachable(harness.world());
+    let (disp, cols) = layout_on(harness.world(), BUILTIN_SPACE);
+    assert_eq!(disp, BUILTIN);
+    assert!(
+        cols.iter().flatten().any(|&id| id == 53),
+        "exiting fullscreen while original display is unplugged must attach 53 to BUILTIN_SPACE, got {cols:?}"
+    );
+}
+
+#[test]
+fn native_fullscreen_exit_skips_orphaned_original_strip() {
+    const FS_SPACE: WorkspaceId = 903;
+    let mut harness = two_displays();
+    enter_native_fullscreen(&mut harness, EXT, ext_bounds(), 53, FS_SPACE);
+
+    // Simulate EXT_SPACE still existing in ECS as an orphan (detached from any Display)
+    // while FS_SPACE was reparented to BUILTIN.
+    let builtin_entity = harness
+        .world()
+        .query::<(Entity, &Display)>()
+        .iter(harness.world())
+        .find_map(|(e, d)| (d.id() == BUILTIN).then_some(e))
+        .expect("builtin display");
+    let ext_strip = harness
+        .world()
+        .query::<(Entity, &LayoutStrip)>()
+        .iter(harness.world())
+        .find_map(|(e, s)| (s.id() == EXT_SPACE).then_some(e))
+        .expect("ext strip");
+    let fs_strip = harness
+        .world()
+        .query::<(Entity, &LayoutStrip)>()
+        .iter(harness.world())
+        .find_map(|(e, s)| (s.id() == FS_SPACE).then_some(e))
+        .expect("fs strip");
+    harness.world().entity_mut(ext_strip).remove::<ChildOf>();
+    harness
+        .world()
+        .entity_mut(fs_strip)
+        .insert(ChildOf(builtin_entity));
+
+    harness.mock_state.update_window(53, |window| {
+        window.workspace_id = BUILTIN_SPACE;
+        window.is_full_screen = false;
+    });
+    harness
+        .mock_state
+        .activate_workspace(BUILTIN, BUILTIN_SPACE, false);
+    harness
+        .world()
+        .write_message(Event::SpaceDestroyed { space_id: FS_SPACE });
+    harness.world().write_message(Event::SpaceChanged);
+    harness.advance(Duration::from_secs(1));
+
+    let entity_53 = find_window_entity(53, harness.world());
+    let in_orphan = harness
+        .world()
+        .get::<LayoutStrip>(ext_strip)
+        .is_some_and(|s| s.contains(entity_53));
+    assert!(
+        !in_orphan,
+        "exiting fullscreen must not re-insert window 53 into an orphaned strip"
+    );
+    let (disp, cols) = layout_on(harness.world(), BUILTIN_SPACE);
+    assert_eq!(disp, BUILTIN);
+    assert!(
+        cols.iter().flatten().any(|&id| id == 53),
+        "window 53 must attach to BUILTIN_SPACE instead of the orphaned strip, got {cols:?}"
+    );
+}

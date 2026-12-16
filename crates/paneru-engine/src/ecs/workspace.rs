@@ -15,7 +15,7 @@ use bevy::time::Time;
 use bevy::time::common_conditions::on_timer;
 use std::collections::HashSet;
 use std::time::Duration;
-use tracing::{Level, debug, error, info, instrument, warn};
+use tracing::{Level, debug, info, instrument, warn};
 
 use super::ActiveDisplayMarker;
 use crate::commands::{Operation, filter_window_operations};
@@ -113,6 +113,8 @@ type DestroyableStrips<'w, 's> = Populated<
         Entity,
         Option<&'static ChildOf>,
         Option<&'static NativeFullscreenMarker>,
+        Has<SelectedVirtualMarker>,
+        Has<ActiveWorkspaceMarker>,
     ),
 >;
 
@@ -273,7 +275,7 @@ fn workspace_change_handler(
         Has<ActiveWorkspaceMarker>,
         Has<SelectedVirtualMarker>,
     )>,
-    active_display: Single<(&Display, Entity), With<ActiveDisplayMarker>>,
+    displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
     window_manager: Res<WindowManager>,
     mut native: ResMut<NativeMembership>,
     mut commands: Commands,
@@ -284,12 +286,30 @@ fn workspace_change_handler(
     {
         return;
     }
-    let (active_display, display_entity) = *active_display;
-
-    let Ok(workspace_id) = window_manager.active_display_space(active_display.id()) else {
-        error!("Unable to get active workspace id!");
+    let marked = displays
+        .iter()
+        .find(|(_, _, active)| *active)
+        .map(|(display, entity, _)| (display, entity));
+    let resolved = marked
+        .and_then(|(display, entity)| {
+            window_manager
+                .active_display_space(display.id())
+                .ok()
+                .map(|space| (display, entity, space, false))
+        })
+        .or_else(|| {
+            let active_id = window_manager.active_display_id().ok()?;
+            let (display, entity, _) = displays.iter().find(|(d, _, _)| d.id() == active_id)?;
+            let space = window_manager.active_display_space(display.id()).ok()?;
+            Some((display, entity, space, true))
+        });
+    let Some((active_display, display_entity, workspace_id, display_rebound)) = resolved else {
+        debug!("Active display unavailable during SpaceChanged; waiting for display reconcile");
         return;
     };
+    if display_rebound && let Ok(mut cmd) = commands.get_entity(display_entity) {
+        cmd.try_insert(ActiveDisplayMarker);
+    }
 
     native.request(NativeScope::ActivatedSpace(workspace_id));
 
@@ -353,6 +373,7 @@ fn workspace_change_handler(
     {
         entity_commands.try_insert(ActiveWorkspaceMarker);
     }
+    commands.queue(crate::ecs::display_homes::DisplayHomes::settle_deferred);
 }
 
 fn should_float_after_fullscreen(
@@ -390,7 +411,7 @@ fn should_float_after_fullscreen(
 fn workspace_destroyed_handler(
     mut messages: MessageReader<Event>,
     mut workspaces: DestroyableStrips,
-    displays: Query<&Display>,
+    displays: Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
     windows: Query<(
         &Window,
         &ChildOf,
@@ -416,8 +437,8 @@ fn workspace_destroyed_handler(
 
         let matching: Vec<_> = workspaces
             .iter()
-            .filter(|(strip, _, _, _)| strip.id() == *space_id)
-            .map(|(strip, entity, parent, fullscreen)| {
+            .filter(|(strip, _, _, _, _, _)| strip.id() == *space_id)
+            .map(|(strip, entity, parent, fullscreen, _, active)| {
                 if fullscreen.is_none() {
                     native.space_destroyed(strip, time.elapsed());
                 }
@@ -426,6 +447,7 @@ fn workspace_destroyed_handler(
                     entity,
                     parent.map(ChildOf::parent),
                     window.zip(fullscreen.cloned()),
+                    active,
                 )
             })
             .collect();
@@ -433,11 +455,11 @@ fn workspace_destroyed_handler(
             continue;
         }
 
-        for (entity, parent, fullscreen) in matching {
+        for (entity, parent, fullscreen, was_active) in matching {
             // macOS deletes the spaces of a removed display and moves their windows later.
             // Keep the strip, so that display reconciliation can move the windows in order.
             if fullscreen.is_none()
-                && let Ok((strip, _, _, _)) = workspaces.get(entity)
+                && let Ok((strip, _, _, _, _, _)) = workspaces.get(entity)
                 && !strip.is_empty()
             {
                 let present_ids = present_display_ids.get_or_insert_with(|| {
@@ -449,7 +471,7 @@ fn workspace_destroyed_handler(
                 });
                 let display_present = parent
                     .and_then(|parent| displays.get(parent).ok())
-                    .is_some_and(|display| present_ids.contains(&display.id()));
+                    .is_some_and(|(_, display, _)| present_ids.contains(&display.id()));
                 if !display_present {
                     debug!("Workspace destroyed {space_id} with its display; keeping its windows");
                     if let Some(parent) = parent {
@@ -465,39 +487,34 @@ fn workspace_destroyed_handler(
                 }
             }
 
-            if let Some((
-                window,
-                NativeFullscreenMarker {
-                    layout_strip,
-                    workspace_id,
-                    index,
-                },
-            )) = fullscreen
-            {
+            if let Some((window, marker)) = fullscreen {
                 if should_float_after_fullscreen(window, &windows, &apps, &config, &overrides) {
                     debug!("previously fullscreened window {window} floats under current rules");
                     if let Ok(mut entity_commands) = commands.get_entity(window) {
                         entity_commands.try_insert(Unmanaged::Floating);
                     }
                 } else {
-                    let mut strip = workspaces.iter_mut().find_map(|(strip, entity, _, _)| {
-                        (entity == layout_strip).then_some(strip)
+                    let present_ids = present_display_ids.get_or_insert_with(|| {
+                        window_manager
+                            .present_displays()
+                            .into_iter()
+                            .map(|(present, _)| present.id())
+                            .collect::<HashSet<_>>()
                     });
-                    if strip.is_none() {
-                        strip = workspaces.iter_mut().find_map(|(strip, _, _, _)| {
-                            (strip.id() == workspace_id).then_some(strip)
-                        });
-                    }
-
-                    debug!(
-                        "previously fullscreened window {entity} inserted at {}",
-                        index
+                    restore_exited_fullscreen(
+                        entity,
+                        parent,
+                        was_active,
+                        window,
+                        marker,
+                        present_ids,
+                        &mut workspaces,
+                        &displays,
+                        &window_manager,
+                        &mut commands,
                     );
-                    if let Some(mut strip) = strip {
-                        strip.insert_at(index, window);
-                        commands.reshuffle_around(window);
-                    }
                 }
+                commands.queue(crate::ecs::display_homes::DisplayHomes::settle_deferred);
             }
 
             if let Ok(mut entity_commands) = commands.get_entity(entity) {
@@ -506,6 +523,178 @@ fn workspace_destroyed_handler(
             }
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "helper called from workspace_destroyed_handler with its ECS queries"
+)]
+fn restore_exited_fullscreen(
+    destroyed: Entity,
+    fs_parent: Option<Entity>,
+    was_active: bool,
+    window: Entity,
+    NativeFullscreenMarker {
+        layout_strip,
+        workspace_id,
+        index,
+    }: NativeFullscreenMarker,
+    present_ids: &HashSet<objc2_core_graphics::CGDirectDisplayID>,
+    workspaces: &mut DestroyableStrips,
+    displays: &Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
+    window_manager: &WindowManager,
+    commands: &mut Commands,
+) {
+    let target = find_fullscreen_return_strip(
+        destroyed,
+        fs_parent,
+        layout_strip,
+        workspace_id,
+        present_ids,
+        workspaces,
+        displays,
+        window_manager,
+    );
+    if let Some((target_entity, preserve_index, on_shown_space)) = target
+        && let Ok((mut strip, _, _, _, _, _)) = workspaces.get_mut(target_entity)
+    {
+        debug!(
+            "previously fullscreened window {window} returning to strip {target_entity} (space {}, preserve_index={preserve_index})",
+            strip.id()
+        );
+        if preserve_index {
+            strip.insert_at(index, window);
+        } else {
+            strip.append(window);
+        }
+        if let Ok(mut cmd) = commands.get_entity(window) {
+            cmd.try_insert(crate::ecs::RefreshWindowSizeOnFocus);
+        }
+        if was_active
+            && on_shown_space
+            && let Ok(mut cmd) = commands.get_entity(target_entity)
+        {
+            cmd.try_insert(ActiveWorkspaceMarker);
+        }
+        commands.reshuffle_around(window);
+    } else {
+        warn!(
+            "no live desktop strip available for window {window} exiting fullscreen; floating it"
+        );
+        if let Ok(mut entity_commands) = commands.get_entity(window) {
+            entity_commands.try_insert(Unmanaged::Floating);
+        }
+    }
+}
+
+/// Picks a live, display-attached, non-fullscreen strip for a window leaving
+/// native fullscreen. Prefers the original strip and Space when still live on
+/// a present display, otherwise falls back to the fullscreen strip's display
+/// or the active display so a display unplug/replug never leaves the window
+/// detached. Returns `(strip_entity, preserve_index, on_shown_space)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "helper called from restore_exited_fullscreen with its ECS queries"
+)]
+fn find_fullscreen_return_strip(
+    destroyed: Entity,
+    fs_parent: Option<Entity>,
+    layout_strip: Entity,
+    workspace_id: WorkspaceId,
+    present_ids: &HashSet<objc2_core_graphics::CGDirectDisplayID>,
+    workspaces: &DestroyableStrips,
+    displays: &Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
+    window_manager: &WindowManager,
+) -> Option<(Entity, bool, bool)> {
+    let live_desktop = |entity: Entity,
+                        parent: Option<&ChildOf>,
+                        fullscreen: Option<&NativeFullscreenMarker>|
+     -> Option<(Entity, objc2_core_graphics::CGDirectDisplayID)> {
+        if entity == destroyed || fullscreen.is_some() {
+            return None;
+        }
+        let display_entity = parent?.parent();
+        let (_, display, _) = displays.get(display_entity).ok()?;
+        present_ids
+            .contains(&display.id())
+            .then_some((display_entity, display.id()))
+    };
+
+    if let Some((strip_space, display_id)) =
+        workspaces
+            .iter()
+            .find_map(|(strip, entity, parent, fullscreen, _, _)| {
+                if entity != layout_strip {
+                    return None;
+                }
+                let (_, display_id) = live_desktop(entity, parent, fullscreen)?;
+                Some((strip.id(), display_id))
+            })
+    {
+        let on_shown = window_manager.active_display_space(display_id).ok() == Some(strip_space);
+        return Some((layout_strip, true, on_shown));
+    }
+
+    if let Some((entity, display_id)) = workspaces
+        .iter()
+        .filter_map(|(strip, entity, parent, fullscreen, selected, _)| {
+            if strip.id() != workspace_id {
+                return None;
+            }
+            let (_, display_id) = live_desktop(entity, parent, fullscreen)?;
+            Some(((!selected, strip.virtual_index), (entity, display_id)))
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, found)| found)
+    {
+        let on_shown = window_manager.active_display_space(display_id).ok() == Some(workspace_id);
+        return Some((entity, true, on_shown));
+    }
+
+    let parent_active_space = fs_parent
+        .and_then(|parent| displays.get(parent).ok())
+        .filter(|(_, display, _)| present_ids.contains(&display.id()))
+        .and_then(|(_, display, _)| window_manager.active_display_space(display.id()).ok());
+    let active_display_entity = displays
+        .iter()
+        .find_map(|(entity, display, active)| {
+            (active && present_ids.contains(&display.id())).then_some(entity)
+        })
+        .or_else(|| {
+            let active_id = window_manager.active_display_id().ok()?;
+            displays.iter().find_map(|(entity, display, _)| {
+                (display.id() == active_id && present_ids.contains(&display.id())).then_some(entity)
+            })
+        });
+    let active_display_space = active_display_entity
+        .and_then(|entity| displays.get(entity).ok())
+        .and_then(|(_, display, _)| window_manager.active_display_space(display.id()).ok());
+
+    workspaces
+        .iter()
+        .filter_map(|(strip, entity, parent, fullscreen, selected, _)| {
+            let (display_entity, _) = live_desktop(entity, parent, fullscreen)?;
+            let tier =
+                if Some(display_entity) == fs_parent && parent_active_space == Some(strip.id()) {
+                    0
+                } else if Some(display_entity) == fs_parent {
+                    1
+                } else if Some(display_entity) == active_display_entity
+                    && active_display_space == Some(strip.id())
+                {
+                    2
+                } else if Some(display_entity) == active_display_entity {
+                    3
+                } else {
+                    4
+                };
+            Some((
+                (tier, !selected, strip.virtual_index),
+                (entity, tier == 0 || tier == 2),
+            ))
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, (entity, on_shown))| (entity, false, on_shown))
 }
 
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
