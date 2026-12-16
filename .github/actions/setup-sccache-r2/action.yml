@@ -1,0 +1,80 @@
+name: Set up sccache with Cloudflare R2
+description: Configure and start sccache backed by a Cloudflare R2 bucket when credentials are available.
+
+inputs:
+  account-id:
+    description: Cloudflare account ID used to build the R2 S3 endpoint URL.
+    required: false
+    default: ""
+  bucket:
+    description: Cloudflare R2 bucket name for CI compilation artifacts.
+    required: false
+    default: miri-ci-cache
+  key-prefix:
+    description: Key prefix inside the R2 bucket.
+    required: false
+    default: paneru/v1/
+  rw-mode:
+    description: sccache S3 read/write mode (READ_WRITE or READ_ONLY).
+    required: false
+    default: READ_ONLY
+  access-key-id:
+    description: Scoped R2 API token access key ID.
+    required: false
+    default: ""
+  secret-access-key:
+    description: Scoped R2 API token secret access key.
+    required: false
+    default: ""
+
+outputs:
+  enabled:
+    description: Whether sccache R2 was configured and started.
+    value: ${{ steps.config.outputs.enabled }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check R2 credentials and export sccache config
+      id: config
+      shell: bash
+      env:
+        ACCOUNT_ID: ${{ inputs.account-id }}
+        BUCKET: ${{ inputs.bucket }}
+        KEY_PREFIX: ${{ inputs.key-prefix }}
+        RW_MODE: ${{ inputs.rw-mode }}
+        ACCESS_KEY_ID: ${{ inputs.access-key-id }}
+        SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
+      run: |
+        set -euo pipefail
+        if [[ -n "$ACCOUNT_ID" && -n "$ACCESS_KEY_ID" && -n "$SECRET_ACCESS_KEY" ]]; then
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "SCCACHE_BUCKET=${BUCKET:-miri-ci-cache}"
+            echo "SCCACHE_ENDPOINT=https://${ACCOUNT_ID}.r2.cloudflarestorage.com"
+            echo "SCCACHE_REGION=auto"
+            echo "SCCACHE_S3_USE_SSL=true"
+            echo "SCCACHE_S3_KEY_PREFIX=${KEY_PREFIX:-paneru/v1/}"
+            echo "SCCACHE_S3_RW_MODE=${RW_MODE:-READ_ONLY}"
+          } >> "$GITHUB_ENV"
+        else
+          echo "enabled=false" >> "$GITHUB_OUTPUT"
+          echo "sccache R2 disabled (credentials or R2_ACCOUNT_ID not configured)."
+        fi
+    - name: Install sccache
+      if: steps.config.outputs.enabled == 'true'
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      with:
+        version: v0.21.0
+    - name: Start sccache server with scoped R2 credentials
+      if: steps.config.outputs.enabled == 'true'
+      shell: bash
+      env:
+        SCCACHE_IDLE_TIMEOUT: "0"
+        AWS_ACCESS_KEY_ID: ${{ inputs.access-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
+      run: |
+        set -euo pipefail
+        sccache_bin="${SCCACHE_PATH:-sccache}"
+        "$sccache_bin" --start-server
+        echo "RUSTC_WRAPPER=${sccache_bin}" >> "$GITHUB_ENV"
