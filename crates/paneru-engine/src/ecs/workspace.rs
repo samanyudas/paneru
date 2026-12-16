@@ -663,8 +663,7 @@ fn find_fullscreen_return_strip(
         .or_else(|| {
             let active_id = window_manager.active_display_id().ok()?;
             displays.iter().find_map(|(entity, display, _)| {
-                (display.id() == active_id && present_ids.contains(&display.id()))
-                    .then_some(entity)
+                (display.id() == active_id && present_ids.contains(&display.id())).then_some(entity)
             })
         });
     let active_display_space = active_display_entity
@@ -675,22 +674,24 @@ fn find_fullscreen_return_strip(
         .iter()
         .filter_map(|(strip, entity, parent, fullscreen, selected, _)| {
             let (display_entity, _) = live_desktop(entity, parent, fullscreen)?;
-            let tier = if Some(display_entity) == fs_parent
-                && parent_active_space == Some(strip.id())
-            {
-                0
-            } else if Some(display_entity) == fs_parent {
-                1
-            } else if Some(display_entity) == active_display_entity
-                && active_display_space == Some(strip.id())
-            {
-                2
-            } else if Some(display_entity) == active_display_entity {
-                3
-            } else {
-                4
-            };
-            Some(((tier, !selected, strip.virtual_index), (entity, tier == 0 || tier == 2)))
+            let tier =
+                if Some(display_entity) == fs_parent && parent_active_space == Some(strip.id()) {
+                    0
+                } else if Some(display_entity) == fs_parent {
+                    1
+                } else if Some(display_entity) == active_display_entity
+                    && active_display_space == Some(strip.id())
+                {
+                    2
+                } else if Some(display_entity) == active_display_entity {
+                    3
+                } else {
+                    4
+                };
+            Some((
+                (tier, !selected, strip.virtual_index),
+                (entity, tier == 0 || tier == 2),
+            ))
         })
         .min_by_key(|(rank, _)| *rank)
         .map(|(_, (entity, on_shown))| (entity, false, on_shown))
