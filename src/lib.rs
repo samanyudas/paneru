@@ -14,12 +14,16 @@
     reason = "mlua callback signatures are by-value by contract"
 )]
 
-pub mod types;
+pub use paneru_types::types;
 
 #[cfg(feature = "lua-base")]
-pub mod lua {
-    #[path = "client.rs"]
-    pub mod client;
-    #[path = "shared.rs"]
-    pub mod shared;
+pub use paneru_types::lua;
+
+/// The loadable-module entry point: `require("paneru")` calls `luaopen_paneru`,
+/// which returns the client table. Only compiled for the `module` feature -
+/// the daemon depends on this crate as a plain library.
+#[cfg(feature = "module")]
+#[mlua::lua_module]
+fn paneru(lua: &mlua::Lua) -> mlua::Result<mlua::Table> {
+    paneru_types::lua::client::module(lua, env!("CARGO_PKG_VERSION"))
 }

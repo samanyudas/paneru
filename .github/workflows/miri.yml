@@ -56,11 +56,19 @@ jobs:
           secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
           gh-token: ${{ github.token }}
       - run: cargo fmt --check
+      # `paneru` enables `paneru-engine/test-support` via `[dev-dependencies]`, so `--all-targets`
+      # unifies `test-support` and skips production-only `#[cfg(not(any(test, feature = "test-support")))]`
+      # branches. Lint `--workspace --lib --bins` first to cover production code, then `--all-targets`
+      # to cover tests and `test-support`.
       # Miri builds the engine without the default lua and vendored features.
-      - name: Clippy as Miri builds the engine
+      - name: Clippy production targets as Miri builds the engine
+        run: cargo clippy --locked --no-default-features --workspace --lib --bins -- -D warnings
+      - name: Clippy all targets as Miri builds the engine
         run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       # This repository's AGENTS.md runs Clippy with the default features.
-      - name: Clippy with the default features
+      - name: Clippy production targets with the default features
+        run: cargo clippy --locked --workspace --lib --bins -- -D warnings
+      - name: Clippy all targets with the default features
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Compile-check libFuzzer targets
         run: cargo check --manifest-path fuzz/Cargo.toml --locked --bins
@@ -94,7 +102,8 @@ jobs:
           access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
           gh-token: ${{ github.token }}
-      # Miri's .cargo/config.toml builds dependencies at opt-level 1, because each test runs hundreds of Bevy frames.
+      # Build external dependencies (Bevy, objc2, etc.) at opt-level 1 because each test runs hundreds of Bevy frames,
+      # while keeping paneru-engine and the parallel integration test binaries at opt-level 0 for fast test compilation.
       - run: cargo test --locked --no-default-features --config 'profile.dev.package."*".opt-level=1'
       - name: Stop sccache and check R2 stats
         if: always() && steps.sccache.outputs.enabled == 'true'

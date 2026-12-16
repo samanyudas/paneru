@@ -1,0 +1,460 @@
+//! Embedded Lua scripting runtime (mlua).
+//!
+//! Lets a user's `init.lua` hook into window-manager events (`paneru.on`),
+//! bind keys to Lua callbacks or commands (`paneru.bind`), read state via
+//! `paneru.query*`, and issue commands back via `paneru.run`.
+//!
+//! The interpreter runs on its own thread (see [`worker`]), not the main
+//! thread: a handler is arbitrary user code of unbounded duration, and the
+//! main thread hosts the Cocoa event pump, which a slow handler must not
+//! freeze. As a result, `paneru.query*` results are up to about a frame
+//! stale, and commands a handler issues reach the command bus a frame later
+//! than synchronous dispatch would. Handlers in a batch run concurrently;
+//! commands from any one handler stay in the order it queued them, but
+//! ordering across handlers follows completion, not registration.
+//!
+//! Every system takes the worker as `Option<Res<LuaWorker>>` so the mock test
+//! harness (which never starts one) keeps compiling and no-ops gracefully.
+
+mod api;
+mod convert;
+mod runtime;
+mod worker;
+mod world;
+
+pub(crate) use paneru_types::lua::shared;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bevy::app::{App, Plugin, PostUpdate, PreUpdate, Update};
+use bevy::ecs::change_detection::DetectChangesMut;
+use bevy::ecs::message::MessageReader;
+use bevy::ecs::resource::Resource;
+use bevy::ecs::schedule::IntoScheduleConfigs;
+use bevy::ecs::system::{Commands, NonSendMut, Query, Res, ResMut};
+use notify::Watcher;
+
+use crate::commands::Command;
+use crate::config::Config;
+use crate::ecs::params::Windows;
+use crate::ecs::script_state::ScriptStateStore;
+use crate::ecs::state::QueryStateParams;
+use crate::ecs::{SendMessageTrigger, SpawnCommandsExt, apply_config_side_effects};
+use crate::events::Event;
+use crate::manager::{Application, Display, WindowManager};
+use crate::util::symlink_target;
+
+use worker::FromLua;
+pub use worker::{LuaSource, LuaWorker};
+
+/// The Lua init-script path, kept as a resource so the reload system knows which
+/// watched file to react to.
+#[derive(Resource, Debug, Clone)]
+pub struct LuaScriptPath(pub PathBuf);
+
+/// What a `paneru.state` call is told when there is no store in the world at
+/// all. Only reachable in a harness that never inserted one.
+const MISSING_STORE: &str = "the script state store is not available";
+
+/// Registers the Lua runtime systems. Added only in the real app, not the mock
+/// test harness.
+pub struct LuaPlugin {}
+
+impl Plugin for LuaPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(
+            bevy::app::First,
+            // Before the pump so a read left outstanding from last frame is
+            // answered before the main thread goes back to sleep waiting on
+            // Cocoa.
+            (serve_lua_queries, serve_lua_store)
+                .in_set(crate::ecs::FirstSet::Pump)
+                .before(crate::ecs::systems::pump_events),
+        );
+        app.add_systems(
+            PreUpdate,
+            (drain_lua_outbox, command_lua_handler)
+                .chain()
+                .in_set(crate::ecs::PreUpdateSet::Dispatch),
+        );
+        // ...and again after everything, for reads made during this frame's
+        // `Update` dispatch.
+        app.add_systems(
+            PostUpdate,
+            (serve_lua_queries, serve_lua_store).in_set(crate::ecs::PostUpdateSet::Bookkeeping),
+        );
+        app.add_systems(
+            Update,
+            (dispatch_lua_events, lua_reload_system).in_set(crate::ecs::UpdateSet::Housekeeping),
+        );
+    }
+}
+
+/// Forwards window-manager events to the worker for dispatch to `paneru.on`
+/// callbacks.
+pub fn dispatch_lua_events(worker: Option<Res<LuaWorker>>, mut reader: MessageReader<Event>) {
+    let Some(worker) = worker else {
+        return;
+    };
+    // No `paneru.on` handlers means nothing consumes these events; just
+    // advance past them.
+    let mask = worker.subscribed_event_mask();
+    if mask == 0 {
+        for _ in reader.read() {}
+        return;
+    }
+    let events: Vec<convert::LuaEvent> = reader
+        .read()
+        .filter_map(|event| {
+            let lua_event = convert::LuaEvent::try_from(event).ok()?;
+            (mask & convert::LuaEvent::bit_for_name(lua_event.name()) != 0).then_some(lua_event)
+        })
+        .collect();
+    if events.is_empty() {
+        return;
+    }
+    worker.send_events(events);
+}
+
+/// Handles `Command::Lua(id)` by handing the bound callback to the worker.
+pub fn command_lua_handler(worker: Option<Res<LuaWorker>>, mut reader: MessageReader<Event>) {
+    let Some(worker) = worker else {
+        return;
+    };
+    let ids: Vec<u32> = reader
+        .read()
+        .filter_map(|event| match event {
+            Event::Command {
+                command: Command::Lua(id),
+            } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    worker.send_binds(ids);
+}
+
+/// Answers pending `paneru.query*` and window-set reads from the worker.
+///
+/// Runs in both `PreUpdate` and `PostUpdate`. Each request kind is extracted
+/// at most once per pass and shared among all waiters, since building the
+/// query document reads every window's title over the accessibility API.
+///
+/// Deliberately does *not* take the script state store: Bevy derives a
+/// system's access statically for the whole run, so asking for the store here
+/// would make every pass hold it exclusively even when no script has
+/// mentioned `paneru.state`. See [`serve_lua_store`].
+pub fn serve_lua_queries(worker: Option<Res<LuaWorker>>, state: QueryStateParams) {
+    let Some(worker) = worker else {
+        return;
+    };
+    // Collected up front so a waiter later in the queue isn't re-read for.
+    let requests: Vec<_> = worker.pending_world_queries().collect();
+    if requests.is_empty() {
+        return;
+    }
+
+    // Filled on the first waiter that asks for that kind, reused by the rest.
+    let mut extracted_state = None;
+    let mut extracted_set = None;
+
+    for request in requests {
+        match request {
+            worker::WorldRequest::State { reply } => {
+                let _ = reply.try_send(extract_once(&mut extracted_state, || state.extract()));
+            }
+            worker::WorldRequest::WindowSet { reply } => {
+                let _ = reply.try_send(extract_once(&mut extracted_set, || {
+                    state.extract_window_set()
+                }));
+            }
+        }
+    }
+}
+
+/// Answers pending `paneru.state` calls waiting on the store.
+///
+/// Separate from [`serve_lua_queries`] because this needs the store
+/// *mutably*; keeping it in its own system limits that exclusivity to store
+/// traffic only, rather than blocking every system that touches the store.
+pub fn serve_lua_store(
+    worker: Option<Res<LuaWorker>>,
+    mut script_state: Option<ResMut<ScriptStateStore>>,
+) {
+    let Some(worker) = worker else {
+        return;
+    };
+    for request in worker.pending_store_queries() {
+        match request {
+            worker::StoreRequest::Read { reply } => {
+                let answer = script_state
+                    .as_ref()
+                    .map(|store| store.snapshot())
+                    .ok_or_else(|| MISSING_STORE.to_string());
+                let _ = reply.try_send(answer);
+            }
+            // Unlike a read, a write's reply is acted on: `paneru.state.mutate`
+            // retries when this reports the value was overtaken.
+            worker::StoreRequest::Write { write, reply } => {
+                let answer = script_state.as_mut().map_or_else(
+                    || Err(MISSING_STORE.to_string()),
+                    |store| store.apply(&write),
+                );
+                let _ = reply.try_send(answer);
+            }
+        }
+    }
+}
+
+/// Reads the world once per pass, however many waiters ask for it.
+fn extract_once<T>(
+    slot: &mut Option<worker::Shared<T>>,
+    extract: impl FnOnce() -> T,
+) -> worker::Shared<T> {
+    slot.get_or_insert_with(|| Ok(Arc::new(extract()))).clone()
+}
+
+/// Puts what the callbacks queued onto the command bus.
+///
+/// Also the landing point for a reloaded `paneru.setup{...}`: the worker
+/// performs the rebuild, so the resulting config arrives here and is swapped
+/// into the shared handle.
+pub fn drain_lua_outbox(
+    worker: Option<Res<LuaWorker>>,
+    mut config: Option<ResMut<Config>>,
+    mut displays: Query<&mut Display>,
+    windows: Windows,
+    applications: Query<&Application>,
+    mut commands: Commands,
+) {
+    let Some(worker) = worker else {
+        return;
+    };
+    for effect in worker.drain_outbox() {
+        match effect {
+            FromLua::Command(command) => {
+                commands.trigger(SendMessageTrigger(Event::Command { command }));
+            }
+            FromLua::Flash { message, duration } => commands.flash_message(message, duration),
+            FromLua::ConfigChanged => {
+                // Swap into the shared handle, then re-apply the same side
+                // effects a TOML reload does.
+                if let (Some(config), Some(built)) = (config.as_mut(), worker.built_config()) {
+                    config.replace_inner_from(&built);
+                    config.mark_reloaded();
+                    // The inner swap does not mutably dereference the resource.
+                    config.set_changed();
+                    apply_config_side_effects(config, &mut displays, &windows, &applications);
+                }
+            }
+        }
+    }
+}
+
+/// Rebuilds the Lua runtime when the init script changes, committing atomically
+/// only on success so a broken edit never tears down the working setup.
+pub fn lua_reload_system(
+    worker: Option<Res<LuaWorker>>,
+    script_path: Option<Res<LuaScriptPath>>,
+    mut reader: MessageReader<Event>,
+    window_manager: Res<WindowManager>,
+    mut watcher: Option<NonSendMut<Box<dyn Watcher>>>,
+) {
+    let (Some(worker), Some(script_path)) = (worker, script_path) else {
+        return;
+    };
+    let path = &script_path.0;
+
+    let mut should_reload = false;
+    for event in reader.read() {
+        let Event::ConfigRefresh(event) = event else {
+            continue;
+        };
+        if event.paths.iter().any(|changed| paths_match(changed, path)) {
+            // Editors that atomically replace files (write-new-then-rename)
+            // break the original watch; re-establish it like the TOML handler.
+            if let (Some(watcher), Some(_symlink)) = (watcher.as_mut(), symlink_target(path))
+                && let Some(new_watcher) = crate::ecs::rewatch_configs(&window_manager, path)
+            {
+                **watcher = new_watcher;
+            }
+            should_reload = true;
+        }
+    }
+    if !should_reload {
+        return;
+    }
+
+    worker.send_reload(path.clone());
+}
+
+/// Whether a change notification path refers to the watched script (directly or
+/// by filename, covering atomic-save temp-file renames).
+fn paths_match(changed: &Path, script: &Path) -> bool {
+    changed == script || changed.file_name() == script.file_name()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::ecs::schedule::common_conditions::resource_changed;
+    use std::cell::Cell;
+
+    /// A window that only a Space notification reports as gone runs a Lua
+    /// `window_destroyed` handler once (#210).
+    #[test]
+    fn space_notification_close_runs_the_lua_destroy_handler_once() {
+        use crate::tests::TestHarness;
+        use std::sync::atomic::AtomicU64;
+        use std::time::{Duration, Instant};
+
+        let worker = LuaWorker::spawn(
+            LuaSource::Inline(
+                r#"paneru.on("window_destroyed", function(e) paneru.flash("destroyed " .. e.window_id) end)"#
+                    .to_string(),
+            ),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !worker.has_event_handlers() {
+            assert!(Instant::now() < deadline, "the Lua script loaded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut harness = TestHarness::new().with_windows(2);
+        harness
+            .app
+            .insert_resource(worker)
+            .add_systems(
+                Update,
+                dispatch_lua_events.in_set(crate::ecs::UpdateSet::Housekeeping),
+            )
+            .add_systems(PostUpdate, (serve_lua_queries, serve_lua_store));
+        harness.settle();
+        harness.advance(Duration::from_millis(2000));
+
+        harness.mock_state.os_vanish_window(1);
+        harness.mock_state.os_repeat_space_destroy(1);
+        harness.advance(Duration::from_millis(500));
+        let still_managed = harness
+            .world()
+            .query::<&crate::manager::Window>()
+            .iter(harness.world())
+            .any(|window| window.id() == 1);
+        assert!(!still_managed, "window 1 closed");
+
+        let mut destroyed = 0;
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            harness.app.update();
+            for effect in harness.world().resource::<LuaWorker>().drain_outbox() {
+                if let FromLua::Flash { message, .. } = effect {
+                    assert_eq!(message, "destroyed 1");
+                    destroyed += 1;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(destroyed, 1, "the Lua handler ran once per closed window");
+    }
+
+    #[test]
+    fn reloading_menu_visibility_marks_config_changed() {
+        use crate::tests::TestHarness;
+        use std::sync::atomic::AtomicU64;
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        #[derive(Resource, Default)]
+        struct ConfigUpdates(usize);
+
+        fn count_config_updates(mut updates: ResMut<ConfigUpdates>) {
+            updates.0 += 1;
+        }
+
+        let worker = LuaWorker::spawn(
+            LuaSource::Inline(String::new()),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let mut harness = TestHarness::new();
+        harness
+            .app
+            .insert_resource(worker)
+            .init_resource::<ConfigUpdates>()
+            .add_systems(Update, drain_lua_outbox)
+            .add_systems(
+                PostUpdate,
+                count_config_updates.run_if(resource_changed::<Config>),
+            );
+        harness.app.update();
+        harness.app.update();
+        assert_eq!(harness.world().resource::<ConfigUpdates>().0, 1);
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let script = std::env::temp_dir().join(format!(
+            "paneru-menu-reload-{}-{stamp}.lua",
+            std::process::id()
+        ));
+        let shared_config = harness.world().resource::<Config>().clone();
+        for enabled in [false, true] {
+            std::fs::write(
+                &script,
+                format!("paneru.setup {{ decorations = {{ menu = {{ enabled = {enabled} }} }} }}"),
+            )
+            .unwrap();
+            harness
+                .world()
+                .resource::<LuaWorker>()
+                .send_reload(script.clone());
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while shared_config.menubar_enabled() != enabled {
+                assert!(Instant::now() < deadline, "Lua config reload timed out");
+                harness.app.update();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let expected_updates = if enabled { 3 } else { 2 };
+            assert_eq!(
+                harness.world().resource::<ConfigUpdates>().0,
+                expected_updates
+            );
+            harness.app.update();
+            assert_eq!(
+                harness.world().resource::<ConfigUpdates>().0,
+                expected_updates
+            );
+        }
+        std::fs::remove_file(script).unwrap();
+    }
+
+    // Many concurrent waiters should share a single read of the world.
+    #[test]
+    fn one_extraction_answers_every_waiter() {
+        let reads = Cell::new(0);
+        let mut slot = None;
+        let answers: Vec<_> = (0..5)
+            .map(|_| {
+                extract_once(&mut slot, || {
+                    reads.set(reads.get() + 1);
+                    7_u32
+                })
+            })
+            .collect();
+
+        assert_eq!(reads.get(), 1, "the world should be read once for all five");
+        for answer in &answers {
+            assert_eq!(*answer.as_ref().expect("a successful read"), Arc::new(7));
+        }
+        let first = answers[0].as_ref().expect("a successful read");
+        assert!(
+            answers[1..]
+                .iter()
+                .all(|other| Arc::ptr_eq(first, other.as_ref().expect("a successful read"))),
+            "every waiter should hold the same extraction"
+        );
+    }
+}
