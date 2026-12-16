@@ -242,6 +242,7 @@ impl Pointer {
 
 /// Time since startup, not counting sleep, as `CLOCK_UPTIME_RAW` counts it.
 pub(crate) fn uptime() -> Duration {
+    // SAFETY: `mach_absolute_time` has no preconditions and is thread-safe.
     from_ticks(unsafe { mach_absolute_time() })
 }
 
@@ -255,6 +256,7 @@ pub(crate) fn made_at(stamp: u64) -> Duration {
     let timebase = timebase();
     made_at_with_timebase(
         stamp,
+        // SAFETY: `mach_absolute_time` has no preconditions and is thread-safe.
         unsafe { mach_absolute_time() },
         timebase.numer,
         timebase.denom,
@@ -277,6 +279,7 @@ pub(crate) fn made_at_with_timebase(
 fn timebase() -> mach_timebase_info {
     static TIMEBASE: LazyLock<mach_timebase_info> = LazyLock::new(|| {
         let mut timebase = mach_timebase_info { numer: 1, denom: 1 };
+        // SAFETY: `&raw mut timebase` is a valid, aligned `mach_timebase_info` out-pointer.
         unsafe { mach_timebase_info(&raw mut timebase) };
         timebase
     });

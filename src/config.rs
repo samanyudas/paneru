@@ -63,6 +63,10 @@ pub mod swipe;
 /// The TOML configuration file, if there is one to use. `None` when an
 /// `init.lua` exists, since a script disables the TOML entirely (see
 /// [`Config::defaults`]).
+#[expect(
+    clippy::panic,
+    reason = "fatal startup failure when configuration file cannot be created"
+)]
 pub static CONFIGURATION_FILE: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
     #[cfg(feature = "lua")]
     if let Some(script) = discover_lua_file() {
@@ -1761,7 +1765,7 @@ pub enum StackLimit {
 
 impl Default for StackLimit {
     fn default() -> Self {
-        Self::Count(NonZeroUsize::new(5).expect("5 is not zero"))
+        Self::Count(NonZeroUsize::MIN.saturating_add(4))
     }
 }
 
@@ -2534,12 +2538,18 @@ fn generate_virtual_keymap() -> Vec<(String, u8)> {
     let _guard = KEYBOARD_LAYOUT_API
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: `KEYBOARD_LAYOUT_API` serializes Carbon TIS calls; the returned
+    // `TISInputSourceRef` is owned per the CoreFoundation Copy rule and null-checked
+    // by `AXUIWrapper::from_retained`.
     let keyboard = AXUIWrapper::from_retained(unsafe {
         TISCopyCurrentASCIICapableKeyboardLayoutInputSource()
     })
     .ok();
     let keyboard_layout = keyboard
         .and_then(|keyboard| {
+            // SAFETY: `KEYBOARD_LAYOUT_API` serializes TIS calls, `keyboard` is a live
+            // `TISInputSourceRef`, and `kTISPropertyUnicodeKeyLayoutData` is a static
+            // Carbon constant; `NonNull::new` checks the returned `CFData` pointer.
             NonNull::new(unsafe {
                 TISGetInputSourceProperty(
                     keyboard.as_ptr::<c_void>(),
@@ -2547,7 +2557,11 @@ fn generate_virtual_keymap() -> Vec<(String, u8)> {
                 )
             })
         })
-        .and_then(|uchr| NonNull::new(unsafe { CFData::byte_ptr(uchr.as_ref()).cast_mut() }));
+        .and_then(|uchr| {
+            // SAFETY: `uchr` is a non-null `CFData` from `kTISPropertyUnicodeKeyLayoutData`;
+            // `CFData::byte_ptr` reads its layout bytes (cast to `*mut u8` for the FFI signature).
+            NonNull::new(unsafe { CFData::byte_ptr(uchr.as_ref()).cast_mut() })
+        });
     let Some(keyboard_layout) = keyboard_layout else {
         error!(
             "{}: problem fetching current virtual keyboard layout.",
@@ -2561,6 +2575,9 @@ fn generate_virtual_keymap() -> Vec<(String, u8)> {
     let mut got: isize = 0;
     virtual_keycode()
         .filter_map(|(_, keycode)| {
+            // SAFETY: `keyboard_layout` points to valid `UCKeyboardLayout` bytes,
+            // `chars` has capacity `chars.len()`, `state` and `got` are valid
+            // out-references, and `KEYBOARD_LAYOUT_API` serializes Carbon calls.
             unsafe {
                 UCKeyTranslate(
                     keyboard_layout.as_ptr(),
@@ -2578,6 +2595,8 @@ fn generate_virtual_keymap() -> Vec<(String, u8)> {
             .to_result(function_name!())
             .ok()
             .map(|()| {
+                // SAFETY: `UCKeyTranslate` succeeded and wrote `got` UTF-16 code units
+                // (at most `chars.len()`) into `chars`.
                 let name = unsafe { CFString::with_characters(None, chars.as_ptr(), got) }
                     .map(|chars| chars.to_string());
                 name.zip(Some(*keycode))
@@ -3535,7 +3554,8 @@ window_grow = "alt - minus"
     ));
 }
 
-#[cfg(all(test, feature = "lua"))]
+#[cfg(test)]
+#[cfg(feature = "lua")]
 mod lua_setup_tests {
     use super::*;
     use mlua::Lua;

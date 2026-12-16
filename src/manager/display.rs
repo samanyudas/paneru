@@ -115,6 +115,9 @@ impl Display {
     }
 
     pub fn uuid_from_id(id: CGDirectDisplayID) -> Result<CFRetained<CFString>> {
+        // SAFETY: `CGDisplayCreateUUIDFromDisplayID` accepts any `CGDirectDisplayID` and returns a
+        // `+1` retained `CFUUID` (or null), which `NonNull::new` checks before
+        // `CFRetained::from_raw` adopts it; `CFUUID::new_string` receives that valid `&CFUUID`.
         unsafe {
             let uuid = NonNull::new(CGDisplayCreateUUIDFromDisplayID(id))
                 .map(|ptr| CFRetained::from_raw(ptr))
@@ -130,6 +133,8 @@ impl Display {
     }
 
     pub fn id_from_uuid(uuid: &CFRetained<CFString>) -> Result<u32> {
+        // SAFETY: `CFUUID::from_string` returns a valid retained `CFUUID`, so `&id` is a valid
+        // non-null `CFUUIDRef` for `CGDisplayGetDisplayIDFromUUID`.
         unsafe {
             let id = CFUUID::from_string(None, Some(uuid)).ok_or(Error::NotFound(format!(
                 "{}: can not convert from {uuid}.",

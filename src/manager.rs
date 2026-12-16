@@ -208,6 +208,8 @@ pub struct WindowManagerOS {
 
 impl WindowManagerOS {
     pub fn new(event_sender: EventSender) -> Self {
+        // SAFETY: `SLSMainConnectionID` takes no arguments and returns this process's SkyLight
+        // connection ID.
         let main_cid = unsafe { SLSMainConnectionID() };
         debug!("My connection id: {main_cid}");
         let resolver = app::WindowResolver::new(event_sender.clone());
@@ -220,8 +222,13 @@ impl WindowManagerOS {
     }
 
     fn display_space_list(&self, uuid: &CFString) -> Result<Vec<WorkspaceId>> {
+        // SAFETY: `self.main_cid` is a valid SkyLight connection ID from `SLSMainConnectionID`.
         let display_spaces = NonNull::new(unsafe { SLSCopyManagedDisplaySpaces(self.main_cid) })
-            .map(|ptr| unsafe { CFRetained::from_raw(ptr) })
+            .map(|ptr| {
+                // SAFETY: `SLSCopyManagedDisplaySpaces` follows the Core Foundation Copy rule, so
+                // a non-null pointer is a `+1` retained `CFArray` adopted by `CFRetained::from_raw`.
+                unsafe { CFRetained::from_raw(ptr) }
+            })
             .ok_or(Error::PermissionDenied(format!(
                 "can not copy managed display spaces for {}.",
                 self.main_cid
@@ -245,6 +252,8 @@ impl WindowManagerOS {
         };
         debug!("found display with uuid '{uuid}'");
 
+        // SAFETY: Each display dictionary from `SLSCopyManagedDisplaySpaces` has `CFString` keys,
+        // and only `"Spaces"` (a `CFArray<CFDictionary<CFString, CFNumber>>`) is read from it.
         let display = unsafe {
             display.cast_unchecked::<CFString, CFArray<CFDictionary<CFString, CFNumber>>>()
         };
@@ -274,6 +283,9 @@ impl WindowManagerOS {
     }
 
     fn active_display_uuid(&self) -> Result<CFRetained<CFString>> {
+        // SAFETY: `self.main_cid` is a valid SkyLight connection ID, and
+        // `SLSCopyActiveMenuBarDisplayIdentifier` follows the Core Foundation Copy rule returning
+        // a `+1` retained `CFStringRef` (or null), checked non-null before `CFRetained::from_raw`.
         unsafe {
             let ptr = SLSCopyActiveMenuBarDisplayIdentifier(self.main_cid);
             let ptr = NonNull::new(ptr.cast_mut()).ok_or(Error::NotFound(format!(
@@ -286,6 +298,8 @@ impl WindowManagerOS {
 
     fn connection_for_process(&self, psn: ProcessSerialNumber) -> Option<ConnID> {
         let mut connection: ConnID = 0;
+        // SAFETY: `self.main_cid` is a valid SkyLight connection ID, `&psn` is a valid
+        // `ProcessSerialNumber` reference, and `&mut connection` is a valid writable out-pointer.
         unsafe { SLSGetConnectionIDForPSN(self.main_cid, &psn, &mut connection) };
         (connection != 0).then_some(connection)
     }
@@ -310,6 +324,8 @@ impl WindowManagerApi for WindowManagerOS {
     #[instrument(level = Level::DEBUG, skip_all, ret)]
     fn present_displays(&self) -> Vec<(Display, Vec<WorkspaceId>)> {
         let mut count = 0u32;
+        // SAFETY: Passing `max_displays = 0` and a null buffer queries only the display count into
+        // the valid writable `&raw mut count` pointer.
         unsafe {
             CGGetActiveDisplayList(0, null_mut(), &raw mut count);
         }
@@ -320,6 +336,9 @@ impl WindowManagerApi for WindowManagerOS {
             return vec![];
         };
         let mut displays = Vec::with_capacity(len);
+        // SAFETY: `displays` has capacity `len == count as usize`; `CGGetActiveDisplayList` writes
+        // at most `count` initialized `CGDirectDisplayID` values and updates `count`, and
+        // `set_len` clamps to `len`.
         unsafe {
             CGGetActiveDisplayList(count, displays.as_mut_ptr(), &raw mut count);
             displays.set_len(usize::try_from(count).unwrap_or(0).min(len));
@@ -329,6 +348,8 @@ impl WindowManagerApi for WindowManagerOS {
             .filter_map(|id| {
                 let bounds = CGDisplayBounds(id);
                 let mut menubar_height: u32 = 0;
+                // SAFETY: `id` is an active `CGDirectDisplayID` and `&raw mut menubar_height` is a
+                // valid writable `u32` out-pointer.
                 unsafe { SLSGetDisplayMenubarHeight(id, &raw mut menubar_height) };
                 debug!("menubar height: {menubar_height}");
                 let uuid = Display::uuid_from_id(id).ok()?;
@@ -349,14 +370,20 @@ impl WindowManagerApi for WindowManagerOS {
     }
 
     fn active_display_space(&self, display_id: CGDirectDisplayID) -> Result<WorkspaceId> {
-        Display::uuid_from_id(display_id).map(|uuid| unsafe {
-            SLSManagedDisplayGetCurrentSpace(self.main_cid, &raw const *uuid)
+        Display::uuid_from_id(display_id).map(|uuid| {
+            // SAFETY: `self.main_cid` is a valid SkyLight connection ID and `uuid` is a live
+            // retained `CFString`.
+            unsafe { SLSManagedDisplayGetCurrentSpace(self.main_cid, &raw const *uuid) }
         })
     }
 
     fn is_fullscreen_space(&self, display_id: CGDirectDisplayID) -> bool {
-        self.active_display_space(display_id)
-            .is_ok_and(|space_id| unsafe { SLSSpaceGetType(self.main_cid, space_id) } == 4)
+        self.active_display_space(display_id).is_ok_and(|space_id| {
+            // SAFETY: `self.main_cid` is a valid SkyLight connection ID and `space_id` is a plain
+            // workspace identifier.
+            let space_type = unsafe { SLSSpaceGetType(self.main_cid, space_id) };
+            space_type == 4
+        })
     }
 
     #[instrument(level = Level::DEBUG, skip_all, fields(window))]
@@ -414,6 +441,8 @@ impl WindowManagerApi for WindowManagerOS {
         let mut window_id: WinID = 0;
         let mut window_conn_id: ConnID = 0;
         let mut window_point = CGPoint { x: 0f64, y: 0f64 };
+        // SAFETY: `self.main_cid` is a valid SkyLight connection ID, `point` is a valid `CGPoint`
+        // reference, and the three out-pointers reference initialized local variables.
         unsafe {
             SLSFindWindowAndOwner(
                 self.main_cid,
@@ -433,6 +462,8 @@ impl WindowManagerApi for WindowManagerOS {
                     "a slice panel covers {point:?}"
                 )));
             }
+            // SAFETY: `self.main_cid` is a valid SkyLight connection ID, `point` is a valid
+            // `CGPoint` reference, and the three out-pointers reference initialized locals.
             unsafe {
                 SLSFindWindowAndOwner(
                     self.main_cid,
@@ -471,6 +502,8 @@ impl WindowManagerApi for WindowManagerOS {
 
     fn window_ordered_in(&self, window_id: WinID) -> Result<bool> {
         let mut ordered_in = 0;
+        // SAFETY: `self.main_cid` is a valid SkyLight connection ID and `&mut ordered_in` is a
+        // valid writable `u8` out-pointer.
         unsafe { SLSWindowIsOrderedIn(self.main_cid, window_id, &mut ordered_in) }
             .to_result(function_name!())?;
         Ok(ordered_in != 0)
@@ -480,6 +513,8 @@ impl WindowManagerApi for WindowManagerOS {
         let Some(session) = CGSessionCopyCurrentDictionary() else {
             return false;
         };
+        // SAFETY: `CGSessionCopyCurrentDictionary` returns a `CFDictionary` with `CFString` keys
+        // and Core Foundation (`CFType`) values.
         let session = unsafe { session.cast_unchecked::<CFString, CFType>() };
         session
             .get(&CFString::from_static_str("CGSSessionScreenIsLocked"))
@@ -495,11 +530,15 @@ impl WindowManagerApi for WindowManagerOS {
         let dock = CFString::from_static_str("com.apple.dock");
         CFPreferencesAppSynchronize(&dock);
         let autohide = CFString::from_static_str("autohide");
+        // SAFETY: `&autohide` and `&dock` are valid `CFString` references, and passing null for
+        // `keyExistsAndHasValidFormat` is explicitly permitted by CoreFoundation.
         if unsafe { CFPreferencesGetAppBooleanValue(&autohide, &dock, null_mut()) } {
             return Some(DockFrame::AutoHidden);
         }
         let pid =
             crate::platform::pid_for_bundle_id(objc2_foundation::ns_string!("com.apple.dock"))?;
+        // SAFETY: `AXUIElementCreateApplication` accepts any `Pid` and returns a `+1` retained
+        // `AXUIElementRef` (or null), which `AXUIWrapper::from_retained` validates and adopts.
         let app = AXUIWrapper::from_retained(unsafe { AXUIElementCreateApplication(pid) }).ok()?;
         let children = CFString::from_static_str(kAXChildrenAttribute);
         app.get_attribute::<CFArray<AXUIWrapper>>(&children)
@@ -517,6 +556,8 @@ impl WindowManagerApi for WindowManagerOS {
 
     fn cursor_position(&self) -> Option<CGPoint> {
         let mut cursor = CGPoint::default();
+        // SAFETY: `self.main_cid` is a valid SkyLight connection ID and `&mut cursor` is a valid
+        // writable `CGPoint` out-pointer.
         unsafe { SLSGetCurrentCursorLocation(self.main_cid, &mut cursor) }
             .to_result(function_name!())
             .ok()?;
@@ -606,10 +647,18 @@ impl WindowManagerApi for WindowManagerOS {
         // rather than a `CFNumber`. Unlike a window list query, it describes
         // windows that are off screen too.
         let mut ids = [window_id.cast_unsigned() as usize as *const c_void];
+        // SAFETY: `ids` has 1 element and null callbacks tell `CFArray` to copy the bare
+        // pointer-sized window ID value without retaining or dereferencing it.
         let windows = unsafe { CFArray::new(None, ids.as_mut_ptr(), 1, null()) }?;
+        // SAFETY: `windows` is a valid `CFArray` of bare `CGWindowID` values as required by
+        // `CGWindowListCreateDescriptionFromArray`.
         let info = unsafe { CGWindowListCreateDescriptionFromArray(Some(&windows)) }?;
+        // SAFETY: `CGWindowListCreateDescriptionFromArray` returns a `CFArray` of
+        // `CFDictionary<CFString, CFType>` window description entries.
         let array = unsafe { info.cast_unchecked::<CFDictionary<CFString, CFType>>() };
         array.iter().find_map(|dict| {
+            // SAFETY: `kCGWindowOwnerPID` is an immutable CoreGraphics extern static `CFString`
+            // key.
             dict.get(unsafe { kCGWindowOwnerPID })?
                 .downcast::<CFNumber>()
                 .ok()?
@@ -631,20 +680,29 @@ fn desktop_window_at(point: Origin) -> Option<(WinID, Pid)> {
     let level = CGWindowLevelForKey(CGWindowLevelKey::DesktopIconWindowLevelKey);
     let window_list_info =
         CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, kCGNullWindowID)?;
+    // SAFETY: `CGWindowListCopyWindowInfo` returns a `CFArray` of `CFDictionary<CFString, CFType>`
+    // window description entries.
     let array = unsafe { window_list_info.cast_unchecked::<CFDictionary<CFString, CFType>>() };
     let windows = array.iter().filter_map(|dict| {
         let number = |key: &CFString| dict.get(key)?.downcast::<CFNumber>().ok()?.as_i32();
+        // SAFETY: `kCGWindowBounds` is an immutable CoreGraphics extern static `CFString` key.
         let bounds = dict
             .get(unsafe { kCGWindowBounds })?
             .downcast::<CFDictionary>()
             .ok()?;
         let mut frame = CGRect::default();
+        // SAFETY: `bounds` is a valid `CFDictionary` and `&raw mut frame` is a valid writable
+        // `CGRect` out-pointer.
         unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds), &raw mut frame) }
             .then_some(())?;
+        // SAFETY: `kCGWindowNumber`, `kCGWindowOwnerPID`, and `kCGWindowLayer` are immutable
+        // CoreGraphics extern static `CFString` keys initialized by the framework.
+        let (window_num_key, owner_pid_key, layer_key) =
+            unsafe { (kCGWindowNumber, kCGWindowOwnerPID, kCGWindowLayer) };
         Some(ListedWindow {
-            id: number(unsafe { kCGWindowNumber })?,
-            owner: number(unsafe { kCGWindowOwnerPID })?,
-            level: number(unsafe { kCGWindowLayer })?,
+            id: number(window_num_key)?,
+            owner: number(owner_pid_key)?,
+            level: number(layer_key)?,
             frame: irect_from(frame),
         })
     });
@@ -686,6 +744,7 @@ pub(crate) fn shown_frames(ids: &[WinID]) -> Vec<(WinID, IRect)> {
     static CONNECTION: OnceLock<Option<ConnID>> = OnceLock::new();
     let connection = *CONNECTION.get_or_init(|| {
         let mut cid = 0;
+        // SAFETY: `&mut cid` is a valid writable `ConnID` out-pointer for `SLSNewConnection`.
         let opened = unsafe { SLSNewConnection(0, &mut cid) }.to_result(function_name!());
         opened.inspect_err(|err| warn!("{err}")).ok().map(|()| cid)
     });
@@ -700,8 +759,12 @@ pub(crate) fn shown_frames(ids: &[WinID]) -> Vec<(WinID, IRect)> {
     };
     let iterator = window_iterator_for_array(cid, &windows, count);
     let mut frames = Vec::with_capacity(ids.len());
+    // SAFETY: `iterator` is a valid retained SkyLight window iterator from
+    // `window_iterator_for_array`.
     while unsafe { SLSWindowIteratorAdvance(&raw const *iterator) } {
+        // SAFETY: `iterator` is valid and positioned on an entry after `SLSWindowIteratorAdvance`.
         let id = unsafe { SLSWindowIteratorGetWindowID(&raw const *iterator) };
+        // SAFETY: `iterator` is valid and positioned on an entry after `SLSWindowIteratorAdvance`.
         let bounds = unsafe { SLSWindowIteratorGetBounds(&raw const *iterator) };
         frames.push((id, irect_from(bounds)));
     }
@@ -740,13 +803,19 @@ fn floating_overlay_window_ids_os() -> Vec<WinID> {
     ) else {
         return Vec::new();
     };
+    // SAFETY: `CGWindowListCopyWindowInfo` returns a `CFArray` of `CFDictionary<CFString, CFType>`
+    // window description entries.
     let array = unsafe { window_list_info.cast_unchecked::<CFDictionary<CFString, CFType>>() };
     array
         .iter()
         .filter_map(|dict| {
             let number = |key: &CFString| dict.get(key)?.downcast::<CFNumber>().ok()?.as_i32();
+            // SAFETY: `kCGWindowNumber` is an immutable CoreGraphics extern static `CFString` key.
             let id = number(unsafe { kCGWindowNumber })?;
+            // SAFETY: `kCGWindowOwnerPID` is an immutable CoreGraphics extern static `CFString`
+            // key.
             let owner = number(unsafe { kCGWindowOwnerPID })?;
+            // SAFETY: `kCGWindowLayer` is an immutable CoreGraphics extern static `CFString` key.
             let level = number(unsafe { kCGWindowLayer })?;
             if excluded_pids.contains(&Some(owner)) {
                 return None;
@@ -756,11 +825,14 @@ fn floating_overlay_window_ids_os() -> Vec<WinID> {
             if !is_floating_or_pip {
                 return None;
             }
+            // SAFETY: `kCGWindowBounds` is an immutable CoreGraphics extern static `CFString` key.
             let bounds = dict
                 .get(unsafe { kCGWindowBounds })?
                 .downcast::<CFDictionary>()
                 .ok()?;
             let mut frame = CGRect::default();
+            // SAFETY: `bounds` is a valid `CFDictionary` and `&raw mut frame` is a valid writable
+            // `CGRect` out-pointer.
             unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds), &raw mut frame) }
                 .then_some(())?;
             let rect = irect_from(frame);
@@ -773,10 +845,14 @@ fn floating_overlay_window_ids_os() -> Vec<WinID> {
 fn window_ids(options: CGWindowListOption) -> Option<Vec<WinID>> {
     let window_list_info = CGWindowListCopyWindowInfo(options, kCGNullWindowID);
     window_list_info.map(|window_info| {
+        // SAFETY: `CGWindowListCopyWindowInfo` returns a `CFArray` of `CFDictionary` entries keyed
+        // by `CFString`, and only `kCGWindowNumber` (whose value is a `CFNumber`) is read.
         let array = unsafe { window_info.cast_unchecked::<CFDictionary<CFString, CFNumber>>() };
         array
             .iter()
             .filter_map(|dict| {
+                // SAFETY: `kCGWindowNumber` is an immutable CoreGraphics extern static `CFString`
+                // key.
                 dict.get(unsafe { kCGWindowNumber })
                     .and_then(|id| id.as_i32())
             })
@@ -806,10 +882,16 @@ fn space_window_list_for_connection(
     let iterator = window_iterator_for_connection(main_cid, spaces, cid, also_minimized)?;
     let count = spaces.len();
     let mut window_list = Vec::with_capacity(count);
+    // SAFETY: `iterator` is a valid retained SkyLight window iterator from
+    // `window_iterator_for_connection`.
     while unsafe { SLSWindowIteratorAdvance(&raw const *iterator) } {
+        // SAFETY: `iterator` is valid and positioned on an entry after `SLSWindowIteratorAdvance`.
         let tags = unsafe { SLSWindowIteratorGetTags(&raw const *iterator) };
+        // SAFETY: `iterator` is valid and positioned on an entry after `SLSWindowIteratorAdvance`.
         let attributes = unsafe { SLSWindowIteratorGetAttributes(&raw const *iterator) };
+        // SAFETY: `iterator` is valid and positioned on an entry after `SLSWindowIteratorAdvance`.
         let parent_wid: WinID = unsafe { SLSWindowIteratorGetParentID(&raw const *iterator) };
+        // SAFETY: `iterator` is valid and positioned on an entry after `SLSWindowIteratorAdvance`.
         let window_id: WinID = unsafe { SLSWindowIteratorGetWindowID(&raw const *iterator) };
 
         trace!(
@@ -833,6 +915,8 @@ fn window_iterator_for_connection(
     let mut set_tags = 0i64;
     let mut clear_tags = 0i64;
     let options = if also_minimized { 0x7 } else { 0x2 };
+    // SAFETY: `main_cid` is a valid SkyLight connection ID, `space_list_ref` is a valid `CFArray`
+    // of space IDs, and `&mut set_tags` / `&mut clear_tags` are valid writable out-pointers.
     let ptr = NonNull::new(unsafe {
         SLSCopyWindowsWithOptionsAndTags(
             main_cid,
@@ -847,6 +931,8 @@ fn window_iterator_for_connection(
         "{}: nullptr returned from SLSCopyWindowsWithOptionsAndTags.",
         function_name!()
     )))?;
+    // SAFETY: `SLSCopyWindowsWithOptionsAndTags` follows the Core Foundation Copy rule, so the
+    // non-null `ptr` is a `+1` retained `CFArray` adopted by `CFRetained::from_raw`.
     let window_list_ref = unsafe { CFRetained::from_raw(ptr) };
 
     let count = window_list_ref.count();
@@ -861,12 +947,18 @@ fn window_iterator_for_connection(
 }
 
 fn window_iterator_for_array(cid: ConnID, windows: &CFArray, count: isize) -> CFRetained<CFType> {
+    // SAFETY: `cid` is a valid SkyLight connection ID, `windows` is a valid `CFArray` of `count`
+    // window IDs, and `SLSWindowQueryWindows` returns a `+1` retained non-null `CFType` query.
     let query =
         unsafe { CFRetained::from_raw(SLSWindowQueryWindows(cid, &raw const *windows, count)) };
+    // SAFETY: `query` is a valid retained query object and `SLSWindowQueryResultCopyWindows`
+    // follows the Copy rule returning a `+1` retained non-null `CFType` iterator.
     unsafe { CFRetained::from_raw(SLSWindowQueryResultCopyWindows(query.deref().into())) }
 }
 
 pub fn window_iterator_for_id(window_id: WinID) -> Option<CFRetained<CFType>> {
+    // SAFETY: `SLSMainConnectionID` takes no arguments and returns this process's SkyLight
+    // connection ID.
     let cid = unsafe { SLSMainConnectionID() };
     let windows = create_array(&[window_id], CFNumberType::SInt32Type).ok()?;
     Some(window_iterator_for_array(cid, &windows, 1))
@@ -959,9 +1051,15 @@ impl BruteforceGate {
     /// Blocks until a scan slot is free, then reserves it until the returned
     /// guard is dropped.
     fn acquire(&self) -> BruteforcePermit<'_> {
-        let mut available = self.available.lock().expect("gate mutex poisoned");
+        let mut available = self
+            .available
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while *available == 0 {
-            available = self.freed.wait(available).expect("gate mutex poisoned");
+            available = self
+                .freed
+                .wait(available)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         *available -= 1;
         BruteforcePermit(self)
@@ -972,7 +1070,11 @@ struct BruteforcePermit<'a>(&'a BruteforceGate);
 
 impl Drop for BruteforcePermit<'_> {
     fn drop(&mut self) {
-        *self.0.available.lock().expect("gate mutex poisoned") += 1;
+        *self
+            .0
+            .available
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
         self.0.freed.notify_one();
     }
 }
@@ -1012,6 +1114,8 @@ pub fn bruteforce_windows(
     };
     CFMutableData::increase_length(data_ref.deref().into(), BUFSIZE);
 
+    // SAFETY: `increase_length` extended `data_ref` to `BUFSIZE` zero-initialized bytes, and
+    // `data_ref` is neither resized nor dropped while `data` is in use.
     let data = unsafe {
         from_raw_parts_mut(
             CFMutableData::mutable_byte_ptr(data_ref.deref().into()),
@@ -1035,6 +1139,9 @@ pub fn bruteforce_windows(
                 // Every call is a synchronous cross-process AX round trip.
                 let bytes = element_id.to_ne_bytes();
                 data[0xc..0xc + bytes.len()].copy_from_slice(&bytes);
+                // SAFETY: `data_ref` holds a `BUFSIZE`-byte remote token buffer and
+                // `_AXUIElementCreateWithRemoteToken` returns a `+1` retained `AXUIElementRef`
+                // (or null), which `AXUIWrapper::from_retained` validates and adopts.
                 let element_ref = AXUIWrapper::from_retained(unsafe {
                     _AXUIElementCreateWithRemoteToken(data_ref.as_ref())
                 })
@@ -1238,6 +1345,7 @@ pub fn note_ax_error(code: accessibility_sys::AXError) {
 ///
 /// `true` if Accessibility privileges are granted, `false` otherwise.
 pub fn check_ax_privilege() -> bool {
+    // SAFETY: `AXIsProcessTrusted` takes no arguments and queries this process's trust state.
     unsafe { AXIsProcessTrusted() }
 }
 
@@ -1247,6 +1355,8 @@ pub fn screen_is_locked() -> bool {
     let Some(session) = objc2_core_graphics::CGSessionCopyCurrentDictionary() else {
         return false;
     };
+    // SAFETY: `CGSessionCopyCurrentDictionary` returns a `CFDictionary` with `CFString` keys and
+    // Core Foundation (`CFType`) values.
     let session = unsafe { session.cast_unchecked::<CFString, CFType>() };
     session
         .get(&CFString::from_static_str("CGSSessionScreenIsLocked"))
@@ -1259,6 +1369,9 @@ pub fn screen_is_locked() -> bool {
 /// Subsequent permission polling must use [`check_ax_privilege`] so the system
 /// dialog is not requested repeatedly while the application waits.
 pub fn request_ax_privilege() -> bool {
+    // SAFETY: `kAXTrustedCheckOptionPrompt` is an immutable Accessibility `CFStringRef` constant
+    // (checked non-null via `as_ref`), `kCFBooleanTrue` is an immutable CoreFoundation singleton,
+    // and `opts` is a valid retained `CFDictionary` for `AXIsProcessTrustedWithOptions`.
     unsafe {
         let (Some(key), Some(val)) = (
             kAXTrustedCheckOptionPrompt.cast::<CFString>().as_ref(),
@@ -1324,6 +1437,8 @@ pub fn reset_ax_privilege() -> bool {
 ///
 /// `true` if separate spaces are enabled, `false` otherwise.
 pub fn check_separate_spaces() -> bool {
+    // SAFETY: `SLSMainConnectionID` returns this process's valid SkyLight connection ID, which is
+    // passed directly to `SLSGetSpaceManagementMode`.
     unsafe {
         let cid = SLSMainConnectionID();
         SLSGetSpaceManagementMode(cid) == 1

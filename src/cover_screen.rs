@@ -89,6 +89,8 @@ pub(crate) fn live_cover_panels(_mtm: MainThreadMarker) -> Vec<SlicePanel> {
                     .layers
                     .iter()
                     .map(|(id, container)| {
+                        // SAFETY: main-thread read of the presentation layer Core Animation
+                        // shows for this live container layer.
                         let shown = unsafe { container.presentationLayer() }
                             .unwrap_or_else(|| container.clone());
                         let rect = global_rect(
@@ -266,6 +268,8 @@ impl Framed {
     fn swap_picture(&mut self, photo: &Photo, size: CGSize) {
         let image: &CFType = &photo.image;
         self.drop_heading();
+        // SAFETY: `photo.image` is a live `CGImage`, which `CALayer::setContents`
+        // accepts as layer contents.
         unsafe { self.picture.setContents(Some(image.as_ref())) };
         self.picture_size = size;
         // Because `picture` is anchored at its top-left `(0, 1)` and its
@@ -631,6 +635,8 @@ impl CoverScreenOS {
         let layer = CALayer::new();
         layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
         layer.setFrame(frame);
+        // SAFETY: callers pass a live `CGImage` (`Photo::image`), which
+        // `CALayer::setContents` accepts as layer contents.
         unsafe { layer.setContents(Some(image.as_ref())) };
         layer.setContentsScale(scale);
         layer
@@ -826,18 +832,23 @@ impl CoverScreen for CoverScreenOS {
                     reply.send(Err(crate::slice_screen::photo_error(error)));
                     return;
                 };
-                let Some(screen) = unsafe { content.displays() }
-                    .iter()
-                    .find(|candidate| unsafe { candidate.displayID() } == display)
-                else {
+                // SAFETY: `content` is a valid `SCShareableContent` from the callback.
+                let displays = unsafe { content.displays() };
+                let Some(screen) = displays.iter().find(|candidate| {
+                    // SAFETY: `candidate` is a valid `SCDisplay` from `content.displays()`.
+                    let id = unsafe { candidate.displayID() };
+                    id == display
+                }) else {
                     reply.send(Err(PhotoError::Failed));
                     return;
                 };
                 // The strip's windows and the engine's own panels stay out.
                 let mut matched = Vec::new();
+                // SAFETY: `content` is a valid `SCShareableContent` from the callback.
                 let left_out = unsafe { content.windows() }
                     .iter()
                     .filter(|window| {
+                        // SAFETY: `window` is a valid `SCWindow` from `content.windows()`.
                         let id = unsafe { window.windowID() };
                         if let Some(&wanted) =
                             excluding.iter().find(|left| left.cast_unsigned() == id)
@@ -845,13 +856,18 @@ impl CoverScreen for CoverScreenOS {
                             matched.push(wanted);
                             true
                         } else {
+                            // SAFETY: `window` is a valid `SCWindow` from `content.windows()`.
                             unsafe { window.owningApplication() }.is_some_and(|app| {
+                                // SAFETY: `app` is a valid `SCRunningApplication` from
+                                // `window.owningApplication()`.
                                 u32::try_from(unsafe { app.processID() }) == Ok(own)
                             })
                         }
                     })
                     .collect::<Vec<Retained<SCWindow>>>();
                 let left_out = NSArray::from_retained_slice(&left_out);
+                // SAFETY: `screen` is a valid `SCDisplay` and `left_out` is a valid
+                // `NSArray<SCWindow>` from `content`.
                 let filter = unsafe {
                     SCContentFilter::initWithDisplay_excludingWindows(
                         SCContentFilter::alloc(),
@@ -874,6 +890,8 @@ impl CoverScreen for CoverScreenOS {
                 );
             },
         );
+        // SAFETY: `found` is an `RcBlock` whose Objective-C copy keeps its captured
+        // state alive until ScreenCaptureKit invokes the completion handler.
         unsafe {
             SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
                 false, false, &found,
@@ -1126,6 +1144,8 @@ impl CoverScreen for CoverScreenOS {
         // fresh picture (e.g. a centered turn back with fractional rounding),
         // leave the old picture and fill untouched so desktop never shows in
         // the overhang; the caller retries next frame once the layer fits.
+        // SAFETY: main-thread read of the presentation layer Core Animation
+        // shows for this live container layer.
         let presented = unsafe { framed.container.presentationLayer() }
             .map_or(target, |shown| shown.bounds().size);
         if presented.width.max(target.width) > picture_size.width + 0.5
@@ -1274,6 +1294,8 @@ fn discrete_steps(
     let values: Retained<NSArray> =
         unsafe { Retained::cast_unchecked(NSArray::from_retained_slice(&values)) };
     let times = NSArray::from_retained_slice(&times);
+    // SAFETY: `values` holds `NSNumber` objects matching the numeric key path, and
+    // `kCAAnimationDiscrete` is an immutable QuartzCore constant.
     unsafe {
         animation.setValues(Some(&values));
         animation.setKeyTimes(Some(&times));
@@ -1294,6 +1316,7 @@ fn keyframes(path: &str, values: &[f64], seconds: f64) -> Retained<CAKeyframeAni
     // SAFETY: an array of numbers is an array of objects.
     let values: Retained<NSArray> =
         unsafe { Retained::cast_unchecked(NSArray::from_retained_slice(&values)) };
+    // SAFETY: `values` holds `NSNumber` objects matching the numeric key path.
     unsafe { animation.setValues(Some(&values)) };
     animation.setDuration(seconds);
     animation

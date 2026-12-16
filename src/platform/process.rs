@@ -278,6 +278,7 @@ impl ProcessHandler {
 
         // Fake launch the existing processes.
         let mut psn = ProcessSerialNumber::default();
+        // SAFETY: `psn` is a valid, aligned `ProcessSerialNumber` initialized to `kNoProcess`.
         while unsafe { GetNextProcess(&raw mut psn) }
             .to_result(function_name!())
             .is_ok()
@@ -285,6 +286,8 @@ impl ProcessHandler {
             self.process_handler(psn, EVENT_APP_LAUNCHED);
         }
 
+        // SAFETY: `GetApplicationEventTarget` has no preconditions and returns the
+        // application's Carbon `EventTargetRef`.
         let target = unsafe { GetApplicationEventTarget() };
         let event_class = u32::from_be_bytes(APPL_CLASS.as_bytes().try_into()?);
         let events = [
@@ -303,8 +306,13 @@ impl ProcessHandler {
         ];
 
         let mut pinned = Box::pin(self);
+        // SAFETY: `get_unchecked_mut` returns a non-null reference, and we only take its
+        // address without moving `self` while it remains pinned until the guard drops.
         let this = unsafe { NonNull::new_unchecked(pinned.as_mut().get_unchecked_mut()) }.as_ptr();
         let mut handler: *const ProcessEventHandler = std::ptr::null();
+        // SAFETY: `target` is the application event target, `events` is a valid `EventTypeSpec`
+        // slice of the given length, `handler` is a valid out-pointer, and `this` stays pinned
+        // until the scope guard calls `RemoveEventHandler` on drop.
         let result = unsafe {
             InstallEventHandler(
                 target,
@@ -327,6 +335,8 @@ impl ProcessHandler {
             pinned,
             Box::new(move |_: Pin<Box<Self>>| {
                 info!("Unregistering process_handler: {handler:?}");
+                // SAFETY: `handler` is the non-null `EventHandlerRef` from `InstallEventHandler`,
+                // removed once here before the pinned `ProcessHandler` is dropped.
                 unsafe { RemoveEventHandler(handler) };
             }),
         ))
@@ -337,9 +347,11 @@ impl ProcessHandler {
         event: *const ProcessEvent,
         this: *const c_void,
     ) -> OSStatus {
-        if let Some(this) = NonNull::new(this.cast_mut())
-            .map(|this| unsafe { this.cast::<ProcessHandler>().as_ref() })
-        {
+        if let Some(this) = NonNull::new(this.cast_mut()).map(|this| {
+            // SAFETY: `this` was registered from a pinned `ProcessHandler` in `start` and
+            // remains valid for shared access until `RemoveEventHandler` runs on drop.
+            unsafe { this.cast::<ProcessHandler>().as_ref() }
+        }) {
             const PARAM: [u8; 4] = *b"psn "; // kEventParamProcessID and typeProcessSerialNumber
             let param_name = u32::from_be_bytes(PARAM);
             let param_type = param_name; // Uses the same FourCharCode as param_name
@@ -349,6 +361,9 @@ impl ProcessHandler {
                 return 0;
             };
 
+            // SAFETY: Carbon invokes this callback on the main thread with a valid `event`,
+            // `psn` has `psn_size` writable bytes, and null `actual_type`/`actual_size`
+            // pointers are allowed.
             let res = unsafe {
                 GetEventParameter(
                     event,
@@ -361,6 +376,7 @@ impl ProcessHandler {
                 )
             };
             if res == 0 {
+                // SAFETY: `event` is a valid Carbon `EventRef` for the duration of the callback.
                 let kind = unsafe { GetEventKind(event) };
                 this.process_handler(psn, kind);
             }
@@ -401,6 +417,8 @@ pub(crate) fn process_started(pid: Pid) -> Option<u64> {
     let mut info = std::mem::MaybeUninit::<KinfoProc>::zeroed();
     let mut size = std::mem::size_of::<KinfoProc>();
     let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    // SAFETY: `name` has 4 valid MIB entries, `info` provides `size` writable bytes,
+    // `&raw mut size` is valid, and `newp` is null with length 0.
     let result = unsafe {
         libc::sysctl(
             name.as_mut_ptr(),
@@ -414,6 +432,8 @@ pub(crate) fn process_started(pid: Pid) -> Option<u64> {
     if result != 0 || size != std::mem::size_of::<KinfoProc>() {
         return None;
     }
+    // SAFETY: `info` was zeroed and `sysctl` succeeded with a full `KinfoProc` write;
+    // every bit pattern is valid for `KinfoProc` (`timeval` and `[u8; 632]`).
     let started = unsafe { info.assume_init() }.started;
     let seconds = u64::try_from(started.tv_sec).ok()?;
     let micros = u64::try_from(started.tv_usec).ok()?;

@@ -55,6 +55,7 @@ pub fn is_dark_mode() -> bool {
 
 #[derive(Debug)]
 pub struct AXUIWrapper;
+// SAFETY: `AXUIWrapper` is a zero-sized opaque wrapper representing CoreFoundation `AXUIElementRef` / `AXObserverRef` objects.
 unsafe impl objc2_core_foundation::Type for AXUIWrapper {}
 
 /// `CFEqual`, which for AX elements compares the UI element they name rather
@@ -82,12 +83,16 @@ impl AXUIWrapper {
     /// Takes ownership of an already-retained CoreFoundation pointer.
     pub fn from_retained<T>(ptr: *mut T) -> Result<CFRetained<Self>> {
         let ptr = Self::from_ptr(ptr)?;
+        // SAFETY: `ptr` is non-null (checked by `from_ptr`) and the caller transfers
+        // an already-retained (+1) CoreFoundation reference.
         Ok(unsafe { CFRetained::from_raw(ptr) })
     }
 
     /// Increments the retain count of a borrowed CoreFoundation pointer.
     pub fn retain<T>(ptr: *mut T) -> Result<CFRetained<Self>> {
         let ptr = Self::from_ptr(ptr)?;
+        // SAFETY: `ptr` is non-null (checked by `from_ptr`) and points to a live
+        // CoreFoundation object borrowed for the duration of `retain()`.
         Ok(unsafe { ptr.as_ref() }.retain())
     }
 }
@@ -170,10 +175,16 @@ pub trait AXUIAttributes {
 impl AXUIAttributes for CFRetained<AXUIWrapper> {
     fn get_attribute<T: Type>(&self, name: &CFRetained<CFString>) -> Result<CFRetained<T>> {
         let mut attribute: *mut CFType = null_mut();
+        // SAFETY: `self` is a retained `AXUIElementRef`, `name` is a live `CFString`,
+        // and `attribute` is a valid out-pointer.
         unsafe { AXUIElementCopyAttributeValue(self.as_ptr(), name, &mut attribute) }
             .to_result(function_name!())?;
         NonNull::new(attribute)
-            .map(|ptr| unsafe { CFRetained::from_raw(ptr.cast()) })
+            .map(|ptr| {
+                // SAFETY: `AXUIElementCopyAttributeValue` succeeded and transferred an owned
+                // (+1 retained) CoreFoundation object matching the caller's attribute type `T`.
+                unsafe { CFRetained::from_raw(ptr.cast()) }
+            })
             .ok_or(Error::InvalidInput(format!(
                 "nullptr while getting attribute {name}.",
             )))
@@ -183,8 +194,10 @@ impl AXUIAttributes for CFRetained<AXUIWrapper> {
 pub fn create_array<T>(values: &[T], cftype: CFNumberType) -> Result<CFRetained<CFArray>> {
     let numbers = values
         .iter()
-        .filter_map(|value: &T| unsafe {
-            CFNumber::new(None, cftype, NonNull::from(value).as_ptr().cast())
+        .filter_map(|value: &T| {
+            // SAFETY: `value` is a live reference matching `cftype`, and
+            // `CFNumber::new` copies its bytes without retaining the pointer.
+            unsafe { CFNumber::new(None, cftype, NonNull::from(value).as_ptr().cast()) }
         })
         .collect::<Vec<_>>();
 
@@ -193,6 +206,8 @@ pub fn create_array<T>(values: &[T], cftype: CFNumberType) -> Result<CFRetained<
         .map(|num| NonNull::from(&**num).as_ptr() as *const c_void)
         .collect::<Vec<_>>();
 
+    // SAFETY: `ptrs` holds `numbers.len()` valid `CFNumber` pointers kept alive by
+    // `numbers` for the call, and `kCFTypeArrayCallBacks` is a static CF constant.
     unsafe {
         CFArray::new(
             None,
@@ -208,7 +223,10 @@ pub fn create_array<T>(values: &[T], cftype: CFNumberType) -> Result<CFRetained<
 }
 
 fn run_loop_source(observer: &AXUIWrapper) -> Option<&CFRunLoopSource> {
+    // SAFETY: `observer` is a live `AXObserverRef` (`AXUIWrapper`).
     let ptr = NonNull::new(unsafe { AXObserverGetRunLoopSource(observer.as_ptr()) })?;
+    // SAFETY: `AXObserverGetRunLoopSource` follows the CoreFoundation Get rule, so the
+    // returned `CFRunLoopSource` remains valid while `observer` is borrowed.
     Some(unsafe { ptr.cast::<CFRunLoopSource>().as_ref() })
 }
 
@@ -252,6 +270,8 @@ pub fn exe_path() -> Option<PathBuf> {
     let mut path_buf = [0_u8; 4096];
 
     let mut path_buf_size = u32::try_from(path_buf.len()).ok()?;
+    // SAFETY: `path_buf` is writable for `path_buf_size` bytes and `path_buf_size`
+    // is a valid in/out pointer for `_NSGetExecutablePath`.
     let path = unsafe { _NSGetExecutablePath(path_buf.as_mut_ptr(), &raw mut path_buf_size) == 0 }
         .then(|| CStr::from_bytes_until_nul(&path_buf).ok())??;
     Some(OsStr::from_bytes(path.to_bytes()).into())
@@ -311,6 +331,8 @@ where
 {
     screens.iter().find_map(|screen| {
         let dict = screen.deviceDescription();
+        // SAFETY: `NSScreenNumber` maps to an `NSNumber` in `deviceDescription`, and
+        // only that key is looked up here.
         let numbers = unsafe { dict.cast_unchecked::<NSString, NSNumber>() };
         let id = numbers.objectForKey(ns_string!("NSScreenNumber"));
         id.is_some_and(|id| id.as_u32() == display_id)
@@ -321,6 +343,10 @@ where
 /// Returns the XDG state file path for `file_name` under the `paneru` prefix.
 #[must_use]
 pub(crate) fn xdg_state_file(file_name: &str) -> PathBuf {
+    #[expect(
+        clippy::expect_used,
+        reason = "startup requires a writable XDG state directory for state.json"
+    )]
     xdg::BaseDirectories::with_prefix("paneru")
         .get_state_file(file_name)
         .expect("XDG state directory should be available")

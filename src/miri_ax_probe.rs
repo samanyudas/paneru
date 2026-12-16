@@ -35,12 +35,21 @@ struct Observation {
 pub fn run() -> Result<()> {
     let probe = Probe::parse_from(std::env::args().skip(1));
     let observation = objc2::rc::autoreleasepool(|_| -> Result<Observation> {
+        // SAFETY: `probe.target_pid` is a validated positive PID; the returned
+        // `AXUIElementRef` is checked for null immediately below.
         let element = unsafe { AXUIElementCreateApplication(probe.target_pid) };
-        let element: CFRetained<CFType> = unsafe {
-            CFRetained::from_raw(NonNull::new(element.cast()).expect("AX application element"))
+        let Some(element_ptr) = NonNull::new(element.cast()) else {
+            return Err(crate::errors::Error::InvalidInput(format!(
+                "AXUIElementCreateApplication returned null for pid {}",
+                probe.target_pid
+            )));
         };
+        // SAFETY: `element_ptr` is non-null and owned per the CoreFoundation Create rule
+        // from `AXUIElementCreateApplication`.
+        let element: CFRetained<CFType> = unsafe { CFRetained::from_raw(element_ptr) };
         let name = CFString::from_static_str(kAXRoleAttribute);
         let mut value = std::ptr::null();
+        // SAFETY: `element` is a live `AXUIElementRef` retained for the duration of the call.
         let messaging_timeout_code = unsafe {
             AXUIElementSetMessagingTimeout(CFRetained::as_ptr(&element).as_ptr().cast(), 1.0)
         };
@@ -48,6 +57,8 @@ pub fn run() -> Result<()> {
             clippy::disallowed_methods,
             reason = "one-shot standalone Accessibility probe CLI targeting a single fixture PID"
         )]
+        // SAFETY: `element` is a live `AXUIElementRef`, `name` is a live `CFString`,
+        // and `value` is a valid out-pointer.
         let read_code = unsafe {
             AXUIElementCopyAttributeValue(
                 CFRetained::as_ptr(&element).as_ptr().cast(),
@@ -56,6 +67,8 @@ pub fn run() -> Result<()> {
             )
         };
         let role = NonNull::new(value.cast_mut()).and_then(|ptr| {
+            // SAFETY: `AXUIElementCopyAttributeValue` transfers ownership (+1 retain)
+            // when it writes a non-null `CFTypeRef` into `value`.
             let value: CFRetained<CFType> = unsafe { CFRetained::from_raw(ptr.cast()) };
             value
                 .downcast::<CFString>()
@@ -66,6 +79,7 @@ pub fn run() -> Result<()> {
             schema_version: 1,
             pid: std::process::id(),
             target_pid: probe.target_pid,
+            // SAFETY: `AXIsProcessTrusted` takes no arguments and is safe to call from any thread.
             trusted: unsafe { AXIsProcessTrusted() },
             messaging_timeout_code,
             read_code,

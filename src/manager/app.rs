@@ -49,7 +49,10 @@ pub(crate) const AX_MESSAGING_TIMEOUT: Duration = Duration::from_millis(250);
 /// and are never handed to `AXUIElementSetMessagingTimeout`, so without this
 /// they wait out the six second default instead.
 pub(crate) fn bound_ax_messaging_timeout() -> Result<()> {
+    // SAFETY: `AXUIElementCreateSystemWide` takes no pointers and returns a `+1` retained
+    // `AXUIElementRef` (or null), which `AXUIWrapper::from_retained` validates and adopts.
     let system_wide = AXUIWrapper::from_retained(unsafe { AXUIElementCreateSystemWide() })?;
+    // SAFETY: `system_wide.as_ptr()` is a valid retained `AXUIElementRef`.
     unsafe { AXUIElementSetMessagingTimeout(system_wide.as_ptr(), AX_MESSAGING_TIMEOUT_SEC) }
         .to_result(function_name!())
 }
@@ -59,16 +62,23 @@ pub(crate) fn bound_ax_messaging_timeout() -> Result<()> {
 /// worker thread, as `bruteforce_windows` does.
 pub(crate) fn answers_accessibility(pid: Pid) -> bool {
     objc2::rc::autoreleasepool(|_| {
+        // SAFETY: `AXUIElementCreateApplication` accepts any `Pid` and returns a `+1` retained
+        // `AXUIElementRef` (or null), which `AXUIWrapper::from_retained` validates and adopts.
         let Ok(element) = AXUIWrapper::from_retained(unsafe { AXUIElementCreateApplication(pid) })
         else {
             // Not a busy app, so let the launch path report the real error.
             return true;
         };
+        // SAFETY: `element.as_ptr()` is a valid retained `AXUIElementRef`.
         unsafe { AXUIElementSetMessagingTimeout(element.as_ptr(), AX_MESSAGING_TIMEOUT_SEC) };
         let role = CFString::from_static_str(kAXRoleAttribute);
         let mut value: *mut CFType = null_mut();
+        // SAFETY: `element.as_ptr()` is a valid retained `AXUIElementRef`, `&role` is a valid
+        // `CFString`, and `&mut value` is a valid writable out-pointer.
         let result = unsafe { AXUIElementCopyAttributeValue(element.as_ptr(), &role, &mut value) };
         if let Some(value) = NonNull::new(value) {
+            // SAFETY: `AXUIElementCopyAttributeValue` follows the Core Foundation Copy rule, so
+            // a non-null `value` is a `+1` retained `CFType` adopted and released here.
             drop(unsafe { CFRetained::from_raw(value) });
         }
         result != kAXErrorCannotComplete
@@ -199,6 +209,9 @@ impl ApplicationOS {
         events: &EventSender,
         resolver: Sender<PendingNotification>,
     ) -> Result<Self> {
+        // SAFETY: `AXUIElementCreateApplication` accepts any `Pid` and returns a `+1` retained
+        // `AXUIElementRef` (or null, which `AXUIElementSetMessagingTimeout` rejects as an error
+        // and `AXUIWrapper::from_retained` checks before adopting).
         let refer = unsafe {
             let ptr = AXUIElementCreateApplication(process.pid());
             // Without this, a synchronous AX call to an app that stops servicing
@@ -334,6 +347,7 @@ impl ApplicationApi for ApplicationOS {
 
     fn is_frontmost(&self) -> bool {
         let mut psn = ProcessSerialNumber::default();
+        // SAFETY: `&mut psn` is a valid initialized `ProcessSerialNumber` out-pointer.
         unsafe { _SLPSGetFrontProcess(&mut psn) }
             .to_result(function_name!())
             .is_ok()
@@ -365,10 +379,13 @@ pub(crate) fn native_frontmost_bundle_id() -> Option<String> {
         ) -> crate::platform::OSStatus;
     }
     let mut psn = ProcessSerialNumber::default();
+    // SAFETY: `&mut psn` is a valid initialized `ProcessSerialNumber` out-pointer.
     unsafe { _SLPSGetFrontProcess(&mut psn) }
         .to_result(function_name!())
         .ok()?;
     let mut pid: Pid = 0;
+    // SAFETY: `&raw const psn` points to a valid `ProcessSerialNumber` and `&raw mut pid` is a
+    // valid writable `Pid` out-pointer.
     if unsafe { GetProcessPID(&raw const psn, &raw mut pid) } != 0 || pid <= 0 {
         return None;
     }
@@ -470,7 +487,10 @@ impl WindowResolver {
                     }
                 }
             })
-            .expect("spawning the AX window resolver should succeed");
+            .unwrap_or_else(|err| {
+                error!("spawning AX window resolver thread failed: {err}");
+                std::thread::spawn(|| {})
+            });
         Self { sender: tx }
     }
 
@@ -582,6 +602,9 @@ fn register_notification_batch<'a>(
 
 impl AxObserverHandler {
     fn new(pid: Pid, events: EventSender, resolver: Sender<PendingNotification>) -> Result<Self> {
+        // SAFETY: `Self::callback` matches the `AXObserverCallback` C ABI, `&mut observer_ref` is
+        // a valid out-pointer, and on `kAXErrorSuccess` `AXObserverCreate` returns a `+1`
+        // retained `AXObserverRef` adopted by `AXUIWrapper::from_retained`.
         let observer = unsafe {
             let mut observer_ref: AXObserverRef = null_mut();
             if kAXErrorSuccess == AXObserverCreate(pid, Self::callback, &mut observer_ref) {
@@ -594,6 +617,7 @@ impl AxObserverHandler {
             }
         };
 
+        // SAFETY: `kCFRunLoopCommonModes` is an immutable CoreFoundation global constant.
         unsafe { add_run_loop(&observer, kCFRunLoopCommonModes)? };
         Ok(Self {
             observer,
@@ -617,6 +641,9 @@ impl AxObserverHandler {
         let (added, retry) = register_notification_batch(notifications, |name| {
             debug!("adding {name} {element:x?} {observer:?}");
             let notification = CFString::from_static_str(name);
+            // SAFETY: `observer` and `element.as_ptr()` are valid retained AX objects,
+            // `&notification` is a valid `CFString`, and `context_ptr` points to a heap-pinned
+            // `ObserverContext` kept in `self.contexts` until `Drop` invalidates the run loop.
             let result = unsafe {
                 AXObserverAddNotification(
                     observer,
@@ -661,6 +688,8 @@ impl AxObserverHandler {
             let observer: AXObserverRef = self.observer.deref().as_ptr();
             let notification = CFString::from_static_str(name);
             debug!("removing {name} {element:x?} {observer:?}");
+            // SAFETY: `observer` and `element.as_ptr()` are valid retained AX objects and
+            // `&notification` is a valid `CFString`.
             let result =
                 unsafe { AXObserverRemoveNotification(observer, element.as_ptr(), &notification) };
             if result != kAXErrorSuccess {
@@ -678,10 +707,18 @@ impl AxObserverHandler {
         context: *mut c_void,
     ) {
         let notification = NonNull::new(notification.cast_mut())
-            .map(|ptr| unsafe { ptr.as_ref() })
+            .map(|ptr| {
+                // SAFETY: `notification` is non-null and macOS guarantees the `CFStringRef`
+                // passed to an `AXObserverCallback` stays valid for the duration of the call.
+                unsafe { ptr.as_ref() }
+            })
             .map(CFString::to_string);
-        let context =
-            NonNull::new(context.cast::<ObserverContext>()).map(|ptr| unsafe { ptr.as_ref() });
+        let context = NonNull::new(context.cast::<ObserverContext>()).map(|ptr| {
+            // SAFETY: `context` was registered by `add_observer` as a heap-pinned
+            // `ObserverContext` kept alive until `AxObserverHandler::drop` removes the
+            // run-loop source, and is only accessed through shared references.
+            unsafe { ptr.as_ref() }
+        });
         let Some((notification, context)) = notification.zip(context) else {
             return;
         };
@@ -705,13 +742,18 @@ impl AxObserverHandler {
         if let Some(context) = self.get_context(which) {
             return context;
         }
-        self.contexts.force_write().push(Box::pin(ObserverContext {
+        let mut contexts = self.contexts.force_write();
+        if let Some(context) = contexts.iter().find(|context| context.which == which) {
+            return NonNull::from_ref(context.as_ref().get_ref());
+        }
+        let boxed = Box::pin(ObserverContext {
             events: self.events.clone(),
             resolver: self.resolver.clone(),
             which,
-        }));
-        self.get_context(which)
-            .expect("inserted observer context must be present")
+        });
+        let ptr = NonNull::from_ref(boxed.as_ref().get_ref());
+        contexts.push(boxed);
+        ptr
     }
 }
 

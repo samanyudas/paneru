@@ -130,6 +130,8 @@ impl DimView {
         let this = Self::alloc(mtm).set_ivars(DimViewIvars {
             params: RefCell::new(params),
         });
+        // SAFETY: `this` is freshly allocated on the main thread with initialized ivars,
+        // and `NSView`'s `initWithFrame:` takes `NSRect` and returns `Retained<Self>`.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
@@ -159,6 +161,8 @@ fn make_overlay_window(
     cocoa_frame: NSRect,
     level: OverlayLevel,
 ) -> Retained<NSWindow> {
+    // SAFETY: called on the main thread (`mtm`) with a freshly allocated `NSWindow`
+    // and valid borderless/buffered window parameters.
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -556,6 +560,8 @@ impl DragGlassContentView {
             mark: Cell::new(None),
             symbol,
         });
+        // SAFETY: `this` is freshly allocated on the main thread with initialized ivars,
+        // and `NSView`'s `initWithFrame:` takes `NSRect` and returns `Retained<Self>`.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 }
@@ -720,6 +726,8 @@ impl DragAuraView {
         let this = Self::alloc(mtm).set_ivars(DragAuraViewIvars {
             mark: Cell::new(None),
         });
+        // SAFETY: `this` is freshly allocated on the main thread with initialized ivars,
+        // and `NSView`'s `initWithFrame:` takes `NSRect` and returns `Retained<Self>`.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 }
@@ -1285,6 +1293,9 @@ define_class!(
                 CGFloat::from(state.opacity * 0.95),
             );
 
+            // SAFETY: `defaultParagraphStyle().mutableCopy()` returns an
+            // `NSMutableParagraphStyle`, which implements `setAlignment:` and
+            // `setLineBreakMode:` taking `NSInteger` (`isize`) on the main thread.
             let paragraph_style = unsafe {
                 let style = NSParagraphStyle::defaultParagraphStyle().mutableCopy();
                 let _: () = msg_send![&style, setAlignment: 1isize]; // NSTextAlignmentCenter
@@ -1292,6 +1303,8 @@ define_class!(
                 style
             };
 
+            // SAFETY: `initWithString:attributes:` initializes the freshly allocated
+            // `NSAttributedString` with a valid `NSString` and AppKit attribute dictionary.
             let attr_str: Retained<NSAttributedString> = unsafe {
                 let font_key = NSString::from_str("NSFont");
                 let color_key = NSString::from_str("NSColor");
@@ -1309,6 +1322,8 @@ define_class!(
                 msg_send![alloc, initWithString: &*state.message, attributes: &*attributes]
             };
 
+            // SAFETY: AppKit's `NSStringDrawing` category adds `-[NSAttributedString size]`
+            // returning `NSSize`; called on the main thread during `drawRect:`.
             let text_size: NSSize = unsafe { msg_send![&attr_str, size] };
 
             let text_rect = if is_badge {
@@ -1331,6 +1346,8 @@ define_class!(
                 )
             };
 
+            // SAFETY: AppKit's `NSStringDrawing` category adds `-[NSAttributedString drawInRect:]`
+            // taking `NSRect`; called on the main thread with an active graphics context.
             unsafe {
                 let _: () = msg_send![&attr_str, drawInRect: text_rect];
             };
@@ -1343,6 +1360,8 @@ impl FlashMessageView {
         let this = Self::alloc(mtm).set_ivars(FlashMessageViewIvars {
             state: RefCell::new(state),
         });
+        // SAFETY: `this` is freshly allocated on the main thread with initialized ivars,
+        // and `NSView`'s `initWithFrame:` takes `NSRect` and returns `Retained<Self>`.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
@@ -1377,10 +1396,14 @@ impl FlashMessageManager {
             let keys = [&*font_key];
             let objects = [&*font as &AnyObject];
             let attributes = NSDictionary::from_slices(&keys, &objects);
+            // SAFETY: `initWithString:attributes:` initializes the freshly allocated
+            // `NSAttributedString` with a valid `NSString` and `NSFont` attribute dictionary.
             let attr_str: Retained<NSAttributedString> = unsafe {
                 let alloc = NSAttributedString::alloc();
                 msg_send![alloc, initWithString: &*msg_ns, attributes: &*attributes]
             };
+            // SAFETY: AppKit's `NSStringDrawing` category adds `-[NSAttributedString size]`
+            // returning `NSSize`; `FlashMessageManager` holds `MainThreadMarker`.
             let text_size: NSSize = unsafe { msg_send![&attr_str, size] };
             let width = (text_size.width + 48.0).clamp(140.0, 780.0);
             NSSize::new(width, 64.0)

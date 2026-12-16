@@ -48,7 +48,10 @@ impl Service {
             ))?,
             raw: launchctl::Service::builder()
                 .name(name)
-                .uid(unsafe { libc::getuid() }.to_string())
+                .uid(
+                    // SAFETY: `getuid` has no preconditions and always returns the real user ID.
+                    unsafe { libc::getuid() }.to_string(),
+                )
                 .plist_path(format!(
                     "{home}/Library/LaunchAgents/{name}.plist",
                     home = home_dir.display()
@@ -279,6 +282,7 @@ mod tests {
         if env::var_os(FIXTURE_DIR).is_some() {
             super::Service::request_restart().unwrap();
             let mut status = 0;
+            // SAFETY: `&raw mut status` is a valid, aligned `c_int` out-pointer for `waitpid`.
             let pid = unsafe { libc::waitpid(-1, &raw mut status, 0) };
             assert!(
                 pid > 0,
@@ -336,7 +340,12 @@ mod tests {
     #[test]
     fn restart() {
         if let Some(dir) = env::var_os(FIXTURE_DIR) {
-            let report = format!("{} {}\n", std::process::id(), unsafe { libc::getpgrp() });
+            let report = format!(
+                "{} {}\n",
+                std::process::id(),
+                // SAFETY: `getpgrp` has no preconditions and returns the process group ID.
+                unsafe { libc::getpgrp() }
+            );
             fs::write(std::path::Path::new(&dir).join("helper"), report).unwrap();
         }
     }

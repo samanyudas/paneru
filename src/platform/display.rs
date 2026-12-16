@@ -31,7 +31,11 @@ impl DisplayHandler {
     pub(super) fn start(self) -> Result<PinnedDisplayHandler> {
         info!(" Registering display handler");
         let mut pinned = Box::pin(self);
+        // SAFETY: `get_unchecked_mut` returns a non-null reference, and we only take its
+        // address without moving `self` while it remains pinned until the guard drops.
         let this = unsafe { NonNull::new_unchecked(pinned.as_mut().get_unchecked_mut()) }.as_ptr();
+        // SAFETY: `this` points to the pinned `DisplayHandler`, which remains alive until
+        // the scope guard unregisters `Self::callback` on drop.
         let result =
             unsafe { CGDisplayRegisterReconfigurationCallback(Some(Self::callback), this.cast()) };
         if result != CGError::Success {
@@ -43,8 +47,12 @@ impl DisplayHandler {
             pinned,
             Box::new(|mut pin: Pin<Box<Self>>| {
                 info!("Unregistering display handler");
+                // SAFETY: `get_unchecked_mut` returns a non-null reference, and we only take
+                // its address without moving `self`.
                 let this =
                     unsafe { NonNull::new_unchecked(pin.as_mut().get_unchecked_mut()) }.as_ptr();
+                // SAFETY: `Self::callback` and `this` match the registration from `start`,
+                // and `pin` is still alive while unregistering.
                 unsafe {
                     CGDisplayRemoveReconfigurationCallback(Some(Self::callback), this.cast())
                 };
@@ -57,9 +65,11 @@ impl DisplayHandler {
         flags: CGDisplayChangeSummaryFlags,
         context: *mut c_void,
     ) {
-        if let Some(this) =
-            NonNull::new(context).map(|this| unsafe { this.cast::<DisplayHandler>().as_ref() })
-        {
+        if let Some(this) = NonNull::new(context).map(|this| {
+            // SAFETY: `context` was registered from a pinned `DisplayHandler` in `start` and
+            // remains valid for shared access until the guard unregisters this callback.
+            unsafe { this.cast::<DisplayHandler>().as_ref() }
+        }) {
             this.display_handler(display_id, flags);
         } else {
             error!("Zero passed to Display Handler.");

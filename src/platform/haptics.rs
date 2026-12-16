@@ -101,14 +101,18 @@ pub(crate) fn page_changed(_main_thread: MainThreadMarker) {
             .get_or_init(Actuators::open)
             .as_ref()
             .is_some_and(|actuators| {
-                // SAFETY: each device is an actuator `Actuators::open` opened, and
-                // this thread is the only one that uses it.
                 actuators
-                .devices
-                .iter()
-                .filter(|device| unsafe { (actuators.actuate)(**device, ACTUATION, 0, 0.0, 0.0) } == 0)
-                .count()
-                > 0
+                    .devices
+                    .iter()
+                    .filter(|device| {
+                        // SAFETY: each device is an actuator `Actuators::open` opened, and
+                        // this thread is the only one that uses it.
+                        let status =
+                            unsafe { (actuators.actuate)(**device, ACTUATION, 0, 0.0, 0.0) };
+                        status == 0
+                    })
+                    .count()
+                    > 0
             })
     });
     if !actuated {

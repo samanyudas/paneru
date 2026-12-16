@@ -34,11 +34,14 @@ pub fn exit_with_parent(sender: EventSender) {
 
 /// Blocks until process `pid` exits. Returns at once when it is already gone.
 fn wait_for_exit(pid: u32) -> io::Result<()> {
+    // SAFETY: `kqueue()` takes no arguments and returns a new file descriptor or -1.
     let queue = unsafe { libc::kqueue() };
     if queue < 0 {
         return Err(io::Error::last_os_error());
     }
     let result = wait_on_queue(queue, pid);
+    // SAFETY: `queue` is a valid open file descriptor owned exclusively by this function
+    // and closed once here.
     unsafe { libc::close(queue) };
     result
 }
@@ -52,6 +55,8 @@ fn wait_on_queue(queue: libc::c_int, pid: u32) -> io::Result<()> {
         data: 0,
         udata: std::ptr::null_mut(),
     };
+    // SAFETY: `queue` is a valid kqueue fd, `&raw const change` points to one initialized
+    // `kevent`, and eventlist/timeout are null with `nevents == 0`.
     let registered = unsafe {
         libc::kevent(
             queue,
@@ -69,8 +74,12 @@ fn wait_on_queue(queue: libc::c_int, pid: u32) -> io::Result<()> {
             _ => Err(err),
         };
     }
+    // SAFETY: `libc::kevent` is a plain C struct of integer and pointer fields where
+    // all-zeros is a valid representation.
     let mut event = unsafe { std::mem::zeroed::<libc::kevent>() };
     loop {
+        // SAFETY: `queue` is a valid kqueue fd, `&raw mut event` points to one writable
+        // `kevent` slot, and changelist/timeout are null with `nchanges == 0`.
         let count = unsafe {
             libc::kevent(
                 queue,

@@ -2020,7 +2020,10 @@ pub(crate) fn gather_initial_processes(
     };
     let mut initial_processes: Vec<BProcess> = Vec::new();
     loop {
-        match receiver.recv().expect("error reading initial processes") {
+        let Ok(event) = receiver.recv() else {
+            break;
+        };
+        match event {
             Event::ProcessesLoaded => break,
             Event::Exit => {
                 // This run never saw the whole layout, so it must not write

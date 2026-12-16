@@ -101,9 +101,13 @@ impl WindowFilterCache {
                     done(Err(photo_error(error)));
                     return;
                 };
-                let target = unsafe { content.windows() }
-                    .iter()
-                    .find(|candidate| unsafe { candidate.windowID() } == window.cast_unsigned());
+                // SAFETY: `content` is a valid `SCShareableContent` from the callback.
+                let windows = unsafe { content.windows() };
+                let target = windows.iter().find(|candidate| {
+                    // SAFETY: `candidate` is a valid `SCWindow` from `content.windows()`.
+                    let id = unsafe { candidate.windowID() };
+                    id == window.cast_unsigned()
+                });
                 let Some(target) = target else {
                     done(Err(PhotoError::WindowGone));
                     return;
@@ -112,6 +116,8 @@ impl WindowFilterCache {
                     return;
                 }
                 let filter = filter.get_or_init(|| {
+                    // SAFETY: `target` is a valid `SCWindow` from `content.windows()`,
+                    // and `SCContentFilter::alloc()` provides a freshly allocated receiver.
                     Filter(unsafe {
                         SCContentFilter::initWithDesktopIndependentWindow(
                             SCContentFilter::alloc(),
@@ -122,6 +128,8 @@ impl WindowFilterCache {
                 capture(&filter.0, size, scale, options, done.clone());
             },
         );
+        // SAFETY: `found` is an `RcBlock` whose Objective-C copy keeps its captured
+        // state alive until ScreenCaptureKit invokes the completion handler.
         unsafe {
             SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
                 true, false, &found,
@@ -147,6 +155,7 @@ struct Filter(Retained<SCContentFilter>);
 // SAFETY: no one changes a filter after making it, and Apple's own samples
 // share one filter across queues.
 unsafe impl Send for Filter {}
+// SAFETY: `SCContentFilter` is immutable once constructed and safe to share across queues.
 unsafe impl Sync for Filter {}
 
 struct Panel {
@@ -341,6 +350,8 @@ impl SliceScreen for SliceScreenOS {
             return;
         };
         let image: &CFType = &photo.image;
+        // SAFETY: `photo.image` is a live `CGImage`, which `CALayer::setContents`
+        // accepts as layer contents.
         unsafe { layer.setContents(Some(image.as_ref())) };
         panel.crop();
         if !panel.painted {
@@ -435,6 +446,8 @@ pub(crate) fn capture(
             edge_color,
         }));
     });
+    // SAFETY: `filter` and `configuration` are valid ScreenCaptureKit objects, and
+    // `taken` is an `RcBlock` whose Objective-C copy keeps its captures alive until invoked.
     unsafe {
         SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
             filter,
@@ -455,7 +468,11 @@ fn configuration(size: IVec2, scale: f64) -> Retained<SCStreamConfiguration> {
         reason = "bounded non-negative pixel cast"
     )]
     let pixels = |points: i32| (f64::from(points) * scale).round().max(1.0) as usize;
+    // SAFETY: `SCStreamConfiguration::new` takes no arguments and allocates a valid
+    // configuration object.
     let configuration = unsafe { SCStreamConfiguration::new() };
+    // SAFETY: `configuration` is exclusively owned here and `pixels(...)` clamps both
+    // dimensions to at least 1 pixel.
     unsafe {
         configuration.setWidth(pixels(size.x));
         configuration.setHeight(pixels(size.y));
