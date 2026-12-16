@@ -36,21 +36,23 @@ jobs:
         run: sudo xcode-select -s /Library/Developer/CommandLineTools
       - name: Select macOS SDK
         run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
-      - name: Set up sccache (Cloudflare R2)
-        id: sccache
-        uses: ./.github/actions/setup-sccache-r2
-        with:
-          account-id: ${{ vars.R2_ACCOUNT_ID }}
-          bucket: ${{ vars.SCCACHE_R2_BUCKET || 'miri-ci-cache' }}
-          rw-mode: ${{ github.event_name == 'push' && 'READ_WRITE' || 'READ_ONLY' }}
-          access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
       # rust-toolchain.toml selects stable, as it does for rust.yml.
       - run: rustup update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Only pushes save, and pushes run only for miri/v* base branches, so pull requests into a base branch restore its cache.
           save-if: ${{ github.event_name == 'push' }}
+      # Start sccache after rust-cache so RUSTC_WRAPPER does not enter rust-cache's environment key.
+      - name: Set up sccache (Cloudflare R2)
+        id: sccache
+        uses: ./.github/actions/setup-sccache-r2
+        with:
+          account-id: ${{ vars.R2_ACCOUNT_ID }}
+          bucket: ${{ vars.SCCACHE_R2_BUCKET }}
+          rw-mode: ${{ github.event_name == 'push' && 'READ_WRITE' || 'READ_ONLY' }}
+          access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
+          gh-token: ${{ github.token }}
       - run: cargo fmt --check
       # Miri builds the engine without the default lua and vendored features.
       - name: Clippy as Miri builds the engine
@@ -60,11 +62,9 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Compile-check libFuzzer targets
         run: cargo check --manifest-path fuzz/Cargo.toml --locked --bins
-      - name: Show sccache stats
+      - name: Stop sccache and check R2 stats
         if: always() && steps.sccache.outputs.enabled == 'true'
-        run: |
-          "${SCCACHE_PATH:-sccache}" --show-stats
-          "${SCCACHE_PATH:-sccache}" --stop-server || true
+        uses: ./.github/actions/stop-sccache-r2
 
   test-miri:
     name: Tests as Miri builds the engine
@@ -78,26 +78,25 @@ jobs:
         run: sudo xcode-select -s /Library/Developer/CommandLineTools
       - name: Select macOS SDK
         run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+      - run: rustup update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - name: Set up sccache (Cloudflare R2)
         id: sccache
         uses: ./.github/actions/setup-sccache-r2
         with:
           account-id: ${{ vars.R2_ACCOUNT_ID }}
-          bucket: ${{ vars.SCCACHE_R2_BUCKET || 'miri-ci-cache' }}
+          bucket: ${{ vars.SCCACHE_R2_BUCKET }}
           rw-mode: ${{ github.event_name == 'push' && 'READ_WRITE' || 'READ_ONLY' }}
           access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
-      - run: rustup update
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.event_name == 'push' }}
+          gh-token: ${{ github.token }}
       # Miri's .cargo/config.toml builds dependencies at opt-level 1, because each test runs hundreds of Bevy frames.
       - run: cargo test --locked --no-default-features --config 'profile.dev.package."*".opt-level=1'
-      - name: Show sccache stats
+      - name: Stop sccache and check R2 stats
         if: always() && steps.sccache.outputs.enabled == 'true'
-        run: |
-          "${SCCACHE_PATH:-sccache}" --show-stats
-          "${SCCACHE_PATH:-sccache}" --stop-server || true
+        uses: ./.github/actions/stop-sccache-r2
 
   test-default:
     name: Tests with the default features
@@ -111,22 +110,21 @@ jobs:
         run: sudo xcode-select -s /Library/Developer/CommandLineTools
       - name: Select macOS SDK
         run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+      - run: rustup update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - name: Set up sccache (Cloudflare R2)
         id: sccache
         uses: ./.github/actions/setup-sccache-r2
         with:
           account-id: ${{ vars.R2_ACCOUNT_ID }}
-          bucket: ${{ vars.SCCACHE_R2_BUCKET || 'miri-ci-cache' }}
+          bucket: ${{ vars.SCCACHE_R2_BUCKET }}
           rw-mode: ${{ github.event_name == 'push' && 'READ_WRITE' || 'READ_ONLY' }}
           access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
-      - run: rustup update
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.event_name == 'push' }}
+          gh-token: ${{ github.token }}
       - run: cargo test --locked --all-targets --config 'profile.dev.package."*".opt-level=1'
-      - name: Show sccache stats
+      - name: Stop sccache and check R2 stats
         if: always() && steps.sccache.outputs.enabled == 'true'
-        run: |
-          "${SCCACHE_PATH:-sccache}" --show-stats
-          "${SCCACHE_PATH:-sccache}" --stop-server || true
+        uses: ./.github/actions/stop-sccache-r2

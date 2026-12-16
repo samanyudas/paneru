@@ -1,0 +1,47 @@
+name: Stop sccache server and verify R2 stats
+description: Stop the sccache server, clear RUSTC_WRAPPER, and warn if R2 READ_WRITE recorded write or read errors.
+
+# Keep in sync with samanyudas/miri/.github/actions/stop-sccache-r2/action.yml.
+
+runs:
+  using: composite
+  steps:
+    - name: Stop sccache server and check stats
+      shell: bash
+      run: |
+        set -euo pipefail
+        sccache_bin="${SCCACHE_PATH:-}"
+        if [[ -z "$sccache_bin" || ! -x "$sccache_bin" ]]; then
+          exit 0
+        fi
+        stats_json=$("$sccache_bin" --show-stats --stats-format=json 2>/dev/null || true)
+        # --stop-server prints human-readable stats once and shuts down the daemon holding R2 credentials.
+        "$sccache_bin" --stop-server || true
+        echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+        if [[ -n "$stats_json" ]]; then
+          python3 - "$stats_json" "${SCCACHE_S3_RW_MODE:-}" <<'PY'
+        import json, sys
+
+        raw, rw_mode = sys.argv[1], sys.argv[2]
+        data = json.loads(raw)
+        stats = data.get("stats", data)
+
+        def total_counts(value):
+            if isinstance(value, dict):
+                counts = value.get("counts", value)
+                if isinstance(counts, dict):
+                    return sum(int(v) for v in counts.values())
+            return int(value or 0)
+
+        hits = total_counts(stats.get("cache_hits", 0))
+        misses = total_counts(stats.get("cache_misses", 0))
+        writes = int(stats.get("cache_writes", 0))
+        read_errors = int(stats.get("cache_read_errors", 0))
+        write_errors = int(stats.get("cache_write_errors", 0))
+        print(f"sccache summary: mode={rw_mode or 'unknown'} hits={hits} misses={misses} writes={writes} read_errors={read_errors} write_errors={write_errors}")
+        if read_errors > 0:
+            print(f"::warning::sccache R2 reported {read_errors} cache read error(s).")
+        if rw_mode == "READ_WRITE" and (write_errors > 0 or (misses > 0 and writes == 0)):
+            print(f"::warning::sccache R2 READ_WRITE issue: misses={misses}, writes={writes}, write_errors={write_errors}")
+        PY
+        fi
