@@ -1513,6 +1513,43 @@ dependencies = [
 name = "paneru"
 version = "0.5.3"
 dependencies = [
+ "cfg-if",
+ "clap",
+ "ctrlc",
+ "embed_plist",
+ "libc",
+ "mach2",
+ "mlua",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
+ "paneru-bevy",
+ "paneru-engine",
+ "paneru-types",
+ "serde_json",
+ "stdext",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "paneru-bevy"
+version = "0.5.3"
+dependencies = [
+ "bevy_app",
+ "bevy_ecs",
+ "bevy_math",
+ "bevy_platform",
+ "bevy_tasks",
+ "bevy_time",
+ "glam",
+]
+
+[[package]]
+name = "paneru-engine"
+version = "0.5.3"
+dependencies = [
  "accessibility-sys",
  "arc-swap",
  "async-channel",
@@ -1520,12 +1557,9 @@ dependencies = [
  "async-mach-ports",
  "bitflags",
  "block2",
- "cfg-if",
  "clap",
  "crossbeam-channel",
- "ctrlc",
  "derive_more",
- "embed_plist",
  "futures-lite",
  "launchctl",
  "libc",
@@ -1542,6 +1576,7 @@ dependencies = [
  "objc2-quartz-core",
  "objc2-screen-capture-kit",
  "paneru-bevy",
+ "paneru-types",
  "regex",
  "rmp-serde",
  "scopeguard",
@@ -1555,16 +1590,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "paneru-bevy"
+name = "paneru-types"
 version = "0.5.3"
 dependencies = [
- "bevy_app",
- "bevy_ecs",
- "bevy_math",
- "bevy_platform",
- "bevy_tasks",
- "bevy_time",
- "glam",
+ "async-mach-ports",
+ "mlua",
+ "regex",
+ "rmp-serde",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

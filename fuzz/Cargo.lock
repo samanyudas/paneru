@@ -1407,43 +1407,17 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 name = "paneru"
 version = "0.5.3"
 dependencies = [
- "accessibility-sys",
- "arc-swap",
- "async-channel",
- "async-mach-ports",
- "bitflags",
- "block2",
  "cfg-if",
  "clap",
- "crossbeam-channel",
  "ctrlc",
- "derive_more",
  "embed_plist",
- "futures-lite",
- "launchctl",
- "libc",
- "mach2",
- "mockall",
- "notify",
- "num_enum",
  "objc2",
- "objc2-app-kit",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-foundation",
- "objc2-quartz-core",
- "objc2-screen-capture-kit",
  "paneru-bevy",
- "regex",
- "rmp-serde",
- "scopeguard",
- "serde",
+ "paneru-engine",
+ "paneru-types",
  "serde_json",
- "stdext",
- "toml",
  "tracing",
  "tracing-subscriber",
- "xdg",
 ]
 
 [[package]]
@@ -1460,12 +1434,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "paneru-engine"
+version = "0.5.3"
+dependencies = [
+ "accessibility-sys",
+ "arc-swap",
+ "async-channel",
+ "async-mach-ports",
+ "bitflags",
+ "block2",
+ "clap",
+ "crossbeam-channel",
+ "derive_more",
+ "futures-lite",
+ "launchctl",
+ "libc",
+ "mach2",
+ "mockall",
+ "notify",
+ "num_enum",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
+ "objc2-quartz-core",
+ "objc2-screen-capture-kit",
+ "paneru-bevy",
+ "paneru-types",
+ "regex",
+ "rmp-serde",
+ "scopeguard",
+ "serde",
+ "serde_json",
+ "stdext",
+ "toml",
+ "tracing",
+ "xdg",
+]
+
+[[package]]
 name = "paneru-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "paneru",
  "rmp-serde",
+ "serde_json",
+]
+
+[[package]]
+name = "paneru-types"
+version = "0.5.3"
+dependencies = [
+ "async-mach-ports",
+ "regex",
+ "rmp-serde",
+ "serde",
  "serde_json",
 ]
 

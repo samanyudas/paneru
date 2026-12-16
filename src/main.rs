@@ -3,38 +3,35 @@
     reason = "Bevy system and mlua callback signatures are by-value by contract"
 )]
 
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use tracing::{error, info, warn};
+use tracing::{error, warn};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
-mod accessibility_prompt;
-mod client;
-mod commands;
-mod config;
-mod cover_screen;
-mod ecs;
-mod errors;
-mod events;
-#[cfg(feature = "lua")]
-mod lua;
-mod manager;
-mod menubar;
-mod miri_ax_probe;
-mod overlay;
-mod parent_watch;
-mod pasteboard;
-mod platform;
-mod reader;
-mod slice_screen;
-mod util;
+use paneru::types;
+use paneru_engine::accessibility_prompt::{
+    handle_accessibility_setup_action, permission_pane_name, show_accessibility_setup,
+};
+use paneru_engine::client::{self, ClientCommand};
+use paneru_engine::commands;
+use paneru_engine::config;
+use paneru_engine::ecs::setup_bevy_app;
+use paneru_engine::ecs::state::StateQueryKind;
+use paneru_engine::errors::{self, Result};
+use paneru_engine::events::{self, Event, EventSender};
+use paneru_engine::manager::{check_ax_privilege, screen_is_locked};
+use paneru_engine::menubar::MenuBarManager;
+use paneru_engine::miri_ax_probe;
+use paneru_engine::parent_watch;
+use paneru_engine::platform::{self, PlatformCallbacks, service};
+use paneru_engine::reader::CommandReader;
+use paneru_engine::wait_for_unlock;
 
-pub use paneru::types;
-
-#[cfg(test)]
-mod tests;
+use types::script_state::ScriptStateWrite;
+use types::script_value::ScriptValue;
+use types::wire::ScriptStateRequest;
 
 // Miri development builds carry a separate identity, so macOS keeps their
 // Accessibility grant apart from an installed release.
@@ -42,25 +39,6 @@ mod tests;
 embed_plist::embed_info_plist!("../assets/Info.plist");
 #[cfg(feature = "miri-developer")]
 embed_plist::embed_info_plist!("../assets/Info.developer.plist");
-
-use events::{Event, EventSender};
-
-use client::ClientCommand;
-use ecs::state::StateQueryKind;
-use errors::Result;
-use platform::service;
-use reader::CommandReader;
-use types::script_state::ScriptStateWrite;
-use types::script_value::ScriptValue;
-use types::wire::ScriptStateRequest;
-
-use crate::ecs::setup_bevy_app;
-use crate::manager::{check_ax_privilege, screen_is_locked};
-use crate::menubar::MenuBarManager;
-use crate::platform::PlatformCallbacks;
-use accessibility_prompt::{
-    handle_accessibility_setup_action, permission_pane_name, show_accessibility_setup,
-};
 
 #[cfg(feature = "lua")]
 pub const VERSION_STRING: &str = concat!(
@@ -317,32 +295,6 @@ fn wait_for_accessibility(sender: EventSender, receiver: &Receiver<Event>) -> bo
     }
 }
 
-/// Waits while `locked` says the screen is locked, as it is when the service
-/// restarts behind the lock screen: a scan then finds no windows, nothing scans
-/// again on unlock, and the session restore, matching none, would leave the
-/// saved layout to be overwritten by an empty one. `false` if asked to quit.
-fn wait_for_unlock(receiver: &Receiver<Event>, locked: impl Fn() -> bool, poll: Duration) -> bool {
-    if !locked() {
-        return true;
-    }
-    info!("The screen is locked: waiting for it to be unlocked before finding windows.");
-    while locked() {
-        match receiver.recv_timeout(poll) {
-            Ok(
-                Event::Exit
-                | Event::Command {
-                    command: commands::Command::Quit,
-                },
-            )
-            | Err(RecvTimeoutError::Disconnected) => return false,
-            Ok(event) => warn!(?event, "ignoring event while the screen is locked"),
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-    }
-    info!("The screen is unlocked.");
-    true
-}
-
 impl QueryCmd {
     fn kind(&self) -> StateQueryKind {
         match self {
@@ -442,9 +394,11 @@ fn maybe_warn_deprecated_options_for_service(subcmd: &SubCmd) {
 
 #[cfg(test)]
 mod exit_code_tests {
-    use super::exit_code_from_app_exit;
-    use crate::manager::PERMISSION_REVOKED_EXIT_CODE;
+    use super::{Paneru, SubCmd, exit_code_from_app_exit};
     use bevy::app::AppExit;
+    use clap::Parser;
+    use objc2_foundation::NSBundle;
+    use paneru_engine::manager::{PERMISSION_REVOKED_EXIT_CODE, accessibility_reset_command};
     use std::process::ExitCode;
 
     #[test]
@@ -457,6 +411,39 @@ mod exit_code_tests {
         assert_ne!(
             exit_code_from_app_exit(AppExit::from_code(PERMISSION_REVOKED_EXIT_CODE)),
             ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn showmenu_is_a_direct_subcommand() {
+        let cli = Paneru::try_parse_from(["paneru", "showmenu"]).unwrap();
+        assert!(matches!(cli.subcmd, Some(SubCmd::ShowMenu)));
+        assert!(Paneru::try_parse_from(["paneru", "showmenu", "extra"]).is_err());
+    }
+
+    #[test]
+    fn accessibility_reset_targets_embedded_bundle_identity() {
+        let bundle_id = NSBundle::mainBundle()
+            .bundleIdentifier()
+            .expect("the engine test binary embeds its bundle identity")
+            .to_string();
+        #[cfg(not(feature = "miri-developer"))]
+        let embedded_plist = include_str!("../assets/Info.plist");
+        #[cfg(feature = "miri-developer")]
+        let embedded_plist = include_str!("../assets/Info.developer.plist");
+        assert!(embedded_plist.contains(&format!("<string>{bundle_id}</string>")));
+
+        #[cfg(not(feature = "miri-developer"))]
+        assert_eq!(bundle_id, "io.github.samanyudas.miri.engine");
+        #[cfg(feature = "miri-developer")]
+        assert_eq!(bundle_id, "io.github.samanyudas.miri.dev.engine");
+
+        let command = accessibility_reset_command(Some(&bundle_id))
+            .expect("the runtime bundle identity permits a scoped reset");
+        assert_eq!(command.get_program(), "/usr/bin/tccutil");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["reset", "Accessibility", bundle_id.as_str()]
         );
     }
 }

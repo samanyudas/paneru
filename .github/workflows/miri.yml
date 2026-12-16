@@ -82,7 +82,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' }}
-      # Miri's .cargo/config.toml builds dependencies at opt-level 1, because each test runs hundreds of Bevy frames.
+      # Build external dependencies (Bevy, objc2, etc.) at opt-level 1 because each test runs hundreds of Bevy frames,
+      # while keeping paneru-engine and the parallel integration test binaries at opt-level 0 for fast test compilation.
       - run: cargo test --locked --no-default-features --config 'profile.dev.package."*".opt-level=1'
 
   test-default:
