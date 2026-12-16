@@ -2708,3 +2708,668 @@ fn prop_argv_parser_totality_and_canonical_round_trip() {
         }
     }
 }
+
+// ============================================================================
+// Tier 3: Multi-display reconcile, refusal, and session state round-trip
+// ============================================================================
+
+fn random_saved_window(
+    rng: &mut SplitMix64,
+    id: i32,
+    with_max: bool,
+) -> crate::ecs::state::SavedWindow {
+    use crate::ecs::layout::{ViewportAnchor, ViewportShare};
+    use crate::ecs::state::{SavedMaximize, SavedStackHome, SavedWindow};
+    use crate::platform::ProcessSerialNumber;
+
+    let maximized = with_max.then(|| SavedMaximize {
+        width: ViewportShare::of(rng.range_i32(200, 1024), 1024),
+        height: ViewportShare::of(rng.range_i32(200, 1024), 1024),
+        anchor: match rng.usize(3) {
+            0 => ViewportAnchor::Left,
+            1 => ViewportAnchor::Right,
+            _ => ViewportAnchor::Center(ViewportShare::of(rng.range_i32(100, 924), 1024)),
+        },
+        stack: rng.bool().then(|| SavedStackHome {
+            mates: vec![id + 100, id + 101],
+            slot: rng.usize(3),
+        }),
+    });
+    SavedWindow {
+        window_id: id,
+        pid: 10 + (id % 5),
+        psn: ProcessSerialNumber {
+            high: 0,
+            low: 1 + (id.unsigned_abs() % 50),
+        },
+        bundle_id: format!("com.example.app{}", id % 4),
+        title: format!("Window {id}"),
+        identifier: format!("win-{id}"),
+        role: "AXWindow".to_owned(),
+        subrole: "AXStandardWindow".to_owned(),
+        maximized,
+        width: (!with_max && rng.bool()).then(|| ViewportShare::of(rng.range_i32(240, 1024), 1024)),
+    }
+}
+
+fn random_paneru_state(rng: &mut SplitMix64, case: usize) -> crate::ecs::state::PaneruState {
+    use crate::ecs::state::{
+        PaneruState, SavedColumn, SavedDisplay, SavedRect, SavedStackItem, SavedStrip, SavedView,
+        SavedWorkspace,
+    };
+
+    let mut next_id = 1i32;
+    let display_count = 1 + rng.usize(3);
+    let mut displays = Vec::with_capacity(display_count);
+    let mut workspaces = Vec::with_capacity(display_count);
+
+    for d in 0..display_count {
+        let display_id = u32::try_from(d + 1).unwrap();
+        let ws_id = u64::try_from((d + 1) * 10).unwrap();
+        displays.push(SavedDisplay {
+            display_id,
+            bounds: SavedRect {
+                min_x: i32::try_from(d).unwrap() * 1440,
+                min_y: 0,
+                max_x: i32::try_from(d + 1).unwrap() * 1440,
+                max_y: 900,
+            },
+            active: d == 0,
+            workspace_ids: vec![ws_id],
+            display_uuid: rng.bool().then(|| format!("UUID-DISPLAY-{display_id}")),
+        });
+
+        let col_count = rng.usize(5);
+        let mut columns = Vec::with_capacity(col_count);
+        for _ in 0..col_count {
+            let col = match rng.usize(4) {
+                0 => {
+                    let id = next_id;
+                    next_id += 1;
+                    let with_max = rng.bool();
+                    SavedColumn::Single(random_saved_window(rng, id, with_max))
+                }
+                1 => {
+                    let items = (0..=rng.usize(3))
+                        .map(|_| {
+                            if rng.bool() {
+                                let id = next_id;
+                                next_id += 1;
+                                SavedStackItem::Single(random_saved_window(rng, id, false))
+                            } else {
+                                let tabs = (0..2)
+                                    .map(|_| {
+                                        let id = next_id;
+                                        next_id += 1;
+                                        random_saved_window(rng, id, false)
+                                    })
+                                    .collect();
+                                SavedStackItem::Tabs(tabs)
+                            }
+                        })
+                        .collect();
+                    SavedColumn::Stack(items)
+                }
+                2 => {
+                    let tabs = (0..=rng.usize(3))
+                        .map(|_| {
+                            let id = next_id;
+                            next_id += 1;
+                            random_saved_window(rng, id, false)
+                        })
+                        .collect();
+                    SavedColumn::Tabs(tabs)
+                }
+                _ => {
+                    let id = next_id;
+                    next_id += 1;
+                    SavedColumn::Fullscreen(random_saved_window(rng, id, false))
+                }
+            };
+            columns.push(col);
+        }
+
+        let view = rng.bool().then(|| SavedView {
+            window_id: 1.max(next_id - 1),
+            x: rng.range_i32(-400, 800),
+        });
+        workspaces.push(SavedWorkspace {
+            workspace_id: ws_id,
+            display_id: Some(display_id),
+            active_virtual_index: Some(0),
+            strips: vec![SavedStrip {
+                virtual_index: 0,
+                columns,
+                view,
+            }],
+        });
+    }
+
+    PaneruState {
+        version: 2,
+        timestamp: 1_700_000_000 + u64::try_from(case).unwrap(),
+        active_display_id: Some(1),
+        displays,
+        workspaces,
+    }
+}
+
+#[test]
+fn prop_state_json_deserializer_totality_and_round_trip() {
+    use crate::ecs::state::PaneruState;
+
+    let mut rng = SplitMix64::new(0x5354_4154_E001);
+    let fragments = [
+        "{",
+        "}",
+        "[",
+        "]",
+        ",",
+        ":",
+        "null",
+        "true",
+        "false",
+        "0",
+        "-1",
+        "2",
+        "99999999999999999999",
+        "1e309",
+        "\"version\"",
+        "\"timestamp\"",
+        "\"active_display_id\"",
+        "\"displays\"",
+        "\"workspaces\"",
+        "\"strips\"",
+        "\"columns\"",
+        "\"Single\"",
+        "\"Stack\"",
+        "\"Tabs\"",
+        "\"Fullscreen\"",
+        "\"view\"",
+        "\"maximized\"",
+        "\"width\"",
+        "\"display_uuid\"",
+        "\"日本語\"",
+        "\"\\u0000\"",
+    ];
+
+    let fuzz_cases = 400 * usize::try_from(prop_multiplier()).unwrap_or(1);
+    for _ in 0..fuzz_cases {
+        let count = 1 + rng.usize(16);
+        let mut payload = String::new();
+        for _ in 0..count {
+            payload.push_str(rng.pick(&fragments));
+        }
+        // Totality: arbitrary malformed or extreme JSON must never panic.
+        let _ = serde_json::from_str::<PaneruState>(&payload);
+    }
+
+    let roundtrip_cases = 100 * usize::try_from(prop_multiplier()).unwrap_or(1);
+    for case in 0..roundtrip_cases {
+        let state = random_paneru_state(&mut rng, case);
+        let encoded = serde_json::to_string(&state).expect("PaneruState serializes to JSON");
+        let decoded: PaneruState =
+            serde_json::from_str(&encoded).expect("PaneruState round-trips through JSON");
+        assert_eq!(
+            decoded, state,
+            "case {case}: PaneruState JSON round-trip diverged"
+        );
+    }
+}
+
+#[derive(Clone, Debug)]
+enum MultiDisplayAction {
+    Focus(Direction),
+    FocusDisplay(Direction),
+    MoveToDisplay(Direction),
+    Stack(Side),
+    Unstack(Side),
+    RescaleExternal { wide: bool, retina: bool },
+    DisconnectAndReconnectExternal,
+    RefusedResize { slot: usize, min_width: Option<i32> },
+    SessionJsonRoundTrip,
+}
+
+fn extract_paneru_state(world: &mut World) -> crate::ecs::state::PaneruState {
+    use crate::ecs::params::Windows;
+    use crate::ecs::state::{PaneruState, SessionStrips};
+    use crate::ecs::{ActiveDisplayMarker, DockPosition};
+    use crate::manager::Application;
+    use bevy::ecs::system::SystemState;
+
+    type Extraction<'w, 's> = SystemState<(
+        SessionStrips<'w, 's>,
+        Query<'w, 's, (&'static Display, Entity, Has<ActiveDisplayMarker>)>,
+        Query<'w, 's, &'static DockPosition>,
+        Res<'w, Config>,
+        Windows<'w, 's>,
+        Query<'w, 's, &'static Application>,
+    )>;
+
+    let mut state: Extraction<'_, '_> = SystemState::new(world);
+    let (strips, displays, docks, config, windows, apps) =
+        state.get(world).expect("world state extractable");
+    PaneruState::extract(&strips, &displays, &docks, &config, &windows, &apps)
+}
+
+fn check_multi_display_invariants(
+    harness: &mut TestHarness,
+    expected_window_ids: &[i32],
+    expected_displays: usize,
+) -> Result<(), String> {
+    let world = harness.world();
+
+    let mut display_entities: HashSet<Entity> = HashSet::new();
+    {
+        let mut dq = world.query_filtered::<Entity, With<Display>>();
+        for entity in dq.iter(world) {
+            display_entities.insert(entity);
+        }
+    }
+    if display_entities.len() != expected_displays {
+        return Err(format!(
+            "display count {} != expected {expected_displays}",
+            display_entities.len()
+        ));
+    }
+
+    let mut live_windows: HashMap<Entity, (i32, IRect, bool)> = HashMap::new();
+    let mut focused_count = 0usize;
+    {
+        let mut wq = world.query::<(Entity, &Window, Has<FocusedMarker>, Has<Unmanaged>)>();
+        for (entity, win, focused, unmanaged) in wq.iter(world) {
+            live_windows.insert(entity, (win.id(), win.frame(), unmanaged));
+            if focused {
+                focused_count += 1;
+            }
+        }
+    }
+    if focused_count > 1 {
+        return Err(format!("multiple FocusedMarker entities ({focused_count})"));
+    }
+
+    let actual_ids: HashSet<i32> = live_windows.values().map(|(id, ..)| *id).collect();
+    let expected_ids: HashSet<i32> = expected_window_ids.iter().copied().collect();
+    if actual_ids != expected_ids {
+        return Err(format!(
+            "live window IDs {actual_ids:?} != expected {expected_ids:?}"
+        ));
+    }
+
+    let mut seen_in_strips: HashSet<Entity> = HashSet::new();
+    {
+        let mut sq = world.query::<(&LayoutStrip, Option<&ChildOf>)>();
+        for (strip, parent) in sq.iter(world) {
+            if let Some(child_of) = parent
+                && !display_entities.contains(&child_of.parent())
+            {
+                return Err(format!(
+                    "strip {} parent {:?} is not a live Display",
+                    strip.id(),
+                    child_of.parent()
+                ));
+            }
+            for (col_idx, col) in strip.columns().enumerate() {
+                let members: Vec<Entity> = col.window_iter().collect();
+                if members.is_empty() {
+                    return Err(format!("empty column {col_idx} in strip {}", strip.id()));
+                }
+                for entity in members {
+                    if !seen_in_strips.insert(entity) {
+                        return Err(format!(
+                            "window entity {entity:?} appears in multiple columns/strips"
+                        ));
+                    }
+                    let Some((win_id, frame, unmanaged)) = live_windows.get(&entity) else {
+                        return Err(format!("dead entity {entity:?} in strip {}", strip.id()));
+                    };
+                    if *unmanaged {
+                        return Err(format!(
+                            "Unmanaged window {win_id} still inside strip {}",
+                            strip.id()
+                        ));
+                    }
+                    if frame.width() <= 0 || frame.height() <= 0 {
+                        return Err(format!("window {win_id} has non-positive frame {frame:?}"));
+                    }
+                }
+            }
+        }
+    }
+
+    for (entity, (win_id, _, unmanaged)) in &live_windows {
+        if !*unmanaged && !seen_in_strips.contains(entity) {
+            return Err(format!(
+                "managed window {win_id} ({entity:?}) orphaned outside every LayoutStrip"
+            ));
+        }
+    }
+
+    let mut stuck = world.query_filtered::<Entity, Or<(With<Scrolling>, With<RepositionMarker>)>>();
+    if stuck.iter(world).next().is_some() {
+        return Err("Scrolling or RepositionMarker stuck after settle".to_owned());
+    }
+
+    Ok(())
+}
+
+fn build_two_display_harness(restored: Option<crate::ecs::state::PaneruState>) -> TestHarness {
+    let ext_bounds = IRect::new(
+        TEST_DISPLAY_WIDTH,
+        0,
+        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+        EXT_DISPLAY_HEIGHT,
+    );
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(1000.0),
+            auto_center: Some(false),
+            focus_follows_mouse: Some(false),
+            ..MainOptions::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let mut harness = TestHarness::new()
+        .with_display(EXT_DISPLAY_ID, ext_bounds, vec![EXT_WORKSPACE_ID])
+        .with_config(config);
+    if let Some(state) = restored {
+        harness = harness.with_state(state);
+    }
+    harness.mock_state.set_display_metadata(
+        TEST_DISPLAY_ID,
+        Some("PROP-BUILTIN-UUID"),
+        Some("Built-in"),
+        true,
+    );
+    harness.mock_state.set_display_metadata(
+        EXT_DISPLAY_ID,
+        Some("PROP-EXT-UUID"),
+        Some("External"),
+        false,
+    );
+    harness.mock_state.set_spaces_follow_frames(true);
+
+    let specs = [
+        (0, TEST_WORKSPACE_ID, IRect::new(0, 20, 450, 720)),
+        (1, TEST_WORKSPACE_ID, IRect::new(450, 20, 900, 720)),
+        (
+            2,
+            EXT_WORKSPACE_ID,
+            IRect::new(TEST_DISPLAY_WIDTH, 20, TEST_DISPLAY_WIDTH + 600, 900),
+        ),
+        (
+            3,
+            EXT_WORKSPACE_ID,
+            IRect::new(TEST_DISPLAY_WIDTH + 600, 20, TEST_DISPLAY_WIDTH + 1200, 900),
+        ),
+    ];
+    for (id, space, frame) in specs {
+        let win = harness
+            .mock_state
+            .spawn_window(TEST_PROCESS_ID, space, id, frame);
+        harness.existed_at_launch([id]);
+        harness.world().trigger(SpawnWindowTrigger(vec![win]));
+    }
+    harness.mock_state.focus_window(0);
+    harness.settle();
+    harness
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential multi-display state-machine driver kept cohesive in one function"
+)]
+fn run_multi_display_actions(actions: &[MultiDisplayAction]) -> Option<String> {
+    let window_ids = [0, 1, 2, 3];
+    let builtin_bounds = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    let mut ext_bounds = IRect::new(
+        TEST_DISPLAY_WIDTH,
+        0,
+        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+        EXT_DISPLAY_HEIGHT,
+    );
+    let mut harness = build_two_display_harness(None);
+
+    let settle_all = |harness: &mut TestHarness| {
+        for _ in 0..8 {
+            harness.advance(Duration::from_millis(120));
+            harness.settle();
+        }
+    };
+    settle_all(&mut harness);
+
+    if let Err(err) = check_multi_display_invariants(&mut harness, &window_ids, 2) {
+        return Some(format!(
+            "initial two-display setup violated invariant: {err}"
+        ));
+    }
+
+    for (step_idx, action) in actions.iter().enumerate() {
+        match *action {
+            MultiDisplayAction::Focus(ref dir) => {
+                harness
+                    .world()
+                    .write_message(window_command(Operation::Focus(dir.clone())));
+            }
+            MultiDisplayAction::FocusDisplay(ref dir) => {
+                harness
+                    .world()
+                    .write_message(window_command(Operation::FocusDisplay(dir.clone())));
+            }
+            MultiDisplayAction::MoveToDisplay(ref dir) => {
+                harness
+                    .world()
+                    .write_message(window_command(Operation::MoveToDisplay(dir.clone())));
+            }
+            MultiDisplayAction::Stack(side) => {
+                harness
+                    .world()
+                    .write_message(window_command(Operation::Stack(side)));
+            }
+            MultiDisplayAction::Unstack(side) => {
+                harness
+                    .world()
+                    .write_message(window_command(Operation::Unstack(side)));
+            }
+            MultiDisplayAction::RescaleExternal { wide, retina } => {
+                ext_bounds = if wide {
+                    IRect::new(
+                        TEST_DISPLAY_WIDTH,
+                        0,
+                        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+                        EXT_DISPLAY_HEIGHT,
+                    )
+                } else {
+                    IRect::new(TEST_DISPLAY_WIDTH, 0, TEST_DISPLAY_WIDTH + 1440, 900)
+                };
+                harness
+                    .mock_state
+                    .set_display_bounds(EXT_DISPLAY_ID, ext_bounds);
+                harness
+                    .mock_state
+                    .set_display_scale(EXT_DISPLAY_ID, if retina { 2.0 } else { 1.0 });
+                harness
+                    .world()
+                    .write_message(crate::events::Event::DisplayResized {
+                        display_id: EXT_DISPLAY_ID,
+                    });
+            }
+            MultiDisplayAction::DisconnectAndReconnectExternal => {
+                harness
+                    .world()
+                    .write_message(crate::events::Event::DisplayConfigured {
+                        display_id: EXT_DISPLAY_ID,
+                    });
+                harness.advance(Duration::from_millis(20));
+                harness.mock_state.remove_display(EXT_DISPLAY_ID);
+                for &id in &window_ids {
+                    if harness.mock_state.space_of(id) == EXT_WORKSPACE_ID {
+                        harness.mock_state.update_window(id, |w| {
+                            let width = w.frame.width().min(builtin_bounds.width());
+                            let height = w.frame.height().min(builtin_bounds.height() - 20);
+                            w.frame = IRect::new(0, 20, width, 20 + height);
+                        });
+                    }
+                }
+                harness.mock_state.add_display(
+                    TEST_DISPLAY_ID,
+                    builtin_bounds,
+                    vec![TEST_WORKSPACE_ID, EXT_WORKSPACE_ID],
+                );
+                harness
+                    .world()
+                    .write_message(crate::events::Event::DisplayRemoved {
+                        display_id: EXT_DISPLAY_ID,
+                    });
+                harness.advance(Duration::from_secs(2));
+                settle_all(&mut harness);
+                if let Err(err) = check_multi_display_invariants(&mut harness, &window_ids, 1) {
+                    return Some(format!(
+                        "step {step_idx} ({action:?}) while disconnected: {err}"
+                    ));
+                }
+
+                // Replug external display and return its Space.
+                harness
+                    .world()
+                    .write_message(crate::events::Event::DisplayConfigured {
+                        display_id: EXT_DISPLAY_ID,
+                    });
+                harness.advance(Duration::from_millis(20));
+                harness
+                    .mock_state
+                    .add_display(EXT_DISPLAY_ID, ext_bounds, vec![EXT_WORKSPACE_ID]);
+                harness.mock_state.add_display(
+                    TEST_DISPLAY_ID,
+                    builtin_bounds,
+                    vec![TEST_WORKSPACE_ID],
+                );
+                for &id in &window_ids {
+                    if harness.mock_state.space_of(id) == EXT_WORKSPACE_ID {
+                        harness.mock_state.update_window(id, |w| {
+                            let width = w.frame.width();
+                            let height = w.frame.height();
+                            w.frame = IRect::new(
+                                ext_bounds.min.x,
+                                20,
+                                ext_bounds.min.x + width,
+                                20 + height,
+                            );
+                        });
+                    }
+                }
+                harness
+                    .world()
+                    .write_message(crate::events::Event::DisplayAdded {
+                        display_id: EXT_DISPLAY_ID,
+                    });
+                harness.advance(Duration::from_secs(2));
+            }
+            MultiDisplayAction::RefusedResize { slot, min_width } => {
+                let id = window_ids[slot % window_ids.len()];
+                harness.mock_state.update_window(id, |w| {
+                    w.minimum_size = min_width.map(|w_px| Size::new(w_px, 0));
+                });
+                harness.mock_state.focus_window(id);
+                harness.settle();
+                harness
+                    .world()
+                    .write_message(window_command(Operation::SetWidth(0.35)));
+            }
+            MultiDisplayAction::SessionJsonRoundTrip => {
+                let extracted = extract_paneru_state(harness.world());
+                let json = match serde_json::to_string(&extracted) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        return Some(format!("step {step_idx}: state encode failed: {err}"));
+                    }
+                };
+                let decoded: crate::ecs::state::PaneruState = match serde_json::from_str(&json) {
+                    Ok(state) => state,
+                    Err(err) => {
+                        return Some(format!("step {step_idx}: state decode failed: {err}"));
+                    }
+                };
+                if decoded.version != extracted.version
+                    || decoded.displays != extracted.displays
+                    || decoded.workspaces.len() != extracted.workspaces.len()
+                {
+                    return Some(format!(
+                        "step {step_idx}: PaneruState JSON round-trip lost structure"
+                    ));
+                }
+            }
+        }
+
+        settle_all(&mut harness);
+        if let Err(err) = check_multi_display_invariants(&mut harness, &window_ids, 2) {
+            return Some(format!("step {step_idx} ({action:?}): {err}"));
+        }
+    }
+
+    // End-of-seed session save + JSON reload into a fresh two-display world.
+    let saved = extract_paneru_state(harness.world());
+    let json = match serde_json::to_string(&saved) {
+        Ok(text) => text,
+        Err(err) => return Some(format!("final session encode failed: {err}")),
+    };
+    let restored: crate::ecs::state::PaneruState = match serde_json::from_str(&json) {
+        Ok(state) => state,
+        Err(err) => return Some(format!("final session decode failed: {err}")),
+    };
+    let mut fresh = build_two_display_harness(Some(restored));
+    settle_all(&mut fresh);
+    if let Err(err) = check_multi_display_invariants(&mut fresh, &window_ids, 2) {
+        return Some(format!("session restore violated invariant: {err}"));
+    }
+
+    None
+}
+
+#[test]
+fn prop_ecs_multi_display_reconcile_refusal_and_restore_invariants() {
+    let seeds = 12 * prop_multiplier();
+    for seed in 0..seeds {
+        let mut rng = SplitMix64::new(0x4D55_4C54_D150 ^ seed);
+        let actions: Vec<MultiDisplayAction> = (0..14)
+            .map(|_| match rng.usize(10) {
+                0 => MultiDisplayAction::Focus(if rng.bool() {
+                    Direction::East
+                } else {
+                    Direction::West
+                }),
+                1 => MultiDisplayAction::FocusDisplay(if rng.bool() {
+                    Direction::East
+                } else {
+                    Direction::West
+                }),
+                2 | 3 => MultiDisplayAction::MoveToDisplay(if rng.bool() {
+                    Direction::East
+                } else {
+                    Direction::West
+                }),
+                4 => MultiDisplayAction::Stack(if rng.bool() { Side::West } else { Side::East }),
+                5 => MultiDisplayAction::Unstack(if rng.bool() { Side::West } else { Side::East }),
+                6 => MultiDisplayAction::RescaleExternal {
+                    wide: rng.bool(),
+                    retina: rng.bool(),
+                },
+                7 => MultiDisplayAction::DisconnectAndReconnectExternal,
+                8 => MultiDisplayAction::RefusedResize {
+                    slot: rng.usize(4),
+                    min_width: rng.bool().then(|| rng.range_i32(550, 750)),
+                },
+                _ => MultiDisplayAction::SessionJsonRoundTrip,
+            })
+            .collect();
+
+        if run_multi_display_actions(&actions).is_some() {
+            let (minimal, reason) = shrink_sequence(&actions, run_multi_display_actions);
+            panic!(
+                "multi-display invariant failed (seed={seed}): {reason}\nminimal actions: {minimal:?}"
+            );
+        }
+    }
+}

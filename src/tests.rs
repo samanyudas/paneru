@@ -16,6 +16,7 @@ mod mouse_warp;
 mod new_window_width;
 mod next_display;
 mod pacing;
+mod perf_budget;
 mod property_invariants;
 mod reconnect;
 mod session_restore;
