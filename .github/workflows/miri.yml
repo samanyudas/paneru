@@ -45,11 +45,19 @@ jobs:
           # Only pushes save, and pushes run only for miri/v* base branches, so pull requests into a base branch restore its cache.
           save-if: ${{ github.event_name == 'push' }}
       - run: cargo fmt --check
+      # `paneru` enables `paneru-engine/test-support` via `[dev-dependencies]`, so `--all-targets`
+      # unifies `test-support` and skips production-only `#[cfg(not(any(test, feature = "test-support")))]`
+      # branches. Lint `--workspace --lib --bins` first to cover production code, then `--all-targets`
+      # to cover tests and `test-support`.
       # Miri builds the engine without the default lua and vendored features.
-      - name: Clippy as Miri builds the engine
+      - name: Clippy production targets as Miri builds the engine
+        run: cargo clippy --locked --no-default-features --workspace --lib --bins -- -D warnings
+      - name: Clippy all targets as Miri builds the engine
         run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       # This repository's AGENTS.md runs Clippy with the default features.
-      - name: Clippy with the default features
+      - name: Clippy production targets with the default features
+        run: cargo clippy --locked --workspace --lib --bins -- -D warnings
+      - name: Clippy all targets with the default features
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Compile-check libFuzzer targets
         run: cargo check --manifest-path fuzz/Cargo.toml --locked --bins

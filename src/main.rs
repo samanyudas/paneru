@@ -180,6 +180,12 @@ fn exit_code_from_app_exit(exit: bevy::app::AppExit) -> std::process::ExitCode {
 /// The main entry point of the `paneru` application.
 /// It sets up logging and dispatches commands accordingly.
 fn main() -> std::process::ExitCode {
+    if paneru_engine::TEST_SUPPORT {
+        eprintln!(
+            "error: paneru binary was compiled with the test-support feature (e.g. via cargo test); rebuild with `cargo build --bin paneru`"
+        );
+        return std::process::ExitCode::FAILURE;
+    }
     match run_main() {
         Ok(code) => code,
         Err(err) => {

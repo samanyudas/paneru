@@ -1,6 +1,6 @@
 [package]
 name = "paneru-engine"
-version = "0.5.3"
+version.workspace = true
 edition = "2024"
 rust-version = "1.97.1"
 license = "AGPL-3.0-or-later AND MIT"

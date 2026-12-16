@@ -1168,6 +1168,10 @@ fn swipe_lands_when_its_display_switches_space() {
 #[derive(Resource, Default)]
 struct Pulses(Vec<Duration>);
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Bevy system parameters are by-value by contract"
+)]
 fn record_pulses(
     mut requests: MessageReader<crate::ecs::focus::PageHapticRequest>,
     time: Res<Time>,

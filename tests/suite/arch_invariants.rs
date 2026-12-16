@@ -92,9 +92,15 @@ fn try_skip_raw_string(bytes: &[u8], idx: &mut usize, line: &mut usize) -> bool 
     true
 }
 
-/// Collects every item-level `#[allow(...)]` attribute span (including multi-line
-/// `rustfmt`-wrapped attributes) as `(1-based start line, flattened attribute body)`.
-fn find_item_allow_attributes(text: &str) -> Vec<(usize, String)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllowKind {
+    Outer,
+    Inner,
+}
+
+/// Collects every `#[allow(...)]` and `#![allow(...)]` attribute span (including
+/// multi-line `rustfmt`-wrapped attributes) as `(1-based start line, kind, flattened body)`.
+fn find_allow_attributes(text: &str) -> Vec<(usize, AllowKind, String)> {
     let mut results = Vec::new();
     let bytes = text.as_bytes();
     let mut idx = 0;
@@ -145,9 +151,16 @@ fn find_item_allow_attributes(text: &str) -> Vec<(usize, String)> {
             }
             continue;
         }
-        if bytes[idx..].starts_with(b"#[allow(") {
+        let found_prefix = if bytes[idx..].starts_with(b"#[allow(") {
+            Some((AllowKind::Outer, "#[allow(".len()))
+        } else if bytes[idx..].starts_with(b"#![allow(") {
+            Some((AllowKind::Inner, "#![allow(".len()))
+        } else {
+            None
+        };
+        if let Some((kind, prefix_len)) = found_prefix {
             let start_line = line;
-            let body_start = idx + "#[allow(".len();
+            let body_start = idx + prefix_len;
             let mut cursor = body_start;
             let mut depth = 1usize;
             while cursor < bytes.len() && depth > 0 {
@@ -164,7 +177,7 @@ fn find_item_allow_attributes(text: &str) -> Vec<(usize, String)> {
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            results.push((start_line, body));
+            results.push((start_line, kind, body));
             idx = cursor;
             continue;
         }
@@ -174,13 +187,18 @@ fn find_item_allow_attributes(text: &str) -> Vec<(usize, String)> {
 }
 
 #[test]
-fn find_item_allow_attributes_handles_multiline_comments_and_strings() {
+fn find_allow_attributes_handles_inner_outer_multiline_comments_and_strings() {
     let sample = r##"
 #![allow(clippy::too_many_arguments)]
 // #[allow(clippy::ignored_comment)]
-/* #[allow(clippy::ignored_block)] */
-const EXAMPLE: &str = "#[allow(clippy::ignored_string)]";
+// #![allow(clippy::ignored_inner_comment)]
+/* #[allow(clippy::ignored_block)] #![allow(clippy::ignored_inner_block)] */
+const EXAMPLE: &str = "#[allow(clippy::ignored_string)] #![allow(clippy::ignored_inner_string)]";
 const QUOTE: char = '"';
+#![allow(
+    clippy::needless_pass_by_value,
+    reason = "inner multiline",
+)]
 #[allow(clippy::single_line)]
 fn a() {}
 #[allow(
@@ -189,14 +207,21 @@ fn a() {}
 )]
 fn b() {}
 "##;
-    let found = find_item_allow_attributes(sample);
+    let found = find_allow_attributes(sample);
     assert_eq!(
         found,
         vec![
-            (7, "clippy::single_line".to_owned()),
+            (2, AllowKind::Inner, "clippy::too_many_arguments".to_owned()),
             (
-                9,
-                "clippy::multi_line, reason = \"still disallowed\",".to_owned()
+                8,
+                AllowKind::Inner,
+                "clippy::needless_pass_by_value, reason = \"inner multiline\",".to_owned(),
+            ),
+            (12, AllowKind::Outer, "clippy::single_line".to_owned()),
+            (
+                14,
+                AllowKind::Outer,
+                "clippy::multi_line, reason = \"still disallowed\",".to_owned(),
             ),
         ]
     );
@@ -353,26 +378,44 @@ fn clippy_suppressions_use_expect_with_reason() {
     files.sort();
     assert!(!files.is_empty(), "expected workspace Rust sources");
 
+    // Only these crate roots and the test-support root may use inner `#![allow(clippy::...)]`.
+    // Outer `#[allow(clippy::...)]` is rejected everywhere in favor of `#[expect(clippy::..., reason = "...")]`.
+    let inner_allowlist = [
+        "crates/paneru-engine/src/lib.rs",
+        "crates/paneru-engine/src/test_support.rs",
+        "crates/paneru-types/src/lib.rs",
+        "src/lib.rs",
+        "src/main.rs",
+    ];
+
     let mut violations = Vec::new();
     for path in files {
         let rel = path.strip_prefix(manifest_dir).unwrap_or(&path);
+        let rel_str = rel.to_string_lossy();
         let text = fs::read_to_string(&path).expect("read src file");
-        // Crate-level `#![allow(...)]` is permitted for feature-dependent lints; item-level
-        // suppressions (single-line or rustfmt multi-line) must use `#[expect(clippy::..., reason = "...")]`.
-        for (line, body) in find_item_allow_attributes(&text) {
-            if body.contains("clippy::") {
-                violations.push(format!(
-                    "{}:{}: use `#[expect(clippy::..., reason = \"...\")]` instead of `#[allow({body})]`",
-                    rel.display(),
-                    line
-                ));
+        for (line, kind, body) in find_allow_attributes(&text) {
+            if !body.contains("clippy::") {
+                continue;
+            }
+            match kind {
+                AllowKind::Outer => {
+                    violations.push(format!(
+                        "{rel_str}:{line}: use `#[expect(clippy::..., reason = \"...\")]` instead of `#[allow({body})]`"
+                    ));
+                }
+                AllowKind::Inner if !inner_allowlist.contains(&rel_str.as_ref()) => {
+                    violations.push(format!(
+                        "{rel_str}:{line}: unallowlisted inner `#![allow({body})]` (use `#[expect(clippy::..., reason = \"...\")]` on the specific item instead)"
+                    ));
+                }
+                AllowKind::Inner => {}
             }
         }
     }
 
     assert!(
         violations.is_empty(),
-        "Raw #[allow(clippy::...)] found:\n{}",
+        "Disallowed Clippy suppressions found:\n{}",
         violations.join("\n")
     );
 }

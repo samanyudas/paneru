@@ -957,7 +957,7 @@ fn leave(
     id: WinID,
     (reveal, leave): (Direction, Direction),
     photo_after: Option<usize>,
-    then: Option<(usize, Direction)>,
+    mut then: Option<(usize, Direction)>,
 ) -> (Vec<Seen>, IRect, TestHarness) {
     harness
         .world()
@@ -978,10 +978,10 @@ fn leave(
             let asked = last_ask(&log, id);
             arrive(&mut harness, id, asked, Ok(photo(8)));
         }
-        if let Some((_, direction)) = then.as_ref().filter(|(after, _)| *after == step) {
+        if let Some((_, direction)) = then.take_if(|(after, _)| *after == step) {
             harness
                 .world()
-                .write_message(command(Operation::Focus(direction.clone())));
+                .write_message(command(Operation::Focus(direction)));
         }
         harness.advance(Duration::from_millis(20));
         let photo = (log.borrow().painted.len() > paints)

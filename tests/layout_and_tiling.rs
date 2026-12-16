@@ -1,11 +1,7 @@
-#![allow(
-    clippy::needless_pass_by_value,
-    reason = "Bevy system and test helper signatures are by-value by contract"
-)]
-
 pub(crate) use paneru_engine::{assert_focused, assert_window_at, assert_window_size};
 pub(crate) use paneru_engine::{commands, config, ecs, events, manager, platform, types, util};
 
+// Keeps Clippy's allow-{unwrap,expect,panic}-in-tests active for suite helpers.
 #[cfg(test)]
 #[path = "suite"]
 mod tests {

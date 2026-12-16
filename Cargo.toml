@@ -12,6 +12,9 @@ default-members = [
   "crates/paneru-engine",
 ]
 
+[workspace.package]
+version = "0.5.3"
+
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 unwrap_used = "deny"
@@ -23,7 +26,7 @@ undocumented_unsafe_blocks = "warn"
 
 [package]
 name = "paneru"
-version = "0.5.3"
+version.workspace = true
 edition = "2024"
 rust-version = "1.97.1"
 description = "A sliding, tiling window manager for MacOS."

@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
-use paneru::types::state::Frame;
-use paneru::types::windowset::{
+use paneru_types::types::state::Frame;
+use paneru_types::types::windowset::{
     ColumnSet, DisplaySet, LayoutOp, RelativeRect, WindowRec, WindowSet, WorkspaceSet,
 };
 

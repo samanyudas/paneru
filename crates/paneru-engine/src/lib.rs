@@ -47,6 +47,10 @@ pub(crate) use test_support as tests;
 pub use bevy;
 pub use paneru_types::types;
 
+/// `true` when `paneru-engine` was compiled with the `test-support` feature
+/// (which substitutes fake clipboard, test keymap, and test platform stubs).
+pub const TEST_SUPPORT: bool = cfg!(feature = "test-support");
+
 /// Waits while `locked` says the screen is locked, as it is when the service
 /// restarts behind the lock screen: a scan then finds no windows, nothing scans
 /// again on unlock, and the session restore, matching none, would leave the
