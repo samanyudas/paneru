@@ -3007,7 +3007,7 @@ pub(super) fn layout_sizes_changed(
 ) {
     let changed_entities = changed_sizes.iter().collect::<EntityHashSet>();
     workspaces.into_iter().for_each(|mut strip| {
-        if strip_has_changed_window(&strip, &changed_entities) {
+        if !strip.is_fullscreen() && strip_has_changed_window(&strip, &changed_entities) {
             strip.set_changed();
         }
     });
@@ -3254,6 +3254,9 @@ pub(super) fn layout_strip_changed(
             measured: &measured,
         };
         for (mut layout_strip, child_of) in &mut changed_strips {
+            if layout_strip.is_fullscreen() {
+                continue;
+            }
             let Ok((display, dock)) = displays.get(child_of.parent()) else {
                 continue;
             };
@@ -3838,6 +3841,9 @@ pub(crate) fn position_layout_strips(
     mut windows: Query<&mut LayoutPosition, (With<Window>, Without<LayoutStrip>)>,
 ) {
     for strip in moved_strips {
+        if strip.is_fullscreen() {
+            continue;
+        }
         for entity in strip.all_windows() {
             if let Ok(mut position) = windows.get_mut(entity) {
                 position.set_changed();
@@ -3914,6 +3920,9 @@ fn position_layout_windows(
     for (strip_entity, layout_strip, Position(strip_position), reposition, swiping, child_of) in
         &workspaces
     {
+        if layout_strip.is_fullscreen() {
+            continue;
+        }
         let snap_settling = snap_guards.iter().any(|guard| guard.strip == strip_entity);
         let strip_target = reposition.map_or(*strip_position, |target| target.0);
         let scroll_delta = strip_target.x - strip_position.x;

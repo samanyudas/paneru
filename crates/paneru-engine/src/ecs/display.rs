@@ -1210,6 +1210,15 @@ fn refresh_strip_layout(
     previous_parent: Option<PreviousParent>,
     focused: Option<Entity>,
 ) {
+    // macOS owns native fullscreen window geometry; rebasing or marking these strips
+    // changed fights the OS and causes frame jitter on display changes.
+    if world.get::<NativeFullscreenMarker>(strip_entity).is_some()
+        || world
+            .get::<LayoutStrip>(strip_entity)
+            .is_some_and(LayoutStrip::is_fullscreen)
+    {
+        return;
+    }
     let Some(display_entity) = world.get::<ChildOf>(strip_entity).map(ChildOf::parent) else {
         return;
     };
