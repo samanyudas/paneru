@@ -627,11 +627,15 @@ impl CoverSlide {
 
     /// The strip x at each [`PATH_STEP`] of the slide, ending on its target.
     fn path(&self) -> Vec<f64> {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "bounded non-negative pixel cast"
+        )]
         let steps = (self.length() / PATH_STEP).ceil().max(1.0) as usize;
         let mut path = (0..steps)
             .map(|step| {
-                #[allow(clippy::cast_precision_loss)]
+                #[expect(clippy::cast_precision_loss, reason = "screen coordinates and counts fit well within floating-point precision")]
                 let at = step as f64 * PATH_STEP;
                 self.x_at(at)
             })
@@ -1246,7 +1250,11 @@ type CoveredStrips<'w, 's> = Query<
 /// gets a new target, and lands the real windows once the pictures do. A
 /// trackpad swipe that starts while the pictures slide or land takes them
 /// over where they show, on the same cover.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Bevy ECS system parameters; cohesive sequential logic"
+)]
 fn cover_strip_moves(
     mut strips: CoveredStrips,
     shown_strips: ShownStrips,
@@ -1688,7 +1696,10 @@ fn start_slide(
 /// frame the layout committed it to, or once it has waited
 /// [`LANDING_TIMEOUT`]. A write can return before its app shows the new
 /// frame, so the cover came down over a window still where it was.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn lift_covers(
     mut strips: Query<(Entity, &LayoutStrip, &mut CoverSlide)>,
     windows: CoverWindows,
@@ -1806,7 +1817,11 @@ type SwipedStrips<'w, 's> = Query<
 /// of its strip ready, moves the pictures with the strip, and lands the
 /// real windows in one step once the swipe settles. Modifier-scroll stays
 /// uncovered: the wheel scrolls in steps that real windows follow well.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Bevy ECS system parameters; cohesive sequential logic"
+)]
 fn cover_swipes(
     mut strips: SwipedStrips,
     shown_strips: ShownStrips,
@@ -2071,7 +2086,10 @@ type MovingCovers<'w, 's> = Query<'w, 's, (), Or<(With<CoverSlide>, With<CoverSw
 /// Asks for the next picture the cover needs, one at a time: a missing or
 /// outgrown one first, then the desktop, then the focused window, then the
 /// oldest.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn refresh_cover_photos(
     shown_strips: ShownStrips,
     moves: MovingCovers,

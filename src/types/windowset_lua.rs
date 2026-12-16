@@ -63,7 +63,10 @@ pub fn returned_ops(returned: &Value) -> mlua::Result<Vec<LayoutOp>> {
 }
 
 impl UserData for WindowSet {
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential state-machine or test logic kept cohesive in one function"
+    )]
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         // --- reading ---------------------------------------------------
 

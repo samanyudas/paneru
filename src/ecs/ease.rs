@@ -697,7 +697,7 @@ mod tests {
         let path = window.run(IVec2::new(1000, 0));
         assert_eq!(path.len(), 15, "{path:?}");
         for (index, at) in path.iter().enumerate() {
-            #[allow(clippy::cast_precision_loss, reason = "a few dozen passes")]
+            #[expect(clippy::cast_precision_loss, reason = "a few dozen passes")]
             let want = 1000.0 * curve((index + 1) as f64 * DT / DURATION);
             // Each pass rounds to whole points from the last.
             assert!(

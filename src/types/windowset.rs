@@ -95,7 +95,10 @@ impl RelativeRect {
     pub fn resolve(self, display: Frame) -> Frame {
         // The clamp is the truncation guard: whatever a script passes lands
         // inside `i32` before the cast, so there is nothing left to truncate.
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "screen coordinates and pixel values are bounded within target integer range"
+        )]
         let scale = |fraction: f64, extent: i32| -> i32 {
             let scaled = fraction * f64::from(extent);
             // Saturating rather than wrapping: a script can pass anything.
@@ -142,7 +145,10 @@ pub enum ColumnKind {
 /// One window, as a script sees it.
 // The four flags are genuinely independent -- a window can be any combination
 // of floating, managed, visible and focused -- so there is no enum hiding here.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat flags mirror serialized state or configuration fields"
+)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowRec {
     pub id: WinID,

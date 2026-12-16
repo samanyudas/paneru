@@ -77,7 +77,10 @@ struct StateBroadcastSignals {
     window_focused: bool,
 }
 
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat flags mirror serialized state or configuration fields"
+)]
 #[derive(Clone, Debug, Default, PartialEq)]
 struct StateBroadcastIntent {
     virtual_workspace_changed: bool,

@@ -13,7 +13,6 @@ use bevy::ecs::world::World;
 use bevy::math::{IRect, IVec2};
 use bevy::platform::collections::HashSet;
 use bevy::time::{Time, Timer, TimerMode};
-use objc2_app_kit::NSScreen;
 use objc2_core_graphics::CGDirectDisplayID;
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -32,9 +31,9 @@ use crate::ecs::{
     SpawnCommandsExt, Timeout, Unmanaged, ViewportMoved,
 };
 use crate::events::Event;
-use crate::manager::{Display, Origin, Size, Window, WindowManager, irect_from};
+use crate::manager::{Display, Origin, Size, Window, WindowManager};
 use crate::platform::{PlatformCallbacks, WorkspaceId};
-use crate::util::{read_screen_property, round_px};
+use crate::util::round_px;
 use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::system::ResMut;
@@ -717,7 +716,11 @@ fn display_change_handler(
 /// macOS may report an empty or incomplete display list during reconfiguration;
 /// applying that transient list would orphan every workspace. A successful
 /// scan refreshes both display ownership and the positions of its strips.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Bevy ECS system parameters; cohesive sequential logic"
+)]
 pub(crate) fn reconcile_displays(
     mut messages: MessageReader<Event>,
     workspaces: Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
@@ -1605,31 +1608,23 @@ fn read_display_properties_trigger(
     };
     let display_id = display.id();
 
-    // NSScreen::screen needs to run in the main thread, thus we run it in a NonSend trigger.
-    let screens = platform.map(|platform| NSScreen::screens(platform.main_thread_marker));
+    // NSScreen::screens needs to run on the main thread, so we query it through the NonSend platform handle.
+    let properties = platform
+        .as_ref()
+        .and_then(|platform| platform.read_screen_properties(display_id));
 
-    if let Some(screens) = &screens {
-        let notch = read_screen_property(screens, display_id, |screen| {
-            let insets = screen.safeAreaInsets();
-            debug!("notch on display {display_id}: {insets:?}");
-            round_px(insets.top)
-        });
-        if let Some(height) = notch {
-            display.set_notch_height(height);
-        }
-        let name = read_screen_property(screens, display_id, |screen| {
-            screen.localizedName().to_string()
-        });
-        if name.is_some() {
-            display.set_name(name);
-        }
+    if let Some(properties) = &properties {
+        debug!(
+            "notch on display {display_id}: {} px",
+            properties.notch_height
+        );
+        display.set_notch_height(properties.notch_height);
+        display.set_name(Some(properties.name.clone()));
     }
 
-    let reported = screens.as_ref().and_then(|screens| {
-        read_screen_property(screens, display_id, |screen| {
-            display.locate_dock(&irect_from(screen.visibleFrame()))
-        })
-    });
+    let reported = properties
+        .as_ref()
+        .map(|properties| display.locate_dock(&properties.visible_frame));
     // A full-screen Space hides the Dock without changing the desktop's work
     // area, so the Dock's frame says nothing about it there.
     let measured = (!window_manager.is_fullscreen_space(display_id))
@@ -1642,7 +1637,7 @@ fn read_display_properties_trigger(
             dock,
         });
     }
-    if screens.is_none() {
+    if platform.is_none() {
         return;
     }
 

@@ -363,7 +363,10 @@ fn flash(to_main: &Sender<FromLua>, message: String, duration: f32) {
 /// main thread goes away.
 // One parameter per channel and per shared cell, all owned by `spawn`;
 // bundling them into a struct would only move the same list elsewhere.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn run(
     source: &LuaSource,
     from_main: &Receiver<ToLua>,

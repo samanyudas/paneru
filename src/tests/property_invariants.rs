@@ -106,7 +106,10 @@ enum StripOp {
     MoveColumn(usize, usize),
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential state-machine or test logic kept cohesive in one function"
+)]
 fn check_strip_invariants(
     strip: &LayoutStrip,
     widths: &HashMap<Entity, i32>,
@@ -347,7 +350,10 @@ fn prop_layout_strip_structural_and_geometry_invariants() {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential state-machine or test logic kept cohesive in one function"
+)]
 fn run_drag_fsm_seed(seed: u64, window: Entity, hit: &impl Fn(Entity, IVec2) -> DropTarget) {
     let base_frame = IRect::new(100, 40, 500, 740);
     let mut rng = SplitMix64::new(0x4452_4147_0000 ^ seed);
@@ -647,7 +653,10 @@ struct Shadow {
     next_id: i32,
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential state-machine or test logic kept cohesive in one function"
+)]
 fn check_world_invariants(
     harness: &mut TestHarness,
     shadow: Option<&Shadow>,

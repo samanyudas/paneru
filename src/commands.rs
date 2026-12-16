@@ -593,7 +593,11 @@ fn active_focus_candidate(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Bevy ECS system parameters; cohesive sequential logic"
+)]
 fn command_move_focus(
     mut messages: MessageReader<Event>,
     windows: Windows,
@@ -1312,7 +1316,10 @@ fn resize_and_clear_native(commands: &mut Commands, entity: Entity, size: Size) 
 
 /// Resizes the focused window to the next or previous preset column width, or
 /// by one `window_resize_step` of the display width.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Bevy ECS system parameters; cohesive sequential logic"
+)]
 fn resize_window(
     mut messages: MessageReader<Event>,
     mut ctx: ParamSet<(WindowCtx, Query<&mut Window, Without<FloatingMaximized>>)>,
@@ -1498,7 +1505,10 @@ fn step_ratio(ratio: f64, direction: ResizeDirection, step: f64, maximum: f64) -
 /// Only stacks are eligible: `binpack_heights` stretches a column's lone member
 /// to the full strip height, so a height written anywhere else is overwritten on
 /// the next layout pass.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Bevy ECS system parameters; cohesive sequential logic"
+)]
 fn resize_window_vertical(
     mut messages: MessageReader<Event>,
     windows: Windows,
@@ -1678,7 +1688,10 @@ type ManageWorkspaces<'w, 's> = Query<
 
 /// Floats a specific tiled window by macOS window ID without depending on focus.
 /// No-op if the window does not exist, is already unmanaged, or is fullscreen.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn float_window_by_id(
     target_id: crate::platform::WinID,
     windows: &Windows,
@@ -1748,7 +1761,10 @@ fn float_window_by_id(
 
 /// Toggles the focused window between managed (tiled) and floating, or floats a
 /// specific window by ID when given [`Operation::FloatId`].
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn manage_window(
     mut messages: MessageReader<Event>,
     windows: Windows,
@@ -2022,7 +2038,11 @@ fn arrival_index(
 /// its strip's end on that side, and crosses only from there. The column
 /// lands at the crossed edge for a plain keyboard step, otherwise right after
 /// the destination's active column, the window `focus_display` would focus there.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Bevy ECS system parameters; cohesive sequential logic"
+)]
 fn to_next_display(
     mut messages: MessageReader<Event>,
     windows: Windows,
@@ -2183,7 +2203,10 @@ fn to_next_display(
 /// An edge focus first focuses its strip's end column on that side, as
 /// `window_focus_first` and `_last` do, and crosses only from there. From a
 /// window outside the strip, such as a floating one, it focuses the end column.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn focus_display(
     mut messages: MessageReader<Event>,
     mut requests: MessageReader<DisplayFocusRequest>,
@@ -2438,7 +2461,6 @@ fn mouse_to_next_display(
 }
 
 /// Distributes heights equally among all windows in the currently focused stack.
-#[allow(clippy::too_many_arguments)]
 fn equalize_column(
     mut messages: MessageReader<Event>,
     current_focus: Single<(&Window, Entity), With<FocusedMarker>>,

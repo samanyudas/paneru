@@ -61,7 +61,10 @@ thread_local! {
 /// The global screen rectangle of a container layer with bottom-left anchor
 /// `(0, 0)` inside a strip layer at `strip_pos`, over `viewport`.
 fn global_rect(viewport: IRect, strip_pos: CGPoint, container: CGRect) -> IRect {
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "screen coordinates and pixel values are bounded within target integer range"
+    )]
     let round = |v: f64| v.round() as i32;
     let min_x = viewport.min.x + round(strip_pos.x + container.origin.x);
     let max_y = viewport.max.y - round(strip_pos.y + container.origin.y);
@@ -206,13 +209,19 @@ fn fill_opacity_steps(
             let mid_share = pair[0] + (pair[1] - pair[0]) * f64::midpoint(sub[0], sub[1]);
             let (wm, hm) = size_at(mid_share);
             let open_mid = wm > w_thresh || hm > h_thresh;
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "screen coordinates and counts fit well within floating-point precision"
+            )]
             let t = ((idx as f64 + sub[0]) / segments as f64).clamp(0.0, 1.0);
             emit(t, open_mid);
         }
         let open_end = w1 > w_thresh || h1 > h_thresh;
         if idx + 1 < segments {
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "screen coordinates and counts fit well within floating-point precision"
+            )]
             let t = ((idx + 1) as f64 / segments as f64).clamp(0.0, 1.0);
             emit(t, open_end);
         }
@@ -501,7 +510,10 @@ fn mask_steps(whole: CGSize, from: CGRect, to: CGRect, shares: &[f64]) -> Vec<(f
     let Some(&first) = shares.first() else {
         return Vec::new();
     };
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "screen coordinates and counts fit well within floating-point precision"
+    )]
     let segments = shares.len().saturating_sub(1).max(1) as f64;
     let mut steps = vec![(0.0, first)];
     for (index, pair) in shares.windows(2).enumerate() {
@@ -519,7 +531,10 @@ fn mask_steps(whole: CGSize, from: CGRect, to: CGRect, shares: &[f64]) -> Vec<(f
             .collect::<Vec<_>>();
         crossings.sort_by(f64::total_cmp);
         crossings.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "screen coordinates and counts fit well within floating-point precision"
+        )]
         let at = |part: f64| (index as f64 + part) / segments;
         for part in crossings {
             steps.push((at(part), start + (end - start) * part));
@@ -586,7 +601,10 @@ impl CoverScreenOS {
     /// The bounds of `display` in global points, if it is connected.
     fn display_bounds(display: CGDirectDisplayID) -> IRect {
         let bounds = objc2_core_graphics::CGDisplayBounds(display);
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "screen coordinates and pixel values are bounded within target integer range"
+        )]
         let point = |value: f64| value.round() as i32;
         IRect::new(
             point(bounds.origin.x),
@@ -961,7 +979,10 @@ impl CoverScreen for CoverScreenOS {
         };
         let origin = f64::from(cover.viewport.min.x);
         let values = path.iter().map(|x| x - origin).collect::<Vec<_>>();
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "screen coordinates and counts fit well within floating-point precision"
+        )]
         let animation = keyframes(
             "position.x",
             &values,
@@ -999,7 +1020,10 @@ impl CoverScreen for CoverScreenOS {
         let Some(cover) = self.covers.get_mut(&display) else {
             return;
         };
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "screen coordinates and counts fit well within floating-point precision"
+        )]
         let duration = step * (shares.len().saturating_sub(1)) as f64;
         let (laid, viewport) = (cover.laid, cover.viewport);
         // A frame in global points, in the strip layer's space.

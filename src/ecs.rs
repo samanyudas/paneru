@@ -164,7 +164,10 @@ type OverlayFocusedMoved<'w, 's> = Query<
 /// # Arguments
 ///
 /// * `app` - The Bevy application to register the systems with.
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential state-machine or test logic kept cohesive in one function"
+)]
 pub fn register_systems(app: &mut bevy::app::App) {
     const CLOSED_WINDOW_CHECK_FREQ: Duration = Duration::from_secs(1);
     const LOW_POWER_MODE_CHECK: Duration = Duration::from_mins(1);
@@ -178,7 +181,6 @@ pub fn register_systems(app: &mut bevy::app::App) {
     strip_cover::register(app);
     slice_input::register(app);
 
-    #[allow(clippy::too_many_arguments)]
     let overlays_dirty = |config: Option<Res<Config>>,
                           theme: Option<Res<SystemTheme>>,
                           mission_control: Option<Res<MissionControlActive>>,
@@ -1440,7 +1442,10 @@ pub(crate) fn run_frame_schedules_inline(app: &mut BevyApp) {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential state-machine or test logic kept cohesive in one function"
+)]
 pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<BevyApp> {
     crate::manager::app::bound_ax_messaging_timeout()?;
 

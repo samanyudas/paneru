@@ -393,7 +393,6 @@ type Toggles<'w, 's> = Query<
 /// Maximizes a window, or restores it when it is maximized. A tiled window
 /// becomes a column of its strip that fills its strip's display. A floating
 /// window fills a display over the layout.
-#[allow(clippy::too_many_arguments)]
 fn toggle_maximize(
     toggle: On<ToggleMaximize>,
     mut windows: Toggles,
@@ -739,7 +738,10 @@ type Held<'w, 's> = Query<
 /// one has an app that refuses the width, as System Settings does. Its
 /// maximize is undone, so it goes back to its column instead of standing at
 /// the left of an empty one, and [`MaximizeRefused`] keeps it there.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn hold_frames(
     mut windows: Held,
     mut strips: Query<(Entity, &mut LayoutStrip, &ChildOf)>,

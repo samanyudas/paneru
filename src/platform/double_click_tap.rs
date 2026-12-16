@@ -125,7 +125,10 @@ impl State {
     /// without a window is matched by its place alone: the engine then finds
     /// the window, and replays a press that was another window's.
     fn in_top_bar(&self, window_id: Option<WinID>, point: CGPoint) -> bool {
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "screen coordinates and pixel values are bounded within target integer range"
+        )]
         let p = IVec2::new(point.x.round() as i32, point.y.round() as i32);
         self.top_bars
             .iter()

@@ -9,11 +9,10 @@ use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{
     Commands, Local, NonSend, NonSendMut, Populated, Query, Res, ResMut, Single,
 };
-use bevy::math::IRect;
+use bevy::math::{IRect, IVec2};
 use bevy::tasks::AsyncComputeTaskPool;
 use bevy::tasks::futures_lite::future;
 use bevy::time::{Time, Timer, TimerMode};
-use objc2_foundation::NSPoint;
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -1085,7 +1084,10 @@ pub(crate) fn push_pumped_event(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(crate) fn pump_events(
     mut exit: MessageWriter<AppExit>,
     mut messages: MessageWriter<Event>,
@@ -1317,7 +1319,11 @@ type NativeWorkspaces<'w, 's> = Query<
     ),
 >;
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "cohesive sequential logic; Bevy ECS system parameters"
+)]
 #[instrument(level = Level::TRACE, skip_all)]
 pub(crate) fn window_frame_update(
     mut messages: MessageReader<Event>,
@@ -1731,7 +1737,6 @@ fn notified_windows(
     notified
 }
 
-#[allow(clippy::too_many_arguments)]
 fn adopt_native_size(
     entity: Entity,
     new_frame: IRect,
@@ -2067,7 +2072,10 @@ type ActiveStripMotion<'w, 's> = Populated<
     With<ActiveWorkspaceMarker>,
 >;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(super) fn update_overlays(
     active_workspace: ActiveStripMotion,
     windows: Windows,
@@ -2081,7 +2089,6 @@ pub(super) fn update_overlays(
     window_manager: Res<WindowManager>,
 ) {
     use crate::overlay::BorderParams;
-    use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     let Some(mut overlay_mgr) = overlay_mgr else {
         return;
@@ -2143,10 +2150,7 @@ pub(super) fn update_overlays(
         let margins = window.margins();
         let origin = frame.min + margins.min;
         let size = frame.size() - margins.min - margins.max;
-        Some(NSRect::new(
-            NSPoint::new(f64::from(origin.x), f64::from(origin.y)),
-            NSSize::new(f64::from(size.x), f64::from(size.y)),
-        ))
+        Some(IRect::from_corners(origin, origin + size))
     };
 
     let border_params = if border_enabled {
@@ -2215,7 +2219,7 @@ pub(super) fn commit_window_frame(
             }
             _ => None,
         };
-        objc2::rc::autoreleasepool(|_| match (position, size) {
+        crate::platform::with_autoreleasepool(|| match (position, size) {
             (Some(position), Some(size)) => {
                 let frame = IRect::from_corners(position.0, position.0 + size);
                 if covered {
@@ -2281,7 +2285,10 @@ pub(super) fn verify_window_position(
 /// and puts every tiled window where [`exit_frame`] says, so none is left
 /// parked off-screen. A window in a strip stays on that strip's display.
 /// Floating, minimized, and hidden windows stay where they are.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(crate) fn cleanup_on_exit(
     mut exit_events: MessageReader<AppExit>,
     mut all_windows: Query<ExitWindow>,
@@ -2548,7 +2555,7 @@ pub(crate) fn update_flash_messages(
 
     let (display, _) = *active_display;
     let bounds = display.bounds();
-    let top_right = NSPoint::new(f64::from(bounds.max.x), f64::from(bounds.min.y));
+    let top_right = IVec2::new(bounds.max.x, bounds.min.y);
 
     // When several FlashMessages coexist (rapid keypresses spawn a fresh
     // one per workspace switch before the previous timer expires), the
@@ -2596,8 +2603,7 @@ pub(crate) fn update_low_power_state(low_power_mode: Option<ResMut<LowPowerMode>
     let Some(mut state) = low_power_mode else {
         return;
     };
-    let process_info = objc2_foundation::NSProcessInfo::processInfo();
-    state.0 = process_info.isLowPowerModeEnabled();
+    state.0 = crate::platform::is_low_power_mode_enabled();
 }
 
 #[instrument(level = Level::DEBUG, skip_all)]
@@ -2682,7 +2688,10 @@ impl ColumnTopCandidate {
 /// only when they share a column, which is what this is repairing, and
 /// [`app_shows_window`] is what tells a background tab from a window the user
 /// can see.
-#[allow(clippy::needless_pass_by_value)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Bevy system or mlua callback signature requires by-value parameter"
+)]
 pub(crate) fn regroup_stray_native_tabs(
     windows: SettledWindows,
     apps: Query<&Application>,
@@ -2892,7 +2901,10 @@ pub(crate) fn detect_tabbed_windows(
 /// and manage them on the fly (e.g., when a user clicks an unmanaged tab or window).
 /// Asks only the app that owns the window: each question blocks this frame
 /// until the app answers, so asking every app lets any busy one freeze it.
-#[allow(clippy::needless_pass_by_value)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Bevy system or mlua callback signature requires by-value parameter"
+)]
 pub(crate) fn auto_discover_unmanaged_focused_windows(
     mut messages: MessageReader<Event>,
     windows: Query<&Window>,

@@ -185,7 +185,10 @@ type ReloadPlacementStrips<'w, 's> = Query<
 /// marker so deminimizing honors the current rules; hidden windows re-evaluate
 /// rules when their app shows again, and native-fullscreen windows are left on
 /// their fullscreen strip.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(super) fn refresh_window_placement(
     windows: ReloadPlacementWindows,
@@ -238,7 +241,10 @@ pub(crate) fn reapply_window_rules(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn apply_window_rules(
     windows: &ReloadPlacementWindows,
     apps: &Query<&Application>,
@@ -438,7 +444,10 @@ pub(crate) fn apply_config_side_effects(
 /// can take the whole Accessibility timeout to answer, and a frame that
 /// waited on it stopped every window. [`answer_front_switch`] reads the
 /// answer.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(super) fn front_switched_trigger(
     mut messages: MessageReader<Event>,
     processes: Query<(&BProcess, Option<&Children>)>,
@@ -580,7 +589,6 @@ const FRONT_SWITCH_ANSWER_SEC: u64 = 2;
 /// Reads the answers to [`FrontSwitchQuestion`]s, and focuses the window each
 /// app named. An app that failed to answer is asked again each frame, until
 /// the question's [`Timeout`] ends.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn answer_front_switch(
     mut questions: Populated<(Entity, &mut FrontSwitchQuestion)>,
     applications: Query<&Application>,
@@ -679,7 +687,11 @@ const WINDOW_FOCUS_ANSWER_SEC: u64 = 2;
 
 /// Applies one `WindowFocused` notification once the app's `focused_window_id`
 /// answer has arrived (or failed).
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Bevy ECS system parameters; cohesive sequential logic"
+)]
 fn apply_window_focus(
     window_id: WinID,
     parent: Entity,
@@ -884,7 +896,11 @@ fn apply_window_focus(
 /// * `global_state` - Focus-follows-mouse and reshuffle flags.
 /// * `ctx` - Window queries, configuration and the command buffer.
 #[instrument(level = Level::DEBUG, skip_all)]
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "cohesive sequential logic; Bevy ECS system parameters"
+)]
 pub(super) fn window_focused_trigger(
     mut messages: MessageReader<Event>,
     applications: Query<&Application>,
@@ -1080,7 +1096,6 @@ pub(super) fn window_focused_trigger(
 ///
 /// * `trigger` - The Bevy event trigger containing the Mission Control event.
 /// * `mission_control_active` - The `MissionControlActive` resource.
-#[allow(clippy::too_many_arguments)]
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 pub(super) fn mission_control_trigger(
     mut messages: MessageReader<Event>,
@@ -1196,7 +1211,10 @@ pub(super) fn application_event_trigger(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn restore_hidden_windows(
     app_entity: Entity,
     app: &Application,
@@ -1243,7 +1261,10 @@ fn restore_hidden_windows(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn hide_departing_windows(
     hidden_departing: &EntityHashSet,
     hidden_order: &[Entity],
@@ -1310,7 +1331,10 @@ fn record_app_visibility(
     final_visibility.insert(pid, visible);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn resolve_app_visibility(
     visibility_order: &[crate::platform::Pid],
     final_visibility: &std::collections::HashMap<crate::platform::Pid, bool>,
@@ -1387,7 +1411,10 @@ fn resolve_app_visibility(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(super) fn dispatch_application_messages(
     mut messages: MessageReader<Event>,
     windows: Windows,
@@ -1473,7 +1500,6 @@ pub(super) fn dispatch_application_messages(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 pub(super) fn window_unmanaged_trigger(
     trigger: On<Add<Unmanaged>>,
@@ -1624,7 +1650,10 @@ fn remember_managed_strip(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 pub(super) fn window_minimized_trigger(
     trigger: On<Add<Unmanaged>>,
@@ -1724,7 +1753,10 @@ type ManagedStrips<'w, 's> = Query<
 /// `column_width` when `preserve_viewport` is true and another focused window
 /// sits at or right of `insertion`. Returns whether another focused window
 /// belongs to `strip`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn insert_preserving_focus(
     strip: &mut LayoutStrip,
     insertion: usize,
@@ -1757,7 +1789,11 @@ fn insert_preserving_focus(
     focused_index.is_some()
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Bevy ECS system parameters; cohesive sequential logic"
+)]
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 pub(super) fn window_managed_trigger(
     trigger: On<Remove<Unmanaged>>,
@@ -2176,7 +2212,10 @@ fn adopt_fresh_handle(window: &mut Window, app: &mut Application, config: &Confi
 /// * `windows` - A query for all windows with their parent.
 /// * `confirmed` - Windows that `confirm_space_departures` found gone.
 /// * `commands` - Bevy commands to despawn entities and trigger events.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(super) fn window_destroyed_trigger(
     mut messages: MessageReader<Event>,
@@ -2298,7 +2337,10 @@ pub(super) fn window_destroyed_trigger(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn hand_off_departing_focus(
     departing: &EntityHashSet,
     fallback_order: &[Entity],
@@ -2489,7 +2531,10 @@ fn pick_tiled_survivor(
 /// Moves focus to a surviving neighbour when a window closes, hides, minimizes,
 /// or its application terminates. Returns `true` when focus was queued for a
 /// surviving window.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn give_away_focus_for_departing(
     entity: Entity,
     departing: &EntityHashSet,
@@ -2590,7 +2635,10 @@ fn give_away_focus_for_departing(
 /// * `active_display` - A query for the active display.
 /// * `main_cid` - The main connection ID resource.
 /// * `commands` - Bevy commands to manage components and trigger events.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(super) fn spawn_window_trigger(
     mut trigger: On<SpawnWindowTrigger>,
@@ -2824,7 +2872,10 @@ const ABOVE_ORDINARY_CHECK: Duration = Duration::from_secs(1);
 /// first: the window gets back the frame it opened with and takes focus once.
 /// A rule that decides whether the window floats still wins. A window that
 /// waits for its check tiles only when the check ends without it floating.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(super) fn recheck_window_level(
     mut checks: Query<(Entity, &mut AboveOrdinaryCheck)>,
     windows: Windows,
@@ -2935,7 +2986,10 @@ pub(super) fn recheck_window_level(
 /// it would have had when it joined its strip. A window that floats or is
 /// minimized by then keeps the width it has, and so does a native tab, and
 /// one whose width changed while it waited, as when the user resized it.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(super) fn size_windows_restore_did_not_match(
     waiting: Query<(Entity, &AwaitsTitleMatch)>,
     restore: Option<Res<crate::ecs::restore::SessionRestore>>,
@@ -3022,7 +3076,10 @@ fn starting_width(
 /// startup `restore` may still match by its title waits for the grace period
 /// to end before it gets the new-window width, so it does not take that width
 /// on the way to its saved one.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn size_new_column(
     entity: Entity,
     window: &Window,
@@ -3146,7 +3203,11 @@ type SpawnStrips<'w, 's> = Query<
 >;
 
 #[instrument(level = Level::DEBUG, skip_all)]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Bevy ECS system parameters; cohesive sequential logic"
+)]
 pub(super) fn apply_window_positions(
     added: Populated<Entity, Added<Window>>,
     mut workspaces: SpawnStrips,
@@ -3465,7 +3526,10 @@ pub(super) fn refresh_configuration_trigger(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(super) fn window_removal_trigger(
     trigger: On<Remove<Window>>,
     windows: Windows,

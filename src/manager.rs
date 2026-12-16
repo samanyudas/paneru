@@ -103,7 +103,10 @@ fn display_backing_scale(id: CGDirectDisplayID) -> f64 {
     if width == 0 || pixel_width == 0 {
         return 1.0;
     }
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "screen coordinates and counts fit well within floating-point precision"
+    )]
     let scale = (pixel_width as f64) / (width as f64);
     if scale.is_finite() && scale > 0.0 {
         scale
@@ -313,10 +316,13 @@ impl WindowManagerApi for WindowManagerOS {
         if count < 1 {
             return vec![];
         }
-        let mut displays = Vec::with_capacity(count.try_into().unwrap());
+        let Ok(len) = usize::try_from(count) else {
+            return vec![];
+        };
+        let mut displays = Vec::with_capacity(len);
         unsafe {
             CGGetActiveDisplayList(count, displays.as_mut_ptr(), &raw mut count);
-            displays.set_len(count.try_into().unwrap());
+            displays.set_len(usize::try_from(count).unwrap_or(0).min(len));
         }
         displays
             .into_iter()
@@ -1254,11 +1260,14 @@ pub fn screen_is_locked() -> bool {
 /// dialog is not requested repeatedly while the application waits.
 pub fn request_ax_privilege() -> bool {
     unsafe {
-        let keys = [kAXTrustedCheckOptionPrompt
-            .cast::<CFString>()
-            .as_ref()
-            .unwrap()];
-        let values = [kCFBooleanTrue.unwrap()];
+        let (Some(key), Some(val)) = (
+            kAXTrustedCheckOptionPrompt.cast::<CFString>().as_ref(),
+            kCFBooleanTrue,
+        ) else {
+            return false;
+        };
+        let keys = [key];
+        let values = [val];
         let opts = CFDictionary::from_slices(&keys, &values);
         AXIsProcessTrustedWithOptions((&raw const *opts).cast())
     }

@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 
-use bevy::math::IRect;
+use bevy::math::{IRect, IVec2};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -212,14 +212,21 @@ impl OverlayManager {
         &mut self,
         dim_opacity: f32,
         dim_color: (f64, f64, f64),
-        focused_abs_cg: Option<NSRect>,
+        focused_abs_cg: Option<IRect>,
         border: Option<&BorderParams>,
     ) {
         let screen_h = primary_screen_height(self.mtm);
         let screens = NSScreen::screens(self.mtm);
 
         // The focused window in Cocoa global coords (shared across all screens).
-        let focused_cocoa = focused_abs_cg.map(|cg| cg_abs_to_cocoa(cg, screen_h));
+        let focused_cocoa = focused_abs_cg.map(|cg| {
+            let size = cg.size();
+            let rect = NSRect::new(
+                NSPoint::new(f64::from(cg.min.x), f64::from(cg.min.y)),
+                NSSize::new(f64::from(size.x), f64::from(size.y)),
+            );
+            cg_abs_to_cocoa(rect, screen_h)
+        });
 
         // A display was added/removed - tear down and rebuild from scratch.
         if self.overlays.len() != screens.len() {
@@ -1355,8 +1362,9 @@ impl FlashMessageManager {
         Self { mtm, window: None }
     }
 
-    #[allow(clippy::cast_precision_loss)]
-    pub fn show(&mut self, message: &str, opacity: f32, top_right_abs_cg: NSPoint) {
+    pub fn show(&mut self, message: &str, opacity: f32, top_right_abs_cg: IVec2) {
+        let top_right_abs_cg =
+            NSPoint::new(f64::from(top_right_abs_cg.x), f64::from(top_right_abs_cg.y));
         let is_badge = message.chars().count() <= 2;
         let screen_h = primary_screen_height(self.mtm);
         let msg_ns = NSString::from_str(message);

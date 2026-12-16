@@ -399,7 +399,10 @@ pub(crate) fn overlay_shape(state: &DragState, snapshot: &LayoutSnapshot) -> Opt
 /// can scroll or switch further left/right), and ramps continuously from `0.0`
 /// (far) to `1.0` (right at the display edge). Never shows between windows in
 /// the middle of the display or when already at the end of the strip.
-#[allow(clippy::cast_precision_loss)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "screen coordinates and counts fit well within floating-point precision"
+)]
 pub(crate) fn edge_glow(state: &DragState, snapshot: &LayoutSnapshot) -> Option<EdgeGlow> {
     let DragState::Dragging(drag) = state else {
         return None;
@@ -1384,7 +1387,10 @@ fn poll_pressed_window(
 
 /// Feeds mouse and window events to [`step`] and applies the drops it asks
 /// for.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(super) fn drag_events(
     mut messages: MessageReader<Event>,
     mut state: ResMut<DragState>,
@@ -1504,7 +1510,10 @@ pub(super) fn drag_events(
 }
 
 /// The drag input `event` makes, if it makes one.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn drag_input(
     event: &Event,
     state: &DragState,
@@ -1691,7 +1700,10 @@ fn pressed_window(
 /// nothing has come for a long time, or the window it holds is gone. A
 /// lost release would otherwise keep [`DragState::holds_window`] true and
 /// stop every later focus from centering its window.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(super) fn drag_watchdog(
     mut state: ResMut<DragState>,
     time: Res<Time>,
@@ -2126,7 +2138,10 @@ fn snapshot_drop_undo(
 /// Undoes a drop when macOS tiles the dropped window instead: the strip and
 /// its sizes go back to how they were before the drop, and the window keeps
 /// focus.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(super) fn undo_tiled_drop(
     mut undo: ResMut<DropUndo>,
     drag_state: Res<DragState>,
@@ -2276,7 +2291,10 @@ fn carried_off(
 /// Moves `window` to `target` in its strip, then sends it to its slot, which
 /// is its old one for [`DropTarget::Home`] and a refusal. `carried` says that
 /// macOS had moved the window off the display the drop puts it on.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn apply_drop(
     window: Entity,
     target: DropTarget,

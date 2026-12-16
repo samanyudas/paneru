@@ -94,7 +94,11 @@ impl PageGestureState {
         let direction = focus_direction(gesture_direction, self.accumulated_cm);
         // Saturating float-to-integer conversion bounds an implausibly large
         // gesture while preserving the earned count for normal device input.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "bounded non-negative pixel cast"
+        )]
         let steps = (travel / threshold_cm).floor() as u64;
         let remainder = travel % threshold_cm;
         self.accumulated_cm = self.accumulated_cm.signum() * remainder;
@@ -356,7 +360,11 @@ fn paging_gesture(
 /// started on until that strip lands, whatever happens to focus or the active
 /// display meanwhile; [`swiped_strip`] picks it.
 #[instrument(level = Level::TRACE, skip_all)]
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "cohesive sequential logic; Bevy ECS system parameters"
+)]
 pub(crate) fn swipe_gesture(
     mut messages: MessageReader<InputEvent>,
     mut strips: SwipedStrips,
@@ -1161,7 +1169,11 @@ pub(super) fn lands_on_window(config: &Config, input: ScrollInput) -> bool {
 /// where it began, or back there, as [`Step`] decides, and pulses if that is
 /// not the column the last detent pulse named.
 #[instrument(level = Level::TRACE, skip_all)]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Bevy ECS system parameters; cohesive sequential logic"
+)]
 fn settle_strip(
     strips: Populated<SettlingStrip, (With<LayoutStrip>, Without<Window>)>,
     moves: CoverMoves,
@@ -1344,7 +1356,10 @@ pub(crate) fn ease_speed(ease: &SettleEase, target: f64, config: &Config) -> f64
 /// When `delta_width < 0` (rightward shift) and `clamp_rightward` is `Some(viewport_min_x)`,
 /// caps rightward strip movement like `compensate_left_removal` so off-screen left columns
 /// slide in without opening a blank left gap.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 pub(crate) fn absorb_column_delta(
     strip: &LayoutStrip,
     column_index: usize,
@@ -1749,7 +1764,10 @@ fn constrain(
         // nor one at the end that they push on past it.
         let rounded = round_px(scroll.position);
         let outward = scroll.velocity * direction_modifier(config);
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "screen coordinates and pixel values are bounded within target integer range"
+        )]
         let pushed = rounded + outward.signum() as i32;
         let held = outward != 0.0
             && clamp_viewport_offset(pushed, strip, windows, &viewport, config)

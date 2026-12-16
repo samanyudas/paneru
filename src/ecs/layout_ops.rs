@@ -83,7 +83,10 @@ pub(crate) fn apply_layout_ops(
 }
 
 /// Applies one op, or explains why it could not be.
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential state-machine or test logic kept cohesive in one function"
+)]
 fn apply(
     op: LayoutOp,
     windows: &Windows,

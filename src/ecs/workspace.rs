@@ -383,7 +383,10 @@ fn should_float_after_fullscreen(
 }
 
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 fn workspace_destroyed_handler(
     mut messages: MessageReader<Event>,
     mut workspaces: DestroyableStrips,
@@ -608,7 +611,10 @@ fn find_orphaned_workspaces(
     }
 }
 
-#[allow(clippy::needless_pass_by_value)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Bevy system or mlua callback signature requires by-value parameter"
+)]
 pub(crate) fn cleanup_unordered_windows(
     windows: Query<&Window>,
     workspaces: Query<&LayoutStrip>,
@@ -784,7 +790,10 @@ fn column_closest_to_center(
         .map(|(candidate, _)| candidate)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bevy ECS system or helper passes explicit queries and resources"
+)]
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(crate) fn show_active_workspace(
     activated: Single<Entity, Added<ActiveWorkspaceMarker>>,

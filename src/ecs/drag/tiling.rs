@@ -672,7 +672,10 @@ impl TilingRestore<'_, '_> {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential state-machine or test logic kept cohesive in one function"
+    )]
     pub(crate) fn observe(
         &self,
         entity: Entity,

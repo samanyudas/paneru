@@ -72,7 +72,10 @@ impl WindowFilterCache {
     /// Captures `window` at `size` points and `scale`, reusing a cached filter
     /// when `reuse_filter` is true and one is ready. `canceled` is checked
     /// after the asynchronous shareable-content lookup returns.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Bevy ECS system or helper passes explicit queries and resources"
+    )]
     pub(crate) fn capture_window(
         &mut self,
         window: WinID,
@@ -446,7 +449,11 @@ pub(crate) fn capture(
 /// makes `ScreenCaptureKit` leave out the part of the window off screen, so a
 /// tucked window, which shows 1 point, photographed blank (#451).
 fn configuration(size: IVec2, scale: f64) -> Retained<SCStreamConfiguration> {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "bounded non-negative pixel cast"
+    )]
     let pixels = |points: i32| (f64::from(points) * scale).round().max(1.0) as usize;
     let configuration = unsafe { SCStreamConfiguration::new() };
     unsafe {

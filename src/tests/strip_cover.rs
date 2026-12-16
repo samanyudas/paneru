@@ -1685,7 +1685,10 @@ fn a_move_during_a_covered_settle_carries_its_speed_on() {
         .0;
     // A short move, which a slide from rest would start far slower than
     // the settle moves.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "screen coordinates and pixel values are bounded within target integer range"
+    )]
     let away = position.with_x(position.x + 40 * speed.signum() as i32);
     harness
         .world()
@@ -2334,7 +2337,10 @@ fn a_turn_starts_where_the_screen_shows_the_morph() {
     harness.advance(ONE_FRAME);
     assert_eq!(log.borrow().morphs.len(), 2, "the morph turns");
     let (turned_from, _) = morph_of(&log, 1, 0);
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "screen coordinates and pixel values are bounded within target integer range"
+    )]
     let shown = from.max.x + (f64::from(to.max.x - from.max.x) * 0.9).round() as i32;
     assert_eq!(
         turned_from.max.x, shown,
