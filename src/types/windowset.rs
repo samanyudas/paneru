@@ -580,6 +580,14 @@ impl WindowSet {
 
     fn set_floating(&self, window: WinID, floating: bool) -> Self {
         self.with(LayoutOp::SetFloating { window, floating }, |displays| {
+            // Check that an active workspace exists before lifting the window out so
+            // snapshots without an active workspace never drop the window.
+            if !displays
+                .iter()
+                .any(|display| display.workspaces.iter().any(|workspace| workspace.active))
+            {
+                return;
+            }
             let Some(mut record) = take_window(displays, window) else {
                 return;
             };
@@ -651,13 +659,22 @@ impl WindowSet {
     fn stack_as(&self, window: WinID, onto: WinID, tabs: bool) -> Self {
         self.with(LayoutOp::Stack { window, onto, tabs }, |displays| {
             // Same reasoning as `shift`: do not lift the window out unless
-            // there is somewhere to put it.
-            if find_window(displays, onto).is_none() {
+            // there is another tiled destination column to attach it to.
+            let onto_is_tiled = displays.iter().any(|display| {
+                display.workspaces.iter().any(|workspace| {
+                    workspace
+                        .columns
+                        .iter()
+                        .any(|column| column.windows.iter().any(|held| held.id == onto))
+                })
+            });
+            if window == onto || !onto_is_tiled {
                 return;
             }
-            let Some(record) = take_window(displays, window) else {
+            let Some(mut record) = take_window(displays, window) else {
                 return;
             };
+            record.floating = false;
             let mut record = Some(record);
             for_each_column(displays, |column| {
                 if record.is_none() || !column.windows.iter().any(|held| held.id == onto) {
@@ -679,9 +696,16 @@ impl WindowSet {
     #[must_use]
     pub fn unstack(&self, window: WinID) -> Self {
         self.with(LayoutOp::Unstack(window), |displays| {
-            let Some(record) = take_window(displays, window) else {
+            if !displays
+                .iter()
+                .any(|display| display.workspaces.iter().any(|workspace| workspace.active))
+            {
+                return;
+            }
+            let Some(mut record) = take_window(displays, window) else {
                 return;
             };
+            record.floating = false;
             let target = displays.iter_mut().find_map(|display| {
                 Arc::make_mut(&mut display.workspaces)
                     .iter_mut()
@@ -1144,6 +1168,18 @@ mod tests {
             "the window should still be somewhere"
         );
         assert_eq!(set.workspace(1).unwrap().columns.len(), 3);
+    }
+
+    #[test]
+    fn stacking_onto_self_or_floating_window_keeps_all_windows() {
+        let self_stacked = fixture().stack(2, 2);
+        assert_eq!(self_stacked.windows().count(), 3);
+        assert!(self_stacked.window(2).is_some());
+
+        let onto_floating = fixture().float(1).stack(2, 1);
+        assert_eq!(onto_floating.windows().count(), 3);
+        assert!(onto_floating.window(1).is_some());
+        assert!(onto_floating.window(2).is_some());
     }
 
     #[test]

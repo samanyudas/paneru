@@ -264,6 +264,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
     app.add_message::<InputEvent>();
     app.add_message::<crate::events::PointerMotion>();
     app.init_resource::<systems::PumpedPointerMotion>();
+    app.init_resource::<systems::FrameWorkStart>();
     app.add_message::<state::SaveSession>();
     // Sample Bevy time after the blocking OS wait, so this frame uses its own
     // elapsed interval rather than the previous frame's sleep.
@@ -394,7 +395,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
     // Last, after every system that writes window frames: the runner exits
     // only once the frame has finished, so an animation still running would
     // otherwise overwrite the frames cleanup restores.
-    app.add_systems(Last, systems::cleanup_on_exit);
+    app.add_systems(Last, (systems::report_slow_frame, systems::cleanup_on_exit));
 }
 
 /// Registers all the event triggers for the window manager.

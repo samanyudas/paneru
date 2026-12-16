@@ -48,6 +48,8 @@ jobs:
       # This repository's AGENTS.md runs Clippy with the default features.
       - name: Clippy with the default features
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Compile-check libFuzzer targets
+        run: cargo check --manifest-path fuzz/Cargo.toml --locked --bins
 
   test-miri:
     name: Tests as Miri builds the engine

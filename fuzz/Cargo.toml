@@ -31,3 +31,10 @@ path = "fuzz_targets/fuzz_wire.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_windowset"
+path = "fuzz_targets/fuzz_windowset.rs"
+test = false
+doc = false
+bench = false

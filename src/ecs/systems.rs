@@ -1084,6 +1084,37 @@ pub(crate) fn push_pumped_event(
     }
 }
 
+/// Records when the active work of the current frame began (immediately after
+/// `pump_cocoa_event_loop` returns), so [`report_slow_frame`] excludes idle OS sleep.
+#[derive(Resource, Default)]
+pub(crate) struct FrameWorkStart(pub(crate) Option<Instant>);
+
+/// Active frame duration above which we emit a rate-limited `paneru::perf` warning.
+pub(crate) const SLOW_FRAME_THRESHOLD: Duration = Duration::from_millis(50);
+const SLOW_FRAME_WARN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Emits a rate-limited `paneru::perf` warning when active frame work exceeds
+/// [`SLOW_FRAME_THRESHOLD`], feeding Miri's local diagnostics summary.
+pub(crate) fn report_slow_frame(
+    mut frame_work_start: ResMut<FrameWorkStart>,
+    mut last_warn: Local<Option<Instant>>,
+) {
+    let Some(started) = frame_work_start.0.take() else {
+        return;
+    };
+    let elapsed = started.elapsed();
+    if elapsed >= SLOW_FRAME_THRESHOLD
+        && last_warn.is_none_or(|prev| prev.elapsed() >= SLOW_FRAME_WARN_INTERVAL)
+    {
+        *last_warn = Some(Instant::now());
+        warn!(
+            target: "paneru::perf",
+            tick_ms = elapsed.as_millis(),
+            "slow frame tick"
+        );
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Bevy ECS system or helper passes explicit queries and resources"
@@ -1093,6 +1124,7 @@ pub(crate) fn pump_events(
     mut messages: MessageWriter<Event>,
     mut pointer_motion: MessageWriter<crate::events::PointerMotion>,
     mut pumped: ResMut<PumpedPointerMotion>,
+    mut frame_work_start: Option<ResMut<FrameWorkStart>>,
     low_power_mode: Option<Res<LowPowerMode>>,
     incoming_events: Option<NonSend<Receiver<Event>>>,
     platform: Option<NonSendMut<Pin<Box<PlatformCallbacks>>>>,
@@ -1124,8 +1156,12 @@ pub(crate) fn pump_events(
         *last_trust_check,
         Instant::now(),
     ));
+    let work_started = Instant::now();
+    if let Some(ref mut start) = frame_work_start {
+        start.0 = Some(work_started);
+    }
 
-    let deadline = Instant::now() + PUMP_BUDGET;
+    let deadline = work_started + PUMP_BUDGET;
     let mut received_events = Vec::new();
     let mut motion_samples = Vec::new();
     let mut pending_mouse = None;
@@ -1214,16 +1250,24 @@ pub(crate) fn pump_events(
     // usual trigger, so sweep on a slow timer too for the deaths without one.
     if woke || last_tap_check.is_none_or(|last| last.elapsed() >= TAP_HEALTH_CHECK_INTERVAL) {
         *last_tap_check = Some(Instant::now());
-        match platform.ensure_input_tap_alive() {
-            TapHealth::Healthy => {}
-            TapHealth::PermissionRevoked => {
-                platform.disable_input_tap();
-                exit.write(AppExit::from_code(
-                    crate::manager::PERMISSION_REVOKED_EXIT_CODE,
-                ));
-            }
-            health => warn!("input tap not healthy (woke={woke}), recovery: {health:?}"),
+        verify_tap_health(platform, woke, &mut exit);
+    }
+}
+
+fn verify_tap_health(
+    platform: &mut Pin<Box<PlatformCallbacks>>,
+    woke: bool,
+    exit: &mut MessageWriter<AppExit>,
+) {
+    match platform.ensure_input_tap_alive() {
+        TapHealth::Healthy => {}
+        TapHealth::PermissionRevoked => {
+            platform.disable_input_tap();
+            exit.write(AppExit::from_code(
+                crate::manager::PERMISSION_REVOKED_EXIT_CODE,
+            ));
         }
+        health => warn!("input tap not healthy (woke={woke}), recovery: {health:?}"),
     }
 }
 
