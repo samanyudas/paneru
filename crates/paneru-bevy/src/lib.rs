@@ -30,4 +30,22 @@ pub mod prelude {
     pub use bevy_ecs::prelude::*;
     pub use bevy_math::prelude::*;
     pub use bevy_time::prelude::*;
+
+    /// Equivalent to `bevy::prelude::default`.
+    #[inline]
+    #[must_use]
+    pub fn default<T: Default>() -> T {
+        T::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prelude::*;
+
+    #[test]
+    fn facade_exposes_i64_casts_and_default_helper() {
+        assert_eq!(IVec2::new(3, -4).as_i64vec2(), I64Vec2::new(3, -4));
+        assert_eq!(default::<i32>(), 0);
+    }
 }

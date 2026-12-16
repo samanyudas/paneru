@@ -1564,6 +1564,7 @@ dependencies = [
  "bevy_platform",
  "bevy_tasks",
  "bevy_time",
+ "glam",
 ]
 
 [[package]]
