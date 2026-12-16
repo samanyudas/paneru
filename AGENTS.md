@@ -106,6 +106,7 @@ Before concluding a task, creating a commit, or presenting work as complete, age
 ## 7. Contribution Workflow
 
 *   **Base branch:** For Miri fork work (`samanyudas/paneru`), start PRs from `miri/v0.5.3`. For upstream PRs (`karinushka/paneru`), use `testing` (unless it is an urgent `main` fix).
+*   **Fork-only Cargo workspace:** `miri/v0.5.3` organizes fork-specific crates under `crates/` in a Cargo workspace. Upstream PRs to `karinushka/paneru` must branch from `testing` rather than `miri/v0.5.3` so this layout does not leak upstream.
 *   **Research:** Before implementing, check `src/ecs/...` to see if a similar system already exists.
 *   **Verification:** Execute the cleanup and verification steps in Section 6. If changes affect window tiling or animation, verify that existing layout interactions continue to work as expected.
 
