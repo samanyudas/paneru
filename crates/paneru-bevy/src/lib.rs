@@ -45,7 +45,10 @@ mod tests {
 
     #[test]
     fn facade_exposes_i64_casts_and_default_helper() {
-        assert_eq!(IVec2::new(3, -4).as_i64vec2(), crate::math::I64Vec2::new(3, -4));
+        assert_eq!(
+            IVec2::new(3, -4).as_i64vec2(),
+            crate::math::I64Vec2::new(3, -4)
+        );
         assert_eq!(default::<i32>(), 0);
     }
 }
