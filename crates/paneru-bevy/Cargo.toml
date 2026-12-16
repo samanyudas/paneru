@@ -6,12 +6,15 @@ rust-version = "1.97.1"
 license = "AGPL-3.0-or-later AND MIT"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 bevy_app = { version = "0.20", default-features = false, features = ["std"] }
-bevy_ecs = { version = "0.20", default-features = false, features = ["std", "multi_threaded", "async_executor"] }
+bevy_ecs = { version = "0.20", default-features = false, features = ["std", "multi_threaded"] }
 bevy_math = { version = "0.20", default-features = false, features = ["std"] }
 bevy_platform = { version = "0.20", default-features = false, features = ["std"] }
-bevy_tasks = { version = "0.20", default-features = false, features = ["multi_threaded", "async_executor", "futures-lite"] }
+bevy_tasks = { version = "0.20", default-features = false, features = ["multi_threaded"] }
 bevy_time = { version = "0.20", default-features = false, features = ["std"] }
 # Enables `IVec2::as_i64vec2()` via Cargo feature unification without widening the graph.
 glam = { version = "0.33", default-features = false, features = ["i64"] }

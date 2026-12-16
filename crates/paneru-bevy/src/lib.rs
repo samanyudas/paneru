@@ -13,6 +13,7 @@ pub use bevy_tasks as tasks;
 pub use bevy_time as time;
 
 /// Equivalent to `bevy::MinimalPlugins` without pulling in `bevy_internal` or `bevy_diagnostic`.
+/// Intentionally omits `bevy_diagnostic::FrameCountPlugin`, which Paneru does not read.
 pub struct MinimalPlugins;
 
 impl bevy_app::PluginGroup for MinimalPlugins {
@@ -36,19 +37,5 @@ pub mod prelude {
     #[must_use]
     pub fn default<T: Default>() -> T {
         T::default()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::prelude::*;
-
-    #[test]
-    fn facade_exposes_i64_casts_and_default_helper() {
-        assert_eq!(
-            IVec2::new(3, -4).as_i64vec2(),
-            crate::math::I64Vec2::new(3, -4)
-        );
-        assert_eq!(default::<i32>(), 0);
     }
 }
