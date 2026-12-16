@@ -270,7 +270,7 @@ impl Curve {
     /// seconds of a motion of `duration` seconds, and returns the share of
     /// what was left that the step covers. A motion shorter than a frame
     /// lands at once.
-    #[allow(
+    #[expect(
         clippy::cast_possible_truncation,
         reason = "a share in [0, 1], well within f32's range; only sub-pixel precision is lost"
     )]
@@ -287,7 +287,7 @@ impl Curve {
 
     /// The share of the whole distance that the first active frame of a
     /// motion from rest covers.
-    #[allow(
+    #[expect(
         clippy::cast_possible_truncation,
         reason = "a share in [0, 1], well within f32's range; only sub-pixel precision is lost"
     )]

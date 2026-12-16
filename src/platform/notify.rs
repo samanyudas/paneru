@@ -36,6 +36,8 @@ impl NotifyHandler {
     pub(super) fn new(events: EventSender) -> Self {
         Self {
             events,
+            // SAFETY: `SLSMainConnectionID` has no preconditions and returns the process's
+            // default SkyLight connection ID.
             conn: unsafe { SLSMainConnectionID() },
             _pin: PhantomPinned,
         }
@@ -45,6 +47,8 @@ impl NotifyHandler {
         debug!("Registering notify handler");
         let cid = self.conn;
         let mut pinned = Box::pin(self);
+        // SAFETY: `get_unchecked_mut` returns a non-null reference, and we only take its
+        // address without moving `self` while it remains pinned in the returned guard.
         let this = unsafe { NonNull::new_unchecked(pinned.as_mut().get_unchecked_mut()) }.as_ptr();
         let events = [
             SpaceEvent::Created,
@@ -53,6 +57,9 @@ impl NotifyHandler {
             SpaceEvent::WindowDestroyed,
         ];
         for event in events {
+            // SAFETY: `cid` is the main SkyLight connection, `Self::callback` matches the
+            // notify proc ABI, and `this` points to the pinned `NotifyHandler` kept alive
+            // for the daemon's lifetime.
             unsafe {
                 SLSRegisterConnectionNotifyProc(cid, Self::callback, event.into(), this.cast())
             }
@@ -74,9 +81,11 @@ impl NotifyHandler {
         context: *mut c_void,
         cid: ConnID,
     ) {
-        if let Some(this) =
-            NonNull::new(context).map(|this| unsafe { this.cast::<NotifyHandler>().as_ref() })
-        {
+        if let Some(this) = NonNull::new(context).map(|this| {
+            // SAFETY: `context` was registered from a pinned `NotifyHandler` kept alive for
+            // the daemon's lifetime, and the callback only takes a shared `&NotifyHandler`.
+            unsafe { this.cast::<NotifyHandler>().as_ref() }
+        }) {
             this.notify_handler(event_id, data, len, cid);
         } else {
             error!("Zero passed to Notify Handler.");
@@ -96,6 +105,8 @@ impl NotifyHandler {
                     if matches!(event, SpaceEvent::Destroyed) {
                         _ = self.events.send(Event::SpaceDestroyed { space_id });
                     } else {
+                        // SAFETY: `self.conn` is the main SkyLight connection and `space_id`
+                        // is passed by value.
                         let space_type = unsafe { SLSSpaceGetType(self.conn, space_id) };
                         if space_type == 0 && matches!(event, SpaceEvent::Created) {
                             _ = self.events.send(Event::SpaceCreated { space_id });
@@ -110,6 +121,8 @@ impl NotifyHandler {
                 let offset = std::mem::size_of::<u64>();
                 if let Some(space) = from_bytes::<WorkspaceId>(data, len)
                     && let Some(window_id) = from_bytes::<WinID>(
+                        // SAFETY: `from_bytes::<WorkspaceId>` verified `data` is non-null
+                        // and `len >= offset`, so advancing by `offset` stays in bounds.
                         unsafe { data.byte_add(offset) },
                         len.saturating_sub(offset),
                     )
@@ -127,7 +140,11 @@ impl NotifyHandler {
 
 fn from_bytes<T>(data: *const c_void, len: usize) -> Option<T> {
     let size = std::mem::size_of::<T>();
-    (!data.is_null() && len >= size).then(|| unsafe { std::ptr::read_unaligned(data.cast::<T>()) })
+    (!data.is_null() && len >= size).then(|| {
+        // SAFETY: `data` is non-null with at least `size` readable bytes from SkyLight,
+        // and callers only instantiate `T` with integer types (`WorkspaceId`, `WinID`).
+        unsafe { std::ptr::read_unaligned(data.cast::<T>()) }
+    })
 }
 
 // Credits for reverse-engineered SkyLight CGS notification IDs:

@@ -240,9 +240,13 @@ fn decode_enhanced_ui_read(ax_error: OSStatus, value: Option<bool>) -> Result<En
 fn read_enhanced_ui(app_element: &CFRetained<AXUIWrapper>) -> Result<EnhancedUiFlag> {
     let name = CFString::from_static_str("AXEnhancedUserInterface");
     let mut attribute: *mut CFType = null_mut();
+    // SAFETY: `app_element.as_ptr()` is a valid retained `AXUIElementRef`, `&name` is a valid
+    // `CFString`, and `&mut attribute` is a valid writable out-pointer.
     let ax_error =
         unsafe { AXUIElementCopyAttributeValue(app_element.as_ptr(), &name, &mut attribute) };
     let value = NonNull::new(attribute).map(|ptr| {
+        // SAFETY: `AXUIElementCopyAttributeValue` follows the Core Foundation Copy rule and
+        // returns a `+1` retained `CFBoolean` for `AXEnhancedUserInterface`, checked non-null.
         let boolean: CFRetained<CFBoolean> = unsafe { CFRetained::from_raw(ptr.cast()) };
         CFBoolean::value(&boolean)
     });
@@ -261,6 +265,7 @@ fn verify_enhanced_ui_write(
 }
 
 fn set_enhanced_ui(app_element: &CFRetained<AXUIWrapper>, enabled: bool, pid: Pid) -> Result<()> {
+    // SAFETY: `kCFBooleanTrue` and `kCFBooleanFalse` are immutable CoreFoundation singletons.
     let Some(value) = (unsafe {
         if enabled {
             kCFBooleanTrue
@@ -272,6 +277,8 @@ fn set_enhanced_ui(app_element: &CFRetained<AXUIWrapper>, enabled: bool, pid: Pi
             "CoreFoundation boolean singleton missing".into(),
         ));
     };
+    // SAFETY: `app_element.as_ptr()` is a valid retained `AXUIElementRef`, the attribute name is a
+    // valid `CFString`, and `value` is a valid `CFBoolean` singleton.
     let ax_error = unsafe {
         AXUIElementSetAttributeValue(
             app_element.as_ptr(),
@@ -379,6 +386,8 @@ struct AxWindow {
 impl AxApp {
     fn new(pid: Option<Pid>) -> Self {
         let app = pid.and_then(|pid| {
+            // SAFETY: `AXUIElementCreateApplication` accepts any `Pid` and returns a `+1` retained
+            // `AXUIElementRef` (or null), which `AXUIWrapper::from_retained` validates and adopts.
             AXUIWrapper::from_retained(unsafe { AXUIElementCreateApplication(pid) })
                 .inspect_err(|err| warn!("error getting app reference: {err}"))
                 .ok()
@@ -468,6 +477,8 @@ impl WriteSink for AxApp {
 /// answers on its main thread, so a busy app holds the caller until it does.
 fn ax_raise(element: &AXUIWrapper) {
     let action = CFString::from_static_str(kAXRaiseAction);
+    // SAFETY: `element.as_ptr()` is a valid retained `AXUIElementRef` and `&action` is a valid
+    // `CFString`.
     let result = unsafe { AXUIElementPerformAction(element.as_ptr(), &action) };
     crate::manager::note_ax_error(result);
     if result != kAXErrorSuccess {
@@ -478,36 +489,48 @@ fn ax_raise(element: &AXUIWrapper) {
 /// Returns the app's answer, or success when no value could be made.
 fn set_ax_position(element: &AXUIWrapper, origin: Origin) -> AXError {
     let mut point = CGPoint::new(f64::from(origin.x), f64::from(origin.y));
+    // SAFETY: `&mut point` points to an initialized `CGPoint` matching `kAXValueTypeCGPoint`, and
+    // `AXValueCreate` copies it into a newly retained `AXValueRef`.
     let position_ref = unsafe {
         AXValueCreate(
             kAXValueTypeCGPoint,
             NonNull::from(&mut point).as_ptr().cast(),
         )
     };
-    AXUIWrapper::from_retained(position_ref).map_or(kAXErrorSuccess, |position| unsafe {
-        AXUIElementSetAttributeValue(
-            element.as_ptr(),
-            CFString::from_static_str(kAXPositionAttribute).as_ref(),
-            position.as_ref(),
-        )
+    AXUIWrapper::from_retained(position_ref).map_or(kAXErrorSuccess, |position| {
+        // SAFETY: `element.as_ptr()` is a valid retained `AXUIElementRef`, the attribute name is a
+        // valid `CFString`, and `position` is a valid retained `AXValue`.
+        unsafe {
+            AXUIElementSetAttributeValue(
+                element.as_ptr(),
+                CFString::from_static_str(kAXPositionAttribute).as_ref(),
+                position.as_ref(),
+            )
+        }
     })
 }
 
 /// Returns the app's answer, or success when no value could be made.
 fn set_ax_size(element: &AXUIWrapper, size: Size) -> AXError {
     let mut cgsize = CGSize::new(f64::from(size.x), f64::from(size.y));
+    // SAFETY: `&mut cgsize` points to an initialized `CGSize` matching `kAXValueTypeCGSize`, and
+    // `AXValueCreate` copies it into a newly retained `AXValueRef`.
     let size_ref = unsafe {
         AXValueCreate(
             kAXValueTypeCGSize,
             NonNull::from(&mut cgsize).as_ptr().cast(),
         )
     };
-    AXUIWrapper::from_retained(size_ref).map_or(kAXErrorSuccess, |size_value| unsafe {
-        AXUIElementSetAttributeValue(
-            element.as_ptr(),
-            CFString::from_static_str(kAXSizeAttribute).as_ref(),
-            size_value.as_ref(),
-        )
+    AXUIWrapper::from_retained(size_ref).map_or(kAXErrorSuccess, |size_value| {
+        // SAFETY: `element.as_ptr()` is a valid retained `AXUIElementRef`, the attribute name is a
+        // valid `CFString`, and `size_value` is a valid retained `AXValue`.
+        unsafe {
+            AXUIElementSetAttributeValue(
+                element.as_ptr(),
+                CFString::from_static_str(kAXSizeAttribute).as_ref(),
+                size_value.as_ref(),
+            )
+        }
     })
 }
 
@@ -758,6 +781,8 @@ pub fn try_ax_window_id(element_ref: AXUIElementRef) -> Option<WinID> {
 fn read_ax_window_id(element_ref: AXUIElementRef) -> std::result::Result<WinID, OSStatus> {
     let ptr = NonNull::new(element_ref).ok_or(accessibility_sys::kAXErrorIllegalArgument)?;
     let mut window_id: WinID = 0;
+    // SAFETY: `ptr` is non-null and callers pass a live `AXUIElementRef`, while `&mut window_id`
+    // is a valid writable `WinID` out-pointer.
     match unsafe { _AXUIElementGetWindow(ptr.as_ptr(), &mut window_id) } {
         0 if window_id != 0 => Ok(window_id),
         status => Err(status),
@@ -769,8 +794,11 @@ fn read_ax_window_id(element_ref: AXUIElementRef) -> std::result::Result<WinID, 
 fn window_layer(id: WinID) -> Option<i32> {
     let id = u32::try_from(id).ok()?;
     let info = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, id)?;
+    // SAFETY: `CGWindowListCopyWindowInfo` returns a `CFArray` of `CFDictionary<CFString, CFType>`
+    // window description entries.
     let array = unsafe { info.cast_unchecked::<CFDictionary<CFString, CFType>>() };
     let dict = array.iter().next()?;
+    // SAFETY: `kCGWindowLayer` is an immutable CoreGraphics extern static `CFString` key.
     dict.get(unsafe { kCGWindowLayer })?
         .downcast::<CFNumber>()
         .ok()?
@@ -812,36 +840,57 @@ fn is_mounted_disk_image_volume(volume_name: &str) -> bool {
         return false;
     };
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `c_path` is a NUL-terminated C string and `stat.as_mut_ptr()` points to writable,
+    // aligned storage for `libc::statfs`.
     if unsafe { libc::statfs(c_path.as_ptr(), stat.as_mut_ptr()) } != 0 {
         return false;
     }
+    // SAFETY: `stat` was zeroed and `libc::statfs` succeeded, leaving all fields initialized.
     let stat = unsafe { stat.assume_init() };
+    // SAFETY: `stat.f_mntonname` is a NUL-terminated fixed-size char array live for `mounted_on`.
     let mounted_on = unsafe { std::ffi::CStr::from_ptr(stat.f_mntonname.as_ptr()) };
     if mounted_on.to_str().ok() != Some(mount_path.as_str()) {
         return false;
     }
+    // SAFETY: `stat.f_mntfromname` is a NUL-terminated fixed-size char array live for `bsd_name`.
     let bsd_name = unsafe { std::ffi::CStr::from_ptr(stat.f_mntfromname.as_ptr()) };
 
-    let Some(session) = NonNull::new(unsafe { DASessionCreate(std::ptr::null()) }.cast_mut())
-        .map(|ptr| unsafe { CFRetained::from_raw(ptr) })
+    // SAFETY: Passing null selects `kCFAllocatorDefault`; `DASessionCreate` returns an owned
+    // `DASessionRef` or null.
+    let Some(session) =
+        NonNull::new(unsafe { DASessionCreate(std::ptr::null()) }.cast_mut()).map(|ptr| {
+            // SAFETY: `DASessionCreate` follows the Create rule and `ptr` is non-null.
+            unsafe { CFRetained::from_raw(ptr) }
+        })
     else {
         return false;
     };
+    // SAFETY: Null selects `kCFAllocatorDefault`, `session` is a valid retained `DASessionRef`,
+    // and `bsd_name` is a valid NUL-terminated C string.
     let Some(disk) = NonNull::new(
         unsafe {
             DADiskCreateFromBSDName(std::ptr::null(), &raw const *session, bsd_name.as_ptr())
         }
         .cast_mut(),
     )
-    .map(|ptr| unsafe { CFRetained::from_raw(ptr) }) else {
+    .map(|ptr| {
+        // SAFETY: `DADiskCreateFromBSDName` follows the Create rule and `ptr` is non-null.
+        unsafe { CFRetained::from_raw(ptr) }
+    }) else {
         return false;
     };
+    // SAFETY: `disk` is a valid retained `DADiskRef`; `DADiskCopyDescription` returns an owned
+    // `CFDictionaryRef` or null.
     let Some(description) =
-        NonNull::new(unsafe { DADiskCopyDescription(&raw const *disk) }.cast_mut())
-            .map(|ptr| unsafe { CFRetained::from_raw(ptr) })
+        NonNull::new(unsafe { DADiskCopyDescription(&raw const *disk) }.cast_mut()).map(|ptr| {
+            // SAFETY: `DADiskCopyDescription` follows the Copy rule and `ptr` is non-null.
+            unsafe { CFRetained::from_raw(ptr) }
+        })
     else {
         return false;
     };
+    // SAFETY: `DADiskCopyDescription` returns a `CFDictionary` with `CFString` keys and
+    // Core Foundation (`CFType`) values.
     let dict = unsafe { description.cast_unchecked::<CFString, CFType>() };
     let model = dict
         .get(&CFString::from_static_str("DADeviceModel"))
@@ -865,6 +914,8 @@ fn window_has_toolbar(element: &CFRetained<AXUIWrapper>) -> bool {
 
 fn ax_rect(position: &AXUIWrapper, size: &AXUIWrapper) -> IRect {
     let mut frame = CGRect::default();
+    // SAFETY: `position` and `size` are valid `AXValue` wrappers and `&mut frame.origin` /
+    // `&mut frame.size` are valid writable `CGPoint` / `CGSize` pointers matching the type tags.
     unsafe {
         AXValueGetValue(
             position.as_ptr(),
@@ -882,15 +933,20 @@ fn ax_rect(position: &AXUIWrapper, size: &AXUIWrapper) -> IRect {
 
 /// Reads an element's frame through Accessibility.
 pub(super) fn ax_frame(element: &CFRetained<AXUIWrapper>) -> Result<IRect> {
-    let read = |attribute: &'static str| unsafe {
-        let mut value: *mut CFType = null_mut();
-        AXUIElementCopyAttributeValue(
-            element.as_ptr(),
-            CFString::from_static_str(attribute).as_ref(),
-            &mut value,
-        )
-        .to_result(function_name!())?;
-        AXUIWrapper::from_retained(value)
+    let read = |attribute: &'static str| {
+        // SAFETY: `element.as_ptr()` is a valid retained `AXUIElementRef`, `&mut value` is a valid
+        // out-pointer, and on success `AXUIElementCopyAttributeValue` returns a `+1` retained
+        // `AXValueRef` adopted by `AXUIWrapper::from_retained`.
+        unsafe {
+            let mut value: *mut CFType = null_mut();
+            AXUIElementCopyAttributeValue(
+                element.as_ptr(),
+                CFString::from_static_str(attribute).as_ref(),
+                &mut value,
+            )
+            .to_result(function_name!())?;
+            AXUIWrapper::from_retained(value)
+        }
     };
     let position = read(kAXPositionAttribute)?;
     let size = read(kAXSizeAttribute)?;
@@ -973,6 +1029,8 @@ impl AxTopBarTree {
         attribute: &'static str,
     ) -> Result<Option<CFRetained<T>>> {
         let mut value: *mut CFType = null_mut();
+        // SAFETY: `element.as_ptr()` is a valid retained `AXUIElementRef`, `attribute` yields a
+        // valid `CFString`, and `&mut value` is a valid writable out-pointer.
         let code = unsafe {
             AXUIElementCopyAttributeValue(
                 element.as_ptr(),
@@ -981,7 +1039,11 @@ impl AxTopBarTree {
             )
         };
         if code == kAXErrorSuccess {
-            Ok(NonNull::new(value).map(|value| unsafe { CFRetained::from_raw(value.cast::<T>()) }))
+            Ok(NonNull::new(value).map(|value| {
+                // SAFETY: On `kAXErrorSuccess`, `AXUIElementCopyAttributeValue` follows the Copy
+                // rule and returns a `+1` retained `CFType` matching the attribute's type `T`.
+                unsafe { CFRetained::from_raw(value.cast::<T>()) }
+            }))
         } else if [
             kAXErrorAttributeUnsupported,
             kAXErrorNoValue,
@@ -1151,15 +1213,20 @@ fn make_key_window(psn: &ProcessSerialNumber, window_id: WinID) {
     event_bytes[0x20..0x30].fill(0xff);
 
     event_bytes[0x08] = 0x01;
+    // SAFETY: `psn` is a valid `ProcessSerialNumber` reference and `event_bytes` is a live
+    // `0xf8`-byte SkyLight event record buffer with its length header at offset `0x04`.
     unsafe { SLPSPostEventRecordTo(psn, event_bytes.as_ptr().cast()) };
 
     event_bytes[0x08] = 0x02;
+    // SAFETY: `psn` is a valid `ProcessSerialNumber` reference and `event_bytes` is a live
+    // `0xf8`-byte SkyLight event record buffer with its length header at offset `0x04`.
     unsafe { SLPSPostEventRecordTo(psn, event_bytes.as_ptr().cast()) };
 }
 
 /// Brings the process `psn` to the front with `window_id` as its key window,
 /// without raising the window.
 pub(super) fn focus_window(psn: ProcessSerialNumber, window_id: WinID) {
+    // SAFETY: `&psn` is a valid `ProcessSerialNumber` reference.
     unsafe {
         _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED);
     }
@@ -1175,11 +1242,13 @@ pub(super) fn focus_window(psn: ProcessSerialNumber, window_id: WinID) {
 /// request a real switch.
 pub(super) fn focus_desktop_window(psn: ProcessSerialNumber, window_id: WinID) -> Result<()> {
     let mut front = ProcessSerialNumber::default();
+    // SAFETY: `&mut front` is a valid initialized `ProcessSerialNumber` out-pointer.
     if unsafe { _SLPSGetFrontProcess(&mut front) }
         .to_result(function_name!())
         .is_ok_and(|()| front == psn)
     {
         let own = super::process::psn_for_pid(Pid::try_from(std::process::id())?)?;
+        // SAFETY: `&own` is a valid `ProcessSerialNumber` reference for this process.
         unsafe {
             _SLPSSetFrontProcessWithOptions(&own, 0, CPS_USER_GENERATED);
         }
@@ -1479,6 +1548,8 @@ impl WindowApi for WindowOS {
         }
         let attribute = CFString::from_static_str(kAXSizeAttribute);
         let mut settable = 0;
+        // SAFETY: `self.ax_element.as_ptr()` is a valid retained `AXUIElementRef`, `attribute` is
+        // a live `CFString`, and `&raw mut settable` is a valid writable `Boolean` out-pointer.
         let code = unsafe {
             AXUIElementIsAttributeSettable(
                 self.ax_element.as_ptr(),
@@ -1590,6 +1661,8 @@ impl WindowApi for WindowOS {
 
             event_bytes[0x8a] = 0x02;
             event_bytes[0x3c..0x40].copy_from_slice(&currently_focused.id().to_ne_bytes());
+            // SAFETY: `&focused_psn` is a valid `ProcessSerialNumber` reference and `event_bytes`
+            // is a live `0xf8`-byte SkyLight event record buffer.
             unsafe {
                 SLPSPostEventRecordTo(&focused_psn, event_bytes.as_ptr().cast());
             }
@@ -1600,11 +1673,14 @@ impl WindowApi for WindowOS {
 
             event_bytes[0x8a] = 0x01;
             event_bytes[0x3c..0x40].copy_from_slice(&window_id.to_ne_bytes());
+            // SAFETY: `&psn` is a valid `ProcessSerialNumber` reference and `event_bytes` is a
+            // live `0xf8`-byte SkyLight event record buffer.
             unsafe {
                 SLPSPostEventRecordTo(&psn, event_bytes.as_ptr().cast());
             }
         }
 
+        // SAFETY: `&psn` is a valid `ProcessSerialNumber` reference.
         unsafe {
             _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED);
         }
@@ -1618,6 +1694,7 @@ impl WindowApi for WindowOS {
     #[instrument(level = Level::DEBUG)]
     fn focus_with_raise(&self, psn: ProcessSerialNumber) {
         let window_id = self.id();
+        // SAFETY: `&psn` is a valid `ProcessSerialNumber` reference.
         unsafe {
             _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED);
         }
@@ -1634,6 +1711,8 @@ impl WindowApi for WindowOS {
         self.pid
             .get_or_init(|| {
                 let mut pid: Pid = 0;
+                // SAFETY: `self.ax_element.as_ptr()` is a valid retained `AXUIElementRef` and
+                // `&raw mut pid` is a valid writable `Pid` out-pointer.
                 unsafe { AXUIElementGetPid(self.ax_element.as_ptr(), &raw mut pid) }
                     .to_result(function_name!())?;
                 (pid != 0).then_some(pid).ok_or_else(|| {
@@ -1687,10 +1766,15 @@ impl WindowApi for WindowOS {
     fn border_radius(&self) -> Option<f64> {
         *self.border_radius.get_or_init(|| {
             let iterator = super::window_iterator_for_id(self.id)?;
+            // SAFETY: `iterator` is a valid retained SkyLight window iterator from
+            // `window_iterator_for_id`.
             if !unsafe { SLSWindowIteratorAdvance(&raw const *iterator) } {
                 return None;
             }
 
+            // SAFETY: `RTLD_DEFAULT` and the NUL-terminated symbol literal are valid inputs to
+            // `dlsym`. When non-null, `SLSWindowIteratorGetCornerRadii` matches the C ABI
+            // signature and `iterator` is valid and positioned on an entry after advance.
             let radii_ref = unsafe {
                 // Load the function dynamicaly, because it exists only on macOS 26.x
                 let s = c"SLSWindowIteratorGetCornerRadii";
@@ -1702,6 +1786,8 @@ impl WindowApi for WindowOS {
                     std::mem::transmute(p);
                 f(&raw const *iterator)
             };
+            // SAFETY: `NonNull::new` checks for null and `SLSWindowIteratorGetCornerRadii` returns
+            // a `+1` retained `CFArray<CFNumber>` adopted by `CFRetained::from_raw`.
             let radii: CFRetained<CFArray<CFNumber>> =
                 unsafe { CFRetained::from_raw(NonNull::new(radii_ref)?) };
             if radii.is_empty() {
@@ -1721,8 +1807,12 @@ impl WindowApi for WindowOS {
         reason = "screen coordinates are far below f32's exact integer range"
     )]
     fn control_at(&self, point: Origin) -> Result<bool> {
+        // SAFETY: `AXUIElementCreateApplication` accepts any `Pid` and returns a `+1` retained
+        // `AXUIElementRef` (or null), which `AXUIWrapper::from_retained` validates and adopts.
         let app = AXUIWrapper::from_retained(unsafe { AXUIElementCreateApplication(self.pid()?) })?;
         let mut pressed: AXUIElementRef = null_mut();
+        // SAFETY: `app.as_ptr()` is a valid retained `AXUIElementRef` and `&raw mut pressed` is a
+        // valid writable `AXUIElementRef` out-pointer.
         unsafe {
             AXUIElementCopyElementAtPosition(
                 app.as_ptr(),

@@ -96,28 +96,29 @@ fn apply(
     floated: &mut HashSet<Entity>,
     commands: &mut Commands,
 ) {
-    // Resolve up front so every arm below can assume the window still exists.
-    let entity = if let Some(window_id) = op.target() {
+    let resolve = |window_id, op: &LayoutOp| -> Option<Entity> {
         let Some((_, entity)) = windows.find(window_id) else {
             debug!(
                 target: "paneru::lua",
                 "skipping {op:?}: window {window_id} is gone since the handler ran"
             );
-            return;
+            return None;
         };
         Some(entity)
-    } else {
-        None
     };
 
     match op {
-        LayoutOp::Focus(_) => {
-            let entity = entity.expect("Focus names a window");
+        LayoutOp::Focus(window_id) => {
+            let Some(entity) = resolve(window_id, &op) else {
+                return;
+            };
             commands.focus_entity(entity, true);
         }
 
-        LayoutOp::Swap(_, other) => {
-            let entity = entity.expect("Swap names a window");
+        LayoutOp::Swap(window_id, other) => {
+            let Some(entity) = resolve(window_id, &op) else {
+                return;
+            };
             let Some((_, other_entity)) = windows.find(other) else {
                 debug!(target: "paneru::lua", "skipping {op:?}: window {other} is gone");
                 return;
@@ -151,8 +152,13 @@ fn apply(
             }));
         }
 
-        LayoutOp::SetFloating { floating, .. } => {
-            let entity = entity.expect("SetFloating names a window");
+        LayoutOp::SetFloating {
+            window: window_id,
+            floating,
+        } => {
+            let Some(entity) = resolve(window_id, &op) else {
+                return;
+            };
             if floating {
                 floated.insert(entity);
             } else {
@@ -161,8 +167,13 @@ fn apply(
             set_floating(entity, floating, workspaces, displays, config, commands);
         }
 
-        LayoutOp::SetManaged { managed, .. } => {
-            let entity = entity.expect("SetManaged names a window");
+        LayoutOp::SetManaged {
+            window: window_id,
+            managed,
+        } => {
+            let Some(entity) = resolve(window_id, &op) else {
+                return;
+            };
             if managed {
                 floated.remove(&entity);
             } else {
@@ -171,8 +182,13 @@ fn apply(
             set_floating(entity, !managed, workspaces, displays, config, commands);
         }
 
-        LayoutOp::SetWidth { ratio, .. } => {
-            let entity = entity.expect("SetWidth names a window");
+        LayoutOp::SetWidth {
+            window: window_id,
+            ratio,
+        } => {
+            let Some(entity) = resolve(window_id, &op) else {
+                return;
+            };
             if !ratio.is_finite() || ratio <= 0.0 {
                 debug!(target: "paneru::lua", "skipping {op:?}: a width ratio must be positive");
                 return;
@@ -253,8 +269,13 @@ fn apply(
             commands.reshuffle_around(entity);
         }
 
-        LayoutOp::SetFrame { frame, .. } => {
-            let entity = entity.expect("SetFrame names a window");
+        LayoutOp::SetFrame {
+            window: window_id,
+            frame,
+        } => {
+            let Some(entity) = resolve(window_id, &op) else {
+                return;
+            };
             // The layout engine owns a tiled window's geometry and will move
             // it back, so warn if the target isn't floated.
             if !floated.contains(&entity)
@@ -282,8 +303,14 @@ fn apply(
             commands.resize_entity(entity, size);
         }
 
-        LayoutOp::Stack { onto, .. } => {
-            let entity = entity.expect("Stack names a window");
+        LayoutOp::Stack {
+            window: window_id,
+            onto,
+            ..
+        } => {
+            let Some(entity) = resolve(window_id, &op) else {
+                return;
+            };
             let Some((_, onto_entity)) = windows.find(onto) else {
                 debug!(target: "paneru::lua", "skipping {op:?}: window {onto} is gone");
                 return;
@@ -335,8 +362,10 @@ fn apply(
             commands.reshuffle_around(entity);
         }
 
-        LayoutOp::Unstack(_) => {
-            let entity = entity.expect("Unstack names a window");
+        LayoutOp::Unstack(window_id) => {
+            let Some(entity) = resolve(window_id, &op) else {
+                return;
+            };
             restore_first(
                 entity,
                 |_| RestoreTo::Here,

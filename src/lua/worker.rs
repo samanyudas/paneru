@@ -191,11 +191,14 @@ impl LuaWorker {
                         &ready_tx,
                     );
                 })
-                .expect("spawning the Lua worker thread")
+                .inspect_err(|err| error!("spawning the Lua worker thread failed: {err}"))
+                .ok()
         };
-        // An error here means the thread died before finishing the load, which
-        // `run` only does after logging why.
-        let _ = ready.recv_blocking();
+        if thread.is_some() {
+            // An error here means the thread died before finishing the load, which
+            // `run` only does after logging why.
+            let _ = ready.recv_blocking();
+        }
 
         Self {
             to_lua,
@@ -204,7 +207,7 @@ impl LuaWorker {
             store_queries: Some(store_queries),
             subscribed_events,
             built_config,
-            thread: Some(thread),
+            thread,
         }
     }
 
@@ -216,7 +219,7 @@ impl LuaWorker {
     pub fn built_config(&self) -> Option<Config> {
         self.built_config
             .lock()
-            .expect("the Lua worker never panics while holding this")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
@@ -351,7 +354,7 @@ fn reload(
 fn publish_config(slot: &Mutex<Option<Config>>, config: &Config) {
     *slot
         .lock()
-        .expect("the main thread never panics while holding this") = Some(config.clone());
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(config.clone());
 }
 
 /// Queues an on-screen message for the main thread to show.

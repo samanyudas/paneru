@@ -163,13 +163,21 @@ pub fn set_window_list_brightness(
         unsafe extern "C" fn(ConnID, *const WinID, *const c_float, isize) -> CGError;
     static SYMBOL: std::sync::OnceLock<Option<SetBrightnessFn>> = std::sync::OnceLock::new();
     let func = *SYMBOL.get_or_init(|| {
+        // SAFETY: `RTLD_DEFAULT` is a valid `dlsym` handle and the C string literal is
+        // NUL-terminated.
         let ptr =
             unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"SLSSetWindowListBrightness".as_ptr()) };
         if ptr.is_null() {
             None
         } else {
+            // SAFETY: `ptr` is non-null and resolves `SLSSetWindowListBrightness`, whose C ABI
+            // signature matches `SetBrightnessFn`.
             Some(unsafe { std::mem::transmute::<*mut c_void, SetBrightnessFn>(ptr) })
         }
     });
-    func.map(|f| unsafe { f(cid, window_list, brightness_levels, count) })
+    func.map(|f| {
+        // SAFETY: `f` is the resolved `SLSSetWindowListBrightness` symbol; callers pass a valid
+        // connection ID and `window_list`/`brightness_levels` pointers readable for `count` items.
+        unsafe { f(cid, window_list, brightness_levels, count) }
+    })
 }

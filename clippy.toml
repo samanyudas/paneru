@@ -1,5 +1,7 @@
 # Enforce AGENTS.md engine invariants via Clippy.
 allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
 
 disallowed-methods = [
     { path = "accessibility_sys::AXUIElementCopyAttributeValue", reason = "Synchronous AX IPC stalls the main thread and CGEventTap; route through manager::app/windows wrappers and narrow via WindowServer metadata first." },

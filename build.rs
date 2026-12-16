@@ -37,7 +37,8 @@ fn main() {
     let sdk_bases: Vec<String> = std::iter::once(format!("{sdk_dir}/{DEFAULT_SDK}"))
         .chain(
             fs::read_dir(&sdk_dir)
-                .expect("Failed to read SDK directory")
+                .into_iter()
+                .flatten()
                 .flatten()
                 .filter_map(|entry| entry.file_name().to_str().map(String::from))
                 // macOS's default filesystem is case-insensitive, so the on-disk

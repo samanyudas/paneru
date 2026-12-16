@@ -668,7 +668,9 @@ impl WindowSet {
                 } else {
                     ColumnKind::Stack
                 };
-                Arc::make_mut(&mut column.windows).push(record.take().expect("checked above"));
+                if let Some(window) = record.take() {
+                    Arc::make_mut(&mut column.windows).push(window);
+                }
             });
         })
     }

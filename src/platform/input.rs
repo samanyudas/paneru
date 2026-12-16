@@ -910,6 +910,9 @@ impl EventTap {
         mask: CGEventMask,
         handler: NonNull<InputHandler>,
     ) -> Result<Self> {
+        // SAFETY: The caller keeps `handler` pinned and alive until this `EventTap` drops
+        // (which invalidates the port and removes the run loop source), and
+        // `InputHandler::callback` matches the `CGEventTapCallBack` ABI.
         let port = unsafe {
             CGEvent::tap_create(
                 location,
@@ -940,6 +943,7 @@ impl EventTap {
 impl Drop for EventTap {
     fn drop(&mut self) {
         if let Some(main_loop) = CFRunLoop::main() {
+            // SAFETY: `kCFRunLoopCommonModes` is an immutable Core Foundation constant.
             CFRunLoop::remove_source(&main_loop, Some(&self.source), unsafe {
                 kCFRunLoopCommonModes
             });
@@ -1097,6 +1101,7 @@ impl InputHandler {
         };
 
         for tap in self.taps.insert(taps) {
+            // SAFETY: `kCFRunLoopCommonModes` is an immutable Core Foundation constant.
             CFRunLoop::add_source(&main_loop, Some(&tap.source), unsafe {
                 kCFRunLoopCommonModes
             });
@@ -1210,9 +1215,13 @@ impl InputHandler {
         mut event_ref: NonNull<CGEvent>,
         this: *mut c_void,
     ) -> *mut CGEvent {
-        if let Some(this) =
-            NonNull::new(this).map(|this| unsafe { this.cast::<InputHandler>().as_mut() })
-        {
+        if let Some(this) = NonNull::new(this).map(|this| {
+            // SAFETY: `this` points to the pinned `InputHandler` passed to `CGEvent::tap_create`,
+            // valid until both taps drop and accessed exclusively on the main run loop.
+            unsafe { this.cast::<InputHandler>().as_mut() }
+        }) {
+            // SAFETY: Core Graphics passes a valid `CGEvent` for the duration of the callback,
+            // and no mutable reference to `event_ref` exists during `input_handler`.
             let intercept = this.input_handler(event_type, unsafe { event_ref.as_ref() });
             if intercept {
                 return null_mut();
@@ -1220,6 +1229,8 @@ impl InputHandler {
         } else {
             error!("Zero passed to Event Handler.");
         }
+        // SAFETY: Core Graphics passes a valid `CGEvent` for the duration of the callback,
+        // and the shared borrow above has ended before returning the event pointer.
         unsafe { event_ref.as_mut() }
     }
 

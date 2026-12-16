@@ -98,7 +98,11 @@ impl MissionControlHandler {
     /// `Ok(())` if observation is started successfully, otherwise `Err(Error)` if permissions are denied or setup fails.
     pub(super) fn observe(&mut self) -> Result<()> {
         let pid = MissionControlHandler::dock_pid()?;
+        // SAFETY: `AXUIElementCreateApplication` returns an owned `AXUIElementRef` (or null),
+        // which `AXUIWrapper::from_retained` null-checks and manages via `CFRetained`.
         let element = AXUIWrapper::from_retained(unsafe { AXUIElementCreateApplication(pid) })?;
+        // SAFETY: `Self::callback` matches `AXObserverCallback`, `observer_ref` is a valid
+        // out-pointer, and on success `AXObserverCreate` yields an owned `AXObserverRef`.
         let observer = unsafe {
             let mut observer_ref: AXObserverRef = null_mut();
             if kAXErrorSuccess == AXObserverCreate(pid, Self::callback, &mut observer_ref) {
@@ -114,6 +118,8 @@ impl MissionControlHandler {
         for name in &Self::EVENTS {
             debug!("{name:?} {:?}", observer.as_ptr::<AXObserverRef>());
             let notification = CFString::from_static_str(name);
+            // SAFETY: `observer`, `element`, and `notification` are valid CF objects, and `self`
+            // is a non-null field of pinned `PlatformCallbacks` unregistered in `Drop`.
             match unsafe {
                 AXObserverAddNotification(
                     observer.as_ptr(),
@@ -127,6 +133,7 @@ impl MissionControlHandler {
                 result => error!("error registering {name} for application {pid}: {result}"),
             }
         }
+        // SAFETY: `kCFRunLoopDefaultMode` is an immutable Core Foundation constant.
         unsafe { add_run_loop(&observer, kCFRunLoopDefaultMode)? };
         self.observer = observer.into();
         self.element = element.into();
@@ -145,6 +152,8 @@ impl MissionControlHandler {
             for name in &Self::EVENTS {
                 debug!("{name:?} {:?}", observer.as_ptr::<AXObserverRef>());
                 let notification = CFString::from_static_str(name);
+                // SAFETY: `observer`, `element`, and `notification` are valid CF objects
+                // for the duration of this call.
                 let result = unsafe {
                     AXObserverRemoveNotification(observer.as_ptr(), element.as_ptr(), &notification)
                 };
@@ -179,9 +188,13 @@ impl MissionControlHandler {
             return;
         };
 
-        if let Some(this) = NonNull::new(context)
-            .map(|this| unsafe { this.cast::<MissionControlHandler>().as_ref() })
-        {
+        if let Some(this) = NonNull::new(context).map(|this| {
+            // SAFETY: `context` was registered from a `MissionControlHandler` inside pinned
+            // `PlatformCallbacks`, unregistered on drop, and invoked on the main run loop.
+            unsafe { this.cast::<MissionControlHandler>().as_ref() }
+        }) {
+            // SAFETY: Accessibility passes a valid `CFString` for the callback's duration,
+            // and `notification` was verified non-null above.
             let notification = unsafe { notification.as_ref() }.to_string();
             this.mission_control_handler(observer, element, &notification);
         } else {

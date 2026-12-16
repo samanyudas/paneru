@@ -21,8 +21,8 @@ Paneru is built on Bevy and strictly follows Data-Driven Design (ECS). **Always 
 
 *   **Main Thread Constraint:** All AppKit/CoreGraphics calls MUST happen on the main thread.
 *   **NonSend Resources:** Use `NonSend` and `NonSendMut` for resources that are not thread-safe (e.g., `WindowManager`, `OverlayManager`).
-*   **FFI Wrappers:** Interact with macOS via the abstractions in `src/manager/` and `src/platform/`. Avoid direct `objc2` or `icrate` calls in ECS systems; use the `WindowManager` API.
-*   **AX IPC vs. WindowServer Queries:** Accessibility calls (`AXUIElementCopyAttributeValue`, `app.window_list()`, `app.focused_window()`, `app.ax_window_ids()`) are synchronous IPC round-trips to the target application process on the main thread, which also hosts the `CGEventTap` input tap. A single unresponsive app can stall input and cause macOS to disable the tap. Never fan out AX queries across all `Application` entities (`for app in &apps`) in event handlers or frequent timers; narrow the target first using WindowServer/SkyLight metadata (e.g., `window_manager.window_owner(window_id)`, `windows_on_screen()`) or ECS state.
+*   **FFI Wrappers:** Interact with macOS via `src/manager/`, `src/platform/`, `src/overlay.rs`, `src/cover_screen.rs`, and `src/slice_screen.rs`. Enforced by `src/tests/arch_invariants.rs` (direct AppKit/Foundation/CoreAnimation/ScreenCaptureKit/AX/SkyLight usage in `src/ecs/` fails tests).
+*   **AX IPC vs. WindowServer Queries:** Synchronous Accessibility calls on the main thread can stall `CGEventTap`. Raw `AXUIElementCopyAttributeValue` is denied via `clippy.toml` and ECS-layer `window_list`/`focused_window`/`ax_window_ids` call sites are allowlisted in `src/tests/arch_invariants.rs`. Always narrow targets via WindowServer/SkyLight metadata (`window_owner`, `windows_on_screen`) or ECS state first.
 *   **Change Detection:** Use `Changed<T>` to trigger expensive macOS API updates (like window repositioning) only when the ECS state actually changes.
 *   **The Lua Worker:** The scripting runtime (`src/lua/worker.rs`, `lua` feature) runs on its own thread — handlers are user code of unbounded duration and must never stall `pump_events`. Anything crossing that boundary must be plain `Send` data, never a Lua value or an ECS borrow; world access from a script goes through the `serve_lua_queries` round-trip. If you add a main-thread-only FFI call to a path a script can reach (`resolve_chord` is the existing example), compute it on the main thread and cache it — see `config::prime_virtual_keymap`.
 
@@ -36,10 +36,8 @@ Paneru is built on Bevy and strictly follows Data-Driven Design (ECS). **Always 
 
 ## 4. Coding Standards & Idioms
 
-*   **Clippy:** Paneru enforces strict Clippy lints. Run `cargo clippy` before finalizing changes.
+*   **Clippy & Error Handling:** `Cargo.toml` and `clippy.toml` enforce `pedantic`, deny non-test `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, and disallow raw `AXUIElementCopyAttributeValue`. Item-level Clippy suppressions must use `#[expect(clippy::..., reason = "...")]`, and production `thread::sleep` calls are allowlisted (both enforced by `src/tests/arch_invariants.rs`). Use `Result` / `Error` in `src/errors.rs` and log via `tracing` (`#[instrument(level = Level::DEBUG, skip_all, fields(...))]`).
 *   **Formatting:** All code must be formatted using `cargo fmt`.
-*   **Tracing:** Use the `tracing` crate for logging. Use `#[instrument(level = Level::DEBUG, skip_all, fields(...))]` for complex systems.
-*   **Error Handling:** Use the project's `Result` type and `Error` enum in `src/errors.rs`. Avoid `unwrap()` in systems; log errors or use `inspect_err`.
 
 ## 5. Testing Strategy
 
@@ -107,7 +105,7 @@ Before concluding a task, creating a commit, or presenting work as complete, age
 
 ## 7. Contribution Workflow
 
-*   **Testing branch:** Use the `testing` branch as a base for the PR, unless the change is very small or is an urgent fix for an issue in the `main` branch. This way the changes get additional baking before unleashin them into the `main` population.
+*   **Base branch:** For Miri fork work (`samanyudas/paneru`), start PRs from `miri/v0.5.3`. For upstream PRs (`karinushka/paneru`), use `testing` (unless it is an urgent `main` fix).
 *   **Research:** Before implementing, check `src/ecs/...` to see if a similar system already exists.
 *   **Verification:** Execute the cleanup and verification steps in Section 6. If changes affect window tiling or animation, verify that existing layout interactions continue to work as expected.
 

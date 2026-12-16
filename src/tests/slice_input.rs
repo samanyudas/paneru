@@ -828,6 +828,7 @@ fn west_panel() -> SlicePanel {
 
 /// The mach ticks now, as the trackpad stamps the events it makes.
 fn ticks() -> u64 {
+    // SAFETY: `mach_absolute_time` takes no arguments and is safe to call from any thread.
     unsafe { mach_absolute_time() }
 }
 
@@ -838,6 +839,7 @@ fn uptime_nanos() -> u64 {
         tv_sec: 0,
         tv_nsec: 0,
     };
+    // SAFETY: `&raw mut now` points to a valid, initialized `libc::timespec`.
     unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &raw mut now) };
     u64::try_from(now.tv_sec).unwrap_or_default() * 1_000_000_000
         + u64::try_from(now.tv_nsec).unwrap_or_default()

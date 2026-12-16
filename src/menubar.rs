@@ -204,6 +204,8 @@ define_class!(
 impl MenuActionTarget {
     fn new(mtm: MainThreadMarker, events: EventSender) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(MenuActionTargetIvars { events });
+        // SAFETY: `this` is freshly allocated on the main thread with initialized ivars,
+        // and `NSObject`'s `init` initializer matches this signature.
         unsafe { msg_send![super(this), init] }
     }
 
@@ -392,7 +394,7 @@ impl MenuBarManager {
         width_header.setEnabled(false);
         for &percentage in widths {
             let item = self.add_item(&format!("{percentage}%"), Some(sel!(setWidth:)));
-            item.setTag(isize::try_from(percentage).expect("width percentage fits in isize"));
+            item.setTag(isize::try_from(percentage).unwrap_or(isize::MAX));
             self.managed_window_items.push(item.clone());
             self.width_items.push((percentage, item));
         }
@@ -418,6 +420,8 @@ impl MenuBarManager {
     }
 
     fn add_item(&self, title: &str, action: Option<objc2::runtime::Sel>) -> Retained<NSMenuItem> {
+        // SAFETY: `action` is either `None` or a single-argument `NSMenuItem` selector
+        // implemented by `MenuActionTarget`, invoked on the main thread.
         let item = unsafe {
             self.menu.addItemWithTitle_action_keyEquivalent(
                 &NSString::from_str(title),
@@ -426,6 +430,8 @@ impl MenuBarManager {
             )
         };
         if action.is_some() {
+            // SAFETY: `self.action_target` implements every action selector passed here
+            // and lives as long as `self.menu` inside `MenuBarManager`.
             unsafe { item.setTarget(Some(&self.action_target)) };
         }
         item
@@ -938,6 +944,9 @@ fn bitmap_rep(bounds: CGRect, scale: CGFloat) -> Option<Retained<NSBitmapImageRe
     let pixels_wide = NSInteger::try_from(round_px(bounds.size.width * scale)).ok()?;
     let pixels_high = NSInteger::try_from(round_px(bounds.size.height * scale)).ok()?;
 
+    // SAFETY: passing null planes asks AppKit to allocate and own the bitmap buffer,
+    // `NSDeviceRGBColorSpace` is an immutable AppKit constant, and the 8-bit RGBA
+    // parameters are valid.
     let rep = unsafe {
         NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
             NSBitmapImageRep::alloc(),

@@ -243,7 +243,7 @@ fn run_main() -> Result<std::process::ExitCode> {
             ctrlc::set_handler(move || {
                 let _ = sender_c.send(events::Event::Exit); // just drop the err. we are exiting anyway.
             })
-            .expect("setting Ctrl-C handler should succeed");
+            .map_err(|err| errors::Error::Generic(format!("setting Ctrl-C handler: {err}")))?;
             parent_watch::exit_with_parent(sender.clone());
             CommandReader::new(sender.clone()).start()?;
             if !check_ax_privilege() && !wait_for_accessibility(sender.clone(), &receiver) {

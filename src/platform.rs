@@ -177,6 +177,7 @@ pub struct EventLoopWaker {
 // SAFETY: the only message sent through `app` is `postEvent:atStart:`, which is
 // documented as thread-safe. See the field comment.
 unsafe impl Send for EventLoopWaker {}
+// SAFETY: all fields are atomic or write-once (`OnceLock`), and `postEvent:atStart:` is thread-safe.
 unsafe impl Sync for EventLoopWaker {}
 
 impl EventLoopWaker {
@@ -282,6 +283,10 @@ impl PlatformCallbacks {
         // NSWorkspaceActiveSpaceDidChangeNotification and
         // NSWorkspaceActiveDisplayDidChangeNotification
         // Found on: https://stackoverflow.com/questions/68893386/unable-to-receive-nsworkspaceactivespacedidchangenotification-specifically-but
+        #[expect(
+            clippy::expect_used,
+            reason = "AppKit requires PlatformCallbacks::new to execute on the main thread"
+        )]
         let main_thread_marker =
             MainThreadMarker::new().expect("PlatformCallbacks::new must run on the main thread");
         let cocoa_app = NSApplication::sharedApplication(main_thread_marker);
@@ -396,6 +401,8 @@ impl PlatformCallbacks {
 
             // nextEventMatchingMask:untilDate:inMode:dequeue:
             // This is the core of the Cocoa event loop.
+            // SAFETY: `NSDefaultRunLoopMode` is an immutable Foundation constant, and
+            // `self.cocoa_app` is only pumped on the main thread.
             while let Some(event) = unsafe {
                 self.cocoa_app
                     .nextEventMatchingMask_untilDate_inMode_dequeue(

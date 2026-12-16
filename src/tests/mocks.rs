@@ -2586,5 +2586,7 @@ impl MockState {
 /// to another for the same pair, as `CFEqual` treats real elements.
 fn mock_element(id: WinID, generation: u32) -> CFRetained<AXUIWrapper> {
     let number = CFNumber::new_i64(i64::from(id) << 32 | i64::from(generation));
+    // SAFETY: `AXUIWrapper` is an opaque `CFType` wrapper, and test code only uses
+    // mock elements via `CFEqual` and `CFRetained` ownership (never AX element FFI).
     unsafe { CFRetained::cast_unchecked(number) }
 }

@@ -31,6 +31,7 @@ unsafe extern "C" {
 
 pub(super) fn psn_for_pid(pid: Pid) -> Result<ProcessSerialNumber> {
     let mut psn = ProcessSerialNumber::default();
+    // SAFETY: `&raw mut psn` points to a valid initialized `ProcessSerialNumber` on the stack.
     unsafe { GetProcessForPID(pid, &raw mut psn) }.to_result(function_name!())?;
     Ok(psn)
 }
@@ -117,12 +118,20 @@ fn lookup_running_application(pid: Pid) -> Option<Retained<NSRunningApplication>
 impl Process {
     pub fn new(psn: &ProcessSerialNumber, observer: Retained<WorkspaceObserver>) -> Pin<Box<Self>> {
         let mut pid: Pid = 0;
+        // SAFETY: `psn` is a valid `ProcessSerialNumber` reference and `&mut pid` is a valid
+        // writable `Pid` out-pointer.
         unsafe { GetProcessPID(psn, NonNull::from(&mut pid).as_ptr()) };
 
         let mut nameref: *const CFString = std::ptr::null();
+        // SAFETY: `psn` is a valid `ProcessSerialNumber` reference and `&raw mut nameref` is a
+        // valid writable out-pointer.
         unsafe { CopyProcessName(psn, &raw mut nameref) };
         let name = NonNull::new(nameref.cast_mut())
-            .map(|ptr| unsafe { CFRetained::from_raw(ptr) })
+            .map(|ptr| {
+                // SAFETY: `CopyProcessName` follows the Core Foundation Copy rule, so a non-null
+                // `nameref` is a `+1` retained `CFString` adopted by `CFRetained::from_raw`.
+                unsafe { CFRetained::from_raw(ptr) }
+            })
             .map(|name| name.to_string())
             .unwrap_or_default();
 
@@ -194,6 +203,9 @@ impl Process {
 
     fn observe(&self, flavor: &str) {
         if let Some(app) = self.application.as_ref() {
+            // SAFETY: `Process` is heap-pinned (`Pin<Box<Process>>`) so its address stays stable
+            // until `Drop` unregisters both KVO observers, and `self.observer` implements KVO
+            // observation for these key paths.
             unsafe {
                 let key_path = NSString::from_str(flavor);
                 let options = NSKeyValueObservingOptions::New | NSKeyValueObservingOptions::Initial;
@@ -210,6 +222,9 @@ impl Process {
 
     fn unobserve(&self, flavor: &str) {
         if let Some(app) = self.application.as_ref() {
+            // SAFETY: Callers only invoke `unobserve` after swapping the matching `observing_*`
+            // flag from `true` to `false`, so `&self.observer` is currently registered on `app`
+            // for `flavor` with this same pinned `self` context pointer.
             unsafe {
                 let key_path = NSString::from_str(flavor);
                 app.removeObserver_forKeyPath_context(

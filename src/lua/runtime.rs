@@ -337,6 +337,10 @@ impl LuaRuntime {
     /// init script fails to load, so the resource always exists and a later
     /// hot reload can install a fixed script.
     pub fn empty(world: &Rc<DispatchWorld>) -> Self {
+        #[expect(
+            clippy::expect_used,
+            reason = "an empty Lua chunk is statically valid and acts as the fallback runtime"
+        )]
         Self::from_source("", world).expect("empty Lua runtime should always build")
     }
 }

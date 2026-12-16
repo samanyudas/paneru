@@ -23,6 +23,8 @@ pub struct Ivars {
 
 fn notification_pid(notification: &NSNotification) -> Option<Pid> {
     let user_info = notification.userInfo()?;
+    // SAFETY: `NSWorkspaceApplicationKey` is an immutable AppKit constant `NSString` key,
+    // and `user_info` is an immutable `NSDictionary` whose value is checked via `downcast_ref`.
     let value = unsafe { user_info.objectForKey(NSWorkspaceApplicationKey) }?;
     value
         .downcast_ref::<NSRunningApplication>()
@@ -131,13 +133,17 @@ define_class!(
             change: &NSDictionary,
             context: *mut c_void,
         ) {
-            let Some(process) =
-                NonNull::new(context).map(|ptr| unsafe { ptr.cast::<Process>().as_mut() })
-            else {
+            let Some(process) = NonNull::new(context).map(|ptr| {
+                // SAFETY: `Process::observe` registers a pinned `Process` as KVO context,
+                // unregisters on `Drop`, and KVO runs on the main thread between ECS ticks.
+                unsafe { ptr.cast::<Process>().as_mut() }
+            }) else {
                 warn!("null pointer passed as context");
                 return;
             };
 
+            // SAFETY: `NSKeyValueChangeNewKey` is an immutable Foundation constant key,
+            // and `change` is a KVO dictionary whose value is checked via `downcast_ref`.
             let result = unsafe { change.objectForKey(NSKeyValueChangeNewKey) };
             let policy =
                 result.and_then(|result| result.downcast_ref::<NSNumber>().map(NSNumber::intValue));
@@ -178,6 +184,7 @@ define_class!(
 impl WorkspaceObserver {
     pub(crate) fn new(events: EventSender) -> Retained<Self> {
         let this = Self::alloc().set_ivars(Ivars { events });
+        // SAFETY: `this` has its ivars initialized and delegates to `NSObject`'s `init`.
         unsafe { msg_send![super(this), init] }
     }
 
@@ -185,6 +192,8 @@ impl WorkspaceObserver {
         for (sel, name) in methods {
             debug!("registering {} with {name}", *sel);
             let notification_type = NSString::from_str(name);
+            // SAFETY: Every selector in `methods` is implemented on `WorkspaceObserver` with a
+            // matching signature, and `Drop` removes `self` from all notification centers.
             unsafe {
                 center.addObserver_selector_name_object(self, *sel, Some(&notification_type), None);
             }
@@ -257,6 +266,8 @@ impl WorkspaceObserver {
 impl Drop for WorkspaceObserver {
     fn drop(&mut self) {
         info!("deregistering callbacks.");
+        // SAFETY: `self` is a valid `NSObject` pointer; `removeObserver:` only clears
+        // registrations for `self` without retaining or resurrecting it during `Drop`.
         unsafe {
             NSWorkspace::sharedWorkspace()
                 .notificationCenter()
