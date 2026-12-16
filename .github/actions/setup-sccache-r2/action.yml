@@ -1,0 +1,111 @@
+name: Set up sccache with Cloudflare R2
+description: Download sccache (SHA-256 verified) and start its server backed by Cloudflare R2 when credentials are configured.
+
+# Keep in sync with samanyudas/miri/.github/actions/setup-sccache-r2/action.yml.
+
+inputs:
+  account-id:
+    description: Cloudflare account ID used to build the R2 S3 endpoint URL.
+    required: false
+    default: ""
+  bucket:
+    description: Cloudflare R2 bucket name (defaults to miri-ci-cache when empty).
+    required: false
+    default: ""
+  key-prefix:
+    description: Key prefix inside the R2 bucket (defaults to paneru/v1/ when empty).
+    required: false
+    default: ""
+  rw-mode:
+    description: sccache S3 read/write mode (READ_WRITE or READ_ONLY; defaults to READ_ONLY).
+    required: false
+    default: ""
+  access-key-id:
+    description: Scoped R2 API token access key ID.
+    required: false
+    default: ""
+  secret-access-key:
+    description: Scoped R2 API token secret access key.
+    required: false
+    default: ""
+  gh-token:
+    description: GitHub token used to download the pinned sccache release asset via the REST API.
+    required: false
+    default: ""
+
+outputs:
+  enabled:
+    description: Whether sccache R2 was configured and started cleanly.
+    value: ${{ steps.start.outputs.enabled || 'false' }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check R2 credentials and export sccache config
+      id: config
+      shell: bash
+      env:
+        ACCOUNT_ID: ${{ inputs.account-id }}
+        BUCKET: ${{ inputs.bucket }}
+        KEY_PREFIX: ${{ inputs.key-prefix }}
+        RW_MODE: ${{ inputs.rw-mode }}
+        ACCESS_KEY_ID: ${{ inputs.access-key-id }}
+        SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
+      run: |
+        set -euo pipefail
+        if [[ -n "$ACCOUNT_ID" && -n "$ACCESS_KEY_ID" && -n "$SECRET_ACCESS_KEY" ]]; then
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "SCCACHE_BUCKET=${BUCKET:-miri-ci-cache}"
+            echo "SCCACHE_ENDPOINT=https://${ACCOUNT_ID}.r2.cloudflarestorage.com"
+            echo "SCCACHE_REGION=auto"
+            echo "SCCACHE_S3_KEY_PREFIX=${KEY_PREFIX:-paneru/v1/}"
+            echo "SCCACHE_S3_RW_MODE=${RW_MODE:-READ_ONLY}"
+          } >> "$GITHUB_ENV"
+        else
+          echo "configured=false" >> "$GITHUB_OUTPUT"
+          echo "sccache R2 disabled (credentials or R2_ACCOUNT_ID not configured)."
+        fi
+    - name: Install sccache v0.21.0 and start server with scoped R2 credentials
+      id: start
+      if: steps.config.outputs.configured == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.gh-token }}
+        SCCACHE_IDLE_TIMEOUT: "0"
+        AWS_ACCESS_KEY_ID: ${{ inputs.access-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
+      run: |
+        set -euo pipefail
+        # Pinned release asset 834439465: sccache-v0.21.0-aarch64-apple-darwin.tar.gz
+        archive="${RUNNER_TEMP}/sccache-v0.21.0-aarch64-apple-darwin.tar.gz"
+        install_dir="${RUNNER_TEMP}/sccache-bin"
+        mkdir -p "$install_dir"
+        if [[ -n "$GH_TOKEN" ]]; then
+          curl -fsSL --retry 5 --retry-delay 5 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/octet-stream" \
+            -o "$archive" \
+            "https://api.github.com/repos/mozilla/sccache/releases/assets/834439465"
+        else
+          curl -fsSL --retry 5 --retry-delay 5 \
+            -o "$archive" \
+            "https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-aarch64-apple-darwin.tar.gz"
+        fi
+        printf '%s  %s\n' \
+          "64d017986906adbec6cadbae46d3c43ede9ce9a330c5a79fc4f00aaa80abecb1" \
+          "$archive" | shasum -a 256 --check
+        tar -xzf "$archive" -C "$install_dir" --strip-components=1 "sccache-v0.21.0-aarch64-apple-darwin/sccache"
+        rm -f "$archive"
+        sccache_bin="${install_dir}/sccache"
+        chmod +x "$sccache_bin"
+        if "$sccache_bin" --start-server; then
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "SCCACHE_PATH=${sccache_bin}"
+            echo "RUSTC_WRAPPER=${sccache_bin}"
+          } >> "$GITHUB_ENV"
+        else
+          echo "::warning::sccache --start-server failed; continuing without R2 compilation cache."
+          echo "enabled=false" >> "$GITHUB_OUTPUT"
+        fi
