@@ -1,7 +1,7 @@
 use bevy::ecs::change_detection::{DetectChanges, DetectChangesMut, Mut, Ref};
 use bevy::ecs::entity::{Entity, EntityHashSet};
 use bevy::ecs::hierarchy::{ChildOf, Children};
-use bevy::ecs::lifecycle::{Add, Remove};
+use bevy::ecs::lifecycle::{Add, Insert, Remove};
 use bevy::ecs::message::{MessageReader, MessageWriter};
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Added, Has, With, Without};
@@ -1656,7 +1656,7 @@ fn remember_managed_strip(
 )]
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 pub(super) fn window_minimized_trigger(
-    trigger: On<Add<Unmanaged>>,
+    trigger: On<Insert<Unmanaged>>,
     mut workspaces: RemovableStrips,
     displays: DisplayViewports,
     apps: Query<&Application>,

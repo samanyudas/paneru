@@ -1763,7 +1763,8 @@ fn float_window_by_id(
 /// specific window by ID when given [`Operation::FloatId`].
 #[expect(
     clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
+    clippy::too_many_lines,
+    reason = "Bevy ECS system passes explicit queries and handles float/tile state transitions in one place"
 )]
 fn manage_window(
     mut messages: MessageReader<Event>,
@@ -1803,6 +1804,14 @@ fn manage_window(
     else {
         return;
     };
+    if matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden)) || window.is_minimized()
+    {
+        debug!(
+            "not toggling window {}: window is minimized or hidden",
+            window.id()
+        );
+        return;
+    }
     // The engine's focus lags behind macOS while a newly focused window is
     // not managed yet. Toggling then would float a window the user is not
     // looking at, so only the window macOS has focused is toggled.

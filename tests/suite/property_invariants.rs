@@ -673,16 +673,24 @@ fn check_world_invariants(
 ) -> Result<(), String> {
     let world = harness.world();
 
-    let mut live_windows: HashMap<Entity, (i32, IRect, bool, bool, bool)> = HashMap::new();
+    let mut live_windows: HashMap<Entity, (i32, IRect, bool, bool, bool, bool)> = HashMap::new();
     let mut focused_entities: Vec<Entity> = Vec::new();
     {
         let mut q = world.query::<(Entity, &Window, Has<FocusedMarker>, Option<&Unmanaged>)>();
         for (entity, win, focused, unmanaged) in q.iter(world) {
             let is_unmanaged = unmanaged.is_some();
             let is_minimized = matches!(unmanaged, Some(Unmanaged::Minimized));
+            let is_hidden = matches!(unmanaged, Some(Unmanaged::Hidden));
             live_windows.insert(
                 entity,
-                (win.id(), win.frame(), focused, is_unmanaged, is_minimized),
+                (
+                    win.id(),
+                    win.frame(),
+                    focused,
+                    is_unmanaged,
+                    is_minimized,
+                    is_hidden,
+                ),
             );
             if focused {
                 focused_entities.push(entity);
@@ -700,7 +708,7 @@ fn check_world_invariants(
         }
         let actual_min: HashSet<i32> = live_windows
             .values()
-            .filter_map(|(id, _, _, _, is_min)| is_min.then_some(*id))
+            .filter_map(|(id, _, _, _, is_min, _)| is_min.then_some(*id))
             .collect();
         if actual_min != shadow.minimized {
             return Err(format!(
@@ -713,6 +721,14 @@ fn check_world_invariants(
     if focused_entities.len() > 1 {
         return Err(format!(
             "multiple FocusedMarker entities: {focused_entities:?}"
+        ));
+    }
+    if let Some(&focused) = focused_entities.first()
+        && let Some((id, _, _, _, is_min, is_hidden)) = live_windows.get(&focused)
+        && (*is_min || *is_hidden)
+    {
+        return Err(format!(
+            "FocusedMarker left on minimized or hidden window {id} ({focused:?})"
         ));
     }
 
@@ -742,7 +758,7 @@ fn check_world_invariants(
                     if !seen_across_strips.insert(*entity) {
                         return Err(format!("entity {entity:?} present in multiple strips"));
                     }
-                    let Some((_, _, _, is_unmanaged, _)) = live_windows.get(entity) else {
+                    let Some((_, _, _, is_unmanaged, _, _)) = live_windows.get(entity) else {
                         return Err(format!(
                             "dead entity {entity:?} left in strip {}",
                             strip.id()
@@ -1149,6 +1165,192 @@ fn prop_ecs_maximize_involution_and_refusal_rollback() {
 // ============================================================================
 // Minimal bug reproducers discovered by the delta-shrinking property fuzzers
 // ============================================================================
+
+/// Regression test for miri#692 (nightly seed 47): minimizing a focused floating
+/// window transitions `Unmanaged::Floating` -> `Unmanaged::Minimized`, which
+/// must trigger focus handoff away from the minimized window and prevent a
+/// subsequent `Operation::Manage` (`ToggleFloat`) from stripping `Minimized`
+/// and reinserting the minimized window into the strip.
+#[test]
+fn bug_repro_minimizing_focused_floating_window_hands_off_focus_and_toggle_float_preserves_minimized()
+ {
+    let actions = [
+        WorldAction::Minimize(3),
+        WorldAction::ToggleFloat,
+        WorldAction::Minimize(4),
+        WorldAction::ToggleFloat,
+    ];
+    assert_eq!(
+        run_world_actions(&actions),
+        None,
+        "nightly seed-47 sequence must preserve all ECS and minimized invariants"
+    );
+
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.settle();
+    harness.mock_state.focus_window(1);
+    harness.settle();
+    harness
+        .world()
+        .write_message(window_command(Operation::Manage));
+    harness.settle();
+    assert_focused!(harness.world(), 1);
+
+    harness.mock_state.os_minimize_window(1, true);
+    harness.settle();
+
+    let focused_id = |world: &mut World| -> Option<i32> {
+        let mut q = world.query_filtered::<&Window, With<FocusedMarker>>();
+        q.iter(world).next().map(|w| w.id())
+    };
+
+    // Focus must have moved off minimized floating window 1 to a visible survivor.
+    assert_ne!(
+        focused_id(harness.world()),
+        Some(1),
+        "minimizing a focused floating window must hand off FocusedMarker"
+    );
+    assert!(
+        focused_id(harness.world()).is_some(),
+        "visible surviving window should receive focus when focused floating window minimizes"
+    );
+
+    // Deminimizing must restore window 1 as floating (not tiled).
+    harness.mock_state.os_minimize_window(1, false);
+    harness.settle();
+    let world = harness.world();
+    let mut q = world.query::<(&Window, Option<&Unmanaged>)>();
+    let is_floating = q
+        .iter(world)
+        .any(|(w, u)| w.id() == 1 && matches!(u, Some(Unmanaged::Floating)));
+    assert!(
+        is_floating,
+        "deminimizing a previously floating window must restore Unmanaged::Floating"
+    );
+}
+
+/// Regression test for miri#692: when the only visible window is floating and
+/// gets minimized, `FocusedMarker` must be cleared and `Operation::Manage` must
+/// leave the minimized window unmanaged.
+#[test]
+fn bug_repro_minimizing_only_visible_floating_window_clears_focus() {
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.settle();
+    harness.mock_state.focus_window(0);
+    harness.settle();
+    harness.mock_state.os_minimize_window(0, true);
+    harness.settle();
+    assert_focused!(harness.world(), 1);
+
+    // Float the sole remaining visible window, then minimize it.
+    harness
+        .world()
+        .write_message(window_command(Operation::Manage));
+    harness.settle();
+    harness.mock_state.os_minimize_window(1, true);
+    harness.settle();
+
+    let focused_after: Option<i32> = {
+        let world = harness.world();
+        let mut q = world.query_filtered::<&Window, With<FocusedMarker>>();
+        q.iter(world).next().map(|w| w.id())
+    };
+    assert_eq!(
+        focused_after, None,
+        "minimizing the sole visible floating window must clear FocusedMarker"
+    );
+
+    harness
+        .world()
+        .write_message(window_command(Operation::Manage));
+    harness.settle();
+
+    let world = harness.world();
+    let mut q = world.query::<(&Window, Option<&Unmanaged>)>();
+    let is_minimized = q
+        .iter(world)
+        .any(|(w, u)| w.id() == 1 && matches!(u, Some(Unmanaged::Minimized)));
+    assert!(
+        is_minimized,
+        "ToggleFloat with no visible focus must keep minimized window Minimized"
+    );
+}
+
+/// Regression test for miri#692: if `Operation::Manage` arrives in the same
+/// frame as `Event::WindowMinimized` while the OS window is already minimized,
+/// `manage_window` must not strip `Unmanaged::Minimized` or tile it.
+#[test]
+fn bug_repro_toggle_float_same_frame_as_minimize_preserves_minimized() {
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.settle();
+    harness.mock_state.focus_window(0);
+    harness.settle();
+
+    // Float window 0 first so it already carries `Unmanaged::Floating`.
+    harness
+        .world()
+        .write_message(window_command(Operation::Manage));
+    harness.settle();
+    assert_focused!(harness.world(), 0);
+
+    // Queue minimize + ToggleFloat in the same frame before settling.
+    harness.mock_state.os_minimize_window(0, true);
+    harness
+        .world()
+        .write_message(window_command(Operation::Manage));
+    harness.settle();
+
+    let world = harness.world();
+    let mut q = world.query::<(Entity, &Window, Option<&Unmanaged>)>();
+    let (e0, is_minimized) = q
+        .iter(world)
+        .find_map(|(e, w, u)| (w.id() == 0).then_some((e, matches!(u, Some(Unmanaged::Minimized)))))
+        .unwrap();
+    assert!(
+        is_minimized,
+        "same-frame minimize + ToggleFloat must keep window 0 Minimized"
+    );
+    let mut strips = world.query::<&LayoutStrip>();
+    assert!(
+        !strips.iter(world).any(|strip| strip.contains(e0)),
+        "minimized window 0 must never be inserted into a LayoutStrip"
+    );
+
+    // Deminimizing must still restore window 0 as floating because the
+    // same-frame ToggleFloat on an already-minimized window must be ignored.
+    harness.mock_state.os_minimize_window(0, false);
+    harness.settle();
+    let world = harness.world();
+    let mut q = world.query::<(&Window, Option<&Unmanaged>)>();
+    let is_floating = q
+        .iter(world)
+        .any(|(w, u)| w.id() == 0 && matches!(u, Some(Unmanaged::Floating)));
+    assert!(
+        is_floating,
+        "deminimizing after ignored same-frame ToggleFloat must preserve Unmanaged::Floating"
+    );
+}
+
+/// Regression test for miri#692 (nightly seed 70): when two off-screen siblings
+/// of the same app sit at the same sliver edge behind a focused maximized
+/// window and one closes, `regroup_stray_native_tabs` must not mistake the dead
+/// closing window for a background native tab or yank the strip off the focused
+/// window.
+#[test]
+fn bug_repro_seed_70_close_column_keeps_focused_maximized_window_in_viewport() {
+    let actions = [
+        WorldAction::FocusBack,
+        WorldAction::Maximize,
+        WorldAction::Deminimize(1),
+        WorldAction::FocusBack,
+        WorldAction::Close(1),
+    ];
+    assert_eq!(
+        run_world_actions(&actions),
+        None,
+        "nightly seed-70 sequence must keep focused maximized window inside viewport"
+    );
+}
 
 #[test]
 fn bug_repro_stack_wider_under_narrower_leaves_horizontal_gap() {
