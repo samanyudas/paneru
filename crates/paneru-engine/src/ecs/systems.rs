@@ -2833,6 +2833,15 @@ pub fn regroup_stray_native_tabs(
         }) else {
             continue;
         };
+        // A closing window whose AX element is already dead is not a background
+        // native tab - folding it into an off-screen sibling parked at the same
+        // sliver edge would disturb the strip right before despawn.
+        if windows
+            .get(hidden.entity)
+            .is_ok_and(|(_, window, ..)| !window.is_alive())
+        {
+            continue;
+        }
         let leader = candidates[leader_idx].entity;
 
         debug!(
