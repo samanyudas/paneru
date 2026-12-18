@@ -405,14 +405,15 @@ pub(crate) fn swipe_gesture(
                 *fingers_down = false;
                 lifted = true;
             }
-            Event::Scroll { delta } => {
+            Event::Scroll { delta } if delta.is_finite() => {
                 total_delta += *delta * scroll_scale;
                 has_scroll_event = true;
             }
             Event::Swipe { delta, fingers, .. }
-                if config
-                    .swipe_gesture_fingers()
-                    .is_some_and(|fingers_configured| fingers_configured == *fingers)
+                if delta.is_finite()
+                    && config
+                        .swipe_gesture_fingers()
+                        .is_some_and(|fingers_configured| fingers_configured == *fingers)
                     && !config.swipe_gesture_paging() =>
             {
                 total_delta += delta;

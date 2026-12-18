@@ -344,11 +344,22 @@ pub struct WindowWriters<S: WriteSink> {
     shared: Arc<Shared<S>>,
 }
 
+/// A write whose initial attempt and retry both went unanswered by the app.
+/// Recorded under the mailbox lock so the next `FrameWrites` call rolls back
+/// its optimistic frame and any racing `push` preserves `from` and parts.
+#[derive(Clone, Copy, Debug)]
+struct UnansweredWrite {
+    from: IRect,
+    position: bool,
+    size: bool,
+    move_first: bool,
+}
+
 struct Shared<S: WriteSink> {
-    /// Lock order: this map, then a mailbox's queue. A push holds the map
-    /// while it queues, and an idle writer holds it while it checks its
-    /// queue is still empty and leaves, so a push never lands in a writer
-    /// that has already gone.
+    /// Lock order: this map, then a mailbox's queue, then `unanswered`. A push
+    /// holds the map while it queues, and an idle writer holds it while it
+    /// checks its queue is still empty and leaves, so a push never lands in a
+    /// writer that has already gone.
     writers: Mutex<HashMap<Pid, Arc<Mailbox<S::Window>>>>,
     open_sink: Box<dyn Fn(Option<Pid>) -> S + Send + Sync>,
     idle: Duration,
@@ -356,6 +367,8 @@ struct Shared<S: WriteSink> {
     /// Until when the engine does not wait on each app that missed an
     /// [`ANSWER_WAIT`].
     busy: Mutex<HashMap<Pid, Instant>>,
+    /// Per-window fallback when both a write and its retry went unanswered.
+    unanswered: Mutex<HashMap<WriteKey, UnansweredWrite>>,
 }
 
 struct Mailbox<W> {
@@ -628,13 +641,13 @@ impl<S: WriteSink> Shared<S> {
                                 // unanswered, so it gets the frame once
                                 // more, with any size it limited before.
                                 *lock(&write.size_limited) = limited;
-                                again.push((key, write));
+                                again.push((key, write, limited));
                             }
                         }
                         // The app's other windows in the batch go first:
                         // writing again at once held each of them for
                         // another timeout behind the app that was busy.
-                        for (key, write) in again {
+                        for (key, write, limited) in again {
                             // A newer frame for the window takes on this
                             // one's parts instead, starting from the last
                             // frame applied to the window.
@@ -646,7 +659,31 @@ impl<S: WriteSink> Shared<S> {
                                 continue;
                             }
                             debug!(pid, to = ?write.to, "writing a frame again that the app left unanswered");
-                            Self::write(&mut sink, &write);
+                            if Self::write(&mut sink, &write) {
+                                // The retry went unanswered too: restore the
+                                // pre-write size limit and either merge into a
+                                // newer write that arrived mid-retry or roll
+                                // back `FrameWrites::frame` so the next layout
+                                // pass retries instead of short-circuiting.
+                                *lock(&write.size_limited) = limited;
+                                let mut queue = lock(&mailbox.queue);
+                                if let Some(newer) = queue.pending.get_mut(&key) {
+                                    newer.from = write.from;
+                                    newer.position |= write.position;
+                                    newer.size |= write.size;
+                                    newer.move_first |= write.move_first;
+                                } else {
+                                    lock(&self.unanswered).insert(
+                                        key,
+                                        UnansweredWrite {
+                                            from: write.from,
+                                            position: write.position,
+                                            size: write.size,
+                                            move_first: write.move_first,
+                                        },
+                                    );
+                                }
+                            }
                         }
                     });
                     mailbox.land();
@@ -687,6 +724,7 @@ impl<S: WriteSink> WindowWriters<S> {
                 idle,
                 settle,
                 busy: Mutex::new(HashMap::new()),
+                unanswered: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -717,14 +755,28 @@ impl<S: WriteSink> WindowWriters<S> {
 
     /// Queues `write` for `pid`'s writer, merged into whatever was still
     /// queued for window `key`. Never waits on the app.
-    pub fn push(&self, pid: Pid, key: WriteKey, write: PendingWrite<S::Window>) {
+    pub fn push(&self, pid: Pid, key: WriteKey, mut write: PendingWrite<S::Window>) {
         let mut writers = lock(&self.shared.writers);
         let Some(mailbox) = self.writer(&mut writers, pid) else {
             drop(writers);
-            self.write_inline(Some(pid), write);
+            let fallback = UnansweredWrite {
+                from: write.from,
+                position: write.position,
+                size: write.size,
+                move_first: write.move_first,
+            };
+            if self.write_inline(Some(pid), write) {
+                lock(&self.shared.unanswered).insert(key, fallback);
+            }
             return;
         };
         let mut queue = lock(&mailbox.queue);
+        if let Some(prev) = lock(&self.shared.unanswered).remove(&key) {
+            write.from = prev.from;
+            write.position |= prev.position;
+            write.size |= prev.size;
+            write.move_first |= prev.move_first;
+        }
         match queue.pending.entry(key) {
             Entry::Occupied(mut queued) => queued.get_mut().merge(write),
             Entry::Vacant(slot) => {
@@ -803,14 +855,20 @@ impl<S: WriteSink> WindowWriters<S> {
         objc2::rc::autoreleasepool(|_| sink.raise(window));
     }
 
-    /// Writes `write` on the calling thread.
-    pub fn write_inline(&self, pid: Option<Pid>, write: PendingWrite<S::Window>) {
+    /// Writes `write` on the calling thread. Returns whether the app left a
+    /// part of the write unanswered.
+    pub fn write_inline(&self, pid: Option<Pid>, write: PendingWrite<S::Window>) -> bool {
         let mut sink = (self.shared.open_sink)(pid);
         objc2::rc::autoreleasepool(|_| {
+            let limited = *lock(&write.size_limited);
             sink.begin();
-            Shared::write(&mut sink, &write);
+            let unanswered = Shared::write(&mut sink, &write);
+            if unanswered {
+                *lock(&write.size_limited) = limited;
+            }
             sink.finish();
-        });
+            unanswered
+        })
     }
 
     /// Whether a write to window `key` is queued or in flight.
@@ -898,6 +956,12 @@ impl<S: WriteSink> fmt::Debug for FrameWrites<S> {
     }
 }
 
+impl<S: WriteSink> Drop for FrameWrites<S> {
+    fn drop(&mut self) {
+        lock(&self.writers.shared.unanswered).remove(&self.key);
+    }
+}
+
 impl<S: WriteSink> FrameWrites<S> {
     pub fn new(writers: Arc<WindowWriters<S>>) -> Self {
         Self {
@@ -917,9 +981,18 @@ impl<S: WriteSink> FrameWrites<S> {
         self
     }
 
-    /// The frame last asked for or read back.
+    /// The frame last asked for or read back, rolled back to the last applied
+    /// frame if the previous write and its retry went unanswered.
     pub fn frame(&self) -> IRect {
-        self.frame
+        lock(&self.writers.shared.unanswered)
+            .get(&self.key)
+            .map_or(self.frame, |prev| prev.from)
+    }
+
+    fn reconcile_unanswered(&mut self) {
+        if let Some(prev) = lock(&self.writers.shared.unanswered).remove(&self.key) {
+            self.frame = prev.from;
+        }
     }
 
     /// Takes `frame` as the frame last asked for, after the mapping to the
@@ -928,6 +1001,7 @@ impl<S: WriteSink> FrameWrites<S> {
     pub fn track(&mut self, frame: IRect) {
         self.frame = frame;
         *lock(&self.size_limited) = None;
+        lock(&self.writers.shared.unanswered).remove(&self.key);
     }
 
     pub fn reposition(
@@ -936,6 +1010,7 @@ impl<S: WriteSink> FrameWrites<S> {
         window: impl FnOnce() -> S::Window,
         origin: Origin,
     ) {
+        self.reconcile_unanswered();
         if self.frame.min == origin {
             trace!("already in position.");
             return;
@@ -945,6 +1020,7 @@ impl<S: WriteSink> FrameWrites<S> {
     }
 
     pub fn resize(&mut self, pid: Option<Pid>, window: impl FnOnce() -> S::Window, size: Size) {
+        self.reconcile_unanswered();
         if self.frame.size() == size {
             trace!("already correct size.");
             return;
@@ -955,6 +1031,7 @@ impl<S: WriteSink> FrameWrites<S> {
 
     /// Moves and resizes in one write, in the order [`apply`] describes.
     pub fn place(&mut self, pid: Option<Pid>, window: impl FnOnce() -> S::Window, frame: IRect) {
+        self.reconcile_unanswered();
         let position = self.frame.min != frame.min;
         let size = self.frame.size() != frame.size();
         if !position && !size {
@@ -972,6 +1049,7 @@ impl<S: WriteSink> FrameWrites<S> {
         window: impl FnOnce() -> S::Window,
         frame: IRect,
     ) {
+        self.reconcile_unanswered();
         let position = self.frame.min != frame.min;
         let size = self.frame.size() != frame.size();
         if !position && !size {
@@ -990,9 +1068,10 @@ impl<S: WriteSink> FrameWrites<S> {
         size: bool,
         move_first: bool,
     ) {
+        let from = self.frame;
         let write = PendingWrite {
             window,
-            from: self.frame,
+            from,
             to,
             position,
             size,
@@ -1005,7 +1084,11 @@ impl<S: WriteSink> FrameWrites<S> {
         match pid {
             Some(pid) => self.writers.push(pid, self.key, write),
             // No app to queue behind: write it here.
-            None => self.writers.write_inline(None, write),
+            None => {
+                if self.writers.write_inline(None, write) {
+                    self.frame = from;
+                }
+            }
         }
     }
 
@@ -2525,5 +2608,215 @@ mod writer_tests {
             vec![Op::Size(7, slot.size()), Op::Position(7, slot.min)],
             "writer must emit both resize and move for the new padded inset"
         );
+    }
+
+    struct FlakySinkState {
+        os_frame: IRect,
+        max_width: Option<i32>,
+        unanswered_remaining: usize,
+        begun: bool,
+        begin_finish_error: bool,
+    }
+
+    struct FlakySink {
+        state: Arc<Mutex<FlakySinkState>>,
+        saw_unanswered: bool,
+    }
+
+    impl WriteSink for FlakySink {
+        type Window = ();
+
+        fn begin(&mut self) {
+            let mut s = lock(&self.state);
+            if s.begun {
+                s.begin_finish_error = true;
+            }
+            s.begun = true;
+        }
+
+        fn set_position(&mut self, (): &(), origin: Origin) {
+            let mut s = lock(&self.state);
+            if s.unanswered_remaining > 0 {
+                s.unanswered_remaining -= 1;
+                self.saw_unanswered = true;
+                return;
+            }
+            let size = s.os_frame.size();
+            s.os_frame = IRect::from_corners(origin, origin + size);
+        }
+
+        fn set_size(&mut self, (): &(), size: Size) {
+            let mut s = lock(&self.state);
+            if s.unanswered_remaining > 0 {
+                s.unanswered_remaining -= 1;
+                self.saw_unanswered = true;
+                return;
+            }
+            let clamped = s
+                .max_width
+                .map_or(size, |cap| Size::new(size.x.min(cap), size.y));
+            s.os_frame.max = s.os_frame.min + clamped;
+        }
+
+        fn read_frame(&mut self, (): &()) -> Option<IRect> {
+            Some(lock(&self.state).os_frame)
+        }
+
+        fn raise(&mut self, (): &()) {}
+
+        fn take_unanswered(&mut self) -> bool {
+            std::mem::take(&mut self.saw_unanswered)
+        }
+
+        fn finish(&mut self) {
+            let mut s = lock(&self.state);
+            if !s.begun {
+                s.begin_finish_error = true;
+            }
+            s.begun = false;
+        }
+    }
+
+    /// When both the initial write and its automatic retry go unanswered,
+    /// `FrameWrites::frame()` must roll back to the last applied frame so a
+    /// subsequent `place(same_target)` does not short-circuit as already in
+    /// place, and any pre-write `size_limited` constraint is preserved.
+    #[test]
+    fn double_unanswered_write_rolls_back_frame_and_preserves_size_limited() {
+        let initial = IRect::new(0, 40, 400, 640);
+        let state = Arc::new(Mutex::new(FlakySinkState {
+            os_frame: initial,
+            max_width: None,
+            unanswered_remaining: 2, // drops both attempt 1 and retry
+            begun: false,
+            begin_finish_error: false,
+        }));
+        let shared_state = state.clone();
+        let pool = Arc::new(WindowWriters::new(SECOND, SETTLE, move |_| FlakySink {
+            state: shared_state.clone(),
+            saw_unanswered: false,
+        }));
+        let mut writes = FrameWrites::new(pool.clone()).starting_at(initial);
+
+        let target = IRect::new(500, 40, 900, 640);
+        writes.place(Some(1), || (), target);
+        assert!(pool.flush(SECOND));
+        assert_eq!(lock(&state).os_frame, initial, "both attempts were dropped");
+        assert_eq!(
+            writes.frame(),
+            initial,
+            "FrameWrites must roll back to last applied frame after double unanswered write"
+        );
+
+        // App recovers: re-issuing the identical `place(target)` must write it!
+        writes.place(Some(1), || (), target);
+        assert!(pool.flush(SECOND));
+        assert_eq!(
+            lock(&state).os_frame,
+            target,
+            "re-issuing the target frame after recovery must not short-circuit"
+        );
+        assert_eq!(writes.frame(), target);
+        assert!(!lock(&state).begin_finish_error);
+    }
+
+    #[test]
+    fn prop_frame_writes_unanswered_retry_and_convergence() {
+        let multiplier = std::env::var("PANERU_PROP_MULTIPLIER")
+            .ok()
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .map_or(1, |value| value.clamp(1, 100));
+        let mut rng: u64 = 0x5752_4954_E001;
+        let mut next_u64 = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        for seed in 0..(20 * multiplier) {
+            let initial = IRect::new(0, 40, 400, 640);
+            let state = Arc::new(Mutex::new(FlakySinkState {
+                os_frame: initial,
+                max_width: None,
+                unanswered_remaining: 0,
+                begun: false,
+                begin_finish_error: false,
+            }));
+            let shared_state = state.clone();
+            let pool = Arc::new(WindowWriters::new(
+                Duration::from_millis(50),
+                Duration::from_millis(5),
+                move |_| FlakySink {
+                    state: shared_state.clone(),
+                    saw_unanswered: false,
+                },
+            ));
+            let mut writes = FrameWrites::new(pool.clone()).starting_at(initial);
+
+            for step in 0..15 {
+                let x = i32::try_from((next_u64() % 5) * 150).unwrap();
+                let w = i32::try_from(300 + (next_u64() % 4) * 100).unwrap();
+                let next_frame = IRect::new(x, 40, x + w, 640);
+                // Stochastically drop 0, 1, 2, or 4 writes (covering single retry
+                // recovery and double unanswered rollback).
+                let drops = match next_u64() % 4 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2,
+                    _ => 4,
+                };
+                lock(&state).unanswered_remaining = drops;
+
+                let desired = match next_u64() % 4 {
+                    0 => {
+                        writes.place(Some(1), || (), next_frame);
+                        next_frame
+                    }
+                    1 => {
+                        let target = IRect::from_corners(
+                            next_frame.min,
+                            next_frame.min + writes.frame().size(),
+                        );
+                        writes.reposition(Some(1), || (), next_frame.min);
+                        target
+                    }
+                    2 => {
+                        let base = writes.frame().min;
+                        let target = IRect::from_corners(base, base + next_frame.size());
+                        writes.resize(Some(1), || (), next_frame.size());
+                        target
+                    }
+                    _ => {
+                        assert!(pool.flush(SECOND));
+                        let observed = lock(&state).os_frame;
+                        writes.track(observed);
+                        observed
+                    }
+                };
+
+                // Wait for the batch, clear flakiness, and re-assert `desired`:
+                // OS frame must ALWAYS converge to `desired` without getting
+                // stuck on an unapplied optimistic frame.
+                assert!(
+                    pool.flush(SECOND),
+                    "seed={seed} step={step}: flush timed out"
+                );
+                lock(&state).unanswered_remaining = 0;
+                writes.place(Some(1), || (), desired);
+                assert!(pool.flush(SECOND));
+                assert_eq!(
+                    lock(&state).os_frame,
+                    desired,
+                    "seed={seed} step={step}: OS frame failed to converge to {desired:?} after unanswered write(s)"
+                );
+                assert_eq!(writes.frame(), desired);
+                assert!(
+                    !lock(&state).begin_finish_error,
+                    "seed={seed} step={step}: begin/finish protocol violated"
+                );
+            }
+        }
     }
 }

@@ -3575,3 +3575,386 @@ fn prop_ecs_multi_display_reconcile_refusal_and_restore_invariants() {
         }
     }
 }
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "randomized constrained layout property test"
+)]
+#[test]
+fn prop_layout_strip_constrained_minimums_and_maximums() {
+    let mut world = World::new();
+    let pool: Vec<Entity> = (0..8).map(|_| world.spawn_empty().id()).collect();
+
+    for seed in 0..(150_u64 * prop_multiplier()) {
+        let mut rng = SplitMix64::new(0x434F_4E53_5452 ^ seed);
+        let mut strip = LayoutStrip::new(TEST_WORKSPACE_ID, 0);
+        let mut widths = HashMap::new();
+        let mut heights = HashMap::new();
+        let mut mins: HashMap<Entity, Option<i32>> = HashMap::new();
+        let mut maxs: HashMap<Entity, Option<i32>> = HashMap::new();
+        let mut top_bars: HashMap<Entity, i32> = HashMap::new();
+        let mut width_limits: HashMap<Entity, WidthLimits> = HashMap::new();
+
+        for &e in &pool {
+            widths.insert(e, rng.range_i32(200, 900));
+            heights.insert(e, rng.range_i32(80, 900));
+            mins.insert(e, rng.bool().then(|| rng.range_i32(50, 500)));
+            maxs.insert(
+                e,
+                match rng.usize(4) {
+                    0 => Some(rng.range_i32(80, 700)),
+                    1 => Some(rng.range_i32(-20, 0)),
+                    _ => None,
+                },
+            );
+            top_bars.insert(e, rng.range_i32(24, 80));
+            let min_w = (rng.usize(4) == 0).then(|| rng.range_i32(150, 600));
+            let max_w = (rng.usize(4) == 0).then(|| rng.range_i32(300, 900));
+            width_limits.insert(
+                e,
+                WidthLimits {
+                    min: min_w,
+                    max: max_w.map(|m| min_w.map_or(m, |lo| m.max(lo))),
+                },
+            );
+        }
+
+        for _ in 0..30 {
+            let i = rng.usize(pool.len());
+            match rng.usize(6) {
+                0 => strip.append(pool[i]),
+                1 => strip.remove(pool[i]),
+                2 => {
+                    let _ = strip.stack_within_limit(
+                        pool[i],
+                        if rng.bool() { Side::West } else { Side::East },
+                        4,
+                    );
+                }
+                3 => {
+                    let _ =
+                        strip.unstack(pool[i], if rng.bool() { Side::West } else { Side::East });
+                }
+                4 => {
+                    let _ = strip.toggle_tabbed_display(pool[i]);
+                }
+                _ => {
+                    if strip.len() >= 2 {
+                        let a = rng.usize(strip.len());
+                        let b = rng.usize(strip.len());
+                        strip.swap(a, b);
+                    }
+                }
+            }
+        }
+
+        let viewport = Size::new(rng.range_i32(800, 1800), rng.range_i32(450, 1200));
+        let frames = strip.relative_positions_with_minimums(
+            viewport,
+            &|e| Some(IRect::new(0, 0, widths[&e], heights[&e])),
+            &|e| mins[&e],
+            &|e| maxs[&e],
+            &|e| top_bars[&e],
+            &|e| width_limits[&e],
+            &|_| false,
+        );
+        let all = strip.all_windows();
+        assert_eq!(
+            frames.len(),
+            all.len(),
+            "seed={seed}: constrained layout lost or duplicated windows"
+        );
+        let frame_map: HashMap<Entity, IRect> = frames.into_iter().collect();
+        for column in strip.columns() {
+            let col_entities: Vec<Entity> = column.window_iter().collect();
+            let col_frames: Vec<(Entity, IRect)> =
+                col_entities.iter().map(|&e| (e, frame_map[&e])).collect();
+            let tabbed = col_entities.iter().any(|&e| strip.is_tabbed_display(e));
+            let overlaps = col_frames
+                .windows(2)
+                .any(|pair| pair[0].1.max.y > pair[1].1.min.y);
+            for (e, f) in col_frames {
+                assert!(
+                    f.width() > 0 && f.height() > 0,
+                    "seed={seed}: non-positive constrained frame {f:?}"
+                );
+                if !tabbed
+                    && !overlaps
+                    && let Some(max_h) = maxs[&e].filter(|&m| m > 0)
+                {
+                    assert!(
+                        f.height() <= max_h,
+                        "seed={seed}: frame height {} exceeded max {max_h}",
+                        f.height()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn prop_config_numeric_sanitization_and_preset_order() {
+    let mut rng = SplitMix64::new(0x434F_4E46_0005);
+    let float_tokens = [
+        "nan", "+nan", "-nan", "inf", "-inf", "0.0", "-1.0", "0.01", "0.25", "0.5", "0.75", "1.0",
+        "1.5", "14.0", "999.0",
+    ];
+    let cases = 200 * usize::try_from(prop_multiplier()).unwrap_or(1);
+    for case in 0..cases {
+        let presets: Vec<&str> = (0..rng.usize(6))
+            .map(|_| *rng.pick(&float_tokens))
+            .collect();
+        let stack_presets: Vec<&str> = (0..rng.usize(5))
+            .map(|_| *rng.pick(&float_tokens))
+            .collect();
+        let toml = format!(
+            "[options]\nanimation_speed = {}\nsliver_height = {}\nwindow_hidden_ratio = {}\nborder_opacity = {}\nborder_width = {}\nborder_radius = {}\ndim_inactive_windows = {}\ndim_inactive_color = \"#000000\"\npreset_column_widths = [{}]\npreset_stack_heights = [{}]\n[swipe]\nsensitivity = {}\ndeceleration = {}\n",
+            rng.pick(&float_tokens),
+            rng.pick(&float_tokens),
+            rng.pick(&float_tokens),
+            rng.pick(&float_tokens),
+            rng.pick(&float_tokens),
+            rng.pick(&float_tokens),
+            rng.pick(&float_tokens),
+            presets.join(", "),
+            stack_presets.join(", "),
+            rng.pick(&float_tokens),
+            rng.pick(&float_tokens),
+        );
+        let cfg = Config::try_from(toml.as_str()).unwrap_or_else(|err| {
+            panic!("case {case}: valid TOML 1.1 failed to parse: {err}\n{toml}")
+        });
+        assert!(cfg.animation_speed().is_finite() && cfg.animation_speed() > 0.0);
+        let dur = crate::ecs::ease::duration(&cfg);
+        assert!(dur.is_finite(), "case {case}: non-finite ease duration");
+        if !cfg.has_animation_speed() {
+            assert!(!crate::ecs::ease::animates(dur));
+        }
+        assert!((0.1..=2.0).contains(&cfg.swipe_sensitivity()));
+        assert!((1.0..=10.0).contains(&cfg.swipe_deceleration()));
+        assert!((0.1..=1.0).contains(&cfg.sliver_height()));
+        assert!((0.0..=1.0).contains(&cfg.window_hidden_ratio()));
+        assert!((0.0..=1.0).contains(&cfg.border_opacity()));
+        assert!(cfg.border_width().is_finite() && cfg.border_width() >= 0.0);
+        assert!((0.0..=1.0).contains(&cfg.dim_inactive_opacity()));
+
+        for list in [cfg.preset_column_widths(), cfg.preset_stack_heights()] {
+            for &v in &list {
+                assert!(v.is_finite() && v > 0.0, "case {case}: invalid preset {v}");
+            }
+            for pair in list.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "case {case}: presets must be strictly sorted ascending: {list:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn prop_focus_back_batch_supersession_and_stepping_invariants() {
+    use crate::events::Event as PaneruEvent;
+
+    // Regression + randomized check:
+    // 1) Same-batch [FocusBack, FocusId(focused)] must restore cursor to focused
+    //    and leave stepping empty so later clicks on the stepped-to window are recorded.
+    // 2) Cross-frame FocusBack -> FocusId(focused) must clear stepping so a later
+    //    genuine click on the intermediate window is not swallowed.
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.advance(Duration::from_millis(500));
+
+    // Build history: w0 -> w1 -> w2 (focused = w2).
+    for id in [0, 1, 2] {
+        harness
+            .world()
+            .write_message::<PaneruEvent>(PaneruEvent::Command {
+                command: Command::Window(Operation::FocusId(id)),
+            });
+        harness.advance(Duration::from_millis(100));
+    }
+    let e1 = find_window_entity(1, harness.world());
+    let e2 = find_window_entity(2, harness.world());
+    assert_focused!(harness.world(), 2);
+
+    // Same-batch [FocusBack, FocusId(2)] must keep cursor on e2.
+    harness
+        .world()
+        .write_message::<PaneruEvent>(PaneruEvent::Command {
+            command: Command::Window(Operation::FocusBack),
+        });
+    harness
+        .world()
+        .write_message::<PaneruEvent>(PaneruEvent::Command {
+            command: Command::Window(Operation::FocusId(2)),
+        });
+    harness.app.update();
+    let current_visit = {
+        let mut history = harness
+            .world()
+            .resource_mut::<crate::ecs::focus::FocusHistory>();
+        let (entries, cursor) = history.visits_mut().entries();
+        entries.get(cursor).copied()
+    };
+    assert_eq!(
+        current_visit,
+        Some(e2),
+        "same-batch FocusId(focused) superseding FocusBack must keep cursor on e2"
+    );
+
+    // Cross-frame FocusBack (targets e1) superseded by FocusId(2) before e1
+    // confirms must clear stepping so a later genuine click on e1 is recorded.
+    harness
+        .world()
+        .write_message::<PaneruEvent>(PaneruEvent::Command {
+            command: Command::Window(Operation::FocusBack),
+        });
+    harness.app.update();
+    harness
+        .world()
+        .write_message::<PaneruEvent>(PaneruEvent::Command {
+            command: Command::Window(Operation::FocusId(2)),
+        });
+    harness.app.update();
+
+    harness.mock_state.focus_window(1);
+    harness
+        .world()
+        .write_message::<PaneruEvent>(PaneruEvent::WindowFocused { window_id: 1 });
+    harness.advance(Duration::from_millis(50));
+    let current_visit = {
+        let mut history = harness
+            .world()
+            .resource_mut::<crate::ecs::focus::FocusHistory>();
+        let (entries, cursor) = history.visits_mut().entries();
+        entries.get(cursor).copied()
+    };
+    assert_eq!(
+        current_visit,
+        Some(e1),
+        "genuine click on e1 after FocusId superseded FocusBack must not be swallowed"
+    );
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential DropUndo and Pressed-without-drag property test"
+)]
+#[test]
+fn prop_drag_drop_undo_and_pressed_without_drag_invariants() {
+    use crate::ecs::drag::DropUndo;
+    use crate::events::{DestroySource, Event as PaneruEvent};
+    use objc2_core_foundation::CGPoint;
+
+    let cg = |p: IVec2| CGPoint::new(f64::from(p.x), f64::from(p.y));
+    let md = |point: IVec2, window_id: Option<i32>| PaneruEvent::MouseDown {
+        point: cg(point),
+        modifiers: Modifiers::empty(),
+        button: MouseButton::Left,
+        window_id,
+        clicks: 1,
+        hold: None,
+    };
+    let mdrag = |point: IVec2| PaneruEvent::MouseDragged {
+        point: cg(point),
+        delta_y: 0,
+        timestamp: std::time::Instant::now(),
+        modifiers: Modifiers::empty(),
+        button: MouseButton::Left,
+    };
+    let mup = |point: IVec2| PaneruEvent::MouseUp {
+        point: cg(point),
+        modifiers: Modifiers::empty(),
+        button: MouseButton::Left,
+    };
+
+    let seeds = 10 * prop_multiplier();
+    for seed in 0..seeds {
+        let mut rng = SplitMix64::new(0x4452_4F50_00D0 ^ seed);
+        let mut harness = TestHarness::new().with_windows(3);
+        harness.advance(Duration::from_millis(500));
+
+        // Grab window 2's title bar and drop it into column 0 to arm DropUndo.
+        let w0 = find_window_entity(0, harness.world());
+        let w2 = find_window_entity(2, harness.world());
+        let f0 = harness.world().get::<Window>(w0).unwrap().frame();
+        let f2 = harness.world().get::<Window>(w2).unwrap().frame();
+        let start = IVec2::new(f2.min.x + 80, f2.min.y + 12);
+        let drop_pt = f0.center();
+
+        harness.mock_state.set_left_button_down(true);
+        harness.world().write_message(md(start, Some(2)));
+        harness.advance(Duration::from_millis(16));
+        let moved_pt = start + IVec2::new(-40, 0);
+        harness.mock_state.update_window(2, |w| {
+            w.frame = IRect::from_corners(f2.min + IVec2::new(-40, 0), f2.max + IVec2::new(-40, 0));
+        });
+        harness.world().write_message(mdrag(moved_pt));
+        harness
+            .world()
+            .write_message(PaneruEvent::WindowMoved { window_id: 2 });
+        harness.advance(Duration::from_millis(16));
+        harness.world().write_message(mdrag(drop_pt));
+        harness.advance(Duration::from_millis(16));
+        harness.mock_state.set_left_button_down(false);
+        harness.world().write_message(mup(drop_pt));
+        harness.advance(Duration::from_millis(100));
+
+        assert!(
+            harness.world().resource::<DropUndo>().is_pending(),
+            "seed={seed}: dropping window 2 onto column 0 must arm DropUndo"
+        );
+
+        // Perform a random non-drag click or layout-mutating command and verify DropUndo.
+        match rng.usize(3) {
+            0 => {
+                // Title-bar click on window 1 without dragging must keep DropUndo armed.
+                let w1 = find_window_entity(1, harness.world());
+                let f1 = harness.world().get::<Window>(w1).unwrap().frame();
+                let title = IVec2::new(f1.min.x + 80, f1.min.y + 12);
+                harness.mock_state.set_left_button_down(true);
+                harness.world().write_message(md(title, Some(1)));
+                harness.advance(Duration::from_millis(16));
+                harness.mock_state.set_left_button_down(false);
+                harness.world().write_message(mup(title));
+                harness.advance(Duration::from_millis(16));
+                assert!(
+                    harness.world().resource::<DropUndo>().is_pending(),
+                    "seed={seed}: Pressed-without-drag must leave DropUndo armed"
+                );
+            }
+            1 => {
+                // Swap command mutates strip layout and must invalidate DropUndo.
+                harness.world().write_message(PaneruEvent::Command {
+                    command: Command::Window(Operation::Swap(Direction::East)),
+                });
+                harness.advance(Duration::from_millis(50));
+                assert!(
+                    !harness.world().resource::<DropUndo>().is_pending(),
+                    "seed={seed}: post-drop layout swap must clear DropUndo"
+                );
+            }
+            _ => {
+                // Mid-drag window close on a fresh press must return DragState::Idle.
+                let w1 = find_window_entity(1, harness.world());
+                let f1 = harness.world().get::<Window>(w1).unwrap().frame();
+                let title = IVec2::new(f1.min.x + 80, f1.min.y + 12);
+                harness.mock_state.set_left_button_down(true);
+                harness.world().write_message(md(title, Some(1)));
+                harness.advance(Duration::from_millis(16));
+                harness.mock_state.os_vanish_window(1);
+                harness.world().write_message(PaneruEvent::WindowDestroyed {
+                    window_id: 1,
+                    source: DestroySource::SpaceNotification,
+                });
+                harness.advance(Duration::from_millis(50));
+                assert_eq!(
+                    *harness.world().resource::<DragState>(),
+                    DragState::Idle,
+                    "seed={seed}: destroying pressed window must return DragState::Idle"
+                );
+            }
+        }
+    }
+}

@@ -5068,3 +5068,217 @@ fn a_refused_cover_photo_does_not_reopen_when_preflight_flaps_false_then_true() 
         "config reload lets cover captures resume"
     );
 }
+
+#[test]
+fn a_delayed_refused_cover_photo_past_ask_timeout_still_latches_refusal() {
+    let (mut harness, log) = harness(config(true, Some(14.0)));
+    harness.advance(Duration::from_millis(200));
+    let (window, _, first_gen) = *log
+        .borrow()
+        .window_asks
+        .last()
+        .expect("initial cover ask started");
+
+    // Advance past ASK_TIMEOUT (2 s) so `photos.asked` moves on to a newer ask.
+    harness.advance(Duration::from_millis(2200));
+    assert!(
+        log.borrow().asked.len() >= 2,
+        "timeout must have advanced to a newer cover capture ask"
+    );
+    let asks_before = log.borrow().asked.len();
+
+    // Now the timed-out first ask finally answers with `PhotoError::Refused`.
+    // Because `first_gen` belongs to the current Allowed epoch, it must latch
+    // `Refused` instead of being dropped as stale.
+    send(
+        &mut harness,
+        Event::CoverPhoto {
+            subject: CoverSubject::Window(window),
+            generation: first_gen,
+            result: Err(crate::ecs::slice_photos::PhotoError::Refused),
+            excluded: None,
+        },
+    );
+    harness.app.update();
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::strip_cover::CoverPhotos>()
+            .allows(),
+        "delayed refusal after ASK_TIMEOUT must latch Access::Refused"
+    );
+    harness.advance(Duration::from_secs(6));
+    assert_eq!(
+        log.borrow().asked.len(),
+        asks_before,
+        "no new cover captures may start after delayed refusal"
+    );
+
+    // Reloading config starts a fresh Allowed epoch; a stale pre-reload
+    // `Refused` for `first_gen` must not re-latch refusal.
+    harness.world().resource_mut::<Config>().set_changed();
+    harness.advance(Duration::from_millis(200));
+    assert!(
+        harness
+            .world()
+            .resource::<crate::ecs::strip_cover::CoverPhotos>()
+            .allows(),
+        "config reload reopens cover captures"
+    );
+    send(
+        &mut harness,
+        Event::CoverPhoto {
+            subject: CoverSubject::Window(window),
+            generation: first_gen,
+            result: Err(crate::ecs::slice_photos::PhotoError::Refused),
+            excluded: None,
+        },
+    );
+    harness.app.update();
+    assert!(
+        harness
+            .world()
+            .resource::<crate::ecs::strip_cover::CoverPhotos>()
+            .allows(),
+        "pre-reload stale refusal must not kill the freshly reloaded epoch"
+    );
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "randomized capture-access refusal latching property test"
+)]
+#[test]
+fn prop_capture_access_cover_refusal_latching_across_timeouts_retitles_and_reloads() {
+    let multiplier = std::env::var("PANERU_PROP_MULTIPLIER")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .map_or(1, |value| value.clamp(1, 100));
+    let mut rng: u64 = 0x4341_5054_0001;
+    let mut next_u64 = || {
+        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    for seed in 0..(12 * multiplier) {
+        let (mut harness, log) = harness(config(true, Some(14.0)));
+        harness.advance(Duration::from_millis(200));
+        let mut current_epoch_asks: Vec<(CoverSubject, u32)> = log.borrow().asked.clone();
+        let mut stale_epoch_asks: Vec<(CoverSubject, u32)> = Vec::new();
+        let mut refused = false;
+        let mut asks_at_refusal = 0usize;
+
+        for step in 0..16 {
+            let allows_before = harness
+                .world()
+                .resource::<crate::ecs::strip_cover::CoverPhotos>()
+                .allows();
+            let asks_before = log.borrow().asked.len();
+            match next_u64() % 6 {
+                0 => {
+                    // Advance past ASK_TIMEOUT (2.2 s) or a normal tick (200 ms).
+                    let ms = if (next_u64() & 1) == 0 { 2200 } else { 200 };
+                    harness.advance(Duration::from_millis(ms));
+                }
+                1 => {
+                    // Retitle window 0 (supersedes any pending ask for window 0).
+                    send(&mut harness, Event::WindowTitleChanged { window_id: 0 });
+                    harness.advance(Duration::from_millis(200));
+                }
+                2 => {
+                    // Flip preflight denied false <-> true. While refused, flapping
+                    // preflight must never reopen captures; while not refused,
+                    // turning access Off retires prior asks to `stale_epoch_asks`.
+                    let denied = (next_u64() & 1) == 0;
+                    log.borrow_mut().denied = denied;
+                    harness.advance(Duration::from_millis(2200));
+                }
+                3 if !refused && allows_before && !current_epoch_asks.is_empty() => {
+                    // Deliver a delayed Refused for an arbitrary ask from this
+                    // active Allowed epoch (including timed-out or retitled asks).
+                    let idx = usize::try_from(next_u64()).unwrap() % current_epoch_asks.len();
+                    let (subject, generation) = current_epoch_asks[idx];
+                    send(
+                        &mut harness,
+                        Event::CoverPhoto {
+                            subject,
+                            generation,
+                            result: Err(crate::ecs::slice_photos::PhotoError::Refused),
+                            excluded: None,
+                        },
+                    );
+                    harness.app.update();
+                    refused = true;
+                    asks_at_refusal = log.borrow().asked.len();
+                }
+                4 if !stale_epoch_asks.is_empty() && allows_before => {
+                    // Deliver a stale Refused from a prior Off or Refused epoch:
+                    // must NOT kill the current Allowed epoch.
+                    let idx = usize::try_from(next_u64()).unwrap() % stale_epoch_asks.len();
+                    let (subject, generation) = stale_epoch_asks[idx];
+                    send(
+                        &mut harness,
+                        Event::CoverPhoto {
+                            subject,
+                            generation,
+                            result: Err(crate::ecs::slice_photos::PhotoError::Refused),
+                            excluded: None,
+                        },
+                    );
+                    harness.app.update();
+                    assert!(
+                        harness
+                            .world()
+                            .resource::<crate::ecs::strip_cover::CoverPhotos>()
+                            .allows(),
+                        "seed={seed} step={step}: stale-epoch Refused must not poison fresh Allowed epoch"
+                    );
+                }
+                _ => {
+                    // Config reload clears refusal latch and re-enables captures.
+                    log.borrow_mut().denied = false;
+                    harness.world().resource_mut::<Config>().set_changed();
+                    harness.advance(Duration::from_millis(200));
+                    refused = false;
+                }
+            }
+
+            let allows_after = harness
+                .world()
+                .resource::<crate::ecs::strip_cover::CoverPhotos>()
+                .allows();
+            let all_asks = log.borrow().asked.clone();
+            if refused {
+                assert!(
+                    !allows_after,
+                    "seed={seed} step={step}: refused cover access must stay disallowed until config reload"
+                );
+                assert_eq!(
+                    all_asks.len(),
+                    asks_at_refusal,
+                    "seed={seed} step={step}: no cover asks may start while refused"
+                );
+                stale_epoch_asks.clone_from(&all_asks);
+                current_epoch_asks.clear();
+            } else if !allows_after {
+                // Access is Off: every ask issued so far belongs to an ended epoch.
+                stale_epoch_asks.clone_from(&all_asks);
+                current_epoch_asks.clear();
+            } else if !allows_before {
+                // Transitioned Off/Refused -> Allowed: everything before this step is
+                // stale, and only asks issued after re-entry belong to the new epoch.
+                stale_epoch_asks = all_asks[..asks_before].to_vec();
+                current_epoch_asks = all_asks[asks_before..].to_vec();
+            } else {
+                for &ask in &all_asks[asks_before..] {
+                    if !current_epoch_asks.contains(&ask) {
+                        current_epoch_asks.push(ask);
+                    }
+                }
+            }
+        }
+    }
+}

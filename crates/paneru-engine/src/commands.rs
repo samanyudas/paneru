@@ -340,6 +340,10 @@ fn is_focus_window_command(event: &Event) -> bool {
 
 /// Direct focus, previous-window focus, and Back/Forward steps share the same
 /// eligibility and reveal path.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Bevy ECS system parameters; cohesive sequential logic"
+)]
 fn command_focus_window(
     mut messages: MessageReader<Event>,
     windows: Windows,
@@ -386,6 +390,7 @@ fn command_focus_window(
 
     let mut target = None;
     let mut stepped_target = None;
+    let mut cursor_before_steps: Option<usize> = None;
     let mut batch_visited = Vec::new();
     for event in events {
         let (next, is_step) = match event {
@@ -397,6 +402,7 @@ fn command_focus_window(
                         previous = current;
                         current = Some(next);
                         history.visits_mut().visit(next.entity);
+                        cursor_before_steps = None;
                     }
                     batch_visited.push(next.entity);
                 }
@@ -407,17 +413,21 @@ fn command_focus_window(
             } => (previous, false),
             Event::Command {
                 command: Command::Window(step @ (Operation::FocusBack | Operation::FocusForward)),
-            } => (
-                history
+            } => {
+                let saved_cursor = history.visits_mut().cursor();
+                let next = history
                     .visits_mut()
                     .step(
                         *step == Operation::FocusBack,
                         current.map(|c| c.entity),
                         |entity| find_entity(entity).is_some(),
                     )
-                    .and_then(find_entity),
-                true,
-            ),
+                    .and_then(find_entity);
+                if next.is_some() {
+                    cursor_before_steps.get_or_insert(saved_cursor);
+                }
+                (next, true)
+            }
             Event::Command {
                 command: Command::Window(Operation::FocusId(id)),
             } => (find_id(*id), false),
@@ -437,6 +447,11 @@ fn command_focus_window(
             history
                 .visits_mut()
                 .finish_step_batch(entity, focused, &batch_visited);
+        } else {
+            if let Some(saved_cursor) = cursor_before_steps {
+                history.visits_mut().restore_cursor(saved_cursor);
+            }
+            history.visits_mut().clear_stepping();
         }
         focus_with_verification(entity, focused, None, FocusSource::Command, &mut commands);
         if tiled {
@@ -1276,23 +1291,31 @@ type WidthWork<'w, 's> = Query<
     ),
 >;
 
-/// Presets are assumed sorted ascending; the `0.05` dead-band keeps float
-/// rounding from re-selecting the preset the window is already at.
+/// Selects the next preset ratio in `direction` (ignoring non-finite or
+/// non-positive entries and sorting ascending defensively). The `0.05`
+/// dead-band keeps float rounding from re-selecting the preset the window is
+/// already at.
 fn next_preset_ratio(
     presets: &[f64],
     current_ratio: f64,
     direction: ResizeDirection,
     cycle: bool,
 ) -> f64 {
-    let fallback = *presets.first().unwrap_or(&0.5);
-    let last = *presets.last().unwrap_or(&fallback);
+    let mut sorted: Vec<f64> = presets
+        .iter()
+        .copied()
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .collect();
+    sorted.sort_by(f64::total_cmp);
+    let fallback = *sorted.first().unwrap_or(&0.5);
+    let last = *sorted.last().unwrap_or(&fallback);
     match direction {
-        ResizeDirection::Grow => presets
+        ResizeDirection::Grow => sorted
             .iter()
             .copied()
             .find(|&r| r > current_ratio + 0.05)
             .unwrap_or(if cycle { fallback } else { last }),
-        ResizeDirection::Shrink => presets
+        ResizeDirection::Shrink => sorted
             .iter()
             .rev()
             .copied()

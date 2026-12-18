@@ -2146,8 +2146,9 @@ impl LayoutStrip {
             // the viewport (falls back to the general row solver for extreme short viewports
             // without eagerly reading the window's top bar).
             if let Column::Single(entity) | Column::Fullscreen(entity) = column {
-                let min_h = sizing.minimum_height(*entity).unwrap_or(0);
-                let max_h = sizing.maximum_height(*entity);
+                let max_h = sizing.maximum_height(*entity).filter(|&max| max > 0);
+                let raw_min_h = sizing.minimum_height(*entity).unwrap_or(0);
+                let min_h = max_h.map_or(raw_min_h, |max| raw_min_h.min(max));
                 let floor = min_h.max(MIN_WINDOW_HEIGHT);
                 let effective_floor = max_h.map_or(floor, |max| floor.min(max));
                 if effective_floor <= layout_strip_height {
@@ -2226,7 +2227,18 @@ impl LayoutStrip {
                 .collect::<Vec<_>>();
             let maximums = items
                 .iter()
-                .map(|item| item.top().and_then(|entity| sizing.maximum_height(entity)))
+                .map(|item| {
+                    item.top()
+                        .and_then(|entity| sizing.maximum_height(entity))
+                        .filter(|&maximum| maximum > 0)
+                })
+                .collect::<Vec<_>>();
+            // Cap each minimum at its window's maximum so contradictory
+            // constraints never push a capped window past its maximum.
+            let minimums = minimums
+                .into_iter()
+                .zip(&maximums)
+                .map(|(minimum, maximum)| maximum.map_or(minimum, |maximum| minimum.min(maximum)))
                 .collect::<Vec<_>>();
             // A window that cannot be resized needs only its own height,
             // even below the minimum window height.
@@ -2769,6 +2781,12 @@ fn dedup_entities(entities: &[Entity]) -> Vec<Entity> {
 }
 
 fn binpack_heights(heights: &[i32], min_height: i32, total_height: i32) -> Option<Vec<i32>> {
+    if heights.is_empty() {
+        return Some(vec![]);
+    }
+    if total_height <= 0 || min_height <= 0 || heights.iter().any(|&h| h <= 0) {
+        return None;
+    }
     let mut count = heights.len();
     let mut output = vec![];
 
@@ -6905,5 +6923,193 @@ mod tests {
         assert_eq!(frames[&e[4]].width(), 2400);
         assert_eq!(frames[&e[5]].width(), 2048);
         assert_eq!(col_widths, vec![VIEWPORT_W, VIEWPORT_W, 2000, 2400, 2048]);
+    }
+
+    #[test]
+    fn contradictory_min_exceeding_max_height_respects_maximum() {
+        // Both the single-window fast path and the stacked path must cap
+        // contradictory MinimumHeight > MaximumHeight at MaximumHeight,
+        // and ignore non-positive MaximumHeight.
+        let (_world, single_strip, single_e) = strip_of(2);
+        let frame = |_| Some(IRect::new(0, 0, 400, 400));
+        let single_min = |entity| (entity == single_e[0]).then_some(350);
+        let single_max = |entity| {
+            if entity == single_e[0] {
+                Some(150)
+            } else {
+                Some(0)
+            }
+        };
+        let single_frames: std::collections::HashMap<Entity, IRect> = single_strip
+            .relative_positions_with_minimums(
+                Size::new(1000, 800),
+                &frame,
+                &single_min,
+                &single_max,
+                &|_| FALLBACK_TOP_BAR_HEIGHT,
+                &|_| WidthLimits::default(),
+                &|_| false,
+            )
+            .into_iter()
+            .collect();
+        assert_eq!(single_frames[&single_e[0]].height(), 150);
+        assert_eq!(single_frames[&single_e[1]].height(), 800);
+
+        let (_world, mut strip, e) = strip_of(2);
+        strip.stack(e[1], Side::West).unwrap();
+        // Window 0 reports contradictory MinimumHeight(350) > MaximumHeight(150).
+        let min_h = |entity| (entity == e[0]).then_some(350);
+        let max_h = |entity| (entity == e[0]).then_some(150);
+
+        let frames: std::collections::HashMap<Entity, IRect> = strip
+            .relative_positions_with_minimums(
+                Size::new(1000, 800),
+                &frame,
+                &min_h,
+                &max_h,
+                &|_| FALLBACK_TOP_BAR_HEIGHT,
+                &|_| WidthLimits::default(),
+                &|_| false,
+            )
+            .into_iter()
+            .collect();
+        assert_eq!(frames[&e[0]].height(), 150);
+        assert_eq!(frames[&e[1]].height(), 650);
+        assert_eq!(frames[&e[0]].max.y, frames[&e[1]].min.y);
+    }
+
+    #[test]
+    fn binpack_heights_rejects_non_positive_inputs() {
+        assert_eq!(binpack_heights(&[-50, 500], MIN_WINDOW_HEIGHT, 800), None);
+        assert_eq!(binpack_heights(&[0, 500], MIN_WINDOW_HEIGHT, 800), None);
+        assert_eq!(binpack_heights(&[300, 300], MIN_WINDOW_HEIGHT, 0), None);
+        assert_eq!(binpack_heights(&[300, 300], 0, 800), None);
+        assert_eq!(binpack_heights(&[], MIN_WINDOW_HEIGHT, 800), Some(vec![]));
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "randomized stack height constraint property test"
+    )]
+    #[test]
+    fn prop_constrained_stack_height_invariants() {
+        let multiplier = std::env::var("PANERU_PROP_MULTIPLIER")
+            .ok()
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .map_or(1, |value| value.clamp(1, 100));
+        let mut state: u64 = 0x4249_4E50_4143;
+        let next_u64 = |state: &mut u64| {
+            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let range_i32 = |state: &mut u64, lo: i32, hi: i32| {
+            let span = u64::try_from(i64::from(hi) - i64::from(lo) + 1).unwrap();
+            lo + i32::try_from(next_u64(state) % span).unwrap()
+        };
+
+        for seed in 0..(200 * multiplier) {
+            let count = usize::try_from(1 + (next_u64(&mut state) % 7)).unwrap();
+            let total_height = range_i32(&mut state, 150, 2200);
+            let raw_heights: Vec<i32> = (0..count)
+                .map(|_| range_i32(&mut state, -20, 1400))
+                .collect();
+            let min_height = range_i32(&mut state, 0, 300);
+
+            if let Some(packed) = binpack_heights(&raw_heights, min_height, total_height) {
+                assert_eq!(packed.len(), count, "seed={seed}: packed length mismatch");
+                assert_eq!(
+                    packed.iter().sum::<i32>(),
+                    total_height,
+                    "seed={seed}: binpack_heights sum must equal total_height"
+                );
+                for &h in &packed {
+                    assert!(
+                        h > 0,
+                        "seed={seed}: binpack_heights produced non-positive height {h}"
+                    );
+                }
+            }
+
+            // Constrained hold_maximum_heights + hold_minimum_heights invariants.
+            let maximums: Vec<Option<i32>> = (0..count)
+                .map(|_| ((next_u64(&mut state) % 3) == 0).then(|| range_i32(&mut state, 40, 900)))
+                .collect();
+            let raw_mins: Vec<i32> = (0..count)
+                .map(|_| {
+                    if (next_u64(&mut state) % 2) == 0 {
+                        range_i32(&mut state, 0, 600)
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let effective_mins: Vec<i32> = raw_mins
+                .iter()
+                .zip(&maximums)
+                .map(|(&min_v, &max_v)| max_v.map_or(min_v, |m| min_v.min(m)))
+                .collect();
+            let top_bars: Vec<i32> = (0..count).map(|_| range_i32(&mut state, 24, 96)).collect();
+
+            if effective_mins.iter().sum::<i32>() <= total_height {
+                let mut h = even_heights(count, total_height);
+                hold_maximum_heights(&mut h, &maximums);
+                hold_minimum_heights(&mut h, &effective_mins, 0, total_height);
+                for (i, &height) in h.iter().enumerate() {
+                    assert!(
+                        height >= effective_mins[i],
+                        "seed={seed}: window {i} height {height} < effective min {}",
+                        effective_mins[i]
+                    );
+                    if let Some(max_h) = maximums[i] {
+                        assert!(
+                            height <= max_h,
+                            "seed={seed}: window {i} height {height} > max {max_h}"
+                        );
+                    }
+                }
+                if maximums.iter().any(Option::is_none) {
+                    assert_eq!(
+                        h.iter().sum::<i32>(),
+                        total_height,
+                        "seed={seed}: stack with uncapped window must fill total_height"
+                    );
+                } else {
+                    assert!(
+                        h.iter().sum::<i32>() <= total_height,
+                        "seed={seed}: all-capped stack must not exceed total_height"
+                    );
+                }
+            }
+
+            // Overlapping rows invariants when floors exceed column height.
+            let floors: Vec<i32> = effective_mins
+                .iter()
+                .zip(&maximums)
+                .map(|(&m, &max_v)| {
+                    let f = m.max(MIN_WINDOW_HEIGHT);
+                    max_v.map_or(f, |cap| f.min(cap))
+                })
+                .collect();
+            let rows = overlapping_rows(total_height, &floors, &top_bars);
+            assert_eq!(rows.len(), count);
+            for (i, row) in rows.iter().enumerate() {
+                assert!(
+                    row.height >= floors[i],
+                    "seed={seed}: overlapping row {i} height {} < floor {}",
+                    row.height,
+                    floors[i]
+                );
+                if i > 0 {
+                    assert!(
+                        row.y >= rows[i - 1].y + top_bars[i - 1],
+                        "seed={seed}: overlapping row {i} covered row {}'s top bar",
+                        i - 1
+                    );
+                }
+            }
+        }
     }
 }

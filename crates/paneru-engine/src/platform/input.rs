@@ -564,6 +564,10 @@ impl<I: Clone> SwipeAccumulator<I> {
         now: Instant,
         same_identity: impl Fn(&I, &I) -> bool,
     ) -> SwipeSampleOutcome {
+        let touches: Vec<SwipeSample<I>> = touches
+            .into_iter()
+            .filter(|t| t.x.is_finite() && t.y.is_finite())
+            .collect();
         if touches.is_empty() {
             let was_active = self.end(now);
             return if was_active {
@@ -3305,5 +3309,273 @@ mod tests {
             .to_result("test")
             .expect_err("kAXErrorAPIDisabled must fail");
         assert!(matches!(err, Error::PermissionDenied(_)));
+    }
+
+    #[test]
+    fn non_finite_touch_samples_never_emit_nan_movement() {
+        let now = Instant::now();
+        let mut swipe = SwipeAccumulator::default();
+        let base = commit_horizontal(&mut swipe, now);
+        let mut corrupt = three_fingers_144(base + 0.02);
+        corrupt[0].x = f64::NAN;
+        let outcome = swipe.sample(corrupt, 3, false, now, |a, b| a == b);
+        assert_eq!(
+            outcome,
+            SwipeSampleOutcome::Ended,
+            "dropping a non-finite committed finger must end cleanly instead of emitting NaN"
+        );
+        assert!(!swipe.is_active());
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "randomized SwipeAccumulator state-machine property test"
+    )]
+    #[test]
+    fn prop_swipe_accumulator_invariants() {
+        let multiplier = std::env::var("PANERU_PROP_MULTIPLIER")
+            .ok()
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .map_or(1, |value| value.clamp(1, 100));
+        let mut state: u64 = 0x5357_4950_E001;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        for seed in 0..(120 * multiplier) {
+            let mut swipe = SwipeAccumulator::<usize>::default();
+            let configured_fingers = usize::try_from(2 + (next_u64() % 3)).unwrap(); // 2..=4
+            let vertical_enabled = (next_u64() & 1) == 1;
+            let mut now = Instant::now();
+            let mut positions: Vec<(usize, f64, f64)> =
+                (0..configured_fingers).map(|id| (id, 0.5, 0.5)).collect();
+            let mut locked_axis: Option<SwipeAxis> = None;
+
+            for step in 0..40 {
+                let dt_ms = match next_u64() % 6 {
+                    0 => 0,
+                    1 => 8,
+                    2 => 20,
+                    3 => 45,
+                    4 => 150,
+                    _ => 300,
+                };
+                now += Duration::from_millis(dt_ms);
+
+                let action = next_u64() % 10;
+                let samples = match action {
+                    0 => {
+                        // Lift all fingers.
+                        Vec::new()
+                    }
+                    1 => {
+                        // Coherent horizontal move on all fingers.
+                        let dir = if (next_u64() & 1) == 0 { 0.03 } else { -0.03 };
+                        for (_, x, _) in &mut positions {
+                            *x += dir;
+                        }
+                        positions
+                            .iter()
+                            .map(|&(id, x, y)| SwipeSample {
+                                identity: id,
+                                x,
+                                y,
+                                device_width_points: 360.0,
+                                device_height_points: 240.0,
+                            })
+                            .collect()
+                    }
+                    2 => {
+                        // Coherent vertical move on all fingers.
+                        let dir = if (next_u64() & 1) == 0 { 0.03 } else { -0.03 };
+                        for (_, _, y) in &mut positions {
+                            *y += dir;
+                        }
+                        positions
+                            .iter()
+                            .map(|&(id, x, y)| SwipeSample {
+                                identity: id,
+                                x,
+                                y,
+                                device_width_points: 360.0,
+                                device_height_points: 240.0,
+                            })
+                            .collect()
+                    }
+                    3 => {
+                        // Add a resting or moving extra contact (palm/extra finger).
+                        let extra_id = 100 + usize::try_from(step % 3).unwrap();
+                        if !positions.iter().any(|(id, _, _)| *id == extra_id) {
+                            positions.push((extra_id, 0.1, 0.1));
+                        } else if let Some((_, x, _)) =
+                            positions.iter_mut().find(|(id, _, _)| *id == extra_id)
+                        {
+                            *x += 0.05;
+                        }
+                        positions
+                            .iter()
+                            .map(|&(id, x, y)| SwipeSample {
+                                identity: id,
+                                x,
+                                y,
+                                device_width_points: 360.0,
+                                device_height_points: 240.0,
+                            })
+                            .collect()
+                    }
+                    4 => {
+                        // Reset to fresh touch identities.
+                        let base_id = usize::try_from((seed * 50 + step) % 1000).unwrap();
+                        let count = usize::try_from(1 + (next_u64() % 4)).unwrap();
+                        positions = (0..count).map(|i| (base_id + i, 0.5, 0.5)).collect();
+                        positions
+                            .iter()
+                            .map(|&(id, x, y)| SwipeSample {
+                                identity: id,
+                                x,
+                                y,
+                                device_width_points: 360.0,
+                                device_height_points: 240.0,
+                            })
+                            .collect()
+                    }
+                    5 => {
+                        // Corrupt non-finite touch coordinate mixed into live set.
+                        let mut list: Vec<SwipeSample<usize>> = positions
+                            .iter()
+                            .map(|&(id, x, y)| SwipeSample {
+                                identity: id,
+                                x,
+                                y,
+                                device_width_points: 360.0,
+                                device_height_points: 240.0,
+                            })
+                            .collect();
+                        if let Some(first) = list.first_mut() {
+                            first.x = if (next_u64() & 1) == 0 {
+                                f64::NAN
+                            } else {
+                                f64::INFINITY
+                            };
+                        }
+                        list
+                    }
+                    _ => {
+                        // Small jitter or single-finger drift.
+                        if let Some((_, x, y)) = positions.first_mut() {
+                            *x += if (next_u64() & 1) == 0 { 0.004 } else { -0.004 };
+                            *y += if (next_u64() & 1) == 0 { 0.002 } else { -0.002 };
+                        }
+                        positions
+                            .iter()
+                            .map(|&(id, x, y)| SwipeSample {
+                                identity: id,
+                                x,
+                                y,
+                                device_width_points: if (next_u64() % 8) == 0 {
+                                    f64::NAN
+                                } else {
+                                    360.0
+                                },
+                                device_height_points: 240.0,
+                            })
+                            .collect()
+                    }
+                };
+
+                let was_active = swipe.is_active();
+                let empty = samples.is_empty();
+                let outcome = swipe.sample(
+                    samples,
+                    configured_fingers,
+                    vertical_enabled,
+                    now,
+                    |a, b| a == b,
+                );
+
+                if empty {
+                    assert!(
+                        !swipe.is_active(),
+                        "seed={seed} step={step}: empty touches must leave accumulator inactive"
+                    );
+                    if was_active {
+                        assert_eq!(outcome, SwipeSampleOutcome::Ended);
+                    } else {
+                        assert_eq!(outcome, SwipeSampleOutcome::Pending);
+                    }
+                    locked_axis = None;
+                    continue;
+                }
+
+                match outcome {
+                    SwipeSampleOutcome::Movement {
+                        movement,
+                        just_committed,
+                    } => {
+                        assert!(swipe.is_active());
+                        assert!(swipe.is_active_compatible(configured_fingers, vertical_enabled));
+                        match movement {
+                            SwipeMovement::Horizontal { delta, distance_cm } => {
+                                assert!(
+                                    delta.is_finite(),
+                                    "seed={seed} step={step}: non-finite horizontal delta"
+                                );
+                                if let Some(cm) = distance_cm {
+                                    assert!(
+                                        cm.is_finite(),
+                                        "seed={seed} step={step}: non-finite distance_cm"
+                                    );
+                                }
+                                if !just_committed && let Some(axis) = locked_axis {
+                                    assert_eq!(
+                                        axis,
+                                        SwipeAxis::Horizontal,
+                                        "seed={seed} step={step}: committed axis flipped mid-swipe"
+                                    );
+                                }
+                                locked_axis = Some(SwipeAxis::Horizontal);
+                            }
+                            SwipeMovement::Vertical(delta) => {
+                                assert!(
+                                    vertical_enabled,
+                                    "seed={seed} step={step}: vertical swipe emitted while disabled"
+                                );
+                                assert!(
+                                    delta.is_finite(),
+                                    "seed={seed} step={step}: non-finite vertical delta"
+                                );
+                                if !just_committed && let Some(axis) = locked_axis {
+                                    assert_eq!(
+                                        axis,
+                                        SwipeAxis::Vertical,
+                                        "seed={seed} step={step}: committed axis flipped mid-swipe"
+                                    );
+                                }
+                                locked_axis = Some(SwipeAxis::Vertical);
+                            }
+                        }
+                    }
+                    SwipeSampleOutcome::Resumed => {
+                        assert!(swipe.is_active());
+                        if let SwipeState::Active { axis, .. } = &swipe.state {
+                            locked_axis = Some(*axis);
+                        }
+                    }
+                    SwipeSampleOutcome::Ended | SwipeSampleOutcome::Rejected => {
+                        assert!(!swipe.is_active());
+                        locked_axis = None;
+                    }
+                    SwipeSampleOutcome::Pending => {
+                        if !swipe.is_active() {
+                            locked_axis = None;
+                        }
+                    }
+                }
+            }
+        }
     }
 }

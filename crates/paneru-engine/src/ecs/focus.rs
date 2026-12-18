@@ -183,6 +183,28 @@ impl VisitHistory {
         self.batch_suppressed.clear();
     }
 
+    /// Clears pending step targets when a non-step focus command supersedes
+    /// an in-flight Back/Forward step or its focus verification ends without
+    /// landing on the step target.
+    pub(crate) fn clear_stepping(&mut self) {
+        self.stepping.clear();
+    }
+
+    /// Current cursor index for rolling back a step superseded within the same
+    /// command batch.
+    pub(crate) fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// Restores the cursor saved before superseded same-batch steps.
+    pub(crate) fn restore_cursor(&mut self, cursor: usize) {
+        if self.visits.is_empty() {
+            self.cursor = 0;
+        } else {
+            self.cursor = cursor.min(self.visits.len() - 1);
+        }
+    }
+
     #[must_use]
     pub fn is_batch_suppressed(&self, entity: Entity) -> bool {
         self.batch_suppressed.contains(&entity)
@@ -200,7 +222,14 @@ impl VisitHistory {
     /// consecutive duplicates, and keeps the cursor on the same visit or the
     /// one before it.
     fn forget(&mut self, entity: Entity) {
-        self.stepping.remove(&entity);
+        if self.visits.get(self.cursor) == Some(&entity) {
+            // The in-flight step target itself vanished, so drop any earlier
+            // intermediate multi-tap targets instead of letting them swallow
+            // a later genuine click.
+            self.stepping.clear();
+        } else {
+            self.stepping.remove(&entity);
+        }
         self.batch_suppressed.remove(&entity);
         let mut kept: Vec<Entity> = Vec::with_capacity(self.visits.len());
         let mut cursor = 0;
@@ -717,20 +746,25 @@ fn detect_focus_rejection(
         // The answer or leaving frontmost ends the check, unless it asks again
         // below. A settle timeout that waited for the answer would otherwise
         // keep running frames until it expired.
-        let end_check = |commands: &mut Commands| {
+        let end_check = |commands: &mut Commands,
+                         history: &mut Option<ResMut<FocusHistory>>,
+                         clear_stepping: bool| {
             if let Ok(mut entity_commands) = commands.get_entity(target_entity) {
                 entity_commands.try_remove::<(Timeout, VerifyFocus)>();
             }
+            if clear_stepping && let Some(history) = history.as_deref_mut() {
+                history.visits_mut().clear_stepping();
+            }
         };
         let Ok(app) = apps.get(child_of.parent()) else {
-            end_check(&mut commands);
+            end_check(&mut commands, &mut history, true);
             continue;
         };
         // Only treat as a rejection if the target window's application is
         // currently frontmost and reports a different window of the same app
         // as focused.
         if !app.is_frontmost() {
-            end_check(&mut commands);
+            end_check(&mut commands, &mut history, true);
             continue;
         }
         // A newer focus notification from the same app (or an untracked window
@@ -757,21 +791,21 @@ fn detect_focus_rejection(
         };
         verify.answer = None;
         let Ok(actual_window_id) = answer else {
-            end_check(&mut commands);
+            end_check(&mut commands, &mut history, true);
             continue;
         };
         if actual_window_id == target_window.id() {
-            end_check(&mut commands);
+            end_check(&mut commands, &mut history, false);
             continue;
         }
         let Some((actual_window, actual_entity, actual_parent)) =
             windows.find_parent(actual_window_id)
         else {
-            end_check(&mut commands);
+            end_check(&mut commands, &mut history, true);
             continue;
         };
         if actual_parent != child_of.parent() {
-            end_check(&mut commands);
+            end_check(&mut commands, &mut history, true);
             continue;
         }
         // If focus in the ECS world has already moved to a third window (neither
@@ -780,7 +814,7 @@ fn detect_focus_rejection(
             .focused()
             .is_some_and(|(_, focused)| focused != target_entity && focused != actual_entity)
         {
-            end_check(&mut commands);
+            end_check(&mut commands, &mut history, true);
             continue;
         }
 
@@ -793,7 +827,7 @@ fn detect_focus_rejection(
             debug!(
                 "focus landed on tab sibling {actual_entity} of {target_entity}; not a rejection.",
             );
-            end_check(&mut commands);
+            end_check(&mut commands, &mut history, false);
             continue;
         }
 
@@ -817,22 +851,6 @@ fn detect_focus_rejection(
             continue;
         }
 
-        // A busy application, such as a browser playing video, can take longer
-        // than the first wait to act on the request, and then still reports the
-        // window it had focused before. Ask once more and wait longer, so only
-        // an application that keeps refusing gets its window floated.
-        if !verify.asked_again {
-            debug!(
-                "app focused window {} instead of {}; asking again.",
-                actual_window.id(),
-                target_window.id(),
-            );
-            verify.asked_again = true;
-            timeout.timer = Timer::new(VERIFY_FOCUS_AGAIN_TIMEOUT, TimerMode::Once);
-            commands.focus_entity(target_entity, true);
-            continue;
-        }
-
         info!(
             "focus rejection detected: requested window {} ({target_entity}), app focused window {} ({actual_entity}) instead; floating {target_entity}.",
             target_window.id(),
@@ -850,6 +868,7 @@ fn detect_focus_rejection(
         }
         if let Some(history) = &mut history {
             history.forget_window_recency(target_entity);
+            history.visits_mut().clear_stepping();
         }
         commands.focus_entity(actual_entity, false);
     }
@@ -2058,6 +2077,150 @@ mod tests {
         }
         assert_eq!(landed(&mut history, true), None);
         assert_eq!(history.entries().0[0], entities[5]);
+    }
+
+    #[test]
+    fn visits_forgetting_active_step_target_clears_orphaned_intermediate_stepping() {
+        let [d, a, b, c] = visit_entities(4)[..] else {
+            unreachable!()
+        };
+        let mut history = VisitHistory::default();
+        for entity in [d, a, b, c] {
+            history.visit(entity);
+        }
+        // Two quick Back steps: C -> B -> A, neither settled yet.
+        assert_eq!(history.step(true, Some(c), |_| true), Some(b));
+        history.finish_step_batch(b, Some(c), &[]);
+        assert_eq!(history.step(true, Some(b), |_| true), Some(a));
+        history.finish_step_batch(a, Some(b), &[]);
+        // Active target A closes before landing: cursor moves to D, and B must
+        // not remain trapped in `stepping`.
+        history.forget(a);
+        assert_eq!(history.entries(), (&[d, b, c][..], 0));
+        // A later genuine click on B must be recorded and truncate forward C.
+        history.visit(b);
+        assert_eq!(history.entries(), (&[d, b][..], 1));
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "randomized VisitHistory state-machine property test"
+    )]
+    #[test]
+    fn prop_visit_history_multi_step_forget_and_click_invariants() {
+        let multiplier = std::env::var("PANERU_PROP_MULTIPLIER")
+            .ok()
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .map_or(1, |value| value.clamp(1, 100));
+        let pool = visit_entities(10);
+        let mut state: u64 = 0x5649_5349_5401;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        for seed in 0..(120 * multiplier) {
+            let mut history = VisitHistory::default();
+            let mut focused: Option<Entity> = None;
+
+            for step in 0..80 {
+                let pick = pool[usize::try_from(next_u64() % 10).unwrap()];
+                match next_u64() % 8 {
+                    0 | 1 => {
+                        // Genuine focus arrival.
+                        history.visit(pick);
+                        focused = Some(pick);
+                    }
+                    2 | 3 => {
+                        // Back or Forward step followed by finish_step_batch.
+                        let back = (next_u64() & 1) == 0;
+                        let blocked = pool[usize::try_from(next_u64() % 10).unwrap()];
+                        if let Some(target) = history.step(back, focused, |e| e != blocked) {
+                            let batch_visited = if (next_u64() % 4) == 0 {
+                                vec![pick]
+                            } else {
+                                Vec::new()
+                            };
+                            history.finish_step_batch(target, focused, &batch_visited);
+                            if (next_u64() & 1) == 0 {
+                                // Simulate normal landing.
+                                history.visit(target);
+                                focused = Some(target);
+                            }
+                        }
+                    }
+                    4 => {
+                        history.clear_batch_suppressed();
+                    }
+                    5 => {
+                        // Non-step command supersedes in-flight stepping.
+                        history.clear_stepping();
+                        history.clear_batch_suppressed();
+                        // Any genuine click after clearing stepping and batch
+                        // suppression must land at the cursor!
+                        history.visit(pick);
+                        focused = Some(pick);
+                        let (entries, cursor) = history.entries();
+                        assert_eq!(
+                            entries.get(cursor).copied(),
+                            Some(pick),
+                            "seed={seed} step={step}: genuine click after clear_stepping was swallowed"
+                        );
+                    }
+                    6 => {
+                        let was_cursor_target = {
+                            let (entries, cursor) = history.entries();
+                            entries.get(cursor).copied() == Some(pick)
+                        };
+                        history.forget(pick);
+                        if focused == Some(pick) {
+                            focused = None;
+                        }
+                        if was_cursor_target {
+                            assert!(
+                                history.stepping.is_empty(),
+                                "seed={seed} step={step}: forgetting active step target left stale stepping"
+                            );
+                        }
+                    }
+                    _ => {
+                        // Same-batch step superseded by a non-step command restores cursor.
+                        let saved = history.cursor();
+                        let _ = history.step(true, focused, |_| true);
+                        history.restore_cursor(saved);
+                        history.clear_stepping();
+                    }
+                }
+
+                // Core structural invariants after every single step:
+                let (entries, cursor) = history.entries();
+                assert!(
+                    entries.len() <= VISIT_HISTORY_CAP,
+                    "seed={seed} step={step}: history exceeded cap"
+                );
+                if entries.is_empty() {
+                    assert_eq!(
+                        cursor, 0,
+                        "seed={seed} step={step}: non-zero cursor on empty"
+                    );
+                } else {
+                    assert!(
+                        cursor < entries.len(),
+                        "seed={seed} step={step}: cursor {cursor} out of bounds for len {}",
+                        entries.len()
+                    );
+                }
+                for pair in entries.windows(2) {
+                    assert_ne!(
+                        pair[0], pair[1],
+                        "seed={seed} step={step}: consecutive duplicate in VisitHistory: {entries:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
