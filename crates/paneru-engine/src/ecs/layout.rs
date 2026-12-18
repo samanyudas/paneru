@@ -2238,9 +2238,7 @@ impl LayoutStrip {
             let minimums = minimums
                 .into_iter()
                 .zip(&maximums)
-                .map(|(minimum, maximum)| {
-                    maximum.map_or(minimum, |maximum| minimum.min(maximum))
-                })
+                .map(|(minimum, maximum)| maximum.map_or(minimum, |maximum| minimum.min(maximum)))
                 .collect::<Vec<_>>();
             // A window that cannot be resized needs only its own height,
             // even below the minimum window height.

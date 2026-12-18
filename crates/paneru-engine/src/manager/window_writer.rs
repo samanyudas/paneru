@@ -2652,7 +2652,9 @@ mod writer_tests {
                 self.saw_unanswered = true;
                 return;
             }
-            let clamped = s.max_width.map_or(size, |cap| Size::new(size.x.min(cap), size.y));
+            let clamped = s
+                .max_width
+                .map_or(size, |cap| Size::new(size.x.min(cap), size.y));
             s.os_frame.max = s.os_frame.min + clamped;
         }
 
@@ -2797,7 +2799,10 @@ mod writer_tests {
                 // Wait for the batch, clear flakiness, and re-assert `desired`:
                 // OS frame must ALWAYS converge to `desired` without getting
                 // stuck on an unapplied optimistic frame.
-                assert!(pool.flush(SECOND), "seed={seed} step={step}: flush timed out");
+                assert!(
+                    pool.flush(SECOND),
+                    "seed={seed} step={step}: flush timed out"
+                );
                 lock(&state).unanswered_remaining = 0;
                 writes.place(Some(1), || (), desired);
                 assert!(pool.flush(SECOND));

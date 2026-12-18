@@ -3351,9 +3351,8 @@ mod tests {
             let configured_fingers = usize::try_from(2 + (next_u64() % 3)).unwrap(); // 2..=4
             let vertical_enabled = (next_u64() & 1) == 1;
             let mut now = Instant::now();
-            let mut positions: Vec<(usize, f64, f64)> = (0..configured_fingers)
-                .map(|id| (id, 0.5, 0.5))
-                .collect();
+            let mut positions: Vec<(usize, f64, f64)> =
+                (0..configured_fingers).map(|id| (id, 0.5, 0.5)).collect();
             let mut locked_axis: Option<SwipeAxis> = None;
 
             for step in 0..40 {

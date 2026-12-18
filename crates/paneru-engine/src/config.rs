@@ -4066,7 +4066,9 @@ deceleration = nan
 
     assert!(!config.has_animation_speed());
     assert!(config.animation_speed().is_finite() && config.animation_speed() > 0.0);
-    assert!(!crate::ecs::ease::animates(crate::ecs::ease::duration(&config)));
+    assert!(!crate::ecs::ease::animates(crate::ecs::ease::duration(
+        &config
+    )));
     assert_eq!(config.sliver_height(), 1.0);
     assert_eq!(config.window_hidden_ratio(), 0.0);
     assert_eq!(config.border_opacity(), 1.0);
@@ -4080,5 +4082,7 @@ deceleration = nan
 
     let zero_speed = Config::try_from("[options]\nanimation_speed = 0.0\n").unwrap();
     assert!(!zero_speed.has_animation_speed());
-    assert!(!crate::ecs::ease::animates(crate::ecs::ease::duration(&zero_speed)));
+    assert!(!crate::ecs::ease::animates(crate::ecs::ease::duration(
+        &zero_speed
+    )));
 }

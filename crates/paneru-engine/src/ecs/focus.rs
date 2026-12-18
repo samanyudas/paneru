@@ -2102,6 +2102,10 @@ mod tests {
         assert_eq!(history.entries(), (&[d, b][..], 1));
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "randomized VisitHistory state-machine property test"
+    )]
     #[test]
     fn prop_visit_history_multi_step_forget_and_click_invariants() {
         let multiplier = std::env::var("PANERU_PROP_MULTIPLIER")
@@ -2198,7 +2202,10 @@ mod tests {
                     "seed={seed} step={step}: history exceeded cap"
                 );
                 if entries.is_empty() {
-                    assert_eq!(cursor, 0, "seed={seed} step={step}: non-zero cursor on empty");
+                    assert_eq!(
+                        cursor, 0,
+                        "seed={seed} step={step}: non-zero cursor on empty"
+                    );
                 } else {
                     assert!(
                         cursor < entries.len(),
