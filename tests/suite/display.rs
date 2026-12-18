@@ -586,6 +586,74 @@ fn test_transient_empty_display_list_keeps_layout_and_retries() {
 }
 
 #[test]
+fn test_pass_final_gets_fresh_incomplete_scan_retry_budget_after_pass_first_exhausted_retries() {
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(Duration::from_millis(500));
+
+    // Burn all 3 incomplete-scan retries during Pass::First.
+    harness.mock_state.remove_display(TEST_DISPLAY_ID);
+    harness
+        .world()
+        .write_message::<Event>(Event::DisplayConfigured {
+            display_id: TEST_DISPLAY_ID,
+        });
+    harness.advance(Duration::from_millis(400)); // settle -> retry 1 (left: 2)
+    harness.advance(Duration::from_millis(1100)); // retry 2 (left: 1)
+    harness.advance(Duration::from_millis(1100)); // retry 3 (left: 0)
+
+    // Recover right before the 4th scan so Pass::First succeeds and schedules
+    // Pass::Final (1 s verify timer).
+    harness.mock_state.add_display(
+        TEST_DISPLAY_ID,
+        IRect::new(100, 0, TEST_DISPLAY_WIDTH + 100, TEST_DISPLAY_HEIGHT),
+        vec![TEST_WORKSPACE_ID],
+    );
+    harness.advance(Duration::from_millis(1100));
+    {
+        let world = harness.world();
+        let display = world.query::<&Display>().single(world).unwrap();
+        assert_eq!(display.bounds().min.x, 100, "Pass::First applied scan");
+    }
+
+    // Transient empty display list arrives right when Pass::Final fires.
+    // Pass::Final must have its own retry budget instead of applying the empty
+    // scan immediately and despawning the display / orphaning its strip.
+    harness.mock_state.remove_display(TEST_DISPLAY_ID);
+    harness.advance(Duration::from_millis(1100));
+    {
+        let world = harness.world();
+        let display_entity = world
+            .query_filtered::<Entity, With<Display>>()
+            .single(world)
+            .expect("Pass::Final must retry instead of despawning display on first empty scan");
+        let strip_entity = world
+            .query_filtered::<Entity, With<LayoutStrip>>()
+            .single(world)
+            .unwrap();
+        assert_eq!(
+            world.get::<ChildOf>(strip_entity).unwrap().parent(),
+            display_entity,
+            "strip must remain attached to its display during Pass::Final retry"
+        );
+    }
+
+    // Once macOS reports the display again, Pass::Final retry applies it cleanly.
+    harness.mock_state.add_display(
+        TEST_DISPLAY_ID,
+        IRect::new(200, 0, TEST_DISPLAY_WIDTH + 200, TEST_DISPLAY_HEIGHT),
+        vec![TEST_WORKSPACE_ID],
+    );
+    harness.advance(Duration::from_millis(1100));
+    let world = harness.world();
+    let display = world.query::<&Display>().single(world).unwrap();
+    assert_eq!(
+        display.bounds().min.x,
+        200,
+        "Pass::Final retry should apply the recovered display"
+    );
+}
+
+#[test]
 fn test_unplug_rehomes_workspace_and_window_on_surviving_display() {
     let mut harness = TestHarness::new().with_display(
         EXT_DISPLAY_ID,

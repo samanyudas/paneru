@@ -328,11 +328,21 @@ pub struct CoverPhotos {
     /// applied once `cover_resizes` resolves the frame's turns and aborts.
     morph_replies: Vec<MorphReply>,
     generation: u32,
+    /// The generation value when `access` last transitioned into `Allowed`.
+    /// Any `PhotoError::Refused` issued since then latches `Refused` even if
+    /// its ask already timed out past `ASK_TIMEOUT`, was superseded by a title
+    /// change, or belonged to an aborted morph.
+    allowed_since_generation: u32,
     access: Access,
     checked_at: Option<Duration>,
 }
 
 impl CoverPhotos {
+    fn is_current_epoch(&self, generation: u32) -> bool {
+        let issued = self.generation.wrapping_sub(self.allowed_since_generation);
+        let offset = generation.wrapping_sub(self.allowed_since_generation);
+        offset > 0 && offset <= issued
+    }
     fn window(&self, id: WinID, size: IVec2) -> Option<&Photo> {
         self.windows
             .get(&id)
@@ -812,6 +822,19 @@ fn keep_cover_photos(
             (asked, true)
         } else if let Some(index) = photos.morph_asked.iter().position(answers) {
             (photos.morph_asked.swap_remove(index), false)
+        } else if matches!(result, Err(PhotoError::Refused)) && photos.is_current_epoch(*generation)
+        {
+            debug!("cover pictures refused by macOS on superseded or timed-out ask");
+            photos.access = Access::Refused;
+            photos.clear();
+            if let Some(screen) = screen.as_deref_mut() {
+                screen.0.forget(None);
+            }
+            replies.clear();
+            for mut morph in &mut morphs {
+                morph.clear_pending();
+            }
+            continue;
         } else {
             continue;
         };
@@ -2248,11 +2271,15 @@ fn check_access(
         return;
     }
     photos.checked_at = Some(now);
-    photos.access = if screen.may_photograph() {
+    let next = if screen.may_photograph() {
         Access::Allowed
     } else {
         Access::Off
     };
+    if next == Access::Allowed && photos.access != Access::Allowed {
+        photos.allowed_since_generation = photos.generation;
+    }
+    photos.access = next;
 }
 
 /// A picture the cover wants.

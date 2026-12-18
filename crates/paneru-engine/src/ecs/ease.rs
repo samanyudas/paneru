@@ -121,7 +121,7 @@ pub fn resize_duration_at(speed: f64) -> f64 {
 
 /// Whether a motion of `duration` seconds takes more than one step.
 pub fn animates(duration: f64) -> bool {
-    duration >= frame_secs()
+    duration.is_finite() && duration >= frame_secs()
 }
 
 /// The share of its distance a spring from rest has left at `s` of the

@@ -706,6 +706,48 @@ fn a_refused_photo_does_not_reopen_when_preflight_flaps_false_then_true() {
 }
 
 #[test]
+fn a_refused_photo_for_a_superseded_ask_in_the_current_epoch_still_latches_refusal() {
+    let (mut harness, log) = between();
+    let one = last_ask(&log, 1);
+
+    // Focus moves window 1 back into view so its slice leaves `showing`
+    // before its in-flight ask returns `PhotoError::Refused`.
+    harness.run(vec![command(Operation::Focus(Direction::First))]);
+    harness.advance(SETTLE);
+    // Scroll back so slices show again on the same active epoch (new asks issued).
+    harness.run(vec![command(Operation::Focus(Direction::Last))]);
+    harness.advance(SETTLE);
+    let asks_before = log.borrow().asked.len();
+
+    // Delayed refusal from the superseded generation in the current epoch must
+    // still latch `SliceAccess::Refused` and stop all future captures.
+    arrive(&mut harness, 1, one, Err(PhotoError::Refused));
+    assert_eq!(log.borrow().placed, [] as [(WinID, EdgeSlice); 0]);
+    harness.advance(REFRESH * 2);
+    assert_eq!(
+        log.borrow().asked.len(),
+        asks_before,
+        "delayed refusal from a superseded ask in the current epoch must latch Refused"
+    );
+
+    // After reloading config, a stale pre-reload `Refused` from `one` must NOT
+    // re-latch refusal on the fresh session.
+    harness.world().insert_resource(switch(true));
+    harness.app.update();
+    let placed_after_reload = placed_ids(&log);
+    assert!(
+        !placed_after_reload.is_empty(),
+        "config reload reopens slices"
+    );
+    arrive(&mut harness, 1, one, Err(PhotoError::Refused));
+    assert_eq!(
+        placed_ids(&log),
+        placed_after_reload,
+        "pre-reload stale refusal must not kill the freshly reloaded session"
+    );
+}
+
+#[test]
 fn kept_photo_on_inactive_space_is_not_renewed_during_refresh() {
     let (mut harness, log) = revealed(painted_beside_with(animated()), 3, Direction::Last);
     let asks = asks_for(&log, 3).len();

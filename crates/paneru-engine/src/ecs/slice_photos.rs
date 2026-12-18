@@ -290,6 +290,11 @@ struct Slices {
     /// The generation of the latest photo asked for, so a photo of an
     /// earlier ask is told apart.
     generation: u32,
+    /// The generation value when `SliceAccess` last transitioned into `On`.
+    /// Any `PhotoError::Refused` issued after this point belongs to the current
+    /// active session and latches `Refused` even if its specific ask was
+    /// superseded or timed out before the reply arrived.
+    on_since_generation: u32,
     /// The refresh's photos, started one at a time. `ScreenCaptureKit`
     /// answers one capture at a time, so a photo the engine waits for, such
     /// as a window's leaving the screen, would otherwise queue behind every
@@ -322,6 +327,14 @@ impl Slices {
             .iter()
             .find(|(id, _, _)| *id == window)
             .map(|(_, _, photo)| photo)
+    }
+
+    /// Whether `generation` was issued during the current `SliceAccess::On`
+    /// epoch (after `on_since_generation` and up to `generation`).
+    fn is_current_epoch(&self, generation: u32) -> bool {
+        let issued = self.generation.wrapping_sub(self.on_since_generation);
+        let offset = generation.wrapping_sub(self.on_since_generation);
+        offset > 0 && offset <= issued
     }
 
     /// Whether a photo of `window` that shows `size` can show now: its panel
@@ -453,6 +466,7 @@ fn start_queued_photos(
 fn update_access(
     config: Res<Config>,
     mut access: ResMut<SliceAccess>,
+    mut slices: ResMut<Slices>,
     screen: Option<NonSend<SliceScreenHandle>>,
 ) {
     if !config.shared_edge_slices() {
@@ -463,11 +477,15 @@ fn update_access(
         return;
     }
     let may = screen.is_some_and(|screen| screen.0.may_photograph());
-    access.set_if_neq(if may {
+    let next = if may {
         SliceAccess::On
     } else {
         SliceAccess::Off
-    });
+    };
+    if next == SliceAccess::On && *access != SliceAccess::On {
+        slices.on_since_generation = slices.generation;
+    }
+    access.set_if_neq(next);
 }
 
 /// Gives each showing slice a panel, photographs the slices that are new or
@@ -693,6 +711,10 @@ fn receive_photos(
                 _ => None,
             });
         let Some((slice, photo, last)) = asked else {
+            if matches!(result, Err(PhotoError::Refused)) && slices.is_current_epoch(*generation) {
+                refuse_slice_access(*window_id, &mut access, &mut slices);
+                continue;
+            }
             debug!("edge slice photo dropped as stale: window {window_id} generation {generation}");
             continue;
         };

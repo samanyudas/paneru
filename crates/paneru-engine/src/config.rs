@@ -431,7 +431,10 @@ impl Config {
     }
 
     pub fn has_animation_speed(&self) -> bool {
-        self.inner().options.animation_speed.is_some()
+        self.inner()
+            .options
+            .animation_speed
+            .is_some_and(|speed| speed.is_finite() && speed > 0.0)
     }
 
     // Scales window motion duration (higher is shorter, not pixels per
@@ -443,10 +446,10 @@ impl Config {
         self.inner()
             .options
             .animation_speed
-            // If unset, set it to something high, so the move happens immediately,
-            // effectively disabling animation.
+            .filter(|speed| speed.is_finite() && *speed > 0.0)
+            // If unset or non-positive/non-finite, set it to something high,
+            // so the move happens immediately, effectively disabling animation.
             .unwrap_or(1_000_000.0)
-            .max(0.0)
     }
 
     /// Finds a keybinding matching the given `keycode` and `modifier` mask.
@@ -551,6 +554,7 @@ impl Config {
         self.inner()
             .options
             .sliver_height
+            .filter(|v| v.is_finite())
             .unwrap_or(1.0)
             .clamp(0.1, 1.0)
     }
@@ -572,11 +576,11 @@ impl Config {
     }
 
     pub fn preset_column_widths(&self) -> Vec<f64> {
-        self.inner().options.preset_column_widths.clone()
+        sanitize_presets(&self.inner().options.preset_column_widths)
     }
 
     pub fn preset_stack_heights(&self) -> Vec<f64> {
-        self.inner().options.preset_stack_heights.clone()
+        sanitize_presets(&self.inner().options.preset_stack_heights)
     }
 
     pub fn swipe_gesture_direction(&self) -> SwipeGestureDirection {
@@ -697,6 +701,7 @@ impl Config {
             .and_then(|inactive| inactive.dim.as_ref())
             .and_then(|dim| dim.opacity)
             .or(config.options.dim_inactive_windows)
+            .filter(|v| v.is_finite())
             .unwrap_or(0.0)
             .clamp(0.0, 1.0)
     }
@@ -749,6 +754,7 @@ impl Config {
             .and_then(|active| active.border.as_ref())
             .and_then(|border| border.opacity)
             .or(config.options.border_opacity)
+            .filter(|v| v.is_finite())
             .unwrap_or(1.0)
             .clamp(0.0, 1.0)
     }
@@ -762,6 +768,7 @@ impl Config {
             .and_then(|active| active.border.as_ref())
             .and_then(|border| border.width)
             .or(config.options.border_width)
+            .filter(|v| v.is_finite())
             .unwrap_or(2.0)
             .max(0.0)
     }
@@ -778,8 +785,12 @@ impl Config {
             .unwrap_or(BorderRadiusOption::Auto)
         {
             BorderRadiusOption::Auto if macos_major_version() >= 26 => BorderRadiusOption::Auto,
-            BorderRadiusOption::Value(value) => BorderRadiusOption::Value(value.max(0.0)),
-            BorderRadiusOption::Auto => BorderRadiusOption::Value(10.0),
+            BorderRadiusOption::Value(value) if value.is_finite() => {
+                BorderRadiusOption::Value(value.max(0.0))
+            }
+            BorderRadiusOption::Value(_) | BorderRadiusOption::Auto => {
+                BorderRadiusOption::Value(10.0)
+            }
         }
     }
 
@@ -794,6 +805,7 @@ impl Config {
             .as_ref()
             .and_then(|swipe| swipe.sensitivity)
             .or(config.options.swipe_sensitivity)
+            .filter(|v| v.is_finite())
             .unwrap_or(0.35)
             .clamp(0.1, 2.0)
     }
@@ -816,6 +828,7 @@ impl Config {
             .as_ref()
             .and_then(|swipe| swipe.deceleration)
             .or(config.options.swipe_deceleration)
+            .filter(|v| v.is_finite())
             .unwrap_or(4.0)
             .clamp(1.0, 10.0)
     }
@@ -926,6 +939,7 @@ impl Config {
         self.inner()
             .options
             .window_hidden_ratio
+            .filter(|v| v.is_finite())
             .unwrap_or(0.0)
             .clamp(0.0, 1.0)
     }
@@ -1674,6 +1688,17 @@ pub enum DisplayLayoutPolicy {
 /// Returns a default set of column widths.
 pub fn default_preset_column_widths() -> Vec<f64> {
     vec![0.25, 0.33333, 0.50, 0.66667, 0.75, 1.0, 1.5, 2.0]
+}
+
+fn sanitize_presets(raw: &[f64]) -> Vec<f64> {
+    let mut presets: Vec<f64> = raw
+        .iter()
+        .copied()
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .collect();
+    presets.sort_by(f64::total_cmp);
+    presets.dedup();
+    presets
 }
 
 /// Returns a default set of stacked window heights. Unlike widths there is no
@@ -4014,4 +4039,46 @@ fn test_window_params_targets_window_kind() {
     let by_partial_title = parse_first("[windows.rule]\ntitle = \"Preview\"\n");
     assert!(by_partial_title.targets_window_kind());
     assert_eq!(by_partial_title.specificity(), 1);
+}
+
+#[test]
+fn non_finite_numeric_options_and_unsorted_presets_are_sanitized() {
+    let config = Config::try_from(
+        r"
+[options]
+animation_speed = nan
+sliver_height = nan
+window_hidden_ratio = nan
+border_opacity = nan
+border_width = inf
+border_radius = inf
+dim_inactive_windows = nan
+dim_inactive_color = '#000000'
+preset_column_widths = [0.75, nan, -0.5, 0.0, inf, 0.25, 0.5, 0.5]
+preset_stack_heights = [0.8, nan, 0.2, 0.5, 0.2]
+
+[swipe]
+sensitivity = nan
+deceleration = nan
+",
+    )
+    .expect("TOML 1.1 accepts nan/inf floats");
+
+    assert!(!config.has_animation_speed());
+    assert!(config.animation_speed().is_finite() && config.animation_speed() > 0.0);
+    assert!(!crate::ecs::ease::animates(crate::ecs::ease::duration(&config)));
+    assert_eq!(config.sliver_height(), 1.0);
+    assert_eq!(config.window_hidden_ratio(), 0.0);
+    assert_eq!(config.border_opacity(), 1.0);
+    assert_eq!(config.border_width(), 2.0);
+    assert_eq!(config.border_radius(), BorderRadiusOption::Value(10.0));
+    assert_eq!(config.dim_inactive_opacity(), 0.0);
+    assert_eq!(config.swipe_sensitivity(), 0.35);
+    assert_eq!(config.swipe_deceleration(), 4.0);
+    assert_eq!(config.preset_column_widths(), vec![0.25, 0.5, 0.75]);
+    assert_eq!(config.preset_stack_heights(), vec![0.2, 0.5, 0.8]);
+
+    let zero_speed = Config::try_from("[options]\nanimation_speed = 0.0\n").unwrap();
+    assert!(!zero_speed.has_animation_speed());
+    assert!(!crate::ecs::ease::animates(crate::ecs::ease::duration(&zero_speed)));
 }

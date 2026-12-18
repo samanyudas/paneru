@@ -867,8 +867,11 @@ pub(crate) fn reconcile_displays(
     if state.verify_again {
         // A begin-configuration callback can precede the final macOS space
         // assignment even after a quiet period. Verify once more without
-        // requiring a second notification from Core Graphics.
+        // requiring a second notification from Core Graphics, with a fresh
+        // incomplete-scan retry budget so Pass::Final never applies an empty
+        // scan immediately after Pass::First exhausted its retries.
         state.verify_again = false;
+        state.retries_left = DISPLAY_RETRIES;
         state.pending = Some(Timer::new(DISPLAY_VERIFY_DELAY, TimerMode::Once));
     }
 }
