@@ -684,8 +684,7 @@ impl<S: WriteSink> Shared<S> {
                                     newer.size |= write.size;
                                     newer.move_first |= write.move_first;
                                 } else {
-                                    lock(&self.unanswered)
-                                        .insert(key, UnansweredWrite::of(&write));
+                                    lock(&self.unanswered).insert(key, UnansweredWrite::of(&write));
                                 }
                             }
                         }
