@@ -806,6 +806,7 @@ impl CoverScreen for CoverScreenOS {
             scale,
             true,
             CaptureOptions {
+                check_blank: true,
                 digest: false,
                 sample_edge_color: true,
             },
@@ -881,6 +882,7 @@ impl CoverScreen for CoverScreenOS {
                     bounds.size(),
                     scale,
                     CaptureOptions {
+                        check_blank: false,
                         digest: false,
                         sample_edge_color: false,
                     },

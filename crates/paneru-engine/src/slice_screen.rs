@@ -2,7 +2,6 @@
 //! and the `ScreenCaptureKit` photos they show.
 
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
 
@@ -34,10 +33,20 @@ use crate::platform::slice_tap::{SlicePanel, set_slice_panels};
 /// Options controlling post-processing on a `ScreenCaptureKit` capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CaptureOptions {
+    /// Reject nearly transparent frames (off-screen windows that stopped drawing).
+    pub check_blank: bool,
     /// Compute pixel digest (used by edge slices to detect unchanged frames).
     pub digest: bool,
     /// Sample opaque right-edge surface color (used by strip cover resize fill).
     pub sample_edge_color: bool,
+}
+
+impl CaptureOptions {
+    /// Whether any requested post-processing step needs CPU pixel access via
+    /// `CGDataProviderCopyData`.
+    pub(crate) const fn needs_pixels(self) -> bool {
+        self.check_blank || self.digest || self.sample_edge_color
+    }
 }
 
 /// Caches per-window `SCContentFilter` instances so repeated captures skip
@@ -328,6 +337,7 @@ impl SliceScreen for SliceScreenOS {
             scale,
             lookup == Lookup::Reuse,
             CaptureOptions {
+                check_blank: true,
                 digest: true,
                 sample_edge_color: false,
             },
@@ -420,31 +430,7 @@ pub(crate) fn capture(
         };
         // SAFETY: a non-null image that ScreenCaptureKit lends to this call.
         let image = unsafe { CFRetained::retain(image) };
-        let data = pixels(&image);
-        // SAFETY: the bytes stay put while `data` lives, and nothing writes
-        // to an image ScreenCaptureKit handed over.
-        let pixels = data
-            .as_deref()
-            .map_or(&[][..], |data| unsafe { data.as_bytes_unchecked() });
-        if blank(&image, pixels) {
-            debug!("photo is blank");
-            done(Err(PhotoError::Blank));
-            return;
-        }
-        let digest = if options.digest {
-            digest(&image, pixels)
-        } else {
-            Digest(0)
-        };
-        let edge_color = options
-            .sample_edge_color
-            .then(|| sample_right_edge_color(&image, pixels))
-            .flatten();
-        done(Ok(Photo {
-            digest,
-            image,
-            edge_color,
-        }));
+        done(process_captured_image(image, options));
     });
     // SAFETY: `filter` and `configuration` are valid ScreenCaptureKit objects, and
     // `taken` is an `RcBlock` whose Objective-C copy keeps its captures alive until invoked.
@@ -455,6 +441,47 @@ pub(crate) fn capture(
             Some(&taken),
         );
     }
+}
+
+/// Runs the requested CPU post-processing on a captured `CGImage`.
+///
+/// Skips `CGDataProviderCopyData` entirely when no post-processing option needs
+/// raw pixels (for example, desktop wallpaper covers).
+fn process_captured_image(
+    image: CFRetained<CGImage>,
+    options: CaptureOptions,
+) -> Result<Photo, PhotoError> {
+    if !options.needs_pixels() {
+        return Ok(Photo {
+            digest: Digest(0),
+            image,
+            edge_color: None,
+        });
+    }
+    let data = pixels(&image);
+    // SAFETY: the bytes stay put while `data` lives, and nothing writes
+    // to an image ScreenCaptureKit handed over.
+    let pixels = data
+        .as_deref()
+        .map_or(&[][..], |data| unsafe { data.as_bytes_unchecked() });
+    if options.check_blank && blank(&image, pixels) {
+        debug!("photo is blank");
+        return Err(PhotoError::Blank);
+    }
+    let digest = if options.digest {
+        digest(&image, pixels)
+    } else {
+        Digest(0)
+    };
+    let edge_color = options
+        .sample_edge_color
+        .then(|| sample_right_edge_color(&image, pixels))
+        .flatten();
+    Ok(Photo {
+        digest,
+        image,
+        edge_color,
+    })
 }
 
 /// Photographs the whole window, `size` in points, at `scale` pixels per
@@ -625,12 +652,76 @@ fn edge_color(format: PixelFormat, pixels: &[u8]) -> Option<[f64; 4]> {
     Some([r, g, b, 1.0])
 }
 
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "explicit low/high 64-bit split of a 128-bit product"
+)]
+const fn folded_mul(a: u64, b: u64) -> u64 {
+    let prod = (a as u128).wrapping_mul(b as u128);
+    (prod as u64) ^ ((prod >> 64) as u64)
+}
+
+/// Fast non-cryptographic 64-bit fingerprint over image dimensions and every
+/// pixel byte, using 8 independent folded-multiply lanes to saturate memory
+/// bandwidth on Retina framebuffers without `SipHash` overhead.
+fn digest_bytes(width: usize, height: usize, pixels: &[u8]) -> Digest {
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P3: u64 = 0x1656_67B1_9E37_79F9;
+    const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+    const P5: u64 = 0x27D4_EB2F_1656_67C5;
+
+    let mut s0 = folded_mul(width as u64, P1) ^ P5;
+    let mut s1 = folded_mul(height as u64, P2) ^ P1;
+    let mut s2 = folded_mul(pixels.len() as u64, P3) ^ P2;
+    let mut s3 = P4;
+    let mut s4 = P5;
+    let mut s5 = P1 ^ P3;
+    let mut s6 = P2 ^ P4;
+    let mut s7 = P3 ^ P5;
+
+    let (chunks, rem) = pixels.as_chunks::<64>();
+    for chunk in chunks {
+        let (words, _) = chunk.as_chunks::<8>();
+        s0 = folded_mul(s0 ^ u64::from_le_bytes(words[0]), P1);
+        s1 = folded_mul(s1 ^ u64::from_le_bytes(words[1]), P2);
+        s2 = folded_mul(s2 ^ u64::from_le_bytes(words[2]), P3);
+        s3 = folded_mul(s3 ^ u64::from_le_bytes(words[3]), P4);
+        s4 = folded_mul(s4 ^ u64::from_le_bytes(words[4]), P5);
+        s5 = folded_mul(s5 ^ u64::from_le_bytes(words[5]), P1);
+        s6 = folded_mul(s6 ^ u64::from_le_bytes(words[6]), P2);
+        s7 = folded_mul(s7 ^ u64::from_le_bytes(words[7]), P3);
+    }
+
+    let mut acc = folded_mul(s0 ^ P2, P1)
+        ^ folded_mul(s1 ^ P3, P2)
+        ^ folded_mul(s2 ^ P4, P3)
+        ^ folded_mul(s3 ^ P5, P4)
+        ^ folded_mul(s4 ^ P1, P5)
+        ^ folded_mul(s5 ^ P2, P3)
+        ^ folded_mul(s6 ^ P3, P4)
+        ^ folded_mul(s7 ^ P4, P1);
+
+    let (words, tail) = rem.as_chunks::<8>();
+    for &word in words {
+        acc = folded_mul(acc ^ u64::from_le_bytes(word), P1);
+    }
+    if !tail.is_empty() {
+        let mut last = [0_u8; 8];
+        last[..tail.len()].copy_from_slice(tail);
+        acc = folded_mul(acc ^ u64::from_le_bytes(last), P2);
+        acc = folded_mul(acc ^ (tail.len() as u64), P3);
+    }
+    Digest(folded_mul(acc ^ (pixels.len() as u64), P5))
+}
+
 fn digest(image: &CGImage, pixels: &[u8]) -> Digest {
-    let mut hasher = DefaultHasher::new();
-    CGImage::width(Some(image)).hash(&mut hasher);
-    CGImage::height(Some(image)).hash(&mut hasher);
-    pixels.hash(&mut hasher);
-    Digest(hasher.finish())
+    digest_bytes(
+        CGImage::width(Some(image)),
+        CGImage::height(Some(image)),
+        pixels,
+    )
 }
 
 #[cfg(test)]
@@ -644,7 +735,11 @@ mod tests {
     use bevy::math::IVec2;
     use objc2_screen_capture_kit::SCStreamConfiguration;
 
-    use super::{PixelFormat, blank, configuration, edge_color, pixels, sample_right_edge_color};
+    use super::{
+        CaptureOptions, PixelFormat, blank, configuration, digest_bytes, edge_color, pixels,
+        process_captured_image, sample_right_edge_color,
+    };
+    use crate::ecs::slice_photos::{Digest, PhotoError};
 
     /// A source rectangle makes `ScreenCaptureKit` leave out the part of a
     /// window off screen, so every photo of a tucked window, which shows 1
@@ -836,5 +931,125 @@ mod tests {
         let image = CGBitmapContextCreateImage(Some(&context)).expect("an image");
         assert_eq!(PixelFormat::of(&image), None);
         assert_eq!(edge_of(&image), None);
+    }
+
+    #[test]
+    fn capture_options_skip_pixel_readback_only_when_all_post_processing_is_off() {
+        let desktop = CaptureOptions {
+            check_blank: false,
+            digest: false,
+            sample_edge_color: false,
+        };
+        assert!(!desktop.needs_pixels());
+        assert!(
+            CaptureOptions {
+                check_blank: true,
+                digest: false,
+                sample_edge_color: false,
+            }
+            .needs_pixels()
+        );
+        assert!(
+            CaptureOptions {
+                check_blank: false,
+                digest: true,
+                sample_edge_color: false,
+            }
+            .needs_pixels()
+        );
+        assert!(
+            CaptureOptions {
+                check_blank: false,
+                digest: false,
+                sample_edge_color: true,
+            }
+            .needs_pixels()
+        );
+    }
+
+    #[test]
+    fn process_captured_image_respects_check_blank_and_digest_options() {
+        let blank_image = photo(1.0, 48.0);
+        assert!(matches!(
+            process_captured_image(
+                blank_image.clone(),
+                CaptureOptions {
+                    check_blank: true,
+                    digest: true,
+                    sample_edge_color: false,
+                },
+            ),
+            Err(PhotoError::Blank)
+        ));
+        let desktop = process_captured_image(
+            blank_image,
+            CaptureOptions {
+                check_blank: false,
+                digest: false,
+                sample_edge_color: false,
+            },
+        )
+        .expect("desktop capture bypasses blank check and pixel readback");
+        assert_eq!(desktop.digest, Digest(0));
+        assert_eq!(desktop.edge_color, None);
+
+        let drawn = process_captured_image(
+            photo(16.0, 16.0),
+            CaptureOptions {
+                check_blank: true,
+                digest: true,
+                sample_edge_color: false,
+            },
+        )
+        .expect("drawn window capture succeeds");
+        let drawn_again = process_captured_image(
+            photo(16.0, 16.0),
+            CaptureOptions {
+                check_blank: true,
+                digest: true,
+                sample_edge_color: false,
+            },
+        )
+        .expect("second identical capture succeeds");
+        let different = process_captured_image(
+            photo(24.0, 16.0),
+            CaptureOptions {
+                check_blank: true,
+                digest: true,
+                sample_edge_color: false,
+            },
+        )
+        .expect("changed capture succeeds");
+        assert_eq!(drawn.digest, drawn_again.digest);
+        assert_ne!(drawn.digest, different.digest);
+    }
+
+    #[test]
+    fn digest_bytes_detects_dimension_length_and_every_single_byte_change() {
+        assert_ne!(
+            digest_bytes(64, 48, &[0; 16]),
+            digest_bytes(48, 64, &[0; 16])
+        );
+        assert_ne!(
+            digest_bytes(64, 48, &[1, 2, 3]),
+            digest_bytes(64, 48, &[1, 2, 3, 0])
+        );
+        assert_ne!(digest_bytes(64, 48, &[]), digest_bytes(64, 48, &[0]));
+
+        // Cover 2 full 64-byte blocks (all 8 lanes) + 8-byte remainder + 7-byte tail.
+        let base: Vec<u8> = (0_u8..143)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let expected = digest_bytes(143, 1, &base);
+        assert_eq!(digest_bytes(143, 1, &base), expected);
+        for index in 0..base.len() {
+            let mut mutated = base.clone();
+            mutated[index] ^= 1;
+            assert_ne!(
+                digest_bytes(143, 1, &mutated),
+                expected,
+                "single-bit flip at byte {index} must change digest"
+            );
+        }
     }
 }
