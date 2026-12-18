@@ -344,15 +344,26 @@ pub struct WindowWriters<S: WriteSink> {
     shared: Arc<Shared<S>>,
 }
 
-/// A write whose initial attempt and retry both went unanswered by the app.
-/// Recorded under the mailbox lock so the next `FrameWrites` call rolls back
-/// its optimistic frame and any racing `push` preserves `from` and parts.
+/// A write whose initial attempt and retry both went unanswered by the app,
+/// which may still have applied any part of it. Recorded under the mailbox
+/// lock until the window's next write takes on its `from` and parts.
 #[derive(Clone, Copy, Debug)]
 struct UnansweredWrite {
     from: IRect,
     position: bool,
     size: bool,
     move_first: bool,
+}
+
+impl UnansweredWrite {
+    fn of<W>(write: &PendingWrite<W>) -> Self {
+        Self {
+            from: write.from,
+            position: write.position,
+            size: write.size,
+            move_first: write.move_first,
+        }
+    }
 }
 
 struct Shared<S: WriteSink> {
@@ -662,9 +673,9 @@ impl<S: WriteSink> Shared<S> {
                             if Self::write(&mut sink, &write) {
                                 // The retry went unanswered too: restore the
                                 // pre-write size limit and either merge into a
-                                // newer write that arrived mid-retry or roll
-                                // back `FrameWrites::frame` so the next layout
-                                // pass retries instead of short-circuiting.
+                                // newer write that arrived mid-retry or record
+                                // it, so the window's next write is not skipped
+                                // as already in place.
                                 *lock(&write.size_limited) = limited;
                                 let mut queue = lock(&mailbox.queue);
                                 if let Some(newer) = queue.pending.get_mut(&key) {
@@ -673,15 +684,7 @@ impl<S: WriteSink> Shared<S> {
                                     newer.size |= write.size;
                                     newer.move_first |= write.move_first;
                                 } else {
-                                    lock(&self.unanswered).insert(
-                                        key,
-                                        UnansweredWrite {
-                                            from: write.from,
-                                            position: write.position,
-                                            size: write.size,
-                                            move_first: write.move_first,
-                                        },
-                                    );
+                                    lock(&self.unanswered).insert(key, UnansweredWrite::of(&write));
                                 }
                             }
                         }
@@ -759,24 +762,11 @@ impl<S: WriteSink> WindowWriters<S> {
         let mut writers = lock(&self.shared.writers);
         let Some(mailbox) = self.writer(&mut writers, pid) else {
             drop(writers);
-            let fallback = UnansweredWrite {
-                from: write.from,
-                position: write.position,
-                size: write.size,
-                move_first: write.move_first,
-            };
-            if self.write_inline(Some(pid), write) {
-                lock(&self.shared.unanswered).insert(key, fallback);
-            }
+            self.write_inline(Some(pid), key, write);
             return;
         };
         let mut queue = lock(&mailbox.queue);
-        if let Some(prev) = lock(&self.shared.unanswered).remove(&key) {
-            write.from = prev.from;
-            write.position |= prev.position;
-            write.size |= prev.size;
-            write.move_first |= prev.move_first;
-        }
+        self.take_on_unanswered(key, &mut write);
         match queue.pending.entry(key) {
             Entry::Occupied(mut queued) => queued.get_mut().merge(write),
             Entry::Vacant(slot) => {
@@ -786,6 +776,17 @@ impl<S: WriteSink> WindowWriters<S> {
         drop(queue);
         drop(writers);
         mailbox.work.notify_one();
+    }
+
+    /// Adds the parts of window `key`'s last write to `write`, if the app left
+    /// that write unanswered.
+    fn take_on_unanswered(&self, key: WriteKey, write: &mut PendingWrite<S::Window>) {
+        if let Some(prev) = lock(&self.shared.unanswered).remove(&key) {
+            write.from = prev.from;
+            write.position |= prev.position;
+            write.size |= prev.size;
+            write.move_first |= prev.move_first;
+        }
     }
 
     /// Queues a raise of `window` for `pid`'s writer, in place of a raise
@@ -855,20 +856,19 @@ impl<S: WriteSink> WindowWriters<S> {
         objc2::rc::autoreleasepool(|_| sink.raise(window));
     }
 
-    /// Writes `write` on the calling thread. Returns whether the app left a
-    /// part of the write unanswered.
-    pub fn write_inline(&self, pid: Option<Pid>, write: PendingWrite<S::Window>) -> bool {
+    /// Writes `write` for window `key` on the calling thread.
+    fn write_inline(&self, pid: Option<Pid>, key: WriteKey, mut write: PendingWrite<S::Window>) {
+        self.take_on_unanswered(key, &mut write);
         let mut sink = (self.shared.open_sink)(pid);
         objc2::rc::autoreleasepool(|_| {
             let limited = *lock(&write.size_limited);
             sink.begin();
-            let unanswered = Shared::write(&mut sink, &write);
-            if unanswered {
+            if Shared::write(&mut sink, &write) {
                 *lock(&write.size_limited) = limited;
+                lock(&self.shared.unanswered).insert(key, UnansweredWrite::of(&write));
             }
             sink.finish();
-            unanswered
-        })
+        });
     }
 
     /// Whether a write to window `key` is queued or in flight.
@@ -989,10 +989,11 @@ impl<S: WriteSink> FrameWrites<S> {
             .map_or(self.frame, |prev| prev.from)
     }
 
-    fn reconcile_unanswered(&mut self) {
-        if let Some(prev) = lock(&self.writers.shared.unanswered).remove(&self.key) {
-            self.frame = prev.from;
-        }
+    /// Whether the app left the last write unanswered. It may have applied any
+    /// part of it, so the window can be at neither the frame before that write
+    /// nor the one it asked for, and no request is already in place.
+    fn unanswered(&self) -> bool {
+        lock(&self.writers.shared.unanswered).contains_key(&self.key)
     }
 
     /// Takes `frame` as the frame last asked for, after the mapping to the
@@ -1010,8 +1011,7 @@ impl<S: WriteSink> FrameWrites<S> {
         window: impl FnOnce() -> S::Window,
         origin: Origin,
     ) {
-        self.reconcile_unanswered();
-        if self.frame.min == origin {
+        if self.frame.min == origin && !self.unanswered() {
             trace!("already in position.");
             return;
         }
@@ -1020,8 +1020,7 @@ impl<S: WriteSink> FrameWrites<S> {
     }
 
     pub fn resize(&mut self, pid: Option<Pid>, window: impl FnOnce() -> S::Window, size: Size) {
-        self.reconcile_unanswered();
-        if self.frame.size() == size {
+        if self.frame.size() == size && !self.unanswered() {
             trace!("already correct size.");
             return;
         }
@@ -1031,10 +1030,9 @@ impl<S: WriteSink> FrameWrites<S> {
 
     /// Moves and resizes in one write, in the order [`apply`] describes.
     pub fn place(&mut self, pid: Option<Pid>, window: impl FnOnce() -> S::Window, frame: IRect) {
-        self.reconcile_unanswered();
         let position = self.frame.min != frame.min;
         let size = self.frame.size() != frame.size();
-        if !position && !size {
+        if !position && !size && !self.unanswered() {
             trace!("already in place.");
             return;
         }
@@ -1049,10 +1047,9 @@ impl<S: WriteSink> FrameWrites<S> {
         window: impl FnOnce() -> S::Window,
         frame: IRect,
     ) {
-        self.reconcile_unanswered();
         let position = self.frame.min != frame.min;
         let size = self.frame.size() != frame.size();
-        if !position && !size {
+        if !position && !size && !self.unanswered() {
             trace!("already in place.");
             return;
         }
@@ -1068,10 +1065,9 @@ impl<S: WriteSink> FrameWrites<S> {
         size: bool,
         move_first: bool,
     ) {
-        let from = self.frame;
         let write = PendingWrite {
             window,
-            from,
+            from: self.frame,
             to,
             position,
             size,
@@ -1084,11 +1080,7 @@ impl<S: WriteSink> FrameWrites<S> {
         match pid {
             Some(pid) => self.writers.push(pid, self.key, write),
             // No app to queue behind: write it here.
-            None => {
-                if self.writers.write_inline(None, write) {
-                    self.frame = from;
-                }
-            }
+            None => self.writers.write_inline(None, self.key, write),
         }
     }
 
@@ -2614,6 +2606,7 @@ mod writer_tests {
         os_frame: IRect,
         max_width: Option<i32>,
         unanswered_remaining: usize,
+        unanswered_sizes: usize,
         begun: bool,
         begin_finish_error: bool,
     }
@@ -2652,6 +2645,11 @@ mod writer_tests {
                 self.saw_unanswered = true;
                 return;
             }
+            if s.unanswered_sizes > 0 {
+                s.unanswered_sizes -= 1;
+                self.saw_unanswered = true;
+                return;
+            }
             let clamped = s
                 .max_width
                 .map_or(size, |cap| Size::new(size.x.min(cap), size.y));
@@ -2687,7 +2685,9 @@ mod writer_tests {
         let state = Arc::new(Mutex::new(FlakySinkState {
             os_frame: initial,
             max_width: None,
-            unanswered_remaining: 2, // drops both attempt 1 and retry
+            // Each attempt moves, then asks again for the limited size.
+            unanswered_remaining: 4,
+            unanswered_sizes: 0,
             begun: false,
             begin_finish_error: false,
         }));
@@ -2697,10 +2697,13 @@ mod writer_tests {
             saw_unanswered: false,
         }));
         let mut writes = FrameWrites::new(pool.clone()).starting_at(initial);
+        let limited = Some(Size::new(300, 600));
+        *lock(&writes.size_limited) = limited;
 
         let target = IRect::new(500, 40, 900, 640);
         writes.place(Some(1), || (), target);
         assert!(pool.flush(SECOND));
+        assert_eq!(*lock(&writes.size_limited), limited);
         assert_eq!(lock(&state).os_frame, initial, "both attempts were dropped");
         assert_eq!(
             writes.frame(),
@@ -2718,6 +2721,71 @@ mod writer_tests {
         );
         assert_eq!(writes.frame(), target);
         assert!(!lock(&state).begin_finish_error);
+    }
+
+    /// An app can apply the move of a write and leave only its size
+    /// unanswered. The window is then at neither the old nor the new frame,
+    /// so a request for either one has to write both parts again.
+    #[test]
+    fn a_partly_applied_unanswered_write_is_written_again_in_full() {
+        type Request = fn(&mut FrameWrites<FlakySink>, Option<Pid>);
+
+        let initial = IRect::new(0, 40, 400, 640);
+        // Narrower, so the write moves the window before it sizes it.
+        let target = IRect::new(500, 40, 800, 640);
+        let requests: [(&str, Request, IRect); 4] = [
+            (
+                "place the old frame",
+                |writes, pid| writes.place(pid, || (), IRect::new(0, 40, 400, 640)),
+                initial,
+            ),
+            (
+                "place the new frame",
+                |writes, pid| writes.place(pid, || (), IRect::new(500, 40, 800, 640)),
+                target,
+            ),
+            (
+                "move on from the new frame",
+                |writes, pid| writes.reposition(pid, || (), Origin::new(0, 40)),
+                IRect::new(0, 40, 300, 640),
+            ),
+            (
+                "size the new frame again",
+                |writes, pid| writes.resize(pid, || (), Size::new(400, 600)),
+                IRect::new(500, 40, 900, 640),
+            ),
+        ];
+        // With and without an app to queue behind.
+        for pid in [Some(1), None] {
+            for (name, request, expected) in requests {
+                let state = Arc::new(Mutex::new(FlakySinkState {
+                    os_frame: initial,
+                    max_width: None,
+                    unanswered_remaining: 0,
+                    unanswered_sizes: if pid.is_some() { 2 } else { 1 },
+                    begun: false,
+                    begin_finish_error: false,
+                }));
+                let shared_state = state.clone();
+                let pool = Arc::new(WindowWriters::new(SECOND, SETTLE, move |_| FlakySink {
+                    state: shared_state.clone(),
+                    saw_unanswered: false,
+                }));
+                let mut writes = FrameWrites::new(pool.clone()).starting_at(initial);
+                writes.place(pid, || (), target);
+                assert!(pool.flush(SECOND));
+                assert_eq!(
+                    lock(&state).os_frame,
+                    IRect::new(500, 40, 900, 640),
+                    "{name}, {pid:?}: the app applied the move but not the size"
+                );
+
+                request(&mut writes, pid);
+                assert!(pool.flush(SECOND));
+                assert_eq!(lock(&state).os_frame, expected, "{name}, {pid:?}");
+                assert_eq!(writes.frame(), expected, "{name}, {pid:?}");
+            }
+        }
     }
 
     #[test]
@@ -2741,6 +2809,7 @@ mod writer_tests {
                 os_frame: initial,
                 max_width: None,
                 unanswered_remaining: 0,
+                unanswered_sizes: 0,
                 begun: false,
                 begin_finish_error: false,
             }));
