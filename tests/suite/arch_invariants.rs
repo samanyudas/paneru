@@ -521,34 +521,37 @@ fn starts_with_item_keyword(bytes: &[u8], start: usize) -> bool {
         let Some(next) = read_plain_keyword(bytes, &mut pos) else {
             return false;
         };
+        if next == "crate" {
+            return true;
+        }
         kw = next;
     }
-    matches!(
-        kw,
-        "fn" | "struct"
-            | "enum"
-            | "trait"
-            | "impl"
-            | "mod"
-            | "type"
-            | "static"
-            | "const"
-            | "use"
-            | "union"
-            | "macro_rules"
-            | "crate"
-    )
+    match kw {
+        "fn" => {
+            skip_trivia(bytes, &mut pos, &mut dummy_line);
+            pos < bytes.len() && bytes[pos] != b'('
+        }
+        "union" => {
+            skip_trivia(bytes, &mut pos, &mut dummy_line);
+            read_ident(bytes, &mut pos).is_some()
+        }
+        "struct" | "enum" | "trait" | "impl" | "mod" | "type" | "static" | "const" | "use"
+        | "macro_rules" => true,
+        _ => false,
+    }
 }
 
 /// If `*idx` points at the opening `<` of a balanced generic argument list
 /// (such as `HashMap<String, i32>` in a struct field), advances `*idx` past
 /// the matching `>` and returns `true`; otherwise leaves `*idx` unchanged
-/// (for comparison operators like `a < b` in match guards).
+/// (for comparison or shift operators like `a < b` or `1 << 3`).
 fn try_skip_balanced_angles(bytes: &[u8], idx: &mut usize, line: &mut usize) -> bool {
     if *idx >= bytes.len() || bytes[*idx] != b'<' {
         return false;
     }
-    if *idx + 1 < bytes.len() && matches!(bytes[*idx + 1], b'=' | b'<') {
+    if (*idx > 0 && bytes[*idx - 1] == b'<')
+        || (*idx + 1 < bytes.len() && matches!(bytes[*idx + 1], b'=' | b'<'))
+    {
         return false;
     }
     let mut probe = *idx + 1;
@@ -588,7 +591,7 @@ fn try_skip_balanced_angles(bytes: &[u8], idx: &mut usize, line: &mut usize) -> 
                 bracket_depth -= 1;
                 probe += 1;
             }
-            b';' | b'{' | b'}' if paren_depth == 0 && bracket_depth == 0 => return false,
+            b';' | b'{' | b'}' | b'#' if paren_depth == 0 && bracket_depth == 0 => return false,
             b'=' if paren_depth == 0
                 && bracket_depth == 0
                 && probe + 1 < bytes.len()
@@ -1407,6 +1410,28 @@ fn match_arms(v: i32) {
         #[allow(dead_code)]
         _ => {}
     }
+    match v {
+        #[cfg(test)]
+        crate::Probe => 1,
+        #[allow(dead_code)]
+        _ => 2,
+    }
+}
+struct FieldEdgeCases {
+    #[cfg(test)]
+    union: u8,
+    #[allow(dead_code)]
+    after_union: u8,
+}
+struct TupleFnField(
+    #[cfg(test)] fn(u8) -> u8,
+    #[allow(dead_code)] u8,
+);
+enum ShiftDiscriminants {
+    #[cfg(test)]
+    A = 1 << 3,
+    #[allow(dead_code)]
+    B = 64 >> 1,
 }
 ";
     let stripped = strip_cfg_test_items(sample);
@@ -1415,7 +1440,7 @@ fn match_arms(v: i32) {
     let lines: Vec<usize> = allows.iter().map(|attr| attr.line).collect();
     assert_eq!(
         lines,
-        vec![6, 9, 16, 21, 32, 41],
+        vec![6, 9, 16, 21, 32, 41, 47, 54, 59, 64],
         "cfg(test) variant/field/arm must not hide sibling or following production allows: {allows:?}"
     );
 }
