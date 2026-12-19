@@ -1943,6 +1943,7 @@ type SwipedStrips<'w, 's> = Query<
         &'static ChildOf,
         Has<ActiveWorkspaceMarker>,
         Has<NativeFullscreenMarker>,
+        Has<crate::ecs::ManualStripOffset>,
     ),
     (With<LayoutStrip>, Without<Window>),
 >;
@@ -1954,6 +1955,7 @@ struct SwipeStripCtx<'a> {
     dock: Option<&'a DockPosition>,
     shown_here: bool,
     blocked_start: bool,
+    has_manual: bool,
 }
 
 fn handoff_swipe_to_slide(
@@ -2083,12 +2085,13 @@ fn update_active_swipe(
 ) {
     let has_marker = marker.as_ref().is_some_and(DetectChanges::is_changed);
     let moved = has_marker && marker.as_ref().is_some_and(|marker| marker.0 != position.0);
-    let goes_on = scrolling.is_some_and(|scrolling| {
-        scrolling.is_user_swiping
-            || scrolling
-                .settle
-                .is_some_and(|target| round_px(target) == position.0.x)
-    });
+    let goes_on = !ctx.has_manual
+        && scrolling.is_some_and(|scrolling| {
+            scrolling.is_user_swiping
+                || scrolling
+                    .settle
+                    .is_some_and(|target| round_px(target) == position.0.x)
+        });
     let stopped = has_marker && !moved && !goes_on;
     if has_marker && !moved {
         commands.entity(ctx.entity).remove::<RepositionMarker>();
@@ -2213,7 +2216,7 @@ fn start_new_swipe(
 /// of its strip ready, moves the pictures with the strip, and lands the
 /// real windows in one step once the swipe settles. Modifier-scroll stays
 /// uncovered: the wheel scrolls in steps that real windows follow well.
-fn cover_swipes(
+pub(super) fn cover_swipes(
     mut strips: SwipedStrips,
     displays: Query<(&Display, Option<&DockPosition>)>,
     mut env: CoverMoveEnv,
@@ -2235,6 +2238,7 @@ fn cover_swipes(
         child,
         active,
         fullscreen,
+        has_manual,
     ) in &mut strips
     {
         let starts = scrolling.as_ref().is_some_and(|scrolling| {
@@ -2256,6 +2260,7 @@ fn cover_swipes(
             dock,
             shown_here,
             blocked_start: sliding || morphing || moving || fullscreen,
+            has_manual,
         };
         if let Some(mut swipe) = swipe {
             update_active_swipe(

@@ -580,11 +580,15 @@ pub(crate) fn focus_with_verification(
     if focused_entity != Some(entity)
         && let Ok(mut entity_commands) = commands.get_entity(entity)
     {
+        let page = paging.is_some();
         if let Some(paging) = paging {
             paging.await_focus(entity);
         }
         entity_commands.try_insert((
-            crate::ecs::VerifyFocus::default(),
+            crate::ecs::VerifyFocus {
+                page,
+                ..Default::default()
+            },
             Timeout::for_component::<crate::ecs::VerifyFocus>(
                 crate::ecs::focus::VERIFY_FOCUS_TIMEOUT,
             ),
@@ -692,14 +696,24 @@ fn next_move_focus_request(
     })
     .or_else(|| {
         let generation = paging.page_state.generation;
-        let dispatched = matches!(paging.page_state.in_flight, Some(PageInFlight::Dispatched));
-        paging.page_requests.read().find_map(|req| {
+        let dispatched = matches!(
+            paging.page_state.in_flight,
+            Some(PageInFlight::Dispatched { .. })
+        );
+        let request = paging.page_requests.read().find_map(|req| {
             (dispatched && req.generation == generation).then(|| MoveFocusRequest {
                 direction: req.direction.clone(),
                 is_page: true,
                 step: None,
             })
-        })
+        });
+        if dispatched && request.is_none() {
+            // The dispatched `PageFocusRequest` was evicted from Bevy's double
+            // buffer (e.g. after consecutive keyboard focus preemptions). Reset
+            // so `PageInFlight::Dispatched` can never wedge.
+            paging.page_state.reset();
+        }
+        request
     })
 }
 
@@ -1150,6 +1164,7 @@ fn mark_manual_offset(
     if let Ok(mut entity_commands) = commands.get_entity(strip_entity) {
         entity_commands.try_insert(ManualStripOffset {
             signature: strip_signature(strip, windows),
+            fresh: true,
         });
     }
 }

@@ -67,6 +67,17 @@ pub struct PointerMotion {
     pub timestamp: Instant,
 }
 
+impl Event {
+    /// Constructs a synthetic `ConfigRefresh` modification event for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn test_config_refresh() -> Self {
+        Self::ConfigRefresh(notify::Event::new(notify::EventKind::Modify(
+            notify::event::ModifyKind::Data(notify::event::DataChange::Content),
+        )))
+    }
+}
+
 /// Several variants carry a payload used only by the Lua bridge
 /// (`src/lua/convert.rs`). The dead-code lint is suppressed only when the
 /// `lua` feature is off, so it still applies to the build that ships.

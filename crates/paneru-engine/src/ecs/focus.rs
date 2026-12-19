@@ -12,7 +12,7 @@ use bevy::ecs::message::{Message, MessageCursor, MessageReader, MessageWriter, M
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Added, Changed, Has, With, Without};
 use bevy::ecs::resource::Resource;
-use bevy::ecs::schedule::IntoScheduleConfigs as _;
+use bevy::ecs::schedule::{IntoScheduleConfigs as _, SystemCondition as _};
 use bevy::ecs::system::{
     Commands, Local, NonSend, Populated, Query, Res, ResMut, Single, SystemParam,
 };
@@ -350,12 +350,18 @@ pub struct FocusEventsPlugin;
 #[derive(Message)]
 pub struct PageHapticRequest;
 
+/// Emitted when macOS confirms focus on a window entity (either through a
+/// verified `WindowFocused` notification or through `detect_focus_rejection`).
+#[derive(Message, Debug, Clone, Copy)]
+pub(crate) struct PageFocusConfirmed(pub Entity);
+
 impl Plugin for FocusEventsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FocusHistory>();
         app.init_resource::<RetainedStackSelection>();
         app.init_resource::<StackOrderWait>();
         app.add_message::<PageHapticRequest>();
+        app.add_message::<PageFocusConfirmed>();
         app.add_systems(
             Update,
             (
@@ -373,9 +379,11 @@ impl Plugin for FocusEventsPlugin {
                 order_overlapping_stacks
                     .in_set(super::PostUpdateSet::Ui)
                     .run_if(overlapping_stacks_need_ordering),
-                complete_page_focus
-                    .in_set(super::PostUpdateSet::Ui)
-                    .run_if(|paging: Res<PageGestureState>| paging.in_flight.is_some()),
+                complete_page_focus.in_set(super::PostUpdateSet::Ui).run_if(
+                    (|paging: Res<PageGestureState>| paging.in_flight.is_some()).or_else(
+                        bevy::ecs::schedule::common_conditions::on_message::<PageFocusConfirmed>,
+                    ),
+                ),
                 play_page_haptic
                     .in_set(super::PostUpdateSet::Ui)
                     .after(complete_page_focus)
@@ -410,29 +418,52 @@ impl Plugin for FocusEventsPlugin {
 }
 
 fn complete_page_focus(
-    focused: Query<Entity, Added<FocusedMarker>>,
+    mut confirmed: MessageReader<PageFocusConfirmed>,
     mut paging: ResMut<PageGestureState>,
     time: Res<Time>,
     config: Res<Config>,
     mut haptics: MessageWriter<PageHapticRequest>,
 ) {
-    let Some(PageInFlight::AwaitingFocus { target, deadline }) = paging.in_flight else {
-        return;
+    let awaiting_target = match paging.in_flight {
+        Some(PageInFlight::AwaitingFocus { target, .. }) => Some(target),
+        _ => None,
     };
-    if focused.iter().any(|entity| entity == target) {
-        paging.in_flight = None;
-        if config.swipe_gesture_haptics() {
-            haptics.write(PageHapticRequest);
+    let mut confirmed_target = false;
+    for PageFocusConfirmed(entity) in confirmed.read() {
+        if awaiting_target == Some(*entity) {
+            confirmed_target = true;
         }
-    } else if let Some(deadline) = deadline {
-        if time.elapsed() >= deadline {
-            paging.reset();
+    }
+    match paging.in_flight {
+        Some(PageInFlight::AwaitingFocus { target, deadline }) => {
+            if confirmed_target {
+                paging.in_flight = None;
+                if config.swipe_gesture_haptics() {
+                    haptics.write(PageHapticRequest);
+                }
+            } else if let Some(deadline) = deadline {
+                if time.elapsed() >= deadline {
+                    paging.reset();
+                }
+            } else {
+                paging.in_flight = Some(PageInFlight::AwaitingFocus {
+                    target,
+                    deadline: Some(time.elapsed() + VERIFY_FOCUS_TIMEOUT),
+                });
+            }
         }
-    } else {
-        paging.in_flight = Some(PageInFlight::AwaitingFocus {
-            target,
-            deadline: Some(time.elapsed() + VERIFY_FOCUS_TIMEOUT),
-        });
+        Some(PageInFlight::Dispatched { deadline }) => {
+            if let Some(deadline) = deadline {
+                if time.elapsed() >= deadline {
+                    paging.reset();
+                }
+            } else {
+                paging.in_flight = Some(PageInFlight::Dispatched {
+                    deadline: Some(time.elapsed() + VERIFY_FOCUS_TIMEOUT),
+                });
+            }
+        }
+        None => {}
     }
 }
 
@@ -460,6 +491,7 @@ mod paging_tests {
         app.init_resource::<PageGestureState>();
         app.insert_resource(Config::default());
         app.add_message::<PageHapticRequest>();
+        app.add_message::<PageFocusConfirmed>();
         app.add_systems(PostUpdate, complete_page_focus);
 
         let target = app.world_mut().spawn_empty().id();
@@ -468,6 +500,8 @@ mod paging_tests {
                 target,
                 deadline: Some(Duration::from_secs(1)),
             });
+        // Optimistic FocusedMarker insertion must NOT complete AwaitingFocus.
+        app.world_mut().entity_mut(target).insert(FocusedMarker);
         app.update();
         assert!(
             app.world()
@@ -475,8 +509,15 @@ mod paging_tests {
                 .in_flight
                 .is_some()
         );
+        let mut cursor = MessageCursor::<PageHapticRequest>::default();
+        assert_eq!(
+            cursor
+                .read(app.world().resource::<Messages<PageHapticRequest>>())
+                .count(),
+            0
+        );
 
-        app.world_mut().entity_mut(target).insert(FocusedMarker);
+        app.world_mut().write_message(PageFocusConfirmed(target));
         app.update();
         assert!(
             app.world()
@@ -484,7 +525,6 @@ mod paging_tests {
                 .in_flight
                 .is_none()
         );
-        let mut cursor = MessageCursor::<PageHapticRequest>::default();
         assert_eq!(
             cursor
                 .read(app.world().resource::<Messages<PageHapticRequest>>())
@@ -507,6 +547,7 @@ mod paging_tests {
         app.init_resource::<PageGestureState>();
         app.insert_resource(Config::default());
         app.add_message::<PageHapticRequest>();
+        app.add_message::<PageFocusConfirmed>();
         app.add_systems(PostUpdate, complete_page_focus);
 
         let target = app.world_mut().spawn_empty().id();
@@ -621,13 +662,13 @@ fn maintain_focus_singleton(
 /// The strip knows the ones it has already grouped. The rest are recognised the
 /// same way [`super::systems::detect_tabbed_windows`] recognises them in the
 /// first place: same app, same frame.
-fn shares_a_tab_group(
-    workspaces: &Query<(Entity, &mut LayoutStrip)>,
+pub(super) fn shares_a_tab_group_in_strips<'a>(
+    strips: impl IntoIterator<Item = &'a LayoutStrip>,
     windows: &Windows,
     target: Entity,
     actual: Entity,
 ) -> bool {
-    if workspaces.iter().any(|(_, strip)| {
+    if strips.into_iter().any(|strip| {
         strip
             .tab_group(target)
             .is_some_and(|group| group.contains(&actual))
@@ -651,6 +692,20 @@ fn shares_a_tab_group(
             target_frame.min.chebyshev_distance(actual_frame.min) <= 1
                 && target_frame.size().chebyshev_distance(actual_frame.size()) <= 1
         })
+}
+
+fn shares_a_tab_group(
+    workspaces: &Query<(Entity, &mut LayoutStrip)>,
+    windows: &Windows,
+    target: Entity,
+    actual: Entity,
+) -> bool {
+    shares_a_tab_group_in_strips(
+        workspaces.iter().map(|(_, strip)| strip),
+        windows,
+        target,
+        actual,
+    )
 }
 
 #[instrument(level = Level::DEBUG, skip_all, fields(focused))]
@@ -712,6 +767,7 @@ struct FocusRejectionEnv<'w, 's> {
     events: Option<Res<'w, Messages<Event>>>,
     event_cursor: Local<'s, MessageCursor<Event>>,
     history: Option<ResMut<'w, FocusHistory>>,
+    page_confirmations: MessageWriter<'w, PageFocusConfirmed>,
 }
 
 struct FocusRejectionSignals {
@@ -842,6 +898,8 @@ fn detect_focus_rejection(
             continue;
         };
         if actual_window_id == target_window.id() {
+            env.page_confirmations
+                .write(PageFocusConfirmed(target_entity));
             end_focus_check(target_entity, &mut commands, &mut env.history, false);
             continue;
         }
@@ -870,6 +928,8 @@ fn detect_focus_rejection(
             debug!(
                 "focus landed on tab sibling {actual_entity} of {target_entity}; not a rejection.",
             );
+            env.page_confirmations
+                .write(PageFocusConfirmed(target_entity));
             end_focus_check(target_entity, &mut commands, &mut env.history, false);
             continue;
         }
@@ -1952,6 +2012,7 @@ mod tests {
 
     /// Two windows of one app side by side in a strip, the target asked for focus.
     fn two_columns_verifying(world: &mut World, app: Entity) -> (Entity, Entity) {
+        world.init_resource::<Messages<PageFocusConfirmed>>();
         let target = spawn_window(world, app, 1);
         let actual = spawn_window(world, app, 2);
         // Move actual so it does not share a frame with target (not a tab group).
@@ -2404,6 +2465,7 @@ mod tests {
     #[test]
     fn focus_landing_on_a_tab_sibling_is_not_a_rejection() {
         let mut world = World::new();
+        world.init_resource::<Messages<PageFocusConfirmed>>();
         let app = spawn_app(&mut world, true, 2);
         let target = spawn_window(&mut world, app, 1);
         let sibling = spawn_window(&mut world, app, 2);
@@ -2422,11 +2484,23 @@ mod tests {
         ));
 
         let system_id = world.register_system(detect_focus_rejection);
-        _ = world.run_system(system_id);
+        world
+            .run_system(system_id)
+            .expect("detect_focus_rejection runs");
 
         assert!(
             world.get::<Unmanaged>(target).is_none(),
             "a tab sibling taking the focus must not float the requested tab"
+        );
+        let confirmed: Vec<Entity> = world
+            .resource::<Messages<PageFocusConfirmed>>()
+            .iter_current_update_messages()
+            .map(|msg| msg.0)
+            .collect();
+        assert_eq!(
+            confirmed,
+            vec![target],
+            "tab sibling focus must confirm page focus for the requested tab"
         );
         let mut strips = world.query::<&LayoutStrip>();
         assert!(
@@ -2735,6 +2809,7 @@ mod tests {
             timeout,
             VerifyFocus {
                 asked_again: false,
+                page: false,
                 answer: Some(Answer::ready(Ok(2))),
                 answer_waits: 1,
             },
@@ -2764,6 +2839,7 @@ mod tests {
             expired_verify_timeout(),
             VerifyFocus {
                 asked_again: true,
+                page: false,
                 answer: Some(Answer::ready(Ok(2))),
                 answer_waits: 1,
             },
@@ -2793,6 +2869,7 @@ mod tests {
             expired_verify_timeout(),
             VerifyFocus {
                 asked_again: true,
+                page: false,
                 answer: Some(Answer::ready(Ok(2))),
                 answer_waits: 1,
             },

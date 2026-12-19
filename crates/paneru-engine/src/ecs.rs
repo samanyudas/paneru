@@ -558,6 +558,10 @@ pub struct EnsureVisibleMarker {
 #[derive(Component, Debug)]
 pub struct ManualStripOffset {
     pub signature: Vec<(Entity, i32)>,
+    /// True during the placement frame so same-frame swipe deltas cannot strip
+    /// a deliberate `Center`/`Snap` before `UpdateSet::Layout` arbitration.
+    /// Cleared in `UpdateSet::Housekeeping`.
+    pub fresh: bool,
 }
 
 #[derive(Component, Debug)]
@@ -909,6 +913,10 @@ pub struct WindowFocusQuestion {
 #[derive(Component, Default)]
 pub struct VerifyFocus {
     pub asked_again: bool,
+    /// Whether this focus check was armed by a swipe-paging gesture (so paging
+    /// boundary resets cancel only page-origin checks, never cross-Space or
+    /// cross-display shortcut retries).
+    pub page: bool,
     /// The app's answer to which window it focused, asked once the settle
     /// [`Timeout`] completed. A busy app can take the whole Accessibility
     /// timeout to answer, so the engine does not wait for it.

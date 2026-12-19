@@ -351,7 +351,7 @@ fn resolve_reported_focus<'a>(
     answer: &crate::errors::Result<WinID>,
     env: &mut WindowFocusEnv,
     (windows, commands): (&'a Windows, &mut Commands),
-) -> Option<(&'a Window, Entity, WinID)> {
+) -> Option<(Entity, &'a Window, Entity, WinID)> {
     let (window, entity, actual_parent) = windows.find_parent(window_id)?;
     if actual_parent != parent {
         return None;
@@ -363,6 +363,7 @@ fn resolve_reported_focus<'a>(
     // decided to show. Follow it to that window rather than dropping the
     // event: dropping it leaves the strip parked where it was, so Cmd-Tab
     // into a tabbed terminal looks like nothing happened.
+    let requested_entity = entity;
     match *answer {
         Ok(current) if current != window_id => match windows.find_parent(current) {
             Some((current_window, current_entity, current_parent)) if current_parent == parent => {
@@ -388,23 +389,45 @@ fn resolve_reported_focus<'a>(
                     env.focus_history.record(strip.id(), entity, None);
                     commands.ensure_visible(entity);
                 }
-                Some((current_window, current_entity, current))
+                Some((requested_entity, current_window, current_entity, current))
             }
             // Nothing we track answers to that id, so the event really
             // is stale.
             _ => None,
         },
-        _ => Some((window, entity, window_id)),
+        _ => Some((requested_entity, window, entity, window_id)),
     }
 }
 
-fn record_focus_confirmation(answer_ok: bool, window_id: WinID, commands: &mut Commands) {
+fn record_focus_confirmation(
+    answer_ok: bool,
+    (requested_entity, entity, window_id): (Entity, Entity, WinID),
+    env: &WindowFocusEnv,
+    windows: &Windows,
+    commands: &mut Commands,
+) {
     if answer_ok {
-        commands.queue(|world: &mut bevy::ecs::world::World| {
+        let confirmed_tab_sibling = (requested_entity != entity
+            && super::focus::shares_a_tab_group_in_strips(
+                env.workspaces.iter().map(|(_, strip, _)| strip),
+                windows,
+                requested_entity,
+                entity,
+            ))
+        .then_some(requested_entity);
+        commands.queue(move |world: &mut bevy::ecs::world::World| {
             if let Some(mut confirmed) =
                 world.get_resource_mut::<super::focus::ConfirmedTrackedFocus>()
             {
                 confirmed.0 = confirmed.0.wrapping_add(1);
+            }
+            if let Some(mut messages) = world
+                .get_resource_mut::<bevy::ecs::message::Messages<super::focus::PageFocusConfirmed>>()
+            {
+                messages.write(super::focus::PageFocusConfirmed(entity));
+                if let Some(sibling) = confirmed_tab_sibling {
+                    messages.write(super::focus::PageFocusConfirmed(sibling));
+                }
             }
         });
     } else {
@@ -455,7 +478,7 @@ fn apply_window_focus(
     ctx: &mut WindowCtx,
     batch: &mut FocusBatchState,
 ) {
-    let Some((window, entity, window_id)) = resolve_reported_focus(
+    let Some((requested_entity, window, entity, window_id)) = resolve_reported_focus(
         window_id,
         parent,
         app,
@@ -470,7 +493,13 @@ fn apply_window_focus(
     // with the OS WindowFocused event; without this the passthrough keys
     // remain stale from a previously focused window.
     update_passthrough(window, app, &ctx.config);
-    record_focus_confirmation(answer.is_ok(), window_id, &mut ctx.commands);
+    record_focus_confirmation(
+        answer.is_ok(),
+        (requested_entity, entity, window_id),
+        env,
+        &ctx.windows,
+        &mut ctx.commands,
+    );
 
     let already_focused = batch.current_focused.is_some_and(|(_, id)| id == window_id);
 

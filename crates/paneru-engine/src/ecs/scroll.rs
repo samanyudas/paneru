@@ -1,12 +1,16 @@
 use bevy::app::{App, Plugin, PreUpdate, Update};
+use bevy::ecs::change_detection::{DetectChanges as _, DetectChangesMut as _};
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
+use bevy::ecs::lifecycle::Add;
 use bevy::ecs::message::{Message, MessageReader, MessageWriter};
+use bevy::ecs::observer::On;
 use bevy::ecs::query::{Changed, Has, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::SystemCondition as _;
 use bevy::ecs::system::{Commands, Local, Populated, Query, Res, ResMut, Single, SystemParam};
+use bevy::ecs::world::Ref;
 use bevy::math::IRect;
 use bevy::time::Time;
 use std::collections::VecDeque;
@@ -25,9 +29,9 @@ use crate::ecs::systems::AnimationStep;
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, FocusedMarker, ManualStripOffset, MissionControlActive,
     NativeFullscreenMarker, Position, PreUpdateSet, RepositionMarker, ScrollInput, Scrolling,
-    SelectedVirtualMarker, SendMessageTrigger, SettleEase, UpdateSet,
+    SelectedVirtualMarker, SendMessageTrigger, SettleEase, Timeout, UpdateSet, VerifyFocus,
 };
-use bevy::ecs::schedule::common_conditions::on_message;
+use bevy::ecs::schedule::common_conditions::{on_message, resource_changed};
 
 use crate::events::{Event, InputEvent};
 use crate::manager::{Display, Window, WindowManager, origin_from};
@@ -37,6 +41,10 @@ use crate::util::round_px;
 pub struct ScrollEventsPlugin;
 
 const PAGE_GESTURE_TIMEOUT: Duration = Duration::from_millis(150);
+/// Upper bound on queued gesture-earned paging steps so alternating bursts or
+/// extreme synthetic distances cannot grow `PageGestureState::pending` without
+/// bound.
+const MAX_PENDING_PAGE_STEPS: u64 = 64;
 
 /// One gesture-earned focus step, routed to [`crate::commands::command_move_focus`].
 #[derive(Message, Debug, Clone)]
@@ -47,11 +55,48 @@ pub struct PageFocusRequest {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum PageInFlight {
-    Dispatched,
+    Dispatched {
+        deadline: Option<Duration>,
+    },
     AwaitingFocus {
         target: Entity,
         deadline: Option<Duration>,
     },
+}
+
+/// Test-only snapshot of [`PageGestureState`] for integration and property tests.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageGestureSnapshot {
+    pub generation: u64,
+    pub active: bool,
+    pub accumulated_cm: f64,
+    pub pending_runs: usize,
+    pub pending_steps: u64,
+    pub pending_direction: Option<Direction>,
+    pub in_flight_dispatched: bool,
+    pub in_flight_awaiting: bool,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn page_gesture_snapshot(world: &bevy::ecs::world::World) -> PageGestureSnapshot {
+    let state = world.resource::<PageGestureState>();
+    let pending_steps = state
+        .pending
+        .iter()
+        .fold(0_u64, |acc, (_, count)| acc.saturating_add(*count));
+    let pending_direction = state.pending.front().map(|(dir, _)| dir.clone());
+    PageGestureSnapshot {
+        generation: state.generation,
+        active: state.active,
+        accumulated_cm: state.accumulated_cm,
+        pending_runs: state.pending.len(),
+        pending_steps,
+        pending_direction,
+        in_flight_dispatched: matches!(state.in_flight, Some(PageInFlight::Dispatched { .. })),
+        in_flight_awaiting: matches!(state.in_flight, Some(PageInFlight::AwaitingFocus { .. })),
+    }
 }
 
 #[derive(Default, Resource)]
@@ -61,7 +106,9 @@ pub(crate) struct PageGestureState {
     pub(crate) in_flight: Option<PageInFlight>,
     last_event: Option<Duration>,
     active: bool,
+    boundary_this_frame: bool,
     config: Option<SwipePagingConfig>,
+    workspace: Option<Entity>,
     pub(crate) generation: u64,
 }
 
@@ -87,29 +134,53 @@ impl PageGestureState {
     }
 
     fn earn_steps(&mut self, threshold_cm: f64, gesture_direction: SwipeGestureDirection) {
+        if !threshold_cm.is_finite() || threshold_cm <= 0.0 {
+            return;
+        }
         let travel = self.accumulated_cm.abs();
         if travel < threshold_cm {
             return;
         }
         let direction = focus_direction(gesture_direction, self.accumulated_cm);
         // Saturating float-to-integer conversion bounds an implausibly large
-        // gesture while preserving the earned count for normal device input.
+        // gesture while cancelling against the full earned count before capping
+        // any net remainder.
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "bounded non-negative pixel cast"
+            reason = "non-negative finite step count saturates at u64::MAX"
         )]
         let steps = (travel / threshold_cm).floor() as u64;
         let remainder = travel % threshold_cm;
-        self.accumulated_cm = self.accumulated_cm.signum() * remainder;
-        if let Some((last_direction, count)) = self.pending.back_mut()
-            && *last_direction == direction
-            && let Some(merged) = count.checked_add(steps)
-        {
-            *count = merged;
+        self.accumulated_cm = if remainder.is_finite() {
+            self.accumulated_cm.signum() * remainder
+        } else {
+            0.0
+        };
+        if steps == 0 {
             return;
         }
-        self.pending.push_back((direction, steps));
+        if let Some((last_direction, count)) = self.pending.back_mut() {
+            if *last_direction == direction {
+                *count = count.saturating_add(steps).min(MAX_PENDING_PAGE_STEPS);
+                return;
+            }
+            // An opposing swipe cancels queued unexecuted steps in the old
+            // direction against the full earned count before capping the
+            // remaining net steps.
+            if steps < *count {
+                *count -= steps;
+                return;
+            }
+            let remaining = (steps - *count).min(MAX_PENDING_PAGE_STEPS);
+            self.pending.pop_back();
+            if remaining > 0 {
+                self.pending.push_back((direction, remaining));
+            }
+            return;
+        }
+        self.pending
+            .push_back((direction, steps.min(MAX_PENDING_PAGE_STEPS)));
     }
 
     fn next_step(&mut self) -> Option<Direction> {
@@ -183,6 +254,7 @@ type SwipedStrip = (
     Option<&'static ChildOf>,
     &'static Position,
     Option<&'static RepositionMarker>,
+    Option<&'static ManualStripOffset>,
     Option<&'static mut Scrolling>,
 );
 
@@ -247,12 +319,39 @@ impl Plugin for ScrollEventsPlugin {
 
         app.add_systems(
             PreUpdate,
-            paging_gesture
-                .in_set(PreUpdateSet::Demux)
-                .after(super::systems::demux_input_events)
-                .run_if(mission_control_inactive)
-                .run_if(paging_enabled)
-                .run_if(on_message::<InputEvent>.or_else(paging_active)),
+            (
+                reset_paging_on_boundary_events.before(paging_gesture),
+                paging_gesture
+                    .after(super::systems::demux_input_events)
+                    .run_if(mission_control_inactive)
+                    .run_if(paging_enabled)
+                    .run_if(on_message::<InputEvent>.or_else(paging_active)),
+            )
+                .in_set(PreUpdateSet::Demux),
+        );
+
+        app.add_observer(reset_paging_on_workspace_switch);
+
+        app.add_systems(
+            Update,
+            reset_paging_on_mission_control
+                .in_set(UpdateSet::Events)
+                .after(super::triggers::mission_control_trigger)
+                .run_if(resource_changed::<MissionControlActive>),
+        );
+
+        app.add_systems(
+            Update,
+            reconcile_scroll_and_reposition
+                .in_set(UpdateSet::Layout)
+                .after(crate::ecs::layout::ensure_visible_in_strip)
+                .after(crate::ecs::strip_cover::cover_swipes)
+                .before(crate::ecs::layout::position_layout_strips),
+        );
+
+        app.add_systems(
+            Update,
+            clear_fresh_manual_offsets.in_set(UpdateSet::Housekeeping),
         );
 
         // Only the gesture system is gated on an input event. The rest of the
@@ -281,6 +380,58 @@ impl Plugin for ScrollEventsPlugin {
     }
 }
 
+fn is_paging_boundary_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::MissionControlShowAllWindows
+            | Event::MissionControlShowFrontWindows
+            | Event::MissionControlShowDesktop
+            | Event::SpaceChanged
+            | Event::DisplayChanged
+            | Event::DisplayRemoved { .. }
+            | Event::ConfigRefresh(_)
+    )
+}
+
+/// Resets paging state in `PreUpdateSet::Demux` before `paging_gesture` or
+/// `command_move_focus` runs when a frame carries Mission Control, Space,
+/// display, or config-reload boundary events (or Mission Control is active),
+/// so pre-boundary steps never send focus requests to macOS on the transition frame.
+/// Runs unconditionally every frame so its `MessageReader<Event>` cursor never
+/// replays a previous frame's boundary event onto a later swipe.
+fn reset_paging_on_boundary_events(
+    mut events: MessageReader<Event>,
+    mission_control: Option<Res<MissionControlActive>>,
+    mut state: ResMut<PageGestureState>,
+    verifying: Query<(Entity, &VerifyFocus)>,
+    mut commands: Commands,
+) {
+    // Drain the entire Event batch so a second boundary event in the same frame
+    // cannot spill into the following frame and suppress a fresh swipe.
+    let mut saw_boundary = false;
+    for event in events.read() {
+        saw_boundary |= is_paging_boundary_event(event);
+    }
+    let in_mission_control = mission_control.is_some_and(|active| active.0);
+    state.boundary_this_frame = saw_boundary || in_mission_control;
+    if saw_boundary || in_mission_control {
+        // Cancel only page-origin VerifyFocus checks (even if `state.in_flight`
+        // already cleared on confirmation, TouchpadDown, or timeout) so a stale
+        // page retry cannot fire after a boundary without cancelling a shortcut's
+        // own cross-Space or cross-display focus retry.
+        for (entity, verify) in &verifying {
+            if verify.page
+                && let Ok(mut entity_commands) = commands.get_entity(entity)
+            {
+                entity_commands.try_remove::<(Timeout, VerifyFocus)>();
+            }
+        }
+    }
+    if saw_boundary || (in_mission_control && state.has_work()) {
+        state.reset();
+    }
+}
+
 fn paging_gesture(
     mut messages: MessageReader<InputEvent>,
     active_workspace: Single<Entity, With<ActiveWorkspaceMarker>>,
@@ -290,6 +441,17 @@ fn paging_gesture(
     mut events: MessageWriter<PageFocusRequest>,
     mut commands: Commands,
 ) {
+    if state.boundary_this_frame {
+        for _ in messages.read() {}
+        return;
+    }
+    if state
+        .workspace
+        .replace(*active_workspace)
+        .is_some_and(|previous| previous != *active_workspace)
+    {
+        state.reset();
+    }
     let current_config = config.swipe_paging_config();
     if state.config.as_ref() != Some(&current_config) {
         state.reset();
@@ -312,6 +474,7 @@ fn paging_gesture(
         match event {
             Event::TouchpadDown => {
                 state.reset();
+                state.last_event = Some(time.elapsed());
                 state.active = true;
             }
             Event::TouchpadUp => {
@@ -348,11 +511,91 @@ fn paging_gesture(
     if state.in_flight.is_none()
         && let Some(direction) = state.next_step()
     {
-        state.in_flight = Some(PageInFlight::Dispatched);
+        state.in_flight = Some(PageInFlight::Dispatched { deadline: None });
         events.write(PageFocusRequest {
             direction,
             generation: state.generation,
         });
+    }
+}
+
+/// Resets pending and in-flight paging state whenever active workspace
+/// ownership switches to another strip (Space switch, display focus change,
+/// or virtual workspace activation) so steps earned on the old strip never
+/// dispatch onto the new one.
+fn reset_paging_on_workspace_switch(
+    trigger: On<Add<ActiveWorkspaceMarker>>,
+    mut state: ResMut<PageGestureState>,
+) {
+    if state
+        .workspace
+        .replace(trigger.entity)
+        .is_some_and(|previous| previous != trigger.entity)
+    {
+        state.reset();
+    }
+}
+
+/// Resets pending and in-flight paging state when Mission Control activates so
+/// pre-Mission-Control steps never execute after Mission Control closes.
+fn reset_paging_on_mission_control(
+    mission_control: Res<MissionControlActive>,
+    mut state: ResMut<PageGestureState>,
+) {
+    if mission_control.0 {
+        state.reset();
+    }
+}
+
+/// Reconciles `Scrolling` and `RepositionMarker` on uncovered strips after
+/// layout and cover handoffs have resolved:
+/// - A fresh deliberate reposition (keyboard `Focus`, `Center`, `Snap`) cancels
+///   active `Scrolling` (unless it is a no-op move to the strip's current
+///   position without `ManualStripOffset` while fingers drive the strip).
+/// - A newly started swipe catching a pre-existing uncovered reposition cancels
+///   the stale `RepositionMarker` so `animate_entities` does not fight the
+///   fingers or abort the swipe on lift.
+#[expect(clippy::type_complexity, reason = "Bevy ECS query filter tuple")]
+fn reconcile_scroll_and_reposition(
+    strips: Query<
+        (
+            Entity,
+            &Position,
+            Ref<Scrolling>,
+            Ref<RepositionMarker>,
+            Has<ManualStripOffset>,
+        ),
+        (
+            With<LayoutStrip>,
+            Without<Window>,
+            Without<crate::ecs::strip_cover::CoverSwipe>,
+            Without<crate::ecs::strip_cover::CoverSlide>,
+            Without<crate::ecs::strip_cover::CoverMorph>,
+        ),
+    >,
+    mut commands: Commands,
+) {
+    for (entity, position, scroll, marker, has_manual) in &strips {
+        let Ok(mut entity_commands) = commands.get_entity(entity) else {
+            continue;
+        };
+        if marker.is_changed() {
+            if marker.0 != position.0 || !scroll.is_user_swiping || has_manual {
+                entity_commands.try_remove::<Scrolling>();
+            } else {
+                entity_commands.try_remove::<RepositionMarker>();
+            }
+        } else if scroll.is_added() {
+            entity_commands.try_remove::<RepositionMarker>();
+        }
+    }
+}
+
+fn clear_fresh_manual_offsets(mut offsets: Populated<&mut ManualStripOffset>) {
+    for mut offset in &mut offsets {
+        if offset.fresh {
+            offset.bypass_change_detection().fresh = false;
+        }
     }
 }
 
@@ -576,13 +819,20 @@ pub(crate) fn swipe_gesture(
             }
         }
     }
-    let Ok((entity, _, _, _, child, position, reposition, mut scrolling)) = strips.get_mut(target)
+    let Ok((entity, _, _, _, child, position, reposition, manual_offset, mut scrolling)) =
+        strips.get_mut(target)
     else {
         return;
     };
     let Some((bounds, _)) = viewports(child, &env.displays, &env.config) else {
         return;
     };
+    if manual_offset.is_some_and(|offset| offset.fresh) {
+        // A deliberate Center or Snap command ran in PreUpdate of this frame;
+        // preserve its placement through UpdateSet::Layout arbitration instead
+        // of stripping ManualStripOffset or fighting it with a same-frame delta.
+        return;
+    }
     if *env.fingers_down
         && let Some(scrolling) = scrolling.as_mut()
         && !scrolling.fingers_down
@@ -745,8 +995,11 @@ pub(super) fn swiping_timeout(
         if time.elapsed().abs_diff(scroll.last_event) > idle_threshold {
             scroll.is_user_swiping = false;
             if held {
-                // Fingers held this long made no flick.
+                // Fingers held this long made no flick; also clear `fingers_down`
+                // so a dropped `TouchpadUp` cannot hijack a later swipe on
+                // another display while this strip settles.
                 scroll.velocity = 0.0;
+                scroll.fingers_down = false;
             }
             // `settle_strip` owns the strip from here, active or not, and
             // focus goes to the column it lands on, not to whatever slid
@@ -1937,7 +2190,7 @@ mod paging_tests {
     #[test]
     fn in_flight_focus_keeps_paging_system_active_after_finger_lift() {
         let state = PageGestureState {
-            in_flight: Some(PageInFlight::Dispatched),
+            in_flight: Some(PageInFlight::Dispatched { deadline: None }),
             ..Default::default()
         };
         assert!(state.has_work());
