@@ -460,11 +460,191 @@ fn try_parse_outer_attribute(bytes: &[u8], idx: &mut usize, line: &mut usize) ->
     Some(normalize_code_fragment(&raw))
 }
 
+fn read_plain_keyword<'a>(bytes: &'a [u8], idx: &mut usize) -> Option<&'a str> {
+    if *idx >= bytes.len() || !is_ident_start(bytes[*idx]) {
+        return None;
+    }
+    if *idx + 2 < bytes.len()
+        && bytes[*idx] == b'r'
+        && bytes[*idx + 1] == b'#'
+        && is_ident_start(bytes[*idx + 2])
+    {
+        return None;
+    }
+    let start = *idx;
+    let mut end = start + 1;
+    while end < bytes.len() && is_ident_continue(bytes[end]) {
+        end += 1;
+    }
+    *idx = end;
+    std::str::from_utf8(&bytes[start..end]).ok()
+}
+
+/// Returns `true` when the tokens starting at `start` introduce a Rust item
+/// (which may contain commas in generics or `where` clauses before its `;` or
+/// `{ ... }` body), and `false` for non-item targets such as enum variants,
+/// struct fields, match arms, statements, or expression arguments.
+fn starts_with_item_keyword(bytes: &[u8], start: usize) -> bool {
+    let mut pos = start;
+    let mut dummy_line = 1usize;
+    skip_trivia(bytes, &mut pos, &mut dummy_line);
+    let Some(mut kw) = read_plain_keyword(bytes, &mut pos) else {
+        return false;
+    };
+    if kw == "pub" {
+        skip_trivia(bytes, &mut pos, &mut dummy_line);
+        if pos < bytes.len() && bytes[pos] == b'(' {
+            let _ = scan_balanced(bytes, &mut pos, &mut dummy_line, b'(', b')');
+            skip_trivia(bytes, &mut pos, &mut dummy_line);
+        }
+        let Some(next) = read_plain_keyword(bytes, &mut pos) else {
+            return false;
+        };
+        kw = next;
+    }
+    while matches!(kw, "default" | "async" | "unsafe") {
+        skip_trivia(bytes, &mut pos, &mut dummy_line);
+        let Some(next) = read_plain_keyword(bytes, &mut pos) else {
+            return false;
+        };
+        kw = next;
+    }
+    if kw == "extern" {
+        skip_trivia(bytes, &mut pos, &mut dummy_line);
+        if pos < bytes.len() && bytes[pos] == b'"' {
+            let _ = skip_quoted_string(bytes, &mut pos, &mut dummy_line);
+            skip_trivia(bytes, &mut pos, &mut dummy_line);
+        }
+        if pos < bytes.len() && bytes[pos] == b'{' {
+            return true;
+        }
+        let Some(next) = read_plain_keyword(bytes, &mut pos) else {
+            return false;
+        };
+        kw = next;
+    }
+    matches!(
+        kw,
+        "fn" | "struct"
+            | "enum"
+            | "trait"
+            | "impl"
+            | "mod"
+            | "type"
+            | "static"
+            | "const"
+            | "use"
+            | "union"
+            | "macro_rules"
+            | "crate"
+    )
+}
+
+/// If `*idx` points at the opening `<` of a balanced generic argument list
+/// (such as `HashMap<String, i32>` in a struct field), advances `*idx` past
+/// the matching `>` and returns `true`; otherwise leaves `*idx` unchanged
+/// (for comparison operators like `a < b` in match guards).
+fn try_skip_balanced_angles(bytes: &[u8], idx: &mut usize, line: &mut usize) -> bool {
+    if *idx >= bytes.len() || bytes[*idx] != b'<' {
+        return false;
+    }
+    if *idx + 1 < bytes.len() && matches!(bytes[*idx + 1], b'=' | b'<') {
+        return false;
+    }
+    let mut probe = *idx + 1;
+    let mut probe_line = *line;
+    let mut angle_depth = 1usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+
+    while probe < bytes.len() && angle_depth > 0 {
+        if skip_comment_or_literal(bytes, &mut probe, &mut probe_line) {
+            continue;
+        }
+        match bytes[probe] {
+            b'\n' => {
+                probe_line += 1;
+                probe += 1;
+            }
+            b'(' => {
+                paren_depth += 1;
+                probe += 1;
+            }
+            b')' => {
+                if paren_depth == 0 {
+                    return false;
+                }
+                paren_depth -= 1;
+                probe += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                probe += 1;
+            }
+            b']' => {
+                if bracket_depth == 0 {
+                    return false;
+                }
+                bracket_depth -= 1;
+                probe += 1;
+            }
+            b';' | b'{' | b'}' if paren_depth == 0 && bracket_depth == 0 => return false,
+            b'=' if paren_depth == 0
+                && bracket_depth == 0
+                && probe + 1 < bytes.len()
+                && bytes[probe + 1] == b'>' =>
+            {
+                return false;
+            }
+            b'-' if probe + 1 < bytes.len() && bytes[probe + 1] == b'>' => {
+                probe += 2;
+            }
+            b'<' if paren_depth == 0 && bracket_depth == 0 => {
+                angle_depth += 1;
+                probe += 1;
+            }
+            b'>' if paren_depth == 0 && bracket_depth == 0 => {
+                angle_depth -= 1;
+                probe += 1;
+            }
+            b if paren_depth == 0 && bracket_depth == 0 && is_ident_start(b) => {
+                if let Some(kw) = read_plain_keyword(bytes, &mut probe) {
+                    if matches!(
+                        kw,
+                        "if" | "else" | "let" | "match" | "return" | "for" | "while" | "loop"
+                    ) {
+                        return false;
+                    }
+                } else {
+                    probe += 1;
+                }
+            }
+            _ => probe += 1,
+        }
+    }
+    if angle_depth == 0 {
+        *idx = probe;
+        *line = probe_line;
+        true
+    } else {
+        false
+    }
+}
+
 fn skip_item_after_attributes(bytes: &[u8], idx: &mut usize, line: &mut usize) {
+    let is_item = starts_with_item_keyword(bytes, *idx);
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     while *idx < bytes.len() {
         if skip_comment_or_literal(bytes, idx, line) {
+            continue;
+        }
+        if !is_item
+            && paren_depth == 0
+            && bracket_depth == 0
+            && bytes[*idx] == b'<'
+            && try_skip_balanced_angles(bytes, idx, line)
+        {
             continue;
         }
         match bytes[*idx] {
@@ -477,7 +657,10 @@ fn skip_item_after_attributes(bytes: &[u8], idx: &mut usize, line: &mut usize) {
                 *idx += 1;
             }
             b')' => {
-                paren_depth = paren_depth.saturating_sub(1);
+                if paren_depth == 0 {
+                    return;
+                }
+                paren_depth -= 1;
                 *idx += 1;
             }
             b'[' => {
@@ -485,8 +668,18 @@ fn skip_item_after_attributes(bytes: &[u8], idx: &mut usize, line: &mut usize) {
                 *idx += 1;
             }
             b']' => {
-                bracket_depth = bracket_depth.saturating_sub(1);
+                if bracket_depth == 0 {
+                    return;
+                }
+                bracket_depth -= 1;
                 *idx += 1;
+            }
+            b'}' if paren_depth == 0 && bracket_depth == 0 => {
+                return;
+            }
+            b',' if !is_item && paren_depth == 0 && bracket_depth == 0 => {
+                *idx += 1;
+                return;
             }
             b';' if paren_depth == 0 && bracket_depth == 0 => {
                 *idx += 1;
@@ -506,6 +699,15 @@ fn skip_item_after_attributes(bytes: &[u8], idx: &mut usize, line: &mut usize) {
                         _ => {}
                     }
                     *idx += 1;
+                }
+                if !is_item {
+                    let mut after = *idx;
+                    let mut after_line = *line;
+                    skip_trivia(bytes, &mut after, &mut after_line);
+                    if after < bytes.len() && bytes[after] == b',' {
+                        *idx = after + 1;
+                        *line = after_line;
+                    }
                 }
                 return;
             }
@@ -1157,6 +1359,64 @@ fn after_all() {}
             lints: vec!["clippy::too_many_lines".to_owned()],
             cfg_condition: None,
         }]
+    );
+}
+
+#[test]
+fn strip_cfg_test_items_stops_at_enum_variants_struct_fields_and_scope_bounds() {
+    let sample = r"
+enum Source {
+    File(String),
+    #[cfg(test)]
+    Inline(String),
+    #[allow(dead_code)]
+    SiblingVariant,
+}
+#[allow(dead_code)]
+enum AfterVariant {
+    A,
+}
+struct ConfigRow {
+    #[cfg(test)]
+    pub test_map: std::collections::HashMap<String, i32>,
+    #[allow(dead_code)]
+    sibling_field: i32,
+    #[cfg(test)]
+    last_field_without_comma: usize
+}
+#[allow(dead_code)]
+struct AfterField;
+#[cfg(test)]
+fn generic_test_helper<A, B>(_a: A, _b: B)
+where
+    A: Clone,
+    B: Copy,
+{
+    #[allow(dead_code)]
+    let _ = 1;
+}
+#[allow(dead_code)]
+fn after_generic_item() {}
+fn match_arms(v: i32) {
+    match v {
+        #[cfg(test)]
+        x if x < 0 => {
+            #[allow(dead_code)]
+            let _ = x;
+        }
+        #[allow(dead_code)]
+        _ => {}
+    }
+}
+";
+    let stripped = strip_cfg_test_items(sample);
+    assert_eq!(stripped.lines().count(), sample.lines().count());
+    let allows = find_allow_attributes(&stripped);
+    let lines: Vec<usize> = allows.iter().map(|attr| attr.line).collect();
+    assert_eq!(
+        lines,
+        vec![6, 9, 16, 21, 32, 41],
+        "cfg(test) variant/field/arm must not hide sibling or following production allows: {allows:?}"
     );
 }
 
