@@ -5144,6 +5144,160 @@ fn a_delayed_refused_cover_photo_past_ask_timeout_still_latches_refusal() {
     );
 }
 
+#[test]
+fn a_refused_cover_photo_still_latches_when_false_preflight_turns_access_off_first() {
+    let (mut harness, log) = harness(config(true, Some(14.0)));
+    harness.advance(Duration::from_millis(200));
+    let (subject, generation) = *log.borrow().asked.last().expect("initial cover ask");
+
+    // Transient false preflight flips access to Off (no config change).
+    log.borrow_mut().denied = true;
+    harness.advance(Duration::from_millis(2200));
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::strip_cover::CoverPhotos>()
+            .allows(),
+        "false preflight flipped cover access to Off"
+    );
+    let asks_before = log.borrow().asked.len();
+
+    // Refusal from the current-config ask arrives while access is Off: must latch Refused.
+    send(
+        &mut harness,
+        Event::CoverPhoto {
+            subject,
+            generation,
+            result: Err(crate::ecs::slice_photos::PhotoError::Refused),
+            excluded: None,
+        },
+    );
+    harness.app.update();
+
+    // Preflight flips back to true without any config change: cover captures stay latched off.
+    log.borrow_mut().denied = false;
+    harness.advance(Duration::from_secs(6));
+    assert!(
+        !harness
+            .world()
+            .resource::<crate::ecs::strip_cover::CoverPhotos>()
+            .allows(),
+        "false preflight before refusal must not allow next true preflight to reopen covers"
+    );
+    assert_eq!(
+        log.borrow().asked.len(),
+        asks_before,
+        "no new cover asks may start until config reloads"
+    );
+
+    // Config reload opens a fresh epoch and ignores stale refusals from before the reload.
+    harness.world().resource_mut::<Config>().set_changed();
+    harness.advance(Duration::from_millis(200));
+    assert!(
+        harness
+            .world()
+            .resource::<crate::ecs::strip_cover::CoverPhotos>()
+            .allows(),
+        "config reload reopens covers"
+    );
+    send(
+        &mut harness,
+        Event::CoverPhoto {
+            subject,
+            generation,
+            result: Err(crate::ecs::slice_photos::PhotoError::Refused),
+            excluded: None,
+        },
+    );
+    harness.app.update();
+    assert!(
+        harness
+            .world()
+            .resource::<crate::ecs::strip_cover::CoverPhotos>()
+            .allows(),
+        "pre-reload stale refusal must not poison freshly reloaded cover epoch"
+    );
+}
+
+#[test]
+fn cover_reload_while_allowed_retires_prior_refusal_and_keeps_post_reload_morph_in_epoch() {
+    // Part 1: A delayed refusal from before an Allowed->Allowed config reload
+    // retires the matching ask without latching Refused.
+    {
+        let (mut h, log) = harness(config(true, Some(14.0)));
+        h.advance(Duration::from_millis(200));
+        let (pre_subject, pre_gen) = *log.borrow().asked.last().expect("initial cover ask");
+
+        h.world().resource_mut::<Config>().set_changed();
+        h.app.update();
+        send(
+            &mut h,
+            Event::CoverPhoto {
+                subject: pre_subject,
+                generation: pre_gen,
+                result: Err(crate::ecs::slice_photos::PhotoError::Refused),
+                excluded: None,
+            },
+        );
+        h.app.update();
+        assert!(
+            h.world()
+                .resource::<crate::ecs::strip_cover::CoverPhotos>()
+                .allows(),
+            "pre-reload refusal must not poison an Allowed->Allowed reloaded cover session"
+        );
+    }
+
+    // Part 2: A morph capture started after a config reload and before the timed
+    // refresh access check belongs to the new epoch even if that timed check sees
+    // a transient false preflight.
+    let (mut h, log) = harness(padded_resize_config());
+    take_pictures(&mut h, &log);
+    log.borrow_mut().denied = true;
+    h.world().resource_mut::<Config>().set_changed();
+    let since = log.borrow().window_asks.len();
+    send(&mut h, maximize_cmd());
+    h.advance(ONE_FRAME);
+    let (morph_win, _, morph_gen) = window_asks_since(&log, since)
+        .into_iter()
+        .find(|&(id, ..)| id == 0)
+        .expect("morph capture started after reload before timed access check");
+
+    h.advance(Duration::from_millis(200));
+    assert!(
+        !h.world()
+            .resource::<crate::ecs::strip_cover::CoverPhotos>()
+            .allows(),
+        "transient false preflight flipped cover access to Off"
+    );
+
+    send(
+        &mut h,
+        Event::CoverPhoto {
+            subject: CoverSubject::Window(morph_win),
+            generation: morph_gen,
+            result: Err(crate::ecs::slice_photos::PhotoError::Refused),
+            excluded: None,
+        },
+    );
+    h.app.update();
+
+    let asks_after_refusal = log.borrow().asked.len();
+    log.borrow_mut().denied = false;
+    h.advance(Duration::from_millis(2500));
+    assert!(
+        !h.world()
+            .resource::<crate::ecs::strip_cover::CoverPhotos>()
+            .allows(),
+        "post-reload morph refusal must stay latched after preflight recovers"
+    );
+    assert_eq!(
+        log.borrow().asked.len(),
+        asks_after_refusal,
+        "no new cover asks may start once the post-reload morph refusal latched"
+    );
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "randomized capture-access refusal latching property test"
@@ -5177,6 +5331,7 @@ fn prop_capture_access_cover_refusal_latching_across_timeouts_retitles_and_reloa
                 .resource::<crate::ecs::strip_cover::CoverPhotos>()
                 .allows();
             let asks_before = log.borrow().asked.len();
+            let mut reloaded = false;
             match next_u64() % 6 {
                 0 => {
                     // Advance past ASK_TIMEOUT (2.2 s) or a normal tick (200 ms).
@@ -5191,14 +5346,16 @@ fn prop_capture_access_cover_refusal_latching_across_timeouts_retitles_and_reloa
                 2 => {
                     // Flip preflight denied false <-> true. While refused, flapping
                     // preflight must never reopen captures; while not refused,
-                    // turning access Off retires prior asks to `stale_epoch_asks`.
+                    // current-config asks stay in `current_epoch_asks` so a
+                    // refusal arriving during `Off` still latches `Refused`.
                     let denied = (next_u64() & 1) == 0;
                     log.borrow_mut().denied = denied;
                     harness.advance(Duration::from_millis(2200));
                 }
-                3 if !refused && allows_before && !current_epoch_asks.is_empty() => {
+                3 if !refused && !current_epoch_asks.is_empty() => {
                     // Deliver a delayed Refused for an arbitrary ask from this
-                    // active Allowed epoch (including timed-out or retitled asks).
+                    // config epoch (even if preflight flipped access to Off or
+                    // the ask timed out/retitled).
                     let idx = usize::try_from(next_u64()).unwrap() % current_epoch_asks.len();
                     let (subject, generation) = current_epoch_asks[idx];
                     send(
@@ -5215,7 +5372,7 @@ fn prop_capture_access_cover_refusal_latching_across_timeouts_retitles_and_reloa
                     asks_at_refusal = log.borrow().asked.len();
                 }
                 4 if !stale_epoch_asks.is_empty() && allows_before => {
-                    // Deliver a stale Refused from a prior Off or Refused epoch:
+                    // Deliver a stale Refused from a prior config epoch:
                     // must NOT kill the current Allowed epoch.
                     let idx = usize::try_from(next_u64()).unwrap() % stale_epoch_asks.len();
                     let (subject, generation) = stale_epoch_asks[idx];
@@ -5243,6 +5400,7 @@ fn prop_capture_access_cover_refusal_latching_across_timeouts_retitles_and_reloa
                     harness.world().resource_mut::<Config>().set_changed();
                     harness.advance(Duration::from_millis(200));
                     refused = false;
+                    reloaded = true;
                 }
             }
 
@@ -5263,13 +5421,9 @@ fn prop_capture_access_cover_refusal_latching_across_timeouts_retitles_and_reloa
                 );
                 stale_epoch_asks.clone_from(&all_asks);
                 current_epoch_asks.clear();
-            } else if !allows_after {
-                // Access is Off: every ask issued so far belongs to an ended epoch.
-                stale_epoch_asks.clone_from(&all_asks);
-                current_epoch_asks.clear();
-            } else if !allows_before {
-                // Transitioned Off/Refused -> Allowed: everything before this step is
-                // stale, and only asks issued after re-entry belong to the new epoch.
+            } else if reloaded {
+                // Every config reload starts a fresh epoch:
+                // asks before the reload become stale.
                 stale_epoch_asks = all_asks[..asks_before].to_vec();
                 current_epoch_asks = all_asks[asks_before..].to_vec();
             } else {
