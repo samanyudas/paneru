@@ -296,9 +296,97 @@ fn split_top_level_comma(text: &str) -> Vec<&str> {
     parts
 }
 
+fn extract_string_literal_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('"')
+        && let Some(inner) = rest.strip_suffix('"')
+    {
+        return Some(decode_rust_string_escapes(inner, true));
+    }
+    if let Some(rest) = trimmed.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let after_hashes = &rest[hashes..];
+        let suffix = format!("\"{}", "#".repeat(hashes));
+        if let Some(inner) = after_hashes
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix(&suffix))
+        {
+            return Some(inner.to_owned());
+        }
+    }
+    None
+}
+
+fn meta_has_path_to_tests_rs(meta: &str) -> bool {
+    let bytes = meta.as_bytes();
+    let mut idx = 0usize;
+    let mut line = 1usize;
+    let Some(path) = read_path(bytes, &mut idx, &mut line) else {
+        return false;
+    };
+    skip_trivia(bytes, &mut idx, &mut line);
+    if path_matches_attr(&path, "path") && idx < bytes.len() && bytes[idx] == b'=' {
+        idx += 1;
+        skip_trivia(bytes, &mut idx, &mut line);
+        let value = normalize_code_fragment(&meta[idx..]);
+        if let Some(unquoted) = extract_string_literal_value(&value)
+            && (unquoted == "tests.rs" || unquoted.ends_with("/tests.rs"))
+        {
+            return true;
+        }
+    } else if path_matches_attr(&path, "cfg_attr")
+        && let Some((args_start, args_end)) = scan_balanced(bytes, &mut idx, &mut line, b'(', b')')
+    {
+        let parts = split_top_level_comma(&meta[args_start..args_end]);
+        if parts.len() >= 2
+            && parts[1..]
+                .iter()
+                .any(|nested| meta_has_path_to_tests_rs(nested))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strips comments while preserving literals, then collapses whitespace for
+/// compact diagnostic strings without letting `//` comments swallow later lines.
+fn flatten_display_body(args: &str) -> String {
+    let bytes = args.as_bytes();
+    let mut stripped = String::with_capacity(args.len());
+    let mut idx = 0usize;
+    let mut line = 1usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            stripped.push(' ');
+            continue;
+        }
+        if bytes[idx] == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'*' {
+            skip_block_comment(bytes, &mut idx, &mut line);
+            stripped.push(' ');
+            continue;
+        }
+        let before = idx;
+        if skip_comment_or_literal(bytes, &mut idx, &mut line) {
+            stripped.push_str(&args[before..idx]);
+            continue;
+        }
+        if bytes[idx] == b'\n' {
+            line += 1;
+        }
+        let ch = args[idx..].chars().next().expect("valid UTF-8");
+        stripped.push(ch);
+        idx += ch.len_utf8();
+    }
+    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Returns `true` if `text` contains an out-of-line `mod tests;` declaration
 /// (with any visibility modifier, whitespace, or comments) or a
-/// `#[path = "...tests.rs"]` attribute.
+/// `#[path = "...tests.rs"]` attribute (including inside `cfg_attr(...)`).
 fn has_out_of_line_mod_tests(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut idx = 0usize;
@@ -324,12 +412,7 @@ fn has_out_of_line_mod_tests(text: &str) -> bool {
                 && let Some((meta_start, meta_end)) =
                     scan_balanced(bytes, &mut probe, &mut probe_line, b'[', b']')
             {
-                let norm = normalize_code_fragment(&text[meta_start..meta_end]);
-                if let Some(raw_path) = norm.strip_prefix("path=")
-                    && let Some(unquoted) =
-                        raw_path.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-                    && (unquoted == "tests.rs" || unquoted.ends_with("/tests.rs"))
-                {
+                if meta_has_path_to_tests_rs(&text[meta_start..meta_end]) {
                     return true;
                 }
                 idx = probe;
@@ -551,6 +634,7 @@ struct LintAttr {
     line: usize,
     kind: AllowKind,
     body: String,
+    lints: Vec<String>,
     cfg_condition: Option<String>,
 }
 
@@ -578,11 +662,15 @@ fn collect_lint_attrs_from_meta(
     };
     let args = &meta[args_start..args_end];
     if path_matches_attr(&path, target_attr) {
-        let body = args.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Extract lints from raw args (preserving newlines for `//` comments)
+        // and strip comments before flattening the diagnostic body.
+        let lints = extract_lint_names(args);
+        let body = flatten_display_body(args);
         out.push(LintAttr {
             line: start_line,
             kind,
             body,
+            lints,
             cfg_condition: cfg_condition.map(str::to_owned),
         });
     } else if path_matches_attr(&path, "cfg_attr") {
@@ -699,7 +787,7 @@ fn check_production_allows(
     let mut conditional_counts: BTreeMap<String, usize> = BTreeMap::new();
 
     for attr in find_allow_attributes(&prod) {
-        let lints = extract_lint_names(&attr.body);
+        let lints = &attr.lints;
         match attr.kind {
             AllowKind::Inner => {
                 let allowed = if attr.cfg_condition.is_none() && !lints.is_empty() {
@@ -789,24 +877,28 @@ fn b() {}
                 line: 2,
                 kind: AllowKind::Inner,
                 body: "clippy::too_many_arguments".to_owned(),
+                lints: vec!["clippy::too_many_arguments".to_owned()],
                 cfg_condition: None,
             },
             LintAttr {
                 line: 8,
                 kind: AllowKind::Inner,
                 body: "clippy::needless_pass_by_value, reason = \"inner multiline\",".to_owned(),
+                lints: vec!["clippy::needless_pass_by_value".to_owned()],
                 cfg_condition: None,
             },
             LintAttr {
                 line: 12,
                 kind: AllowKind::Outer,
                 body: "clippy::single_line".to_owned(),
+                lints: vec!["clippy::single_line".to_owned()],
                 cfg_condition: None,
             },
             LintAttr {
                 line: 14,
                 kind: AllowKind::Outer,
                 body: "clippy::multi_line, reason = \"still disallowed\",".to_owned(),
+                lints: vec!["clippy::multi_line".to_owned()],
                 cfg_condition: None,
             },
         ]
@@ -992,8 +1084,7 @@ fn clippy_suppressions_use_expect_with_reason() {
         let rel_str = rel.to_string_lossy();
         let text = fs::read_to_string(&path).expect("read src file");
         for attr in find_allow_attributes(&text) {
-            let lints = extract_lint_names(&attr.body);
-            if !lints.iter().any(|lint| lint.starts_with("clippy::")) {
+            if !attr.lints.iter().any(|lint| lint.starts_with("clippy::")) {
                 continue;
             }
             match attr.kind {
@@ -1053,6 +1144,7 @@ fn after_all() {}
             line: 11,
             kind: AllowKind::Outer,
             body: "dead_code".to_owned(),
+            lints: vec!["dead_code".to_owned()],
             cfg_condition: None,
         }]
     );
@@ -1062,6 +1154,7 @@ fn after_all() {}
             line: 20,
             kind: AllowKind::Outer,
             body: "clippy::too_many_lines, reason = \"still visible\"".to_owned(),
+            lints: vec!["clippy::too_many_lines".to_owned()],
             cfg_condition: None,
         }]
     );
@@ -1109,11 +1202,15 @@ fn f() {}
             kind: AllowKind::Outer,
             body: "clippy::too_many_arguments, clippy::too_many_lines, reason = \"contains (parens) and commas, here\""
                 .to_owned(),
+            lints: vec![
+                "clippy::too_many_arguments".to_owned(),
+                "clippy::too_many_lines".to_owned(),
+            ],
             cfg_condition: None,
         }]
     );
     assert_eq!(
-        extract_lint_names(&found[0].body),
+        found[0].lints,
         vec![
             "clippy::too_many_arguments".to_owned(),
             "clippy::too_many_lines".to_owned(),
@@ -1126,7 +1223,10 @@ fn find_lint_attributes_handles_cfg_attr_comments_and_whitespace() {
     let sample = r#"
 # /* inner */ ! /* c */ [ /* c */ allow /* c */ ( clippy :: needless_pass_by_value , warnings ) ]
 #[ cfg_attr ( not ( feature = "lua" ) , allow ( /* c */ dead_code ) ) ]
-#[cfg_attr(feature = "a", derive(Debug), cfg_attr(feature = "b", expect(clippy :: too_many_lines)))]
+#[cfg_attr(feature = "a", derive(Debug), cfg_attr(feature = "b", expect(
+    // line comment must not hide the tracked lint on the next line
+    clippy :: too_many_lines
+)))]
 fn f() {}
 "#;
     let allows = find_allow_attributes(sample);
@@ -1137,7 +1237,7 @@ fn f() {}
     );
     assert_eq!(allows[0].kind, AllowKind::Inner);
     assert_eq!(
-        extract_lint_names(&allows[0].body),
+        allows[0].lints,
         vec![
             "clippy::needless_pass_by_value".to_owned(),
             "warnings".to_owned(),
@@ -1148,10 +1248,7 @@ fn f() {}
         allows[1].cfg_condition.as_deref(),
         Some("not(feature=\"lua\")")
     );
-    assert_eq!(
-        extract_lint_names(&allows[1].body),
-        vec!["dead_code".to_owned()]
-    );
+    assert_eq!(allows[1].lints, vec!["dead_code".to_owned()]);
 
     let expects = find_lint_attributes(sample, "expect");
     assert_eq!(
@@ -1163,10 +1260,7 @@ fn f() {}
         expects[0].cfg_condition.as_deref(),
         Some("feature=\"a\" && feature=\"b\"")
     );
-    assert_eq!(
-        extract_lint_names(&expects[0].body),
-        vec!["clippy::too_many_lines".to_owned()]
-    );
+    assert_eq!(expects[0].lints, vec!["clippy::too_many_lines".to_owned()]);
 }
 
 #[test]
@@ -1226,7 +1320,8 @@ fn unallowlisted_cfg_dead() {}
     assert_eq!(dep_count, 0);
     assert_eq!(non_allowlisted.len(), 1);
 
-    // Adding `warnings` to an existing approved crate-root inner allow must fail.
+    // Adding `warnings` to an existing approved crate-root inner allow must fail,
+    // including across a newline after a `//` line comment.
     let (broadened_root, _, _) = check_production_allows(
         "crates/paneru-engine/src/lib.rs",
         "#![allow(clippy::needless_pass_by_value, warnings)]\n",
@@ -1238,6 +1333,18 @@ fn unallowlisted_cfg_dead() {}
         broadened_root.len(),
         1,
         "expected broadened crate-root inner allow to fail: {broadened_root:?}"
+    );
+    let (broadened_root_multiline, _, _) = check_production_allows(
+        "crates/paneru-engine/src/lib.rs",
+        "#![allow(\n    clippy::needless_pass_by_value,\n    // comment before sneaky lint\n    warnings\n)]\n",
+        &inner_allowlist,
+        &deprecated_allowlist,
+        &conditional_allowlist,
+    );
+    assert_eq!(
+        broadened_root_multiline.len(),
+        1,
+        "expected multiline commented crate-root inner allow with warnings to fail: {broadened_root_multiline:?}"
     );
 
     // Allowlisted conditional exception succeeds, while any extra lint fails.
@@ -1419,7 +1526,7 @@ fn production_expect_suppressions_stay_within_ratchet() {
         let text = fs::read_to_string(&path).expect("read production source file");
         let prod = strip_cfg_test_items(&text);
         for attr in find_lint_attributes(&prod, "expect") {
-            for lint in extract_lint_names(&attr.body) {
+            for lint in &attr.lints {
                 if let Some((&tracked, _)) = ceilings.get_key_value(lint.as_str()) {
                     occurrences
                         .entry(tracked)
@@ -1507,6 +1614,9 @@ fn tests_rs_gate_rejects_ungated_visible_and_path_declarations() {
     ));
     assert!(!is_tests_rs_cfg_test_gated_in_owner(
         "#[path = \"tests.rs\"]\nmod hidden;\n"
+    ));
+    assert!(!is_tests_rs_cfg_test_gated_in_owner(
+        "#[cfg(test)]\nmod tests;\n#[cfg_attr(not(test), path = \"config/tests.rs\")]\nmod prod_alias;\n"
     ));
     assert!(!is_tests_rs_cfg_test_gated_in_owner(
         "fn no_tests_mod() {}\n"
