@@ -30,7 +30,7 @@ use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Added, Has, Or, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
-use bevy::ecs::schedule::common_conditions::on_message;
+use bevy::ecs::schedule::common_conditions::{on_message, resource_changed};
 use bevy::ecs::system::{Commands, NonSend, NonSendMut, Query, Res, ResMut};
 use bevy::ecs::world::Ref;
 use bevy::math::{IRect, IVec2};
@@ -328,19 +328,23 @@ pub struct CoverPhotos {
     /// applied once `cover_resizes` resolves the frame's turns and aborts.
     morph_replies: Vec<MorphReply>,
     generation: u32,
-    /// The generation value when `access` last transitioned into `Allowed`.
-    /// Any `PhotoError::Refused` issued since then latches `Refused` even if
-    /// its ask already timed out past `ASK_TIMEOUT`, was superseded by a title
-    /// change, or belonged to an aborted morph.
-    allowed_since_generation: u32,
+    /// The generation value at the start of the current config epoch (advanced
+    /// on every `Config` reload). Any `PhotoError::Refused` issued since then
+    /// latches `Refused` even if its ask already timed out past `ASK_TIMEOUT`,
+    /// was superseded by a title change, belonged to an aborted morph, or
+    /// arrived after a transient `may_photograph() == false` flip.
+    config_epoch_generation: u32,
     access: Access,
     checked_at: Option<Duration>,
+    /// Set by `reset_cover_config_epoch` whenever `Config` changes, and
+    /// consumed by `refresh_cover_photos` on its next run.
+    config_reloaded: bool,
 }
 
 impl CoverPhotos {
     fn is_current_epoch(&self, generation: u32) -> bool {
-        let issued = self.generation.wrapping_sub(self.allowed_since_generation);
-        let offset = generation.wrapping_sub(self.allowed_since_generation);
+        let issued = self.generation.wrapping_sub(self.config_epoch_generation);
+        let offset = generation.wrapping_sub(self.config_epoch_generation);
         offset > 0 && offset <= issued
     }
     fn window(&self, id: WinID, size: IVec2) -> Option<&Photo> {
@@ -707,9 +711,13 @@ pub fn register(app: &mut App) {
         .init_resource::<resize::RestingStrips>()
         .add_systems(
             Update,
-            keep_cover_photos
+            (
+                reset_cover_config_epoch.run_if(resource_changed::<Config>),
+                keep_cover_photos.run_if(on_message::<Event>),
+            )
+                .chain()
                 .in_set(UpdateSet::Events)
-                .run_if(on_message::<Event>),
+                .after(crate::ecs::triggers::refresh_configuration_trigger),
         )
         .add_systems(
             Update,
@@ -765,6 +773,18 @@ pub(super) fn has_access(photos: &CoverPhotos) -> bool {
     photos.access == Access::Allowed
 }
 
+/// Advances the cover config epoch on `Config` changes before `keep_cover_photos`
+/// reads any replies on the same frame, so stale refusals from an earlier
+/// config never poison a reloaded session.
+fn reset_cover_config_epoch(config: Res<Config>, mut photos: ResMut<CoverPhotos>) {
+    photos.config_epoch_generation = photos.generation;
+    if !cover_enabled(&config) {
+        photos.access = Access::Off;
+    }
+    photos.checked_at = None;
+    photos.config_reloaded = true;
+}
+
 /// Keeps each background picture that arrives for the ask it answers, and
 /// stages morph replies for [`resize::apply_morph_replies`] so they are
 /// validated against the frame's resolved turns and aborts before touching
@@ -803,9 +823,6 @@ fn keep_cover_photos(
             }
             continue;
         }
-        if !allowed(&photos) {
-            continue;
-        }
         let Event::CoverPhoto {
             subject,
             generation,
@@ -816,48 +833,46 @@ fn keep_cover_photos(
             continue;
         };
         let answers = |asked: &Asked| asked.generation == *generation && asked.subject == *subject;
+        if matches!(result, Err(PhotoError::Refused)) {
+            // Accept refusals from captures started under the current config
+            // even if a transient `may_photograph() == false` check flipped
+            // access to `Off` before this reply arrived.
+            if enabled && photos.access != Access::Refused && photos.is_current_epoch(*generation) {
+                debug!("cover pictures refused by macOS");
+                photos.access = Access::Refused;
+                photos.config_reloaded = false;
+                photos.clear();
+                if let Some(screen) = screen.as_deref_mut() {
+                    screen.0.forget(None);
+                }
+                replies.clear();
+                for mut morph in &mut morphs {
+                    morph.clear_pending();
+                }
+            } else {
+                // Retire a matching pre-reload ask without latching Refused.
+                let _ = photos.asked.take_if(|asked| answers(asked));
+                if let Some(index) = photos.morph_asked.iter().position(answers) {
+                    photos.morph_asked.swap_remove(index);
+                    for mut morph in &mut morphs {
+                        morph.retire_ask(*generation);
+                    }
+                }
+            }
+            continue;
+        }
+        if !allowed(&photos) {
+            continue;
+        }
         // The background refresh's ask, or a resize's cover's.
         let (asked, background) = if let Some(asked) = photos.asked.take_if(|asked| answers(asked))
         {
             (asked, true)
         } else if let Some(index) = photos.morph_asked.iter().position(answers) {
             (photos.morph_asked.swap_remove(index), false)
-        } else if matches!(result, Err(PhotoError::Refused)) && photos.is_current_epoch(*generation)
-        {
-            debug!("cover pictures refused by macOS on superseded or timed-out ask");
-            photos.access = Access::Refused;
-            photos.clear();
-            if let Some(screen) = screen.as_deref_mut() {
-                screen.0.forget(None);
-            }
-            replies.clear();
-            for mut morph in &mut morphs {
-                morph.clear_pending();
-            }
-            continue;
         } else {
             continue;
         };
-        if matches!(result, Err(PhotoError::Refused)) {
-            // macOS refused pictures: every picture goes, and none of this
-            // batch, before or after, comes back in. Title changes still
-            // reach the resize covers.
-            apply_cover_reply(
-                &mut photos,
-                screen.as_deref_mut(),
-                asked,
-                result,
-                excluded.as_deref(),
-                now,
-            );
-            replies.clear();
-            // No fresh picture a resize's cover holds to show, or waits
-            // for, may show after the refusal.
-            for mut morph in &mut morphs {
-                morph.clear_pending();
-            }
-            continue;
-        }
         if background {
             replies.push((asked, result.clone(), excluded.clone()));
         } else if let CoverSubject::Window(id) = *subject {
@@ -956,12 +971,7 @@ fn apply_cover_reply(
             }
         }
         Err(PhotoError::Refused) => {
-            debug!("cover pictures refused by macOS");
-            photos.access = Access::Refused;
-            photos.clear();
-            if let Some(screen) = screen {
-                screen.0.forget(None);
-            }
+            // Refusals are epoch-checked and latched in `keep_cover_photos`.
         }
     }
 }
@@ -2137,7 +2147,7 @@ fn refresh_cover_photos(
         return;
     };
     let now = time.elapsed();
-    let config_changed = config.is_changed();
+    let config_changed = std::mem::take(&mut photos.config_reloaded);
     if config_changed {
         photos.checked_at = None;
     }
@@ -2271,15 +2281,11 @@ fn check_access(
         return;
     }
     photos.checked_at = Some(now);
-    let next = if screen.may_photograph() {
+    photos.access = if screen.may_photograph() {
         Access::Allowed
     } else {
         Access::Off
     };
-    if next == Access::Allowed && photos.access != Access::Allowed {
-        photos.allowed_since_generation = photos.generation;
-    }
-    photos.access = next;
 }
 
 /// A picture the cover wants.

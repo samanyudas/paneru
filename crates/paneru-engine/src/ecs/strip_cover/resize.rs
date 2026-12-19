@@ -258,6 +258,13 @@ impl CoverMorph {
         self.pending_unveil.clear();
     }
 
+    /// Drops a pending fresh-picture ask whose pre-reload refusal was retired
+    /// without latching.
+    pub(super) fn retire_ask(&mut self, generation: u32) {
+        self.refresh_ask
+            .retain(|&(_, _, ask_gen)| ask_gen != generation);
+    }
+
     /// Notes that window `entity`'s frame on the cover holds a picture of
     /// `size` now.
     fn back(&mut self, entity: Entity, size: IVec2) {

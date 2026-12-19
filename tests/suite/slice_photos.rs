@@ -39,6 +39,7 @@ const LEFT: IRect = IRect {
 #[derive(Default)]
 pub(super) struct Screen {
     denied: bool,
+    checks: usize,
     unseen: HashSet<WinID>,
     pub(super) placed: Vec<(WinID, EdgeSlice)>,
     asked: Vec<(WinID, IRect, u32)>,
@@ -64,7 +65,9 @@ struct RecordingScreen(ScreenLog);
 
 impl SliceScreen for RecordingScreen {
     fn may_photograph(&self) -> bool {
-        !self.0.borrow().denied
+        let mut screen = self.0.borrow_mut();
+        screen.checks += 1;
+        !screen.denied
     }
 
     fn place(&mut self, slices: &[(WinID, EdgeSlice)], remembered: &[WinID]) {
@@ -760,6 +763,376 @@ fn kept_photo_on_inactive_space_is_not_renewed_during_refresh() {
         asks_for(&log, 3).len(),
         asks,
         "window on an inactive Space is not re-photographed during refresh"
+    );
+}
+
+#[test]
+fn a_refused_photo_still_latches_when_false_preflight_runs_on_same_or_earlier_tick() {
+    // Subcase 1: false preflight runs on the exact same update tick right before receive_photos.
+    let (mut harness, log) = between();
+    let one = last_ask(&log, 1);
+
+    // Sync to a REFRESH boundary, then step just shy of the next REFRESH deadline.
+    let initial_checks = log.borrow().checks;
+    while log.borrow().checks == initial_checks {
+        harness.advance(Duration::from_millis(100));
+    }
+    let checks_after_sync = log.borrow().checks;
+    harness.advance(REFRESH.saturating_sub(Duration::from_millis(100)));
+    assert_eq!(
+        log.borrow().checks,
+        checks_after_sync,
+        "must still be strictly before the next REFRESH preflight check"
+    );
+
+    let asks = log.borrow().asked.len();
+    log.borrow_mut().denied = true;
+    harness.world().write_message(Event::SlicePhoto {
+        window_id: 1,
+        generation: one,
+        result: Err(PhotoError::Refused),
+    });
+    harness
+        .world()
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            200,
+        )));
+    harness.app.update();
+    assert_eq!(
+        log.borrow().checks,
+        checks_after_sync + 1,
+        "false preflight must run on the exact same update as the refusal reply"
+    );
+    assert_eq!(log.borrow().placed, [] as [(WinID, EdgeSlice); 0]);
+
+    harness
+        .world()
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            16,
+        )));
+    log.borrow_mut().denied = false;
+    harness.advance(REFRESH * 2);
+    assert_eq!(
+        log.borrow().placed,
+        [] as [(WinID, EdgeSlice); 0],
+        "same-tick false preflight must not bypass refusal latch"
+    );
+    assert_eq!(
+        log.borrow().asked.len(),
+        asks,
+        "no captures may resume after same-tick refusal + false preflight"
+    );
+
+    // Subcase 2: false preflight flips access to Off one tick before the refusal arrives.
+    let (mut harness, log) = between();
+    let one = last_ask(&log, 1);
+    let asks = log.borrow().asked.len();
+
+    log.borrow_mut().denied = true;
+    harness.advance(REFRESH);
+    assert_eq!(log.borrow().placed, [] as [(WinID, EdgeSlice); 0]);
+
+    arrive(&mut harness, 1, one, Err(PhotoError::Refused));
+    log.borrow_mut().denied = false;
+    harness.advance(REFRESH * 2);
+    assert_eq!(
+        log.borrow().placed,
+        [] as [(WinID, EdgeSlice); 0],
+        "prior-tick false preflight must not bypass refusal latch"
+    );
+    assert_eq!(
+        log.borrow().asked.len(),
+        asks,
+        "no captures may resume after prior-tick false preflight + refusal"
+    );
+
+    // Config reload opens a fresh epoch and ignores stale refusals from before the reload.
+    harness.world().insert_resource(switch(true));
+    harness.app.update();
+    let placed_after_reload = placed_ids(&log);
+    assert_ne!(placed_after_reload, [] as [WinID; 0]);
+    arrive(&mut harness, 1, one, Err(PhotoError::Refused));
+    assert_eq!(
+        placed_ids(&log),
+        placed_after_reload,
+        "stale refusal from before config reload must not poison fresh epoch"
+    );
+}
+
+#[test]
+fn config_reload_while_on_retires_prior_refusals_and_reepochs_queued_captures() {
+    // Part 1: A delayed refusal from before an On->On config reload retires without latching.
+    let (mut harness, log) = between();
+    for id in [0, 1, 6, 5] {
+        arrive(&mut harness, id, last_ask(&log, id), Ok(photo(1)));
+    }
+    harness.advance(REFRESH);
+    let pre_reload = *log.borrow().asked.last().expect("refresh started an ask");
+
+    // Reload config while still On (shared_edge_slices stays true, preflight stays true).
+    harness.world().insert_resource(switch(true));
+    harness.app.update();
+
+    // Delayed refusal from the pre-reload in-flight ask must NOT latch Refused.
+    let placed_before = placed_ids(&log);
+    assert_ne!(placed_before, [] as [WinID; 0]);
+    arrive(
+        &mut harness,
+        pre_reload.0,
+        pre_reload.2,
+        Err(PhotoError::Refused),
+    );
+    assert_eq!(
+        placed_ids(&log),
+        placed_before,
+        "pre-reload refusal must not poison an On->On reloaded session"
+    );
+
+    // Part 2: A queued capture started after that reload gets a fresh generation
+    // in the new epoch so a refusal for it DOES latch Refused.
+    harness.advance(QUEUED_SPACING * 2);
+    let post_reload = *log
+        .borrow()
+        .asked
+        .last()
+        .expect("next queued capture started after reload");
+    assert_ne!(
+        post_reload.2, pre_reload.2,
+        "post-reload queued capture started with a fresh generation"
+    );
+    arrive(
+        &mut harness,
+        post_reload.0,
+        post_reload.2,
+        Err(PhotoError::Refused),
+    );
+    assert_eq!(
+        log.borrow().placed,
+        [] as [(WinID, EdgeSlice); 0],
+        "queued capture started after reload belongs to the new epoch and latches refusal"
+    );
+}
+
+#[test]
+fn same_frame_config_reload_and_swipe_renewal_keeps_swipe_capture_in_new_epoch() {
+    let (mut harness, log) = revealed(painted_beside_with(animated_swipes()), 3, Direction::Last);
+    let asks = asks_for(&log, 3).len();
+
+    // Same frame: Config reloads (with preflight flipping false in PostUpdate)
+    // AND a swipe starts a renewal in Update before PostUpdate::update_access runs.
+    harness.world().insert_resource(animated_swipes());
+    harness.world().write_message(Event::Swipe {
+        delta: 0.05,
+        fingers: 3,
+        distance_cm: 0.0,
+    });
+    log.borrow_mut().denied = true;
+    harness.app.update();
+
+    assert_eq!(
+        asks_for(&log, 3).len(),
+        asks + 1,
+        "swipe renewal started after reload in the same frame"
+    );
+    let swiped = last_ask(&log, 3);
+    let total_asks = log.borrow().asked.len();
+
+    arrive(&mut harness, 3, swiped, Err(PhotoError::Refused));
+    log.borrow_mut().denied = false;
+    harness.advance(REFRESH * 2);
+    assert_eq!(
+        log.borrow().placed,
+        [] as [(WinID, EdgeSlice); 0],
+        "same-frame post-reload swipe refusal must latch Refused even after false preflight"
+    );
+    assert_eq!(
+        log.borrow().asked.len(),
+        total_asks,
+        "no captures may resume after the post-reload swipe refusal latched"
+    );
+}
+
+#[test]
+fn stale_refusal_for_first_slice_photo_reschedules_in_current_epoch() {
+    let (mut harness, log) = between();
+    let one = last_ask(&log, 1);
+
+    // Reload config while window 1's first photo (last: None) is still unanswered.
+    harness.world().insert_resource(switch(true));
+    harness.app.update();
+
+    // Stale refusal from before the reload retires the old ask without closing
+    // window 1's panel and schedules a replacement capture in the current epoch.
+    arrive(&mut harness, 1, one, Err(PhotoError::Refused));
+    assert!(
+        placed_ids(&log).contains(&1),
+        "stale refusal for a first photo must not close the slice panel"
+    );
+    harness.advance(QUEUED_SPACING * 2);
+    let replacement = last_ask(&log, 1);
+    assert_ne!(
+        replacement, one,
+        "replacement capture for window 1 must start in the current epoch"
+    );
+
+    let painted_before = log.borrow().painted.len();
+    arrive(&mut harness, 1, replacement, Ok(photo(42)));
+    assert!(
+        log.borrow().painted[painted_before..]
+            .iter()
+            .any(|(id, digest)| *id == 1 && *digest == Digest(42)),
+        "replacement capture paints window 1's panel"
+    );
+}
+
+fn stacked_beside_with_slices_painted() -> (TestHarness, ScreenLog) {
+    let (mut harness, log) = stacked_beside();
+    for id in [3, 4] {
+        arrive(&mut harness, id, last_ask(&log, id), Ok(photo(7)));
+    }
+    (harness, log)
+}
+
+fn advance_to_next_ask(harness: &mut TestHarness, log: &ScreenLog) -> (WinID, IRect, u32) {
+    let before = log.borrow().asked.len();
+    for _ in 0..80 {
+        harness.advance(Duration::from_millis(100));
+        if log.borrow().asked.len() > before {
+            return log.borrow().asked[before];
+        }
+    }
+    panic!("expected a queued refresh ask within 8 seconds");
+}
+
+#[test]
+fn a_queued_renewal_is_dropped_when_space_changes_before_it_starts() {
+    // Control run: draining the same refresh queue without switching Spaces starts window 2's renewal.
+    let (mut control, control_log) = stacked_beside_with_slices_painted();
+    let control_asks_2 = asks_for(&control_log, 2).len();
+    let first = advance_to_next_ask(&mut control, &control_log);
+    assert_ne!(first.0, 2, "showing slice queues ahead of renewal");
+    arrive(&mut control, first.0, first.2, Ok(photo(8)));
+    for _ in 0..4 {
+        control.advance(QUEUED_SPACING);
+        let last = control_log.borrow().asked.last().copied();
+        if let Some((id, _, generation)) = last {
+            arrive(&mut control, id, generation, Ok(photo(9)));
+        }
+    }
+    assert!(
+        asks_for(&control_log, 2).len() > control_asks_2,
+        "control fixture must queue and start window 2's renewal when Space stays active"
+    );
+
+    // Switched run: switching Space before window 2's queued renewal dequeues drops it.
+    let (mut harness, log) = stacked_beside_with_slices_painted();
+    let asks_2 = asks_for(&log, 2).len();
+    let first_started = advance_to_next_ask(&mut harness, &log);
+    assert_ne!(first_started.0, 2);
+
+    harness.mock_state.show_space(TEST_DISPLAY_ID, 99);
+    arrive(&mut harness, first_started.0, first_started.2, Ok(photo(8)));
+    for _ in 0..4 {
+        harness.advance(QUEUED_SPACING);
+        let last = log.borrow().asked.last().copied();
+        if let Some((id, _, generation)) = last {
+            arrive(&mut harness, id, generation, Ok(photo(9)));
+        }
+    }
+    assert_eq!(
+        asks_for(&log, 2).len(),
+        asks_2,
+        "queued renewal must be dropped once its Space is no longer active"
+    );
+}
+
+fn tabbed_stack_beside_slices() -> (TestHarness, ScreenLog, WinID) {
+    // 6 windows: stack 5 onto 4 (east-edge slices), then stack 3 onto 2 as a
+    // tabbed column right beside the east shared edge, and scroll back so [4, 5]
+    // rest off the east shared edge while [2, 3] is focused in view beside it.
+    let (mut harness, log) = laid_out(switch(true), Screen::default(), &[RIGHT], 6, None);
+    harness.run(vec![
+        command(Operation::Focus(Direction::Last)),
+        command(Operation::Stack(Side::West)),
+        command(Operation::Focus(Direction::West)),
+        command(Operation::Stack(Side::West)),
+        command(Operation::ToggleTabbedDisplay),
+        command(Operation::Focus(Direction::First)),
+        command(Operation::Focus(Direction::East)),
+        command(Operation::Focus(Direction::East)),
+    ]);
+    harness.advance(SETTLE);
+    assert_eq!(placed_ids(&log), vec![4, 5]);
+    for id in [4, 5] {
+        arrive(&mut harness, id, last_ask(&log, id), Ok(photo(7)));
+    }
+    let front_tab = harness
+        .world()
+        .query_filtered::<&crate::manager::Window, bevy::ecs::query::With<crate::ecs::FocusedMarker>>()
+        .single(harness.world())
+        .expect("focused front tab")
+        .id();
+    (harness, log, front_tab)
+}
+
+#[test]
+fn a_queued_renewal_is_dropped_when_tab_changes_before_it_starts() {
+    // Control run: draining the same queue without switching tabs starts `front_tab`'s renewal.
+    let (mut control, control_log, control_front) = tabbed_stack_beside_slices();
+    let control_asks = asks_for(&control_log, control_front).len();
+    let first = advance_to_next_ask(&mut control, &control_log);
+    assert_ne!(first.0, control_front);
+    arrive(&mut control, first.0, first.2, Ok(photo(8)));
+    for _ in 0..4 {
+        control.advance(QUEUED_SPACING);
+        let last = control_log.borrow().asked.last().copied();
+        if let Some((id, _, generation)) = last {
+            arrive(&mut control, id, generation, Ok(photo(9)));
+        }
+    }
+    assert!(
+        asks_for(&control_log, control_front).len() > control_asks,
+        "control fixture must queue and start the front tab's renewal when it stays active"
+    );
+
+    // Switched run: switching to the other tab before `front_tab`'s renewal dequeues drops it.
+    let (mut harness, log, front_tab) = tabbed_stack_beside_slices();
+    let asks_before = asks_for(&log, front_tab).len();
+    let first_started = advance_to_next_ask(&mut harness, &log);
+    assert_ne!(first_started.0, front_tab);
+
+    harness.run(vec![command(Operation::Focus(Direction::North))]);
+    let now_focused = harness
+        .world()
+        .query_filtered::<&crate::manager::Window, bevy::ecs::query::With<crate::ecs::FocusedMarker>>()
+        .single(harness.world())
+        .expect("focused tab")
+        .id();
+    if now_focused == front_tab {
+        harness.run(vec![command(Operation::Focus(Direction::South))]);
+    }
+    let after_switch = harness
+        .world()
+        .query_filtered::<&crate::manager::Window, bevy::ecs::query::With<crate::ecs::FocusedMarker>>()
+        .single(harness.world())
+        .expect("focused tab after switch")
+        .id();
+    assert_ne!(
+        after_switch, front_tab,
+        "fixture must switch away from the front tab before draining the queue"
+    );
+    arrive(&mut harness, first_started.0, first_started.2, Ok(photo(8)));
+    for _ in 0..4 {
+        harness.advance(QUEUED_SPACING);
+        let last = log.borrow().asked.last().copied();
+        if let Some((id, _, generation)) = last {
+            arrive(&mut harness, id, generation, Ok(photo(9)));
+        }
+    }
+    assert_eq!(
+        asks_for(&log, front_tab).len(),
+        asks_before,
+        "queued renewal for a hidden background tab must be dropped before starting"
     );
 }
 
