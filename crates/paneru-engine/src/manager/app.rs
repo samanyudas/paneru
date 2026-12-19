@@ -1,17 +1,13 @@
-use accessibility_sys::{
-    AXObserverRef, AXUIElementCreateApplication, AXUIElementCreateSystemWide, AXUIElementRef,
-    AXUIElementSetMessagingTimeout, kAXErrorCannotComplete, kAXErrorSuccess, kAXRoleAttribute,
-};
+use accessibility_sys::{AXObserverRef, AXUIElementRef, kAXRoleAttribute};
 use bevy::ecs::component::Component;
 use core::ptr::NonNull;
 use crossbeam_channel::Sender;
 use derive_more::{DerefMut, with_trait::Deref};
 use mockall::automock;
 use objc2_app_kit::NSRunningApplication;
-use objc2_core_foundation::{CFRetained, CFString, CFType, kCFRunLoopCommonModes};
+use objc2_core_foundation::{CFRetained, CFString, kCFRunLoopCommonModes};
 use std::ffi::c_void;
 use std::pin::Pin;
-use std::ptr::null_mut;
 use std::sync::{Arc, LazyLock, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -23,14 +19,11 @@ use tracing::{debug, error};
 use super::skylight::_SLPSGetFrontProcess;
 use super::window_writer::Answer;
 use super::windows::ask_app;
-use super::{AXUIElementCopyAttributeValue, ProcessApi, Window, WindowOS, ax_window_id};
+use super::{ProcessApi, Window, WindowOS, ax_ffi, ax_window_id};
 use crate::config::Config;
 use crate::errors::{Error, Result};
 use crate::events::{DestroySource, Event, EventSender};
-use crate::platform::{
-    AXObserverAddNotification, AXObserverCreate, AXObserverRemoveNotification, CFStringRef, ConnID,
-    Pid, ProcessSerialNumber, WinID,
-};
+use crate::platform::{CFStringRef, ConnID, Pid, ProcessSerialNumber, WinID};
 use crate::util::{AXUIAttributes, AXUIWrapper, MacResult, add_run_loop, remove_run_loop};
 
 /// How long any one accessibility call may wait on the app that owns the
@@ -49,12 +42,9 @@ pub(crate) const AX_MESSAGING_TIMEOUT: Duration = Duration::from_millis(250);
 /// and are never handed to `AXUIElementSetMessagingTimeout`, so without this
 /// they wait out the six second default instead.
 pub(crate) fn bound_ax_messaging_timeout() -> Result<()> {
-    // SAFETY: `AXUIElementCreateSystemWide` takes no pointers and returns a `+1` retained
-    // `AXUIElementRef` (or null), which `AXUIWrapper::from_retained` validates and adopts.
-    let system_wide = AXUIWrapper::from_retained(unsafe { AXUIElementCreateSystemWide() })?;
-    // SAFETY: `system_wide.as_ptr()` is a valid retained `AXUIElementRef`.
-    unsafe { AXUIElementSetMessagingTimeout(system_wide.as_ptr(), AX_MESSAGING_TIMEOUT_SEC) }
-        .to_result(function_name!())
+    let system_wide = ax_ffi::create_system_wide()?;
+    ax_ffi::set_messaging_timeout(&system_wide, AX_MESSAGING_TIMEOUT_SEC)
+        .map_err(|err| ax_ffi::map_error(err, function_name!()))
 }
 
 /// Whether the app with `pid` answers an Accessibility question within
@@ -62,26 +52,16 @@ pub(crate) fn bound_ax_messaging_timeout() -> Result<()> {
 /// worker thread, as `bruteforce_windows` does.
 pub(crate) fn answers_accessibility(pid: Pid) -> bool {
     objc2::rc::autoreleasepool(|_| {
-        // SAFETY: `AXUIElementCreateApplication` accepts any `Pid` and returns a `+1` retained
-        // `AXUIElementRef` (or null), which `AXUIWrapper::from_retained` validates and adopts.
-        let Ok(element) = AXUIWrapper::from_retained(unsafe { AXUIElementCreateApplication(pid) })
-        else {
+        let Ok(element) = ax_ffi::create_application(pid) else {
             // Not a busy app, so let the launch path report the real error.
             return true;
         };
-        // SAFETY: `element.as_ptr()` is a valid retained `AXUIElementRef`.
-        unsafe { AXUIElementSetMessagingTimeout(element.as_ptr(), AX_MESSAGING_TIMEOUT_SEC) };
+        let _ = ax_ffi::set_messaging_timeout(&element, AX_MESSAGING_TIMEOUT_SEC);
         let role = CFString::from_static_str(kAXRoleAttribute);
-        let mut value: *mut CFType = null_mut();
-        // SAFETY: `element.as_ptr()` is a valid retained `AXUIElementRef`, `&role` is a valid
-        // `CFString`, and `&mut value` is a valid writable out-pointer.
-        let result = unsafe { AXUIElementCopyAttributeValue(element.as_ptr(), &role, &mut value) };
-        if let Some(value) = NonNull::new(value) {
-            // SAFETY: `AXUIElementCopyAttributeValue` follows the Core Foundation Copy rule, so
-            // a non-null `value` is a `+1` retained `CFType` adopted and released here.
-            drop(unsafe { CFRetained::from_raw(value) });
-        }
-        result != kAXErrorCannotComplete
+        !matches!(
+            ax_ffi::copy_attribute_value(&element, &role),
+            Err(accessibility_sys::kAXErrorCannotComplete)
+        )
     })
 }
 
@@ -209,20 +189,14 @@ impl ApplicationOS {
         events: &EventSender,
         resolver: Sender<PendingNotification>,
     ) -> Result<Self> {
-        // SAFETY: `AXUIElementCreateApplication` accepts any `Pid` and returns a `+1` retained
-        // `AXUIElementRef` (or null, which `AXUIElementSetMessagingTimeout` rejects as an error
-        // and `AXUIWrapper::from_retained` checks before adopting).
-        let refer = unsafe {
-            let ptr = AXUIElementCreateApplication(process.pid());
-            // Without this, a synchronous AX call to an app that stops servicing
-            // its accessibility port (beachballing, paused in a debugger) blocks
-            // the main thread for the default six-second timeout, per call. This
-            // binds the application element; `bound_ax_messaging_timeout` covers
-            // the window elements copied out of it. A call that trips either one
-            // fails with `kAXErrorCannotComplete`, treated like any other AX error.
-            AXUIElementSetMessagingTimeout(ptr, AX_MESSAGING_TIMEOUT_SEC);
-            AXUIWrapper::from_retained(ptr)?
-        };
+        let refer = ax_ffi::create_application(process.pid())?;
+        // Without this, a synchronous AX call to an app that stops servicing
+        // its accessibility port (beachballing, paused in a debugger) blocks
+        // the main thread for the default six-second timeout, per call. This
+        // binds the application element; `bound_ax_messaging_timeout` covers
+        // the window elements copied out of it. A call that trips either one
+        // fails with `kAXErrorCannotComplete`, treated like any other AX error.
+        let _ = ax_ffi::set_messaging_timeout(&refer, AX_MESSAGING_TIMEOUT_SEC);
         let bundle_id = process.bundle_id();
         Ok(Self {
             element: refer,
@@ -584,17 +558,19 @@ impl Drop for AxObserverHandler {
 // batch. Keep the successful prefix and retry the unattempted suffix.
 fn register_notification_batch<'a>(
     notifications: &'a [&'static str],
-    mut add: impl FnMut(&'static str) -> i32,
+    mut add: impl FnMut(&'static str) -> ax_ffi::AxResult<()>,
 ) -> (usize, &'a [&'static str]) {
     let mut added = 0;
     for (index, name) in notifications.iter().enumerate() {
         match add(name) {
-            accessibility_sys::kAXErrorSuccess
-            | accessibility_sys::kAXErrorNotificationAlreadyRegistered => added += 1,
-            accessibility_sys::kAXErrorCannotComplete => {
+            Ok(()) | Err(accessibility_sys::kAXErrorNotificationAlreadyRegistered) => added += 1,
+            Err(accessibility_sys::kAXErrorCannotComplete) => {
                 return (added, &notifications[index..]);
             }
-            _ => {}
+            Err(accessibility_sys::kAXErrorAPIDisabled) => {
+                return (0, &[]);
+            }
+            Err(_) => {}
         }
     }
     (added, &[])
@@ -602,20 +578,16 @@ fn register_notification_batch<'a>(
 
 impl AxObserverHandler {
     fn new(pid: Pid, events: EventSender, resolver: Sender<PendingNotification>) -> Result<Self> {
-        // SAFETY: `Self::callback` matches the `AXObserverCallback` C ABI, `&mut observer_ref` is
-        // a valid out-pointer, and on `kAXErrorSuccess` `AXObserverCreate` returns a `+1`
-        // retained `AXObserverRef` adopted by `AXUIWrapper::from_retained`.
-        let observer = unsafe {
-            let mut observer_ref: AXObserverRef = null_mut();
-            if kAXErrorSuccess == AXObserverCreate(pid, Self::callback, &mut observer_ref) {
-                AXUIWrapper::from_retained(observer_ref)?
-            } else {
-                return Err(Error::PermissionDenied(format!(
-                    "{}: error creating observer.",
+        let observer = ax_ffi::observer_create(pid, Self::callback)
+            .map_err(|_| {
+                Error::PermissionDenied(format!("{}: error creating observer.", function_name!()))
+            })?
+            .ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "{}: nullptr returned creating observer.",
                     function_name!()
-                )));
-            }
-        };
+                ))
+            })?;
 
         // SAFETY: `kCFRunLoopCommonModes` is an immutable CoreFoundation global constant.
         unsafe { add_run_loop(&observer, kCFRunLoopCommonModes)? };
@@ -635,30 +607,37 @@ impl AxObserverHandler {
         notifications: &'a [&'static str],
         which: ObserverType,
     ) -> Result<&'a [&'static str]> {
-        let observer: AXObserverRef = self.observer.as_ptr();
         let context_ptr = self.get_or_insert_context(which).as_ptr();
+        let observer = &self.observer;
 
         let (added, retry) = register_notification_batch(notifications, |name| {
-            debug!("adding {name} {element:x?} {observer:?}");
+            debug!(
+                "adding {name} {element:x?} {:?}",
+                observer.as_ptr::<AXObserverRef>()
+            );
             let notification = CFString::from_static_str(name);
-            // SAFETY: `observer` and `element.as_ptr()` are valid retained AX objects,
+            // SAFETY: `observer` and `element` are valid retained AX objects,
             // `&notification` is a valid `CFString`, and `context_ptr` points to a heap-pinned
             // `ObserverContext` kept in `self.contexts` until `Drop` invalidates the run loop.
             let result = unsafe {
-                AXObserverAddNotification(
+                ax_ffi::observer_add_notification(
                     observer,
-                    element.as_ptr(),
+                    element,
                     &notification,
                     context_ptr.cast(),
                 )
             };
-            if !matches!(
-                result,
-                accessibility_sys::kAXErrorSuccess
-                    | accessibility_sys::kAXErrorNotificationAlreadyRegistered
-                    | accessibility_sys::kAXErrorCannotComplete
-            ) {
-                error!("error adding {name} {element:x?} {observer:?}: {result}");
+            if let Err(err) = result
+                && !matches!(
+                    err,
+                    accessibility_sys::kAXErrorNotificationAlreadyRegistered
+                        | accessibility_sys::kAXErrorCannotComplete
+                )
+            {
+                error!(
+                    "error adding {name} {element:x?} {:?}: {err}",
+                    observer.as_ptr::<AXObserverRef>()
+                );
             }
             result
         });
@@ -685,15 +664,18 @@ impl AxObserverHandler {
         }
 
         for name in notifications {
-            let observer: AXObserverRef = self.observer.deref().as_ptr();
             let notification = CFString::from_static_str(name);
-            debug!("removing {name} {element:x?} {observer:?}");
-            // SAFETY: `observer` and `element.as_ptr()` are valid retained AX objects and
-            // `&notification` is a valid `CFString`.
-            let result =
-                unsafe { AXObserverRemoveNotification(observer, element.as_ptr(), &notification) };
-            if result != kAXErrorSuccess {
-                debug!("error removing {name} {element:x?} {observer:?}: {result}");
+            debug!(
+                "removing {name} {element:x?} {:?}",
+                self.observer.as_ptr::<AXObserverRef>()
+            );
+            if let Err(result) =
+                ax_ffi::observer_remove_notification(&self.observer, element, &notification)
+            {
+                debug!(
+                    "error removing {name} {element:x?} {:?}: {result}",
+                    self.observer.as_ptr::<AXObserverRef>()
+                );
             }
         }
         // AX may already have queued callbacks with this context pointer. Keep
@@ -793,8 +775,9 @@ mod tests {
 #[cfg(test)]
 mod notification_batch_tests {
     use super::register_notification_batch;
+    use crate::manager::ax_ffi;
     use accessibility_sys::{
-        kAXErrorCannotComplete, kAXErrorNotificationAlreadyRegistered,
+        kAXErrorAPIDisabled, kAXErrorCannotComplete, kAXErrorNotificationAlreadyRegistered,
         kAXErrorNotificationUnsupported, kAXErrorSuccess,
     };
 
@@ -803,7 +786,7 @@ mod notification_batch_tests {
         let mut calls = 0;
         let (added, retry) = register_notification_batch(&["A", "B", "C"], |_| {
             calls += 1;
-            kAXErrorCannotComplete
+            ax_ffi::check_status(kAXErrorCannotComplete)
         });
         assert_eq!(calls, 1);
         assert_eq!(added, 0);
@@ -817,9 +800,9 @@ mod notification_batch_tests {
             let (added, retry) = register_notification_batch(&["A", "B", "C"], |_| {
                 calls += 1;
                 if calls == 1 {
-                    success
+                    ax_ffi::check_status(success)
                 } else {
-                    kAXErrorCannotComplete
+                    ax_ffi::check_status(kAXErrorCannotComplete)
                 }
             });
             assert_eq!(calls, 2);
@@ -832,12 +815,24 @@ mod notification_batch_tests {
     fn observer_batch_ignores_unsupported_notifications() {
         let (added, retry) = register_notification_batch(&["A", "B", "C"], |name| {
             if name == "A" {
-                kAXErrorNotificationUnsupported
+                ax_ffi::check_status(kAXErrorNotificationUnsupported)
             } else {
-                kAXErrorSuccess
+                ax_ffi::check_status(kAXErrorSuccess)
             }
         });
         assert_eq!(added, 2);
+        assert_eq!(retry, [] as [&str; 0]);
+    }
+
+    #[test]
+    fn observer_batch_stops_early_on_api_disabled() {
+        let mut calls = 0;
+        let (added, retry) = register_notification_batch(&["A", "B", "C"], |_| {
+            calls += 1;
+            Err(kAXErrorAPIDisabled)
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(added, 0);
         assert_eq!(retry, [] as [&str; 0]);
     }
 }

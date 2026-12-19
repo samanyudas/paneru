@@ -3958,3 +3958,1265 @@ fn prop_drag_drop_undo_and_pressed_without_drag_invariants() {
         }
     }
 }
+
+// ============================================================================
+// Tier 2: Stateful randomized CoverMorph invariants (mirrors CoverMorph.tla)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+struct MorphAskMeta {
+    window: crate::platform::WinID,
+    size: IVec2,
+    generation: u32,
+    title_epoch: u64,
+    from_morph: bool,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "recording cover screen tracks orthogonal per-frame and access flags"
+)]
+#[derive(Default)]
+struct MorphScreenState {
+    cover_shown: bool,
+    reject_next_replace: bool,
+    sim_morph_share: Option<f64>,
+    morph_share_read_this_frame: Option<f64>,
+    morph_started_this_frame: bool,
+    morph_elapsed_counted: f64,
+    morph_length: f64,
+    access_disallowed_before_layout: bool,
+    refused_latched: bool,
+    current_title_epoch: HashMap<crate::platform::WinID, u64>,
+    /// Latest cover scene frames shown when the cover went up (`Stage::Waiting` baseline).
+    scene_frames: HashMap<crate::platform::WinID, IRect>,
+    /// Active morph `(from, to)` per window from the latest `CoverScreen::morph`.
+    active_frames: HashMap<crate::platform::WinID, (IRect, IRect)>,
+    /// Latest morph-issued ask generation for each window's current turn target size.
+    latest_turn_ask: HashMap<crate::platform::WinID, (u32, IVec2)>,
+    all_asks: Vec<(crate::ecs::strip_cover::CoverSubject, u32)>,
+    window_asks: Vec<MorphAskMeta>,
+    asks_by_gen: HashMap<u32, MorphAskMeta>,
+    /// Metadata attached to synthetic `Photo` digests delivered via `Event::CoverPhoto`.
+    photo_meta: HashMap<u64, MorphAskMeta>,
+    morph_history: Vec<Vec<(crate::platform::WinID, IRect, IRect)>>,
+    opened: Vec<crate::platform::WinID>,
+    replaced: Vec<(crate::platform::WinID, IVec2, u32)>,
+    retried_replaces: usize,
+    headed: Vec<(crate::platform::WinID, IVec2)>,
+    violation: Option<String>,
+}
+
+type MorphScreenLog = std::rc::Rc<std::cell::RefCell<MorphScreenState>>;
+
+struct PropMorphScreen(MorphScreenLog);
+
+fn morph_presented_size(from: IRect, to: IRect, share: f64) -> (f64, f64) {
+    let w = f64::from(from.width()) + f64::from(to.width() - from.width()) * share;
+    let h = f64::from(from.height()) + f64::from(to.height() - from.height()) * share;
+    (w, h)
+}
+
+fn morph_sizes_close(a: IVec2, b: IVec2) -> bool {
+    (a - b).abs().max_element() <= 2
+}
+
+impl crate::ecs::strip_cover::CoverScreen for PropMorphScreen {
+    fn may_photograph(&self) -> bool {
+        true
+    }
+
+    fn photograph_window(
+        &mut self,
+        window: crate::platform::WinID,
+        size: IVec2,
+        _display: objc2_core_graphics::CGDirectDisplayID,
+        generation: u32,
+    ) {
+        let mut state = self.0.borrow_mut();
+        if state.refused_latched && state.violation.is_none() {
+            state.violation = Some(format!(
+                "NoUnveilWithoutAccess: photograph_window({window}, gen={generation}) started while refused"
+            ));
+        }
+        let title_epoch = state.current_title_epoch.get(&window).copied().unwrap_or(0);
+        let from_morph = state.cover_shown;
+        let meta = MorphAskMeta {
+            window,
+            size,
+            generation,
+            title_epoch,
+            from_morph,
+        };
+        state.all_asks.push((
+            crate::ecs::strip_cover::CoverSubject::Window(window),
+            generation,
+        ));
+        state.window_asks.push(meta);
+        state.asks_by_gen.insert(generation, meta);
+        if from_morph {
+            state.latest_turn_ask.insert(window, (generation, size));
+        }
+    }
+
+    fn photograph_desktop(
+        &mut self,
+        display: objc2_core_graphics::CGDirectDisplayID,
+        _excluding: &[crate::platform::WinID],
+        generation: u32,
+    ) {
+        self.0.borrow_mut().all_asks.push((
+            crate::ecs::strip_cover::CoverSubject::Desktop(display),
+            generation,
+        ));
+    }
+
+    fn show(&mut self, scene: &crate::ecs::strip_cover::CoverScene) {
+        let mut state = self.0.borrow_mut();
+        state.cover_shown = true;
+        state.scene_frames.clear();
+        for &(id, frame, _) in &scene.pictures {
+            state.scene_frames.insert(
+                id,
+                IRect::from_corners(frame.min + scene.strip, frame.max + scene.strip),
+            );
+        }
+        state.active_frames.clear();
+        state.latest_turn_ask.clear();
+        state.morph_elapsed_counted = 0.0;
+        state.morph_length = 0.0;
+        state.morph_started_this_frame = false;
+        state.morph_share_read_this_frame = None;
+    }
+
+    fn slide(
+        &mut self,
+        _display: objc2_core_graphics::CGDirectDisplayID,
+        _path: &[f64],
+        _step: f64,
+    ) {
+    }
+
+    fn place(&mut self, _display: objc2_core_graphics::CGDirectDisplayID, _x: f64) {}
+
+    fn morph(
+        &mut self,
+        _display: objc2_core_graphics::CGDirectDisplayID,
+        frames: &[(crate::platform::WinID, IRect, IRect)],
+        shares: &[f64],
+        step: f64,
+    ) {
+        let mut state = self.0.borrow_mut();
+        if shares.last() != Some(&1.0) && state.violation.is_none() {
+            state.violation = Some(format!("morph shares did not end at 1.0: {shares:?}"));
+        }
+        state.active_frames.clear();
+        for &(id, from, to) in frames {
+            if state
+                .latest_turn_ask
+                .get(&id)
+                .is_some_and(|&(_, ask_size)| ask_size != to.size())
+            {
+                state.latest_turn_ask.remove(&id);
+            }
+            state.active_frames.insert(id, (from, to));
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "keyframe count fits comfortably inside f64"
+        )]
+        {
+            state.morph_length = step * shares.len().saturating_sub(1) as f64;
+        }
+        state.morph_elapsed_counted = 0.0;
+        state.morph_started_this_frame = true;
+        state.morph_share_read_this_frame = None;
+        state.morph_history.push(frames.to_vec());
+    }
+
+    fn replace_picture(
+        &mut self,
+        _display: objc2_core_graphics::CGDirectDisplayID,
+        window: crate::platform::WinID,
+        size: IVec2,
+        photo: &crate::ecs::slice_photos::Photo,
+    ) -> bool {
+        let mut state = self.0.borrow_mut();
+
+        // Invariant: NoUnveilWithoutAccess
+        if (state.refused_latched || state.access_disallowed_before_layout)
+            && state.violation.is_none()
+        {
+            state.violation = Some(format!(
+                "NoUnveilWithoutAccess: replace_picture({window}, {size:?}) called while access disallowed/refused"
+            ));
+        }
+
+        // Invariant: StaleAskNeverInstalls (generation, title_epoch, and target size must match)
+        let current_epoch = state.current_title_epoch.get(&window).copied().unwrap_or(0);
+        if let Some(&meta) = state.photo_meta.get(&photo.digest.0) {
+            if meta.window != window && state.violation.is_none() {
+                state.violation = Some(format!(
+                    "StaleAskNeverInstalls: photo for window {} installed into window {window}",
+                    meta.window
+                ));
+            }
+            if meta.title_epoch < current_epoch && state.violation.is_none() {
+                state.violation = Some(format!(
+                    "StaleAskNeverInstalls: pre-retitle photo (epoch {} < {current_epoch}) installed for window {window}",
+                    meta.title_epoch
+                ));
+            }
+            if !morph_sizes_close(meta.size, size) && state.violation.is_none() {
+                state.violation = Some(format!(
+                    "StaleAskNeverInstalls: photo asked at {:?} installed at mismatched size {size:?} for window {window}",
+                    meta.size
+                ));
+            }
+            if let Some(&(latest_gen, latest_size)) = state.latest_turn_ask.get(&window) {
+                if (meta.generation != latest_gen || !morph_sizes_close(latest_size, size))
+                    && state.violation.is_none()
+                {
+                    state.violation = Some(format!(
+                        "StaleAskNeverInstalls: stale generation {} (latest {latest_gen}) installed for window {window}",
+                        meta.generation
+                    ));
+                }
+            } else if state.violation.is_none() {
+                state.violation = Some(format!(
+                    "StaleAskNeverInstalls: generation {} installed for window {window} with no active turn ask",
+                    meta.generation
+                ));
+            }
+        }
+
+        // Invariant: NeverUnveilWiderThanPresented
+        if let Some(&(from, to)) = state.active_frames.get(&window) {
+            if to.size() != size && state.violation.is_none() {
+                state.violation = Some(format!(
+                    "StaleAskNeverInstalls: replace_picture size {size:?} != active morph target {:?} for window {window}",
+                    to.size()
+                ));
+            }
+            let presented = if state.morph_started_this_frame {
+                Some((f64::from(from.width()), f64::from(from.height())))
+            } else if let Some(share) = state.morph_share_read_this_frame
+                && state.morph_elapsed_counted < state.morph_length + 0.45
+            {
+                Some(morph_presented_size(from, to, share))
+            } else {
+                None
+            };
+            if let Some((shown_w, shown_h)) = presented
+                && (shown_w > f64::from(size.x) + 0.5 || shown_h > f64::from(size.y) + 0.5)
+                && state.violation.is_none()
+            {
+                state.violation = Some(format!(
+                    "NeverUnveilWiderThanPresented: unveiled {size:?} while presented size is {shown_w:.1}x{shown_h:.1} (from={from:?}, to={to:?}) for window {window}"
+                ));
+            }
+        } else if let Some(&rest) = state.scene_frames.get(&window)
+            && (rest.width() > size.x || rest.height() > size.y)
+            && state.violation.is_none()
+        {
+            state.violation = Some(format!(
+                "NeverUnveilWiderThanPresented: unveiled {size:?} during Stage::Waiting while resting frame is {}x{}",
+                rest.width(),
+                rest.height()
+            ));
+        }
+
+        if state.reject_next_replace {
+            state.reject_next_replace = false;
+            state.retried_replaces += 1;
+            return false;
+        }
+        let generation = state
+            .photo_meta
+            .get(&photo.digest.0)
+            .map_or(0, |meta| meta.generation);
+        state.replaced.push((window, size, generation));
+        true
+    }
+
+    fn open(
+        &mut self,
+        _display: objc2_core_graphics::CGDirectDisplayID,
+        window: crate::platform::WinID,
+    ) {
+        self.0.borrow_mut().opened.push(window);
+    }
+
+    fn head_picture(
+        &mut self,
+        _display: objc2_core_graphics::CGDirectDisplayID,
+        window: crate::platform::WinID,
+        size: IVec2,
+        photo: &crate::ecs::slice_photos::Photo,
+    ) -> bool {
+        let mut state = self.0.borrow_mut();
+        let current_epoch = state.current_title_epoch.get(&window).copied().unwrap_or(0);
+        if let Some(&meta) = state.photo_meta.get(&photo.digest.0)
+            && meta.title_epoch < current_epoch
+            && state.violation.is_none()
+        {
+            state.violation = Some(format!(
+                "StaleAskNeverInstalls: head_picture installed pre-retitle photo (epoch {} < {current_epoch}) for window {window}",
+                meta.title_epoch
+            ));
+        }
+        state.headed.push((window, size));
+        true
+    }
+
+    fn morph_share(&self, _display: objc2_core_graphics::CGDirectDisplayID) -> Option<f64> {
+        let mut state = self.0.borrow_mut();
+        let share = state.sim_morph_share;
+        state.morph_share_read_this_frame = share;
+        share
+    }
+
+    fn showing(&self, _display: objc2_core_graphics::CGDirectDisplayID) -> Option<f64> {
+        None
+    }
+
+    fn shown(&self) -> Vec<objc2_core_graphics::CGDirectDisplayID> {
+        if self.0.borrow().cover_shown {
+            vec![TEST_DISPLAY_ID]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn hide(&mut self, _display: objc2_core_graphics::CGDirectDisplayID) {
+        let mut state = self.0.borrow_mut();
+        state.cover_shown = false;
+        state.active_frames.clear();
+        state.scene_frames.clear();
+        state.latest_turn_ask.clear();
+        state.morph_elapsed_counted = 0.0;
+        state.morph_length = 0.0;
+        state.morph_started_this_frame = false;
+        state.morph_share_read_this_frame = None;
+    }
+
+    fn forget(&mut self, _window: Option<crate::platform::WinID>) {}
+}
+
+fn prop_morph_pixel() -> objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage> {
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
+    };
+    let space = CGColorSpace::new_device_rgb();
+    // SAFETY: passing null asks Core Graphics to allocate a 1x1 RGBA bitmap buffer.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            1,
+            1,
+            8,
+            4,
+            space.as_deref(),
+            CGImageAlphaInfo::PremultipliedLast.0,
+        )
+    }
+    .expect("1x1 CGContext for cover photo test");
+    CGBitmapContextCreateImage(Some(&context)).expect("1x1 CGImage for cover photo test")
+}
+
+fn prop_cover_morph_config() -> Config {
+    (
+        MainOptions {
+            slide_window_pictures: Some(true),
+            animation_speed: Some(14.0),
+            preset_column_widths: vec![0.5, 0.75, 1.0],
+            auto_center: Some(false),
+            focus_follows_mouse: Some(false),
+            ..MainOptions::default()
+        },
+        vec![],
+    )
+        .into()
+}
+
+fn has_any_cover_component(world: &mut World) -> (bool, bool) {
+    let morph = world
+        .query::<&crate::ecs::strip_cover::CoverMorph>()
+        .iter(world)
+        .next()
+        .is_some();
+    let slide = world
+        .query::<&crate::ecs::strip_cover::CoverSlide>()
+        .iter(world)
+        .next()
+        .is_some();
+    let swipe = world
+        .query::<&crate::ecs::strip_cover::CoverSwipe>()
+        .iter(world)
+        .next()
+        .is_some();
+    (morph, morph || slide || swipe)
+}
+
+fn advance_morph_frame(
+    harness: &mut TestHarness,
+    log: &MorphScreenLog,
+    dt: Duration,
+) -> Result<(), String> {
+    const SINGLE_FRAME: Duration = Duration::from_millis(20);
+    let frames = dt.as_millis().div_ceil(SINGLE_FRAME.as_millis()).max(1);
+    for _ in 0..frames {
+        let disallowed_before = !harness
+            .world()
+            .resource::<crate::ecs::strip_cover::CoverPhotos>()
+            .allows();
+        {
+            let mut state = log.borrow_mut();
+            state.morph_started_this_frame = false;
+            state.morph_share_read_this_frame = None;
+            state.access_disallowed_before_layout = disallowed_before;
+        }
+        harness.advance(SINGLE_FRAME);
+        let step_secs = SINGLE_FRAME.as_secs_f64();
+        {
+            let mut state = log.borrow_mut();
+            if !state.morph_started_this_frame && !state.active_frames.is_empty() {
+                state.morph_elapsed_counted += step_secs;
+            }
+        }
+        if let Some(err) = log.borrow().violation.clone() {
+            return Err(err);
+        }
+        let (_, has_any_cover) = has_any_cover_component(harness.world());
+        let cover_shown = log.borrow().cover_shown;
+        if cover_shown != has_any_cover {
+            return Err(format!(
+                "CoverOverlayMatchesStage: cover_shown={cover_shown} != has_any_cover={has_any_cover}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn prime_cover_photos(harness: &mut TestHarness, log: &MorphScreenLog) -> Result<(), String> {
+    use crate::ecs::slice_photos::{Digest, Photo};
+    use crate::ecs::strip_cover::CoverSubject;
+    use crate::events::Event as PaneruEvent;
+
+    let mut answered = 0;
+    for _ in 0..30 {
+        advance_morph_frame(harness, log, Duration::from_millis(20))?;
+        let asks = log.borrow().all_asks.clone();
+        for &(subject, generation) in asks.iter().skip(answered) {
+            let token = u64::from(generation);
+            if let CoverSubject::Window(_) = subject {
+                let meta = log.borrow().asks_by_gen.get(&generation).copied();
+                if let Some(meta) = meta {
+                    log.borrow_mut().photo_meta.insert(token, meta);
+                }
+            }
+            harness.world().write_message(PaneruEvent::CoverPhoto {
+                subject,
+                generation,
+                result: Ok(Photo {
+                    digest: Digest(token),
+                    image: prop_morph_pixel(),
+                    edge_color: None,
+                }),
+                excluded: None,
+            });
+        }
+        answered = asks.len();
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+enum CoverPhotoDelivery {
+    LatestOk,
+    StaleOk,
+    Blank,
+    Failed,
+    RefusedCurrent,
+}
+
+#[derive(Clone, Debug)]
+enum CoverMorphAction {
+    Resize(ResizeDirection),
+    Maximize,
+    Focus(Direction),
+    Advance {
+        dt_ms: u64,
+        morph_share_pct: Option<u8>,
+    },
+    DeliverPhoto(CoverPhotoDelivery),
+    TitleChanged(usize),
+    ToggleShowLate {
+        slot: usize,
+        late: bool,
+    },
+    RejectNextReplace,
+    DespawnWindow(usize),
+    SameFrameReplyAndTurn(ResizeDirection),
+    SameFrameReplyAndRetitle,
+    ReloadConfig,
+}
+
+#[derive(Default)]
+struct CoverMorphStats {
+    morphs_started: usize,
+    unveils: usize,
+    retried_replaces: usize,
+    stale_deliveries: usize,
+    refusals: usize,
+    despawns: usize,
+    retitles: usize,
+    same_frame_bursts: usize,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "stateful randomized CoverMorph driver kept cohesive in one function"
+)]
+fn run_cover_morph_actions(
+    actions: &[CoverMorphAction],
+    stats: Option<&mut CoverMorphStats>,
+) -> Option<String> {
+    use crate::ecs::slice_photos::{Digest, Photo, PhotoError};
+    use crate::ecs::strip_cover::{CoverScreenHandle, CoverSubject};
+    use crate::events::{DestroySource, Event as PaneruEvent};
+
+    let log = MorphScreenLog::default();
+    let mut harness = TestHarness::new().with_config(prop_cover_morph_config());
+    for id in 0..3 {
+        harness = harness.with_window(id, |window| {
+            window.frame.max.x = window.frame.min.x + 512;
+        });
+    }
+    harness
+        .world()
+        .insert_non_send(CoverScreenHandle(Box::new(PropMorphScreen(log.clone()))));
+    harness.run(vec![
+        PaneruEvent::MenuOpened { window_id: 0 },
+        PaneruEvent::Command {
+            command: Command::Window(Operation::Focus(Direction::First)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(2));
+    if let Err(err) = prime_cover_photos(&mut harness, &log) {
+        return Some(format!("setup prime_cover_photos failed: {err}"));
+    }
+
+    let mut live_ids: Vec<i32> = vec![0, 1, 2];
+    let mut late_ids: HashSet<i32> = HashSet::new();
+    let mut delivered_gens: HashSet<u32> = HashSet::new();
+    let mut next_token: u64 = 10_000;
+    let mut config_epoch_gen: u32 = 0;
+    let initial_morphs = log.borrow().morph_history.len();
+    let initial_replaced = log.borrow().replaced.len();
+    let mut stale_deliveries = 0_usize;
+    let mut refusals = 0_usize;
+    let mut despawns = 0_usize;
+    let mut retitles = 0_usize;
+    let mut same_frame_bursts = 0_usize;
+
+    for (step_idx, action) in actions.iter().enumerate() {
+        match action {
+            CoverMorphAction::Resize(dir) => {
+                harness.world().write_message(PaneruEvent::Command {
+                    command: Command::Window(Operation::Resize(*dir)),
+                });
+                if let Err(err) = advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
+                {
+                    return Some(format!("step {step_idx} ({action:?}): {err}"));
+                }
+            }
+            CoverMorphAction::Maximize => {
+                harness.world().write_message(PaneruEvent::Command {
+                    command: Command::Window(Operation::Maximize),
+                });
+                if let Err(err) = advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
+                {
+                    return Some(format!("step {step_idx} ({action:?}): {err}"));
+                }
+            }
+            CoverMorphAction::Focus(dir) => {
+                harness.world().write_message(PaneruEvent::Command {
+                    command: Command::Window(Operation::Focus(dir.clone())),
+                });
+                if let Err(err) = advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
+                {
+                    return Some(format!("step {step_idx} ({action:?}): {err}"));
+                }
+            }
+            CoverMorphAction::Advance {
+                dt_ms,
+                morph_share_pct,
+            } => {
+                log.borrow_mut().sim_morph_share =
+                    morph_share_pct.map(|pct| f64::from(pct) / 100.0);
+                if let Err(err) =
+                    advance_morph_frame(&mut harness, &log, Duration::from_millis(*dt_ms))
+                {
+                    return Some(format!("step {step_idx} ({action:?}): {err}"));
+                }
+            }
+            CoverMorphAction::DeliverPhoto(kind) => {
+                let candidate = {
+                    let screen = log.borrow();
+                    match kind {
+                        CoverPhotoDelivery::LatestOk => screen
+                            .window_asks
+                            .iter()
+                            .rev()
+                            .find(|ask| ask.from_morph && !delivered_gens.contains(&ask.generation))
+                            .copied(),
+                        CoverPhotoDelivery::StaleOk => screen
+                            .window_asks
+                            .iter()
+                            .find(|ask| {
+                                !delivered_gens.contains(&ask.generation)
+                                    && screen
+                                        .latest_turn_ask
+                                        .get(&ask.window)
+                                        .is_none_or(|&(latest, _)| latest != ask.generation)
+                            })
+                            .or_else(|| screen.window_asks.iter().find(|ask| ask.from_morph))
+                            .copied(),
+                        CoverPhotoDelivery::Blank | CoverPhotoDelivery::Failed => screen
+                            .window_asks
+                            .iter()
+                            .rev()
+                            .find(|ask| !delivered_gens.contains(&ask.generation))
+                            .copied(),
+                        CoverPhotoDelivery::RefusedCurrent => screen
+                            .window_asks
+                            .iter()
+                            .rev()
+                            .find(|ask| {
+                                ask.from_morph
+                                    && ask.generation > config_epoch_gen
+                                    && !delivered_gens.contains(&ask.generation)
+                            })
+                            .copied(),
+                    }
+                };
+                if let Some(ask) = candidate {
+                    delivered_gens.insert(ask.generation);
+                    let result = match kind {
+                        CoverPhotoDelivery::LatestOk | CoverPhotoDelivery::StaleOk => {
+                            if matches!(kind, CoverPhotoDelivery::StaleOk) {
+                                stale_deliveries += 1;
+                            }
+                            next_token += 1;
+                            log.borrow_mut().photo_meta.insert(next_token, ask);
+                            Ok(Photo {
+                                digest: Digest(next_token),
+                                image: prop_morph_pixel(),
+                                edge_color: None,
+                            })
+                        }
+                        CoverPhotoDelivery::Blank => Err(PhotoError::Blank),
+                        CoverPhotoDelivery::Failed => Err(PhotoError::Failed),
+                        CoverPhotoDelivery::RefusedCurrent => {
+                            refusals += 1;
+                            log.borrow_mut().refused_latched = true;
+                            Err(PhotoError::Refused)
+                        }
+                    };
+                    harness.world().write_message(PaneruEvent::CoverPhoto {
+                        subject: CoverSubject::Window(ask.window),
+                        generation: ask.generation,
+                        result,
+                        excluded: None,
+                    });
+                    if let Err(err) =
+                        advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
+                    {
+                        return Some(format!("step {step_idx} ({action:?}): {err}"));
+                    }
+                }
+            }
+            CoverMorphAction::TitleChanged(slot) => {
+                if !live_ids.is_empty() {
+                    let window_id = live_ids[*slot % live_ids.len()];
+                    retitles += 1;
+                    {
+                        let mut screen = log.borrow_mut();
+                        *screen.current_title_epoch.entry(window_id).or_insert(0) += 1;
+                        screen.latest_turn_ask.remove(&window_id);
+                    }
+                    harness
+                        .world()
+                        .write_message(PaneruEvent::WindowTitleChanged { window_id });
+                    if let Err(err) =
+                        advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
+                    {
+                        return Some(format!("step {step_idx} ({action:?}): {err}"));
+                    }
+                }
+            }
+            CoverMorphAction::ToggleShowLate { slot, late } => {
+                if !live_ids.is_empty() {
+                    let id = live_ids[*slot % live_ids.len()];
+                    if *late {
+                        if late_ids.insert(id) {
+                            harness.mock_state.show_late(id);
+                        }
+                    } else if late_ids.remove(&id) {
+                        harness.mock_state.show_now(id);
+                    }
+                }
+            }
+            CoverMorphAction::RejectNextReplace => {
+                log.borrow_mut().reject_next_replace = true;
+            }
+            CoverMorphAction::DespawnWindow(slot) => {
+                if live_ids.len() > 1 {
+                    let idx = *slot % live_ids.len();
+                    let victim = live_ids.remove(idx);
+                    if late_ids.remove(&victim) {
+                        harness.mock_state.show_now(victim);
+                    }
+                    despawns += 1;
+                    harness.mock_state.os_vanish_window(victim);
+                    harness.world().write_message(PaneruEvent::WindowDestroyed {
+                        window_id: victim,
+                        source: DestroySource::SpaceNotification,
+                    });
+                    if let Err(err) =
+                        advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
+                    {
+                        return Some(format!("step {step_idx} ({action:?}): {err}"));
+                    }
+                }
+            }
+            CoverMorphAction::SameFrameReplyAndTurn(dir) => {
+                let candidate = log
+                    .borrow()
+                    .window_asks
+                    .iter()
+                    .rev()
+                    .find(|ask| ask.from_morph && !delivered_gens.contains(&ask.generation))
+                    .copied();
+                if let Some(ask) = candidate {
+                    same_frame_bursts += 1;
+                    delivered_gens.insert(ask.generation);
+                    next_token += 1;
+                    log.borrow_mut().photo_meta.insert(next_token, ask);
+                    harness.world().write_message(PaneruEvent::CoverPhoto {
+                        subject: CoverSubject::Window(ask.window),
+                        generation: ask.generation,
+                        result: Ok(Photo {
+                            digest: Digest(next_token),
+                            image: prop_morph_pixel(),
+                            edge_color: None,
+                        }),
+                        excluded: None,
+                    });
+                    harness.world().write_message(PaneruEvent::Command {
+                        command: Command::Window(Operation::Resize(*dir)),
+                    });
+                    if let Err(err) =
+                        advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
+                    {
+                        return Some(format!("step {step_idx} ({action:?}): {err}"));
+                    }
+                }
+            }
+            CoverMorphAction::SameFrameReplyAndRetitle => {
+                let candidate = log
+                    .borrow()
+                    .window_asks
+                    .iter()
+                    .rev()
+                    .find(|ask| ask.from_morph && !delivered_gens.contains(&ask.generation))
+                    .copied();
+                if let Some(ask) = candidate {
+                    same_frame_bursts += 1;
+                    retitles += 1;
+                    delivered_gens.insert(ask.generation);
+                    next_token += 1;
+                    {
+                        let mut screen = log.borrow_mut();
+                        screen.photo_meta.insert(next_token, ask);
+                        *screen.current_title_epoch.entry(ask.window).or_insert(0) += 1;
+                        screen.latest_turn_ask.remove(&ask.window);
+                    }
+                    harness.world().write_message(PaneruEvent::CoverPhoto {
+                        subject: CoverSubject::Window(ask.window),
+                        generation: ask.generation,
+                        result: Ok(Photo {
+                            digest: Digest(next_token),
+                            image: prop_morph_pixel(),
+                            edge_color: None,
+                        }),
+                        excluded: None,
+                    });
+                    harness
+                        .world()
+                        .write_message(PaneruEvent::WindowTitleChanged {
+                            window_id: ask.window,
+                        });
+                    if let Err(err) =
+                        advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
+                    {
+                        return Some(format!("step {step_idx} ({action:?}): {err}"));
+                    }
+                }
+            }
+            CoverMorphAction::ReloadConfig => {
+                config_epoch_gen = log
+                    .borrow()
+                    .all_asks
+                    .iter()
+                    .map(|&(_, g)| g)
+                    .max()
+                    .unwrap_or(config_epoch_gen);
+                log.borrow_mut().refused_latched = false;
+                harness.world().resource_mut::<Config>().set_changed();
+                if let Err(err) = advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
+                {
+                    return Some(format!("step {step_idx} ({action:?}): {err}"));
+                }
+            }
+        }
+    }
+
+    // Liveness check (`CoverEventuallyDrops`): even if `show_late` stays active and
+    // `morph_share` stalls below 1.0, bounded frame advancement must drop the cover
+    // and leave no wedged `CoverMorph` hiding live windows.
+    for _ in 0..160 {
+        if let Err(err) = advance_morph_frame(&mut harness, &log, Duration::from_millis(20)) {
+            return Some(format!("drain phase: {err}"));
+        }
+        let (_, has_any_cover) = has_any_cover_component(harness.world());
+        if !has_any_cover && !log.borrow().cover_shown {
+            break;
+        }
+    }
+    let (has_morph, has_any_cover) = has_any_cover_component(harness.world());
+    if has_morph || has_any_cover || log.borrow().cover_shown {
+        return Some(format!(
+            "CoverEventuallyDrops: cover wedged after 3.2s drain (has_morph={has_morph}, has_any_cover={has_any_cover}, cover_shown={})",
+            log.borrow().cover_shown
+        ));
+    }
+
+    if let Some(out) = stats {
+        out.morphs_started += log
+            .borrow()
+            .morph_history
+            .len()
+            .saturating_sub(initial_morphs);
+        out.unveils += log.borrow().replaced.len().saturating_sub(initial_replaced);
+        out.retried_replaces += log.borrow().retried_replaces;
+        out.stale_deliveries += stale_deliveries;
+        out.refusals += refusals;
+        out.despawns += despawns;
+        out.retitles += retitles;
+        out.same_frame_bursts += same_frame_bursts;
+    }
+    None
+}
+
+#[test]
+fn prop_cover_morph_lifecycle_unveil_and_stale_generation_invariants() {
+    let mut stats = CoverMorphStats::default();
+    let seeds = 20 * prop_multiplier();
+    for seed in 0..seeds {
+        let mut rng = SplitMix64::new(0x434F_5645_5201 ^ seed);
+        let actions: Vec<CoverMorphAction> = (0..28)
+            .map(|step| match rng.usize(16) {
+                0..=3 => CoverMorphAction::Resize(if rng.bool() {
+                    ResizeDirection::Grow
+                } else {
+                    ResizeDirection::Shrink
+                }),
+                4 => CoverMorphAction::Maximize,
+                5 => CoverMorphAction::Focus(if rng.bool() {
+                    Direction::East
+                } else {
+                    Direction::West
+                }),
+                6..=8 => {
+                    let share = match rng.usize(6) {
+                        0 => Some(25),
+                        1 => Some(50),
+                        2 => Some(85),
+                        3 => Some(95),
+                        4 => Some(100),
+                        _ => None,
+                    };
+                    CoverMorphAction::Advance {
+                        dt_ms: *[16, 20, 40, 80].get(rng.usize(4)).unwrap(),
+                        morph_share_pct: share,
+                    }
+                }
+                9 | 10 => CoverMorphAction::DeliverPhoto(CoverPhotoDelivery::LatestOk),
+                11 => CoverMorphAction::DeliverPhoto(CoverPhotoDelivery::StaleOk),
+                12 => CoverMorphAction::TitleChanged(rng.usize(3)),
+                13 => CoverMorphAction::ToggleShowLate {
+                    slot: rng.usize(3),
+                    late: rng.bool(),
+                },
+                14 => match rng.usize(6) {
+                    0 => CoverMorphAction::DeliverPhoto(CoverPhotoDelivery::Blank),
+                    1 => CoverMorphAction::DeliverPhoto(CoverPhotoDelivery::Failed),
+                    2 => CoverMorphAction::RejectNextReplace,
+                    3 => CoverMorphAction::SameFrameReplyAndTurn(if rng.bool() {
+                        ResizeDirection::Shrink
+                    } else {
+                        ResizeDirection::Grow
+                    }),
+                    4 => CoverMorphAction::SameFrameReplyAndRetitle,
+                    _ if step >= 10 => {
+                        CoverMorphAction::DeliverPhoto(CoverPhotoDelivery::RefusedCurrent)
+                    }
+                    _ => CoverMorphAction::ReloadConfig,
+                },
+                _ => {
+                    if step >= 18 && rng.usize(3) == 0 {
+                        CoverMorphAction::DespawnWindow(rng.usize(3))
+                    } else if rng.bool() {
+                        CoverMorphAction::ReloadConfig
+                    } else {
+                        CoverMorphAction::Resize(ResizeDirection::Grow)
+                    }
+                }
+            })
+            .collect();
+
+        if run_cover_morph_actions(&actions, Some(&mut stats)).is_some() {
+            let (minimal, reason) =
+                shrink_sequence(&actions, |seq| run_cover_morph_actions(seq, None));
+            panic!(
+                "CoverMorph invariant failed (seed={seed}): {reason}\nminimal actions: {minimal:?}"
+            );
+        }
+    }
+
+    assert!(
+        stats.morphs_started > 0 && stats.unveils > 0 && stats.stale_deliveries > 0,
+        "CoverMorph property suite must exercise morphs ({}), unveils ({}), and stale deliveries ({})",
+        stats.morphs_started,
+        stats.unveils,
+        stats.stale_deliveries
+    );
+    assert!(
+        stats.retitles > 0
+            && stats.despawns > 0
+            && stats.refusals > 0
+            && stats.same_frame_bursts > 0
+            && stats.retried_replaces > 0,
+        "CoverMorph property suite must exercise retitles ({}), despawns ({}), refusals ({}), same-frame bursts ({}), and retried replaces ({})",
+        stats.retitles,
+        stats.despawns,
+        stats.refusals,
+        stats.same_frame_bursts,
+        stats.retried_replaces
+    );
+}
+
+#[derive(Clone, Debug)]
+enum RefusedMaxDisturbance {
+    Step(u64),
+    TitleChanged,
+    ManualRestore,
+    DeliverLatestOrStale { stale: bool },
+    DeliverRefused,
+    ToggleShowLate(bool),
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "refused-maximize CoverMorph rollback driver kept cohesive in one function"
+)]
+fn run_refused_maximize_morph(
+    cap_width: i32,
+    disturbances: &[RefusedMaxDisturbance],
+    observed_rollbacks: Option<&mut usize>,
+) -> Option<String> {
+    use crate::ecs::maximize::MaximizeRefused;
+    use crate::ecs::slice_photos::{Digest, Photo, PhotoError};
+    use crate::ecs::strip_cover::{CoverScreenHandle, CoverSubject};
+    use crate::events::Event as PaneruEvent;
+
+    let log = MorphScreenLog::default();
+    let mut harness = TestHarness::new().with_config(prop_cover_morph_config());
+    for id in 0..3 {
+        harness = harness.with_window(id, |window| {
+            window.frame.max.x = window.frame.min.x + 420;
+        });
+    }
+    harness
+        .world()
+        .insert_non_send(CoverScreenHandle(Box::new(PropMorphScreen(log.clone()))));
+    harness.run(vec![
+        PaneruEvent::MenuOpened { window_id: 0 },
+        PaneruEvent::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(2));
+    if let Err(err) = prime_cover_photos(&mut harness, &log) {
+        return Some(format!("setup prime_cover_photos failed: {err}"));
+    }
+
+    let w1_entity = find_window_entity(1, harness.world());
+    let rest_frame = harness
+        .world()
+        .get::<Window>(w1_entity)
+        .unwrap()
+        .shown_frame();
+    harness.mock_state.update_window(1, |window| {
+        window.maximum_size = Some(Size::new(cap_width, 4000));
+    });
+
+    let morphs_before = log.borrow().morph_history.len();
+    let opened_before = log.borrow().opened.len();
+    let mut late = false;
+    let mut delivered: HashSet<u32> = HashSet::new();
+    let mut next_token: u64 = 50_000;
+
+    // Trigger maximize on capped window 1 (enters Stage::Waiting, then RefusingWidth).
+    harness.world().write_message(PaneruEvent::Command {
+        command: Command::Window(Operation::Maximize),
+    });
+    if let Err(err) = advance_morph_frame(&mut harness, &log, Duration::from_millis(20)) {
+        return Some(format!("maximize start: {err}"));
+    }
+
+    for (idx, event) in disturbances.iter().enumerate() {
+        match *event {
+            RefusedMaxDisturbance::Step(dt_ms) => {
+                if let Err(err) =
+                    advance_morph_frame(&mut harness, &log, Duration::from_millis(dt_ms))
+                {
+                    return Some(format!("disturbance {idx} ({event:?}): {err}"));
+                }
+            }
+            RefusedMaxDisturbance::TitleChanged => {
+                {
+                    let mut state = log.borrow_mut();
+                    *state.current_title_epoch.entry(1).or_insert(0) += 1;
+                    state.latest_turn_ask.remove(&1);
+                }
+                harness
+                    .world()
+                    .write_message(PaneruEvent::WindowTitleChanged { window_id: 1 });
+                if let Err(err) = advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
+                {
+                    return Some(format!("disturbance {idx} ({event:?}): {err}"));
+                }
+            }
+            RefusedMaxDisturbance::ManualRestore => {
+                harness.world().write_message(PaneruEvent::Command {
+                    command: Command::Window(Operation::Maximize),
+                });
+                if let Err(err) = advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
+                {
+                    return Some(format!("disturbance {idx} ({event:?}): {err}"));
+                }
+            }
+            RefusedMaxDisturbance::DeliverLatestOrStale { stale } => {
+                let candidate = {
+                    let state = log.borrow();
+                    if stale {
+                        state.window_asks.iter().find(|a| a.window == 1).copied()
+                    } else {
+                        state
+                            .window_asks
+                            .iter()
+                            .rev()
+                            .find(|a| a.window == 1 && !delivered.contains(&a.generation))
+                            .copied()
+                    }
+                };
+                if let Some(ask) = candidate {
+                    delivered.insert(ask.generation);
+                    next_token += 1;
+                    log.borrow_mut().photo_meta.insert(next_token, ask);
+                    harness.world().write_message(PaneruEvent::CoverPhoto {
+                        subject: CoverSubject::Window(1),
+                        generation: ask.generation,
+                        result: Ok(Photo {
+                            digest: Digest(next_token),
+                            image: prop_morph_pixel(),
+                            edge_color: None,
+                        }),
+                        excluded: None,
+                    });
+                    if let Err(err) =
+                        advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
+                    {
+                        return Some(format!("disturbance {idx} ({event:?}): {err}"));
+                    }
+                }
+            }
+            RefusedMaxDisturbance::DeliverRefused => {
+                let candidate = log
+                    .borrow()
+                    .window_asks
+                    .iter()
+                    .rev()
+                    .find(|a| a.from_morph && !delivered.contains(&a.generation))
+                    .copied();
+                if let Some(ask) = candidate {
+                    delivered.insert(ask.generation);
+                    log.borrow_mut().refused_latched = true;
+                    harness.world().write_message(PaneruEvent::CoverPhoto {
+                        subject: CoverSubject::Window(ask.window),
+                        generation: ask.generation,
+                        result: Err(PhotoError::Refused),
+                        excluded: None,
+                    });
+                    if let Err(err) =
+                        advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
+                    {
+                        return Some(format!("disturbance {idx} ({event:?}): {err}"));
+                    }
+                }
+            }
+            RefusedMaxDisturbance::ToggleShowLate(want_late) => {
+                if want_late != late {
+                    late = want_late;
+                    if late {
+                        harness.mock_state.show_late(1);
+                    } else {
+                        harness.mock_state.show_now(1);
+                    }
+                }
+            }
+        }
+    }
+
+    // Drain until the refused maximize rolls back and the cover drops.
+    for _ in 0..150 {
+        if let Err(err) = advance_morph_frame(&mut harness, &log, Duration::from_millis(20)) {
+            return Some(format!("refused drain: {err}"));
+        }
+        let (_, has_any_cover) = has_any_cover_component(harness.world());
+        if !has_any_cover && !log.borrow().cover_shown {
+            break;
+        }
+    }
+    let (has_morph, has_any_cover) = has_any_cover_component(harness.world());
+    if has_morph || has_any_cover || log.borrow().cover_shown {
+        return Some(format!(
+            "CoverEventuallyDrops: refused maximize cover wedged (has_morph={has_morph}, cover_shown={})",
+            log.borrow().cover_shown
+        ));
+    }
+
+    // Invariant: RefusedMaximizeNeverMovesTowardRejectedWidth
+    let auto_rolled_back = harness.world().get::<MaximizeRefused>(w1_entity).is_some();
+    let close_rect = |a: IRect, b: IRect| {
+        (a.min.x - b.min.x).abs() <= 2
+            && (a.min.y - b.min.y).abs() <= 2
+            && (a.max.x - b.max.x).abs() <= 2
+            && (a.max.y - b.max.y).abs() <= 2
+    };
+    let state = log.borrow();
+    if state.opened[opened_before..].contains(&1) {
+        return Some(format!(
+            "RefusedMaximizeNeverMovesTowardRejectedWidth: cover opened onto width-refusing window 1: {:?}",
+            &state.opened[opened_before..]
+        ));
+    }
+    for (morph_idx, frames) in state.morph_history[morphs_before..].iter().enumerate() {
+        for &(id, from, to) in frames {
+            if id == 1 {
+                if from.width() > cap_width + 2 || to.width() > cap_width + 2 {
+                    return Some(format!(
+                        "RefusedMaximizeNeverMovesTowardRejectedWidth: morph #{morph_idx} moved refusing window 1 (cap={cap_width}, rest={rest_frame:?}) from {from:?} to {to:?}"
+                    ));
+                }
+                if auto_rolled_back
+                    && (!close_rect(from, rest_frame) || !close_rect(to, rest_frame))
+                {
+                    return Some(format!(
+                        "RefusedMaximizeNeverMovesTowardRejectedWidth: automatic rollback morph #{morph_idx} moved window 1 from {from:?} to {to:?} instead of staying at rest {rest_frame:?}"
+                    ));
+                }
+            }
+        }
+    }
+    drop(state);
+
+    if auto_rolled_back {
+        // Release any simulated WindowServer display lag now that we proved the cover dropped
+        // under lag, then verify both the engine's frame and the mock WindowServer's displayed
+        // frame settled at `rest_frame`.
+        if late {
+            harness.mock_state.show_now(1);
+            if let Err(err) = advance_morph_frame(&mut harness, &log, Duration::from_millis(60)) {
+                return Some(format!("post-lag settle: {err}"));
+            }
+        }
+        let settled_frame = harness
+            .world()
+            .get::<Window>(w1_entity)
+            .unwrap()
+            .shown_frame();
+        if !close_rect(settled_frame, rest_frame) {
+            return Some(format!(
+                "RefusedMaximizeNeverMovesTowardRejectedWidth: automatic rollback settled window 1 at {settled_frame:?}, expected rest {rest_frame:?}"
+            ));
+        }
+        let sampled = harness.mock_state.shown_frames()(&[1]);
+        let Some(&(_, ws_frame)) = sampled.first() else {
+            return Some(
+                "RefusedMaximizeNeverMovesTowardRejectedWidth: mock WindowServer missing window 1 after rollback".to_string(),
+            );
+        };
+        if !close_rect(ws_frame, rest_frame) {
+            return Some(format!(
+                "RefusedMaximizeNeverMovesTowardRejectedWidth: mock WindowServer displays window 1 at {ws_frame:?}, expected rest {rest_frame:?}"
+            ));
+        }
+        if let Some(count) = observed_rollbacks {
+            *count += 1;
+        }
+    }
+    None
+}
+
+#[test]
+fn prop_cover_morph_refused_maximize_rollback_invariants() {
+    let mut rollbacks = 0_usize;
+    let seeds = 15 * prop_multiplier();
+    for seed in 0..seeds {
+        let mut rng = SplitMix64::new(0x5245_4655_5345 ^ seed);
+        let cap_width = rng.range_i32(420, 740);
+        let disturbances: Vec<RefusedMaxDisturbance> = (0..12)
+            .map(|step| match rng.usize(9) {
+                0..=3 => RefusedMaxDisturbance::Step(*[20, 40, 60, 100].get(rng.usize(4)).unwrap()),
+                4 => RefusedMaxDisturbance::TitleChanged,
+                5 if step < 3 && rng.usize(3) == 0 => RefusedMaxDisturbance::ManualRestore,
+                6 => RefusedMaxDisturbance::DeliverLatestOrStale { stale: rng.bool() },
+                7 => RefusedMaxDisturbance::ToggleShowLate(rng.bool()),
+                _ => {
+                    if rng.usize(4) == 0 {
+                        RefusedMaxDisturbance::DeliverRefused
+                    } else {
+                        RefusedMaxDisturbance::Step(40)
+                    }
+                }
+            })
+            .collect();
+
+        if run_refused_maximize_morph(cap_width, &disturbances, Some(&mut rollbacks)).is_some() {
+            let (minimal, reason) = shrink_sequence(&disturbances, |seq| {
+                run_refused_maximize_morph(cap_width, seq, None)
+            });
+            panic!(
+                "Refused-maximize CoverMorph invariant failed (seed={seed}, cap={cap_width}): {reason}\nminimal disturbances: {minimal:?}"
+            );
+        }
+    }
+    assert!(
+        rollbacks > 0,
+        "refused-maximize property suite must observe at least one automatic MaximizeRefused rollback"
+    );
+}

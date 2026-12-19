@@ -3282,6 +3282,28 @@ mod tests {
     }
 
     #[test]
+    fn rearm_taps_stays_revoked_after_ax_ffi_api_disabled_before_os_trust_updates() {
+        let (sender, receiver) = EventSender::new();
+        let config = Config::defaults().expect("default config should parse");
+        let (_guard, trust) = crate::manager::AccessibilityTrust::install_for_test(|| true);
+        let mut handler = InputHandler::new(sender, config, trust.clone());
+
+        assert!(!trust.is_revoked());
+        assert_eq!(
+            crate::manager::ax_ffi::check_status(accessibility_sys::kAXErrorAPIDisabled),
+            Err(accessibility_sys::kAXErrorAPIDisabled)
+        );
+        assert!(trust.api_disabled());
+        assert!(trust.is_revoked());
+
+        handler.rearm_taps();
+        assert!(matches!(receiver.try_recv(), Ok(Event::Exit)));
+        assert!(handler.events.is_none());
+        assert_eq!(handler.ensure_tap_alive(), TapHealth::PermissionRevoked);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
     fn ensure_tap_alive_returns_permission_revoked_and_exits_when_untrusted() {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;

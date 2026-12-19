@@ -1,18 +1,12 @@
 use std::{ffi::c_void, os::raw::c_float, ptr::NonNull};
 
-use accessibility_sys::AXUIElementRef;
-use objc2_core_foundation::{
-    CFArray, CFDictionary, CFMutableData, CFString, CFType, CFUUID, CGPoint, CGRect,
-};
+use objc2_core_foundation::{CFArray, CFDictionary, CFString, CFType, CFUUID, CGPoint, CGRect};
 use objc2_core_graphics::{CGDirectDisplayID, CGError};
 
 use crate::platform::{CFStringRef, ConnID, OSStatus, ProcessSerialNumber, WinID};
 
 #[link(name = "SkyLight", kind = "framework")]
 unsafe extern "C" {
-    /// `extern AXError _AXUIElementGetWindow(AXUIElementRef ref, uint32_t *wid);`
-    pub fn _AXUIElementGetWindow(element: AXUIElementRef, wid: &mut WinID) -> OSStatus;
-
     /// `extern int SLSMainConnectionID(void);`
     pub fn SLSMainConnectionID() -> ConnID;
 
@@ -128,26 +122,6 @@ unsafe extern "C" {
 
     /// `extern CGError SLSGetCurrentCursorLocation(int cid, CGPoint *point);`
     pub fn SLSGetCurrentCursorLocation(cid: ConnID, cursor: &mut CGPoint) -> CGError;
-
-    pub fn AXUIElementCopyAttributeValue(
-        element: AXUIElementRef,
-        attribute: &CFString,
-        value: &mut *mut CFType,
-    ) -> OSStatus;
-
-    pub fn AXUIElementSetAttributeValue(
-        element: AXUIElementRef,
-        attribute: &CFString,
-        value: &CFType,
-    ) -> OSStatus;
-
-    pub fn AXUIElementPerformAction(element: AXUIElementRef, action: &CFString) -> OSStatus;
-
-    /// Creates an `AXUIElementRef` from a remote token so windows on inactive
-    /// spaces can be queried even when `kAXWindowsAttribute` omits them.
-    ///
-    /// `extern AXUIElementRef _AXUIElementCreateWithRemoteToken(CFDataRef data);`
-    pub fn _AXUIElementCreateWithRemoteToken(data: &CFMutableData) -> AXUIElementRef;
 }
 
 /// Resolves `SLSSetWindowListBrightness` dynamically from `SkyLight` so a

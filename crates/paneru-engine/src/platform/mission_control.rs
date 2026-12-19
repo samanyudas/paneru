@@ -1,20 +1,15 @@
-use accessibility_sys::{
-    AXObserverRef, AXUIElementCreateApplication, AXUIElementRef,
-    kAXErrorNotificationAlreadyRegistered, kAXErrorSuccess,
-};
+use accessibility_sys::{AXObserverRef, AXUIElementRef};
 use core::ptr::NonNull;
 use objc2_core_foundation::{CFRetained, CFString, kCFRunLoopDefaultMode};
 use objc2_foundation::ns_string;
 use std::ffi::c_void;
-use std::ptr::null_mut;
 use stdext::function_name;
 use tracing::{debug, error, warn};
 
-use super::{
-    AXObserverAddNotification, AXObserverCreate, AXObserverRemoveNotification, CFStringRef, Pid,
-};
+use super::{CFStringRef, Pid};
 use crate::errors::{Error, Result};
 use crate::events::{Event, EventSender};
+use crate::manager::ax_ffi;
 use crate::util::{AXUIWrapper, add_run_loop, remove_run_loop};
 
 /// `MissionControlHandler` manages observation of Mission Control related accessibility events from the Dock process.
@@ -98,22 +93,17 @@ impl MissionControlHandler {
     /// `Ok(())` if observation is started successfully, otherwise `Err(Error)` if permissions are denied or setup fails.
     pub(super) fn observe(&mut self) -> Result<()> {
         let pid = MissionControlHandler::dock_pid()?;
-        // SAFETY: `AXUIElementCreateApplication` returns an owned `AXUIElementRef` (or null),
-        // which `AXUIWrapper::from_retained` null-checks and manages via `CFRetained`.
-        let element = AXUIWrapper::from_retained(unsafe { AXUIElementCreateApplication(pid) })?;
-        // SAFETY: `Self::callback` matches `AXObserverCallback`, `observer_ref` is a valid
-        // out-pointer, and on success `AXObserverCreate` yields an owned `AXObserverRef`.
-        let observer = unsafe {
-            let mut observer_ref: AXObserverRef = null_mut();
-            if kAXErrorSuccess == AXObserverCreate(pid, Self::callback, &mut observer_ref) {
-                AXUIWrapper::from_retained(observer_ref)?
-            } else {
-                return Err(Error::PermissionDenied(format!(
-                    "{}: error creating observer.",
+        let element = ax_ffi::create_application(pid)?;
+        let observer = ax_ffi::observer_create(pid, Self::callback)
+            .map_err(|_| {
+                Error::PermissionDenied(format!("{}: error creating observer.", function_name!()))
+            })?
+            .ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "{}: nullptr returned creating observer.",
                     function_name!()
-                )));
-            }
-        };
+                ))
+            })?;
 
         for name in &Self::EVENTS {
             debug!("{name:?} {:?}", observer.as_ptr::<AXObserverRef>());
@@ -121,16 +111,15 @@ impl MissionControlHandler {
             // SAFETY: `observer`, `element`, and `notification` are valid CF objects, and `self`
             // is a non-null field of pinned `PlatformCallbacks` unregistered in `Drop`.
             match unsafe {
-                AXObserverAddNotification(
-                    observer.as_ptr(),
-                    element.as_ptr(),
+                ax_ffi::observer_add_notification(
+                    &observer,
+                    &element,
                     &notification,
-                    NonNull::new_unchecked(self).as_ptr().cast(),
+                    std::ptr::from_mut(self).cast(),
                 )
             } {
-                accessibility_sys::kAXErrorSuccess
-                | accessibility_sys::kAXErrorNotificationAlreadyRegistered => (),
-                result => error!("error registering {name} for application {pid}: {result}"),
+                Ok(()) | Err(accessibility_sys::kAXErrorNotificationAlreadyRegistered) => (),
+                Err(result) => error!("error registering {name} for application {pid}: {result}"),
             }
         }
         // SAFETY: `kCFRunLoopDefaultMode` is an immutable Core Foundation constant.
@@ -152,13 +141,9 @@ impl MissionControlHandler {
             for name in &Self::EVENTS {
                 debug!("{name:?} {:?}", observer.as_ptr::<AXObserverRef>());
                 let notification = CFString::from_static_str(name);
-                // SAFETY: `observer`, `element`, and `notification` are valid CF objects
-                // for the duration of this call.
-                let result = unsafe {
-                    AXObserverRemoveNotification(observer.as_ptr(), element.as_ptr(), &notification)
-                };
-                if result != kAXErrorSuccess && result != kAXErrorNotificationAlreadyRegistered {
-                    error!("error unregistering {name}: {result}");
+                match ax_ffi::observer_remove_notification(&observer, element, &notification) {
+                    Ok(()) | Err(accessibility_sys::kAXErrorNotificationAlreadyRegistered) => {}
+                    Err(result) => error!("error unregistering {name}: {result}"),
                 }
             }
             remove_run_loop(&observer);

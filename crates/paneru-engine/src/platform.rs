@@ -1,6 +1,5 @@
 use std::sync::OnceLock;
 
-use accessibility_sys::{AXError, AXObserverRef, AXUIElementRef};
 use bevy::math::IRect;
 use objc2::MainThreadMarker;
 use objc2::rc::{Retained, autoreleasepool};
@@ -11,7 +10,7 @@ use objc2_app_kit::{
 use objc2_core_foundation::CFString;
 use objc2_core_graphics::CGDirectDisplayID;
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo};
-use std::ffi::{c_short, c_void};
+use std::ffi::c_short;
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,76 +77,6 @@ bitflags::bitflags! {
         const CMD   = Self::LCMD.bits() | Self::RCMD.bits();
         const CTRL  = Self::LCTRL.bits() | Self::RCTRL.bits();
     }
-}
-
-/// Type alias for the callback function signature used by `AXObserver`.
-///
-/// # Arguments
-///
-/// * `observer` - The `AXObserverRef` that invoked the callback.
-/// * `element` - The `AXUIElementRef` associated with the notification.
-/// * `notification` - The raw `CFStringRef` representing the notification name.
-/// * `refcon` - A raw pointer to user-defined context data.
-type AXObserverCallback = unsafe extern "C" fn(
-    observer: AXObserverRef,
-    element: AXUIElementRef,
-    notification: CFStringRef,
-    refcon: *mut c_void,
-);
-
-unsafe extern "C" {
-    /// Creates an `AXObserver` for a given application process ID and a callback function.
-    ///
-    /// # Arguments
-    ///
-    /// * `application` - The process ID (`Pid`) of the application to observe.
-    /// * `callback` - The `AXObserverCallback` function to be invoked when notifications occur.
-    /// * `out_observer` - A mutable reference to an `AXObserverRef` where the created observer will be stored.
-    ///
-    /// # Returns
-    ///
-    /// An `AXError` indicating success or failure.
-    pub fn AXObserverCreate(
-        application: Pid,
-        callback: AXObserverCallback,
-        out_observer: &mut AXObserverRef,
-    ) -> AXError;
-
-    /// Adds a notification to an `AXObserver` for a specific UI element.
-    ///
-    /// # Arguments
-    ///
-    /// * `observer` - The `AXObserverRef` to add the notification to.
-    /// * `element` - The `AXUIElementRef` to observe for the notification.
-    /// * `notification` - A reference to a `CFString` representing the notification name (e.g., `kAXWindowMovedNotification`).
-    /// * `refcon` - A raw pointer to user-defined context data, typically a `struct` instance.
-    ///
-    /// # Returns
-    ///
-    /// An `AXError` indicating success or failure, including `kAXErrorNotificationAlreadyRegistered`.
-    pub fn AXObserverAddNotification(
-        observer: AXObserverRef,
-        element: AXUIElementRef,
-        notification: &CFString,
-        refcon: *mut c_void,
-    ) -> AXError;
-
-    /// Removes a notification from an `AXObserver` for a specific UI element.
-    ///
-    /// # Arguments
-    ///
-    /// * `observer` - The `AXObserverRef` from which to remove the notification.
-    /// * `element` - The `AXUIElementRef` from which to remove the notification.
-    /// * `notification` - A reference to a `CFString` representing the notification name.
-    ///
-    /// # Returns
-    ///
-    /// An `AXError` indicating success or failure.
-    pub fn AXObserverRemoveNotification(
-        observer: AXObserverRef,
-        element: AXUIElementRef,
-        notification: &CFString,
-    ) -> AXError;
 }
 
 /// Tag on the synthetic event [`EventLoopWaker`] posts, so the pump can tell it
