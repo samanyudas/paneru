@@ -19,6 +19,7 @@ use bevy::ecs::schedule::{IntoScheduleConfigs as _, SystemCondition as _};
 use bevy::ecs::system::{
     Commands, In, IntoSystem as _, Local, NonSend, NonSendMut, Query, Res, ResMut, SystemParam,
 };
+use bevy::ecs::world::Mut;
 use bevy::math::{IRect, IVec2};
 use bevy::time::Time;
 use bevy::time::common_conditions::on_timer;
@@ -1364,14 +1365,22 @@ struct LeavingStep {
     wait: PhotoWait,
 }
 
+/// Steps a `Slide::Leaving` window for one frame. Returns `true` when the
+/// window still contributes a live `Slide` entry to `moved_out`, and `false`
+/// on both instant-tuck fallback paths (where `Slide` removal was queued).
 fn step_leaving_photo(
     (entity, id, t): (Entity, WinID, f32),
     step: LeavingStep,
-    (slide, position, presented, ease): (&mut Slide, &mut Position, IVec2, &mut SlideEase),
+    (slide, position, presented, ease): (
+        &mut Mut<'_, Slide>,
+        &mut Mut<'_, Position>,
+        IVec2,
+        &mut Mut<'_, SlideEase>,
+    ),
     moved_out: &[Out],
     env: &SlideOutEnv,
     entity_commands: &mut bevy::ecs::system::EntityCommands,
-) {
+) -> bool {
     let LeavingStep {
         at,
         to,
@@ -1385,7 +1394,7 @@ fn step_leaving_photo(
         if ease.0.is_finished() {
             ease.0.restart();
         }
-        *slide = Slide::Tucking {
+        **slide = Slide::Tucking {
             at,
             to,
             hold: slice,
@@ -1393,7 +1402,7 @@ fn step_leaving_photo(
             until: now + LANDING_TIMEOUT,
         };
         debug!("edge slice photo covers: window {id} tucks under it");
-        return;
+        return true;
     }
     let on_its_way = photo.is_some_and(|photo| !matches!(photo, SlicePhoto::Ended));
     let no_photos = !env.config.shared_edge_slices();
@@ -1418,7 +1427,7 @@ fn step_leaving_photo(
         entity_commands
             .try_insert(slice.slice)
             .try_remove::<Slide>();
-        return;
+        return false;
     };
     let own = own_display.bounds();
     let own_footprint = DisplayFootprint::of(own_display, own_dock);
@@ -1446,13 +1455,13 @@ fn step_leaving_photo(
         entity_commands
             .try_insert(slice.slice)
             .try_remove::<Slide>();
-        return;
+        return false;
     }
     if position.0 != at {
         position.0 = at;
     }
     entity_commands.try_insert(moved);
-    *slide = Slide::Leaving {
+    **slide = Slide::Leaving {
         at,
         to,
         slice,
@@ -1466,6 +1475,7 @@ fn step_leaving_photo(
         "edge slice photo awaited: window {id} shows at ({}, {})",
         at.x, at.y
     );
+    true
 }
 
 struct TuckingStep {
@@ -1479,7 +1489,12 @@ struct TuckingStep {
 fn step_tucking_photo(
     (entity, id, t): (Entity, WinID, f32),
     step: TuckingStep,
-    (slide, position, presented, ease): (&mut Slide, &mut Position, IVec2, &mut SlideEase),
+    (slide, position, presented, ease): (
+        &mut Mut<'_, Slide>,
+        &mut Mut<'_, Position>,
+        IVec2,
+        &mut Mut<'_, SlideEase>,
+    ),
     moved_out: &[Out],
     env: &SlideOutEnv,
     entity_commands: &mut bevy::ecs::system::EntityCommands,
@@ -1509,7 +1524,7 @@ fn step_tucking_photo(
         .filter(|moved| !arrived && *moved != slice);
     if let Some(moved) = moved {
         entity_commands.try_insert(moved);
-        *slide = Slide::Tucking {
+        **slide = Slide::Tucking {
             at: next,
             to,
             hold,
@@ -1522,7 +1537,7 @@ fn step_tucking_photo(
         );
     } else {
         // The photo rests as the slice, so a window held beside it goes on from there.
-        *slide = Slide::Tucking {
+        **slide = Slide::Tucking {
             at: to,
             to,
             hold,
@@ -1548,28 +1563,26 @@ fn slide_photos_out(mut sliding: Sliding, env: SlideOutEnv, mut commands: Comman
         let Ok(mut entity_commands) = commands.get_entity(entity) else {
             continue;
         };
-        match *slide {
+        let contributes_to_moved_out = match *slide {
             Slide::Leaving {
                 at,
                 to,
                 slice,
                 wait,
-            } => {
-                step_leaving_photo(
-                    (entity, id, t),
-                    LeavingStep {
-                        at,
-                        to,
-                        slice,
-                        wait,
-                    },
-                    (&mut slide, &mut position, presented.0, &mut ease),
-                    &moved_out,
-                    &env,
-                    &mut entity_commands,
-                );
-            }
-            Slide::Tucking { .. } if waits => {}
+            } => step_leaving_photo(
+                (entity, id, t),
+                LeavingStep {
+                    at,
+                    to,
+                    slice,
+                    wait,
+                },
+                (&mut slide, &mut position, presented.0, &mut ease),
+                &moved_out,
+                &env,
+                &mut entity_commands,
+            ),
+            Slide::Tucking { .. } if waits => true,
             Slide::Tucking {
                 at,
                 to,
@@ -1591,10 +1604,13 @@ fn slide_photos_out(mut sliding: Sliding, env: SlideOutEnv, mut commands: Comman
                     &env,
                     &mut entity_commands,
                 );
+                true
             }
-            Slide::Moving { .. } | Slide::Landing { .. } => {}
+            Slide::Moving { .. } | Slide::Landing { .. } => true,
+        };
+        if contributes_to_moved_out {
+            moved_out.extend(Out::of(&slide));
         }
-        moved_out.extend(Out::of(&slide));
     }
 }
 
