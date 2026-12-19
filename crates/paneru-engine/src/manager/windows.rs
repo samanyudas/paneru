@@ -1,8 +1,6 @@
 use accessibility_sys::{
-    AXError, AXUIElementCopyElementAtPosition, AXUIElementCreateApplication, AXUIElementGetPid,
-    AXUIElementIsAttributeSettable, AXUIElementRef, AXValueCreate, AXValueGetValue,
-    kAXChildrenAttribute, kAXCloseButtonAttribute, kAXErrorAttributeUnsupported,
-    kAXErrorCannotComplete, kAXErrorNoValue, kAXErrorNotImplemented, kAXErrorSuccess,
+    AXUIElementRef, AXValueCreate, AXValueGetValue, kAXChildrenAttribute, kAXCloseButtonAttribute,
+    kAXErrorAttributeUnsupported, kAXErrorCannotComplete, kAXErrorNoValue, kAXErrorSuccess,
     kAXFloatingWindowSubrole, kAXParentAttribute, kAXPositionAttribute, kAXRaiseAction,
     kAXRoleAttribute, kAXSizeAttribute, kAXStandardWindowSubrole, kAXToolbarRole, kAXUnknownRole,
     kAXUnknownSubrole, kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowRole,
@@ -22,7 +20,6 @@ use objc2_core_graphics::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::ptr::null_mut;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::task::Poll;
 use std::thread;
@@ -31,10 +28,10 @@ use stdext::function_name;
 use stdext::sync::rw_lock::RwLockExt;
 use tracing::{Level, debug, instrument, trace, warn};
 
+use super::ax_ffi;
 use super::skylight::{
-    _AXUIElementGetWindow, _SLPSGetFrontProcess, _SLPSSetFrontProcessWithOptions,
-    AXUIElementCopyAttributeValue, AXUIElementPerformAction, AXUIElementSetAttributeValue,
-    SLPSPostEventRecordTo, SLSWindowIteratorAdvance,
+    _SLPSGetFrontProcess, _SLPSSetFrontProcessWithOptions, SLPSPostEventRecordTo,
+    SLSWindowIteratorAdvance,
 };
 use super::window_writer::{Answer, FrameWrites, WindowWriters, WriteSink};
 use crate::config::Config;
@@ -231,26 +228,21 @@ fn decode_enhanced_ui_read(ax_error: OSStatus, value: Option<bool>) -> Result<En
     } else if ax_error == kAXErrorNoValue {
         Ok(EnhancedUiFlag::Disabled)
     } else {
-        ax_error
-            .to_result("read AXEnhancedUserInterface")
-            .map(|()| EnhancedUiFlag::Disabled)
+        Err(ax_ffi::map_error(ax_error, "read AXEnhancedUserInterface"))
     }
 }
 
 fn read_enhanced_ui(app_element: &CFRetained<AXUIWrapper>) -> Result<EnhancedUiFlag> {
     let name = CFString::from_static_str("AXEnhancedUserInterface");
-    let mut attribute: *mut CFType = null_mut();
-    // SAFETY: `app_element.as_ptr()` is a valid retained `AXUIElementRef`, `&name` is a valid
-    // `CFString`, and `&mut attribute` is a valid writable out-pointer.
-    let ax_error =
-        unsafe { AXUIElementCopyAttributeValue(app_element.as_ptr(), &name, &mut attribute) };
-    let value = NonNull::new(attribute).map(|ptr| {
-        // SAFETY: `AXUIElementCopyAttributeValue` follows the Core Foundation Copy rule and
-        // returns a `+1` retained `CFBoolean` for `AXEnhancedUserInterface`, checked non-null.
-        let boolean: CFRetained<CFBoolean> = unsafe { CFRetained::from_raw(ptr.cast()) };
-        CFBoolean::value(&boolean)
-    });
-    decode_enhanced_ui_read(ax_error, value)
+    match ax_ffi::copy_attribute_value(app_element, &name) {
+        Ok(value) => {
+            let enabled = value
+                .and_then(|cf| cf.downcast::<CFBoolean>().ok())
+                .map(|boolean| CFBoolean::value(&boolean));
+            decode_enhanced_ui_read(kAXErrorSuccess, enabled)
+        }
+        Err(ax_error) => decode_enhanced_ui_read(ax_error, None),
+    }
 }
 
 fn verify_enhanced_ui_write(
@@ -277,15 +269,12 @@ fn set_enhanced_ui(app_element: &CFRetained<AXUIWrapper>, enabled: bool, pid: Pi
             "CoreFoundation boolean singleton missing".into(),
         ));
     };
-    // SAFETY: `app_element.as_ptr()` is a valid retained `AXUIElementRef`, the attribute name is a
-    // valid `CFString`, and `value` is a valid `CFBoolean` singleton.
-    let ax_error = unsafe {
-        AXUIElementSetAttributeValue(
-            app_element.as_ptr(),
-            CFString::from_static_str("AXEnhancedUserInterface").as_ref(),
-            value,
-        )
-    };
+    let result = ax_ffi::set_attribute_value(
+        app_element,
+        CFString::from_static_str("AXEnhancedUserInterface").as_ref(),
+        value,
+    );
+    let ax_error = result.err().unwrap_or(kAXErrorSuccess);
     trace!(
         target: "paneru::ax_diagnostics",
         pid,
@@ -295,7 +284,7 @@ fn set_enhanced_ui(app_element: &CFRetained<AXUIWrapper>, enabled: bool, pid: Pi
     );
     verify_enhanced_ui_write(
         enabled,
-        ax_error.to_result("set AXEnhancedUserInterface"),
+        result.map_err(|err| ax_ffi::map_error(err, "set AXEnhancedUserInterface")),
         || {
             let observed = read_enhanced_ui(app_element).map(EnhancedUiFlag::is_enabled);
             if observed.as_ref().is_ok_and(|value| *value == enabled) {
@@ -386,9 +375,7 @@ struct AxWindow {
 impl AxApp {
     fn new(pid: Option<Pid>) -> Self {
         let app = pid.and_then(|pid| {
-            // SAFETY: `AXUIElementCreateApplication` accepts any `Pid` and returns a `+1` retained
-            // `AXUIElementRef` (or null), which `AXUIWrapper::from_retained` validates and adopts.
-            AXUIWrapper::from_retained(unsafe { AXUIElementCreateApplication(pid) })
+            ax_ffi::create_application(pid)
                 .inspect_err(|err| warn!("error getting app reference: {err}"))
                 .ok()
         });
@@ -442,8 +429,7 @@ impl WriteSink for AxApp {
 
     fn set_position(&mut self, window: &AxWindow, origin: Origin) {
         let result = set_ax_position(&window.element, origin + window.margins.min);
-        crate::manager::note_ax_error(result);
-        self.unanswered |= result == kAXErrorCannotComplete;
+        self.unanswered |= result == Err(kAXErrorCannotComplete);
     }
 
     fn set_size(&mut self, window: &AxWindow, size: Size) {
@@ -451,8 +437,7 @@ impl WriteSink for AxApp {
             &window.element,
             size - window.margins.min - window.margins.max,
         );
-        crate::manager::note_ax_error(result);
-        self.unanswered |= result == kAXErrorCannotComplete;
+        self.unanswered |= result == Err(kAXErrorCannotComplete);
     }
 
     fn take_unanswered(&mut self) -> bool {
@@ -477,17 +462,13 @@ impl WriteSink for AxApp {
 /// answers on its main thread, so a busy app holds the caller until it does.
 fn ax_raise(element: &AXUIWrapper) {
     let action = CFString::from_static_str(kAXRaiseAction);
-    // SAFETY: `element.as_ptr()` is a valid retained `AXUIElementRef` and `&action` is a valid
-    // `CFString`.
-    let result = unsafe { AXUIElementPerformAction(element.as_ptr(), &action) };
-    crate::manager::note_ax_error(result);
-    if result != kAXErrorSuccess {
+    if let Err(result) = ax_ffi::perform_action(element, &action) {
         debug!("AXRaise answered {result}");
     }
 }
 
 /// Returns the app's answer, or success when no value could be made.
-fn set_ax_position(element: &AXUIWrapper, origin: Origin) -> AXError {
+fn set_ax_position(element: &AXUIWrapper, origin: Origin) -> ax_ffi::AxResult<()> {
     let mut point = CGPoint::new(f64::from(origin.x), f64::from(origin.y));
     // SAFETY: `&mut point` points to an initialized `CGPoint` matching `kAXValueTypeCGPoint`, and
     // `AXValueCreate` copies it into a newly retained `AXValueRef`.
@@ -497,21 +478,17 @@ fn set_ax_position(element: &AXUIWrapper, origin: Origin) -> AXError {
             NonNull::from(&mut point).as_ptr().cast(),
         )
     };
-    AXUIWrapper::from_retained(position_ref).map_or(kAXErrorSuccess, |position| {
-        // SAFETY: `element.as_ptr()` is a valid retained `AXUIElementRef`, the attribute name is a
-        // valid `CFString`, and `position` is a valid retained `AXValue`.
-        unsafe {
-            AXUIElementSetAttributeValue(
-                element.as_ptr(),
-                CFString::from_static_str(kAXPositionAttribute).as_ref(),
-                position.as_ref(),
-            )
-        }
+    AXUIWrapper::from_retained(position_ref).map_or(Ok(()), |position| {
+        ax_ffi::set_attribute_value(
+            element,
+            CFString::from_static_str(kAXPositionAttribute).as_ref(),
+            position.as_ref(),
+        )
     })
 }
 
 /// Returns the app's answer, or success when no value could be made.
-fn set_ax_size(element: &AXUIWrapper, size: Size) -> AXError {
+fn set_ax_size(element: &AXUIWrapper, size: Size) -> ax_ffi::AxResult<()> {
     let mut cgsize = CGSize::new(f64::from(size.x), f64::from(size.y));
     // SAFETY: `&mut cgsize` points to an initialized `CGSize` matching `kAXValueTypeCGSize`, and
     // `AXValueCreate` copies it into a newly retained `AXValueRef`.
@@ -521,16 +498,12 @@ fn set_ax_size(element: &AXUIWrapper, size: Size) -> AXError {
             NonNull::from(&mut cgsize).as_ptr().cast(),
         )
     };
-    AXUIWrapper::from_retained(size_ref).map_or(kAXErrorSuccess, |size_value| {
-        // SAFETY: `element.as_ptr()` is a valid retained `AXUIElementRef`, the attribute name is a
-        // valid `CFString`, and `size_value` is a valid retained `AXValue`.
-        unsafe {
-            AXUIElementSetAttributeValue(
-                element.as_ptr(),
-                CFString::from_static_str(kAXSizeAttribute).as_ref(),
-                size_value.as_ref(),
-            )
-        }
+    AXUIWrapper::from_retained(size_ref).map_or(Ok(()), |size_value| {
+        ax_ffi::set_attribute_value(
+            element,
+            CFString::from_static_str(kAXSizeAttribute).as_ref(),
+            size_value.as_ref(),
+        )
     })
 }
 
@@ -755,15 +728,15 @@ impl Window {
 ///
 /// `Ok(WinID)` with the window ID if successful, otherwise `Err(Error)`.
 pub fn ax_window_id(element_ref: AXUIElementRef) -> Result<WinID> {
-    read_ax_window_id(element_ref).map_err(|status| {
-        if status == accessibility_sys::kAXErrorCannotComplete {
+    read_ax_window_id(element_ref).map_err(|status| match status {
+        accessibility_sys::kAXErrorCannotComplete => {
             Error::CannotComplete(function_name!().to_string())
-        } else {
-            Error::InvalidInput(format!(
-                "{}: Unable to get window id from element {element_ref:?}.",
-                function_name!()
-            ))
         }
+        accessibility_sys::kAXErrorAPIDisabled => ax_ffi::map_error(status, function_name!()),
+        _ => Error::InvalidInput(format!(
+            "{}: Unable to get window id from element {element_ref:?}.",
+            function_name!()
+        )),
     })
 }
 
@@ -779,13 +752,11 @@ pub fn try_ax_window_id(element_ref: AXUIElementRef) -> Option<WinID> {
 /// The window id of `element_ref`, or the status of the failed read. A read
 /// that succeeds without an id fails with status 0.
 fn read_ax_window_id(element_ref: AXUIElementRef) -> std::result::Result<WinID, OSStatus> {
-    let ptr = NonNull::new(element_ref).ok_or(accessibility_sys::kAXErrorIllegalArgument)?;
-    let mut window_id: WinID = 0;
-    // SAFETY: `ptr` is non-null and callers pass a live `AXUIElementRef`, while `&mut window_id`
-    // is a valid writable `WinID` out-pointer.
-    match unsafe { _AXUIElementGetWindow(ptr.as_ptr(), &mut window_id) } {
-        0 if window_id != 0 => Ok(window_id),
-        status => Err(status),
+    // SAFETY: Callers pass a live `AXUIElementRef` (or null, which `ax_ffi::window_id` rejects).
+    match unsafe { ax_ffi::window_id(element_ref) } {
+        Ok(window_id) if window_id != 0 => Ok(window_id),
+        Ok(_) => Err(kAXErrorSuccess),
+        Err(status) => Err(status),
     }
 }
 
@@ -934,19 +905,14 @@ fn ax_rect(position: &AXUIWrapper, size: &AXUIWrapper) -> IRect {
 /// Reads an element's frame through Accessibility.
 pub(super) fn ax_frame(element: &CFRetained<AXUIWrapper>) -> Result<IRect> {
     let read = |attribute: &'static str| {
-        // SAFETY: `element.as_ptr()` is a valid retained `AXUIElementRef`, `&mut value` is a valid
-        // out-pointer, and on success `AXUIElementCopyAttributeValue` returns a `+1` retained
-        // `AXValueRef` adopted by `AXUIWrapper::from_retained`.
-        unsafe {
-            let mut value: *mut CFType = null_mut();
-            AXUIElementCopyAttributeValue(
-                element.as_ptr(),
-                CFString::from_static_str(attribute).as_ref(),
-                &mut value,
-            )
-            .to_result(function_name!())?;
-            AXUIWrapper::from_retained(value)
-        }
+        let name = CFString::from_static_str(attribute);
+        // SAFETY: `kAXPositionAttribute` and `kAXSizeAttribute` yield `AXValue` objects wrapped
+        // as `AXUIWrapper`.
+        unsafe { ax_ffi::copy_attribute_value_as::<AXUIWrapper>(element, &name) }
+            .map_err(|err| ax_ffi::map_error(err, function_name!()))?
+            .ok_or_else(|| {
+                Error::InvalidInput(format!("nullptr while getting attribute {attribute}."))
+            })
     };
     let position = read(kAXPositionAttribute)?;
     let size = read(kAXSizeAttribute)?;
@@ -1022,41 +988,32 @@ trait TopBarTree {
 struct AxTopBarTree;
 
 impl AxTopBarTree {
+    fn decode_read<T>(
+        attribute: &'static str,
+        result: ax_ffi::AxResult<Option<T>>,
+    ) -> Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(
+                accessibility_sys::kAXErrorAttributeUnsupported
+                | accessibility_sys::kAXErrorNoValue
+                | accessibility_sys::kAXErrorNotImplemented,
+            ) => Ok(None),
+            Err(code) => Err(ax_ffi::map_error(code, &format!("reading {attribute}"))),
+        }
+    }
+
     /// Reads an attribute, telling an element that lacks it apart from a
     /// read that failed.
     fn read<T: Type>(
         element: &CFRetained<AXUIWrapper>,
         attribute: &'static str,
     ) -> Result<Option<CFRetained<T>>> {
-        let mut value: *mut CFType = null_mut();
-        // SAFETY: `element.as_ptr()` is a valid retained `AXUIElementRef`, `attribute` yields a
-        // valid `CFString`, and `&mut value` is a valid writable out-pointer.
-        let code = unsafe {
-            AXUIElementCopyAttributeValue(
-                element.as_ptr(),
-                CFString::from_static_str(attribute).as_ref(),
-                &mut value,
-            )
-        };
-        if code == kAXErrorSuccess {
-            Ok(NonNull::new(value).map(|value| {
-                // SAFETY: On `kAXErrorSuccess`, `AXUIElementCopyAttributeValue` follows the Copy
-                // rule and returns a `+1` retained `CFType` matching the attribute's type `T`.
-                unsafe { CFRetained::from_raw(value.cast::<T>()) }
-            }))
-        } else if [
-            kAXErrorAttributeUnsupported,
-            kAXErrorNoValue,
-            kAXErrorNotImplemented,
-        ]
-        .contains(&code)
-        {
-            Ok(None)
-        } else {
-            Err(Error::Generic(format!(
-                "reading {attribute}: Accessibility error {code}"
-            )))
-        }
+        let name = CFString::from_static_str(attribute);
+        // SAFETY: The caller's `T` matches the Core Foundation object type returned for
+        // `attribute`.
+        let result = unsafe { ax_ffi::copy_attribute_value_as::<T>(element, &name) };
+        Self::decode_read(attribute, result)
     }
 }
 
@@ -1547,20 +1504,9 @@ impl WindowApi for WindowOS {
             return *resizable;
         }
         let attribute = CFString::from_static_str(kAXSizeAttribute);
-        let mut settable = 0;
-        // SAFETY: `self.ax_element.as_ptr()` is a valid retained `AXUIElementRef`, `attribute` is
-        // a live `CFString`, and `&raw mut settable` is a valid writable `Boolean` out-pointer.
-        let code = unsafe {
-            AXUIElementIsAttributeSettable(
-                self.ax_element.as_ptr(),
-                (&raw const *attribute).cast(),
-                &raw mut settable,
-            )
-        };
-        if code != kAXErrorSuccess {
+        let Ok(resizable) = ax_ffi::is_attribute_settable(&self.ax_element, &attribute) else {
             return true;
-        }
-        let resizable = settable != 0;
+        };
         let _ = self.resizable.set(resizable);
         resizable
     }
@@ -1710,11 +1656,8 @@ impl WindowApi for WindowOS {
     fn pid(&self) -> Result<Pid> {
         self.pid
             .get_or_init(|| {
-                let mut pid: Pid = 0;
-                // SAFETY: `self.ax_element.as_ptr()` is a valid retained `AXUIElementRef` and
-                // `&raw mut pid` is a valid writable `Pid` out-pointer.
-                unsafe { AXUIElementGetPid(self.ax_element.as_ptr(), &raw mut pid) }
-                    .to_result(function_name!())?;
+                let pid = ax_ffi::pid(&self.ax_element)
+                    .map_err(|err| ax_ffi::map_error(err, function_name!()))?;
                 (pid != 0).then_some(pid).ok_or_else(|| {
                     Error::InvalidInput(format!("can not get pid from {:?}.", self.ax_element))
                 })
@@ -1807,22 +1750,15 @@ impl WindowApi for WindowOS {
         reason = "screen coordinates are far below f32's exact integer range"
     )]
     fn control_at(&self, point: Origin) -> Result<bool> {
-        // SAFETY: `AXUIElementCreateApplication` accepts any `Pid` and returns a `+1` retained
-        // `AXUIElementRef` (or null), which `AXUIWrapper::from_retained` validates and adopts.
-        let app = AXUIWrapper::from_retained(unsafe { AXUIElementCreateApplication(self.pid()?) })?;
-        let mut pressed: AXUIElementRef = null_mut();
-        // SAFETY: `app.as_ptr()` is a valid retained `AXUIElementRef` and `&raw mut pressed` is a
-        // valid writable `AXUIElementRef` out-pointer.
-        unsafe {
-            AXUIElementCopyElementAtPosition(
-                app.as_ptr(),
-                point.x as f32,
-                point.y as f32,
-                &raw mut pressed,
-            )
-        }
-        .to_result(function_name!())?;
-        let mut element = AXUIWrapper::from_retained(pressed)?;
+        let app = ax_ffi::create_application(self.pid()?)?;
+        let mut element = ax_ffi::copy_element_at_position(&app, point.x as f32, point.y as f32)
+            .map_err(|err| ax_ffi::map_error(err, function_name!()))?
+            .ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "{}: nullptr returned for element at position.",
+                    function_name!()
+                ))
+            })?;
         for _ in 0..CONTROL_SEARCH_DEPTH {
             match AxTopBarTree.role(&element)?.as_deref() {
                 Some(role) if CONTROL_ROLES.contains(&role) => return Ok(true),
@@ -2642,6 +2578,25 @@ mod tests {
     fn a_window_without_buttons_or_toolbars_has_no_measured_top_bar() {
         assert_eq!(top_bar_extent(None, vec![]), None);
         assert_eq!(top_bar_extent(None, vec![60..90, 120..150]), None);
+    }
+
+    #[test]
+    fn top_bar_tree_decode_read_maps_missing_and_api_disabled_errors() {
+        for missing in [
+            kAXErrorAttributeUnsupported,
+            kAXErrorNoValue,
+            accessibility_sys::kAXErrorNotImplemented,
+        ] {
+            let result: Result<Option<()>> =
+                AxTopBarTree::decode_read(kAXCloseButtonAttribute, Err(missing));
+            assert!(matches!(result, Ok(None)));
+        }
+
+        let result: Result<Option<()>> = AxTopBarTree::decode_read(
+            kAXCloseButtonAttribute,
+            Err(accessibility_sys::kAXErrorAPIDisabled),
+        );
+        assert!(matches!(result, Err(Error::PermissionDenied(_))));
     }
 
     #[test]

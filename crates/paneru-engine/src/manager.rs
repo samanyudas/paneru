@@ -1,6 +1,6 @@
 use accessibility_sys::{
-    AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElementCreateApplication,
-    kAXChildrenAttribute, kAXListRole, kAXTrustedCheckOptionPrompt,
+    AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXChildrenAttribute, kAXListRole,
+    kAXTrustedCheckOptionPrompt,
 };
 use bevy::ecs::resource::Resource;
 use bevy::math::{IRect, IVec2};
@@ -45,16 +45,14 @@ use app::ApplicationOS;
 pub use app::{Application, ApplicationApi};
 pub use display::{Display, DockFrame};
 pub use process::{Process, ProcessApi};
-pub use skylight::AXUIElementCopyAttributeValue;
 use skylight::{
-    _AXUIElementCreateWithRemoteToken, SLSCopyActiveMenuBarDisplayIdentifier,
-    SLSCopyManagedDisplaySpaces, SLSCopyWindowsWithOptionsAndTags, SLSFindWindowAndOwner,
-    SLSGetConnectionIDForPSN, SLSGetCurrentCursorLocation, SLSGetDisplayMenubarHeight,
-    SLSGetSpaceManagementMode, SLSMainConnectionID, SLSManagedDisplayGetCurrentSpace,
-    SLSNewConnection, SLSSpaceGetType, SLSWindowIsOrderedIn, SLSWindowIteratorAdvance,
-    SLSWindowIteratorGetAttributes, SLSWindowIteratorGetBounds, SLSWindowIteratorGetParentID,
-    SLSWindowIteratorGetTags, SLSWindowIteratorGetWindowID, SLSWindowQueryResultCopyWindows,
-    SLSWindowQueryWindows,
+    SLSCopyActiveMenuBarDisplayIdentifier, SLSCopyManagedDisplaySpaces,
+    SLSCopyWindowsWithOptionsAndTags, SLSFindWindowAndOwner, SLSGetConnectionIDForPSN,
+    SLSGetCurrentCursorLocation, SLSGetDisplayMenubarHeight, SLSGetSpaceManagementMode,
+    SLSMainConnectionID, SLSManagedDisplayGetCurrentSpace, SLSNewConnection, SLSSpaceGetType,
+    SLSWindowIsOrderedIn, SLSWindowIteratorAdvance, SLSWindowIteratorGetAttributes,
+    SLSWindowIteratorGetBounds, SLSWindowIteratorGetParentID, SLSWindowIteratorGetTags,
+    SLSWindowIteratorGetWindowID, SLSWindowQueryResultCopyWindows, SLSWindowQueryWindows,
 };
 pub use window_writer::Answer;
 pub(crate) use windows::forget_enhanced_ui_state;
@@ -68,6 +66,7 @@ pub use process::MockProcessApi;
 pub use windows::MockWindowApi;
 
 pub mod app;
+pub(crate) mod ax_ffi;
 mod display;
 mod process;
 mod skylight;
@@ -537,9 +536,7 @@ impl WindowManagerApi for WindowManagerOS {
         }
         let pid =
             crate::platform::pid_for_bundle_id(objc2_foundation::ns_string!("com.apple.dock"))?;
-        // SAFETY: `AXUIElementCreateApplication` accepts any `Pid` and returns a `+1` retained
-        // `AXUIElementRef` (or null), which `AXUIWrapper::from_retained` validates and adopts.
-        let app = AXUIWrapper::from_retained(unsafe { AXUIElementCreateApplication(pid) }).ok()?;
+        let app = ax_ffi::create_application(pid).ok()?;
         let children = CFString::from_static_str(kAXChildrenAttribute);
         app.get_attribute::<CFArray<AXUIWrapper>>(&children)
             .ok()?
@@ -1139,13 +1136,7 @@ pub fn bruteforce_windows(
                 // Every call is a synchronous cross-process AX round trip.
                 let bytes = element_id.to_ne_bytes();
                 data[0xc..0xc + bytes.len()].copy_from_slice(&bytes);
-                // SAFETY: `data_ref` holds a `BUFSIZE`-byte remote token buffer and
-                // `_AXUIElementCreateWithRemoteToken` returns a `+1` retained `AXUIElementRef`
-                // (or null), which `AXUIWrapper::from_retained` validates and adopts.
-                let element_ref = AXUIWrapper::from_retained(unsafe {
-                    _AXUIElementCreateWithRemoteToken(data_ref.as_ref())
-                })
-                .ok()?;
+                let element_ref = ax_ffi::create_with_remote_token(data_ref.as_ref()).ok()?;
                 let window_id = try_ax_window_id(element_ref.as_ptr())?;
                 Some((window_id, element_ref))
             },
@@ -1250,6 +1241,24 @@ struct ActiveTrustSignal {
 
 static ACTIVE_TRUST_SIGNAL: Mutex<Option<ActiveTrustSignal>> = Mutex::new(None);
 
+#[cfg(test)]
+thread_local! {
+    static THREAD_TRUST_SIGNAL: std::cell::RefCell<Option<ActiveTrustSignal>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct ActiveTrustTestGuard;
+
+#[cfg(test)]
+impl Drop for ActiveTrustTestGuard {
+    fn drop(&mut self) {
+        THREAD_TRUST_SIGNAL.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
 /// Session-scoped Accessibility trust tracker shared between `PlatformCallbacks`
 /// and `InputHandler`. Latches `kAXErrorAPIDisabled` (`-25211`) for the life of
 /// the session so input taps cannot re-enable even if `AXIsProcessTrusted()`
@@ -1289,6 +1298,29 @@ impl AccessibilityTrust {
         }
     }
 
+    /// Installs a thread-scoped active trust tracker so unit tests can assert
+    /// `note_ax_error` latching without racing against parallel tests.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn install_for_test(check_os_trust: fn() -> bool) -> (ActiveTrustTestGuard, Self) {
+        let api_disabled = Arc::new(AtomicBool::new(false));
+        let waker = Arc::new(crate::platform::EventLoopWaker::new());
+        THREAD_TRUST_SIGNAL.with(|slot| {
+            *slot.borrow_mut() = Some(ActiveTrustSignal {
+                api_disabled: Arc::clone(&api_disabled),
+                waker: Arc::clone(&waker),
+            });
+        });
+        (
+            ActiveTrustTestGuard,
+            Self {
+                api_disabled,
+                waker: Some(waker),
+                check_os_trust,
+            },
+        )
+    }
+
     /// Latches Accessibility revocation for this session and wakes the main loop.
     pub fn mark_api_disabled(&self) {
         self.api_disabled.store(true, Ordering::Release);
@@ -1311,6 +1343,14 @@ impl AccessibilityTrust {
 
 /// Returns whether the active session has latched `kAXErrorAPIDisabled`.
 pub fn is_active_ax_api_disabled() -> bool {
+    #[cfg(test)]
+    if let Some(disabled) = THREAD_TRUST_SIGNAL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|signal| signal.api_disabled.load(Ordering::Acquire))
+    }) {
+        return disabled;
+    }
     ACTIVE_TRUST_SIGNAL
         .lock()
         .ok()
@@ -1325,6 +1365,18 @@ pub fn is_active_ax_api_disabled() -> bool {
 /// Records that an Accessibility call returned `kAXErrorAPIDisabled` (`-25211`),
 /// latching the active session's trust tracker and waking the event loop.
 pub fn note_ax_api_disabled() {
+    #[cfg(test)]
+    if THREAD_TRUST_SIGNAL.with(|slot| {
+        if let Some(signal) = slot.borrow().as_ref() {
+            signal.api_disabled.store(true, Ordering::Release);
+            signal.waker.wake();
+            true
+        } else {
+            false
+        }
+    }) {
+        return;
+    }
     if let Ok(guard) = ACTIVE_TRUST_SIGNAL.lock()
         && let Some(signal) = guard.as_ref()
     {

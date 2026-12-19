@@ -1,6 +1,6 @@
 use accessibility_sys::{
-    AXObserverGetRunLoopSource, AXUIElementRef, kAXFocusedWindowAttribute, kAXMinimizedAttribute,
-    kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXWindowsAttribute,
+    AXUIElementRef, kAXFocusedWindowAttribute, kAXMinimizedAttribute, kAXRoleAttribute,
+    kAXSubroleAttribute, kAXTitleAttribute, kAXWindowsAttribute,
 };
 use core::ptr::NonNull;
 use objc2::rc::{Retained, autoreleasepool};
@@ -15,14 +15,13 @@ use std::{
     ffi::{CStr, OsStr, c_int, c_void},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    ptr::null_mut,
 };
 use stdext::function_name;
 use tracing::debug;
 
 use crate::{
     errors::{Error, Result},
-    manager::{AXUIElementCopyAttributeValue, ax_window_id},
+    manager::{ax_ffi, ax_window_id},
     platform::{OSStatus, WinID},
 };
 
@@ -174,20 +173,13 @@ pub trait AXUIAttributes {
 
 impl AXUIAttributes for CFRetained<AXUIWrapper> {
     fn get_attribute<T: Type>(&self, name: &CFRetained<CFString>) -> Result<CFRetained<T>> {
-        let mut attribute: *mut CFType = null_mut();
-        // SAFETY: `self` is a retained `AXUIElementRef`, `name` is a live `CFString`,
-        // and `attribute` is a valid out-pointer.
-        unsafe { AXUIElementCopyAttributeValue(self.as_ptr(), name, &mut attribute) }
-            .to_result(function_name!())?;
-        NonNull::new(attribute)
-            .map(|ptr| {
-                // SAFETY: `AXUIElementCopyAttributeValue` succeeded and transferred an owned
-                // (+1 retained) CoreFoundation object matching the caller's attribute type `T`.
-                unsafe { CFRetained::from_raw(ptr.cast()) }
-            })
-            .ok_or(Error::InvalidInput(format!(
-                "nullptr while getting attribute {name}.",
-            )))
+        // SAFETY: `self` is a retained `AXUIElementRef`, and the caller's `T` matches the
+        // Core Foundation object type returned for `name`.
+        let value = unsafe { ax_ffi::copy_attribute_value_as::<T>(self, name) }
+            .map_err(|err| ax_ffi::map_error(err, function_name!()))?;
+        value.ok_or(Error::InvalidInput(format!(
+            "nullptr while getting attribute {name}.",
+        )))
     }
 }
 
@@ -223,11 +215,7 @@ pub fn create_array<T>(values: &[T], cftype: CFNumberType) -> Result<CFRetained<
 }
 
 fn run_loop_source(observer: &AXUIWrapper) -> Option<&CFRunLoopSource> {
-    // SAFETY: `observer` is a live `AXObserverRef` (`AXUIWrapper`).
-    let ptr = NonNull::new(unsafe { AXObserverGetRunLoopSource(observer.as_ptr()) })?;
-    // SAFETY: `AXObserverGetRunLoopSource` follows the CoreFoundation Get rule, so the
-    // returned `CFRunLoopSource` remains valid while `observer` is borrowed.
-    Some(unsafe { ptr.cast::<CFRunLoopSource>().as_ref() })
+    ax_ffi::observer_run_loop_source(observer)
 }
 
 pub fn add_run_loop(observer: &AXUIWrapper, mode: Option<&CFRunLoopMode>) -> Result<()> {
