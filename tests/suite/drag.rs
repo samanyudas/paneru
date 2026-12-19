@@ -1780,7 +1780,7 @@ fn a_busy_apps_window_sliding_back_after_a_drop_stays_in_its_column() {
     press_and_drag(&mut harness, 1, below);
     harness
         .mock_state
-        .update_app(TEST_PROCESS_ID, |app| app.ax_busy = true);
+        .update_app(TEST_PROCESS_ID, |app| app.ax.busy = true);
     release(&mut harness, below);
     harness.run(vec![Event::WindowDestroyed {
         window_id: 1,
@@ -1789,7 +1789,7 @@ fn a_busy_apps_window_sliding_back_after_a_drop_stays_in_its_column() {
     harness.advance(ms(1500));
     harness
         .mock_state
-        .update_app(TEST_PROCESS_ID, |app| app.ax_busy = false);
+        .update_app(TEST_PROCESS_ID, |app| app.ax.busy = false);
     harness.advance(SETTLE);
 
     assert_eq!(layout(harness.world()), vec![vec![0], vec![1], vec![2]]);

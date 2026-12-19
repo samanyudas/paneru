@@ -34,7 +34,7 @@ use bevy::ecs::lifecycle::RemovedComponents;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Added, Has};
 use bevy::ecs::resource::Resource;
-use bevy::ecs::system::{Local, Query, Res, ResMut};
+use bevy::ecs::system::{Local, Query, Res, ResMut, SystemParam};
 use bevy::math::{IRect, IVec2};
 use bevy::time::Time;
 use tracing::{debug, warn};
@@ -651,51 +651,57 @@ type RowWindows<'w, 's> = Query<
     ),
 >;
 
+#[derive(SystemParam)]
+pub(super) struct PaceRowsEnv<'w, 's> {
+    focused: Query<'w, 's, Entity, Added<FocusedMarker>>,
+    unfocused: RemovedComponents<'w, 's, FocusedMarker>,
+    front_switches: MessageReader<'w, 's, Event>,
+    applications: Query<'w, 's, (Entity, &'static Application)>,
+    front: Local<'s, Option<ProcessSerialNumber>>,
+    apps: Query<'w, 's, &'static ChildOf>,
+    shown_frames: Option<Res<'w, ShownFrames>>,
+    time: Res<'w, Time>,
+    config: Res<'w, Config>,
+    tracked: Local<'s, EntityHashMap<Tracked>>,
+    watching: Local<'s, bool>,
+}
+
 /// Holds each animating row window back so that it stays at least as far
 /// from its target as the column behind it, in the direction of motion, is
 /// from its own. Runs between the animation step and the frame write, and
 /// before the photos at shared edges step.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
 pub(super) fn pace_rows(
-    focused: Query<Entity, Added<FocusedMarker>>,
-    mut unfocused: RemovedComponents<FocusedMarker>,
-    mut front_switches: MessageReader<Event>,
-    applications: Query<(Entity, &Application)>,
-    mut front: Local<Option<ProcessSerialNumber>>,
-    apps: Query<&ChildOf>,
-    shown_frames: Option<Res<ShownFrames>>,
     strips: Query<&LayoutStrip>,
     mut windows: RowWindows,
-    time: Res<Time>,
-    config: Res<Config>,
     mut slide_holds: ResMut<SlideHolds>,
-    mut tracked: Local<EntityHashMap<Tracked>>,
-    mut watching: Local<bool>,
+    mut env: PaceRowsEnv,
 ) {
     *slide_holds = SlideHolds::default();
-    forget_switched_apps(&mut tracked, focused.iter(), unfocused.read(), &apps);
-    distrust_fronted_apps(
-        &mut tracked,
-        &mut front,
-        front_switches.read(),
-        &applications,
-        &apps,
+    forget_switched_apps(
+        &mut env.tracked,
+        env.focused.iter(),
+        env.unfocused.read(),
+        &env.apps,
     );
-    let Some(shown_frames) = shown_frames else {
+    distrust_fronted_apps(
+        &mut env.tracked,
+        &mut env.front,
+        env.front_switches.read(),
+        &env.applications,
+        &env.apps,
+    );
+    let Some(shown_frames) = env.shown_frames.as_deref() else {
         return;
     };
     let rows = moving_rows(&strips, &windows);
     if rows.is_empty() {
-        if *watching {
+        if *env.watching {
             shown_frames.stop();
-            tracked.retain(|&entity, window| {
+            env.tracked.retain(|&entity, window| {
                 window.rest();
                 windows.contains(entity)
             });
-            *watching = false;
+            *env.watching = false;
         }
         return;
     }
@@ -710,12 +716,12 @@ pub(super) fn pace_rows(
     let Some(shown) = shown_frames.watch(&asked) else {
         return;
     };
-    *watching = true;
+    *env.watching = true;
     slide_holds.landed = landed(&rows, &windows, &shown);
 
-    let now = time.elapsed();
-    let duration = ease::duration(&config);
-    let resize_duration = ease::resize_duration(&config);
+    let now = env.time.elapsed();
+    let duration = ease::duration(&env.config);
+    let resize_duration = ease::resize_duration(&env.config);
     let steps = Steps {
         first_t: ease::first_share(duration),
         animates: ease::animates(duration),
@@ -728,47 +734,60 @@ pub(super) fn pace_rows(
             .map(|column| {
                 column
                     .into_iter()
-                    .filter_map(|entity| member(entity, &windows, &shown, &mut tracked, steps, now))
+                    .filter_map(|entity| {
+                        member(entity, &windows, &shown, &mut env.tracked, steps, now)
+                    })
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
         start_on_first_steps(&mut row);
         pace_row(&mut row);
-        for member in row.iter().flatten().filter(|member| !member.slides) {
-            if let Some(record) = tracked.get_mut(&member.entity) {
-                record.held = (member.paced && member.x != member.free).then_some(Held {
-                    free: member.free,
-                    at: member.x,
-                    target: member.target,
-                });
-            }
-        }
+        apply_paced_row(&row, &mut env.tracked, &mut windows, &mut slide_holds);
+    }
+}
 
-        for member in row.iter().flatten().filter(|member| {
-            member.x != member.eased || member.right() != member.eased + member.width
-        }) {
-            if member.slides {
-                debug!(
-                    "pacing holds the photo of window {} at x {} on its way to {}",
-                    member.id, member.x, member.target
-                );
-                slide_holds.bounds.insert(member.entity, member.x);
-            } else if let Ok((_, mut position, mut bounds, ..)) = windows.get_mut(member.entity) {
-                debug!(
-                    "pacing puts window {} at x {} right {}, not at {} right {}, on its way to {} right {}",
-                    member.id,
-                    member.x,
-                    member.right(),
-                    member.eased,
-                    member.eased + member.width,
-                    member.target,
-                    member.target_right
-                );
-                position.0.x = member.x;
-                let width = member.right() - member.x;
-                if bounds.0.x != width {
-                    bounds.0.x = width;
-                }
+fn apply_paced_row(
+    row: &[Vec<Member>],
+    tracked: &mut EntityHashMap<Tracked>,
+    windows: &mut RowWindows,
+    slide_holds: &mut SlideHolds,
+) {
+    for member in row.iter().flatten().filter(|member| !member.slides) {
+        if let Some(record) = tracked.get_mut(&member.entity) {
+            record.held = (member.paced && member.x != member.free).then_some(Held {
+                free: member.free,
+                at: member.x,
+                target: member.target,
+            });
+        }
+    }
+
+    for member in row
+        .iter()
+        .flatten()
+        .filter(|member| member.x != member.eased || member.right() != member.eased + member.width)
+    {
+        if member.slides {
+            debug!(
+                "pacing holds the photo of window {} at x {} on its way to {}",
+                member.id, member.x, member.target
+            );
+            slide_holds.bounds.insert(member.entity, member.x);
+        } else if let Ok((_, mut position, mut bounds, ..)) = windows.get_mut(member.entity) {
+            debug!(
+                "pacing puts window {} at x {} right {}, not at {} right {}, on its way to {} right {}",
+                member.id,
+                member.x,
+                member.right(),
+                member.eased,
+                member.eased + member.width,
+                member.target,
+                member.target_right
+            );
+            position.0.x = member.x;
+            let width = member.right() - member.x;
+            if bounds.0.x != width {
+                bounds.0.x = width;
             }
         }
     }

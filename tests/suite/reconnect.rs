@@ -1317,7 +1317,7 @@ fn a_floating_window_that_had_focus_gets_it_back_after_the_space_switch() {
     );
     harness
         .mock_state
-        .update_window(54, |window| window.fixed_size = true);
+        .update_window(54, |window| window.traits.fixed_size = true);
     harness
         .world()
         .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
@@ -2199,7 +2199,7 @@ fn a_window_without_a_fullscreen_button_still_honors_its_display_rule() {
     );
     harness
         .mock_state
-        .update_window(60, |win| win.no_full_screen_button = true);
+        .update_window(60, |win| win.traits.no_full_screen_button = true);
     harness
         .world()
         .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
@@ -3119,7 +3119,7 @@ fn a_window_waiting_for_its_level_check_goes_to_its_rule_display() {
             open_on_builtin(&mut harness, id, BUILTIN_SPACE, Size::new(800, 900));
             harness
                 .mock_state
-                .update_window(id, |window| window.no_full_screen_button = true);
+                .update_window(id, |window| window.traits.no_full_screen_button = true);
         } else {
             // A window that opens without a size waits for its level check.
             open_on_builtin(&mut harness, id, BUILTIN_SPACE, Size::ZERO);

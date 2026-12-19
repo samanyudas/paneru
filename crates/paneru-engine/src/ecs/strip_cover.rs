@@ -31,7 +31,7 @@ use bevy::ecs::query::{Added, Has, Or, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::{on_message, resource_changed};
-use bevy::ecs::system::{Commands, NonSend, NonSendMut, Query, Res, ResMut};
+use bevy::ecs::system::{Commands, NonSend, NonSendMut, Query, Res, ResMut, SystemParam};
 use bevy::ecs::world::Ref;
 use bevy::math::{IRect, IVec2};
 use bevy::time::Time;
@@ -43,7 +43,6 @@ use crate::config::Config;
 use crate::ecs::display::shown_strip;
 use crate::ecs::drag::DragState;
 use crate::ecs::layout::{Column, LayoutStrip, ensure_visible_in_strip, position_layout_strips};
-use crate::ecs::pacing::ShownFrames;
 use crate::ecs::scroll;
 use crate::ecs::shared_edge::EdgeSlice;
 use crate::ecs::slice_photos::{Photo, PhotoError};
@@ -1286,51 +1285,402 @@ type CoveredStrips<'w, 's> = Query<
     (With<LayoutStrip>, Without<Window>),
 >;
 
+#[derive(SystemParam)]
+struct CoverMoveEnv<'w, 's> {
+    shown_strips: ShownStrips<'w, 's>,
+    windows: CoverWindows<'w, 's>,
+    floating: Query<'w, 's, (&'static Window, &'static Unmanaged)>,
+    photos: Res<'w, CoverPhotos>,
+    drag: Option<Res<'w, DragState>>,
+    window_manager: Res<'w, WindowManager>,
+    config: Res<'w, Config>,
+    time: Res<'w, Time>,
+    mission_control: Res<'w, MissionControlActive>,
+    layouts: Res<'w, StripLayouts>,
+    started: ResMut<'w, StartedCovers>,
+}
+
+impl CoverMoveEnv<'_, '_> {
+    fn is_dragging(&self) -> bool {
+        self.drag
+            .as_ref()
+            .is_some_and(|drag| drag.held_window().is_some())
+    }
+}
+
+struct SlideStripCtx<'a> {
+    entity: Entity,
+    strip: &'a LayoutStrip,
+    display: &'a Display,
+    dock: Option<&'a DockPosition>,
+    viewport: IRect,
+    target: Option<IVec2>,
+    fresh: bool,
+    shown_here: bool,
+    fullscreen: bool,
+}
+
+fn handoff_slide_to_swipe(
+    entity: Entity,
+    slide: &mut CoverSlide,
+    position: &mut bevy::ecs::world::Mut<'_, Position>,
+    scroll: &mut Scrolling,
+    showing: f64,
+    screen: &mut dyn CoverScreen,
+    commands: &mut Commands,
+) {
+    // A swipe that starts while the pictures slide or land takes
+    // them over where they show, on the same cover. Taking the
+    // cover down there showed the real windows at the slide's
+    // target, then jumped them to where the fingers had moved
+    // the strip.
+    end_guard(slide.guard.take(), commands);
+    if slide.landing.is_none() && slide.caught.is_none() {
+        // The swipe began from the real windows' place, but the
+        // pictures show the strip elsewhere: the fingers move it
+        // on from there, and it rests where the slide headed.
+        // [`catch_slides`] does this before the scroll systems
+        // run, unless the swipe started without it.
+        rebase(scroll, showing, slide.target.x);
+        position.0.x = round_px(scroll.position);
+    }
+    screen.place(slide.display, f64::from(position.0.x));
+    debug!(
+        "cover over strip {entity} carries on under a swipe from {}",
+        position.0.x
+    );
+    commands
+        .entity(entity)
+        .remove::<(CoverSlide, RepositionMarker)>()
+        .insert(CoverSwipe {
+            display: slide.display,
+            shown: position.0.x,
+            bounds: slide.bounds,
+            viewport: slide.viewport,
+            area: slide.area,
+            hid: std::mem::take(&mut slide.hid),
+            rest: slide.rest,
+            layout: slide.layout,
+        });
+}
+
+fn turn_active_slide(
+    ctx: &SlideStripCtx<'_>,
+    slide: &mut CoverSlide,
+    position: &mut bevy::ecs::world::Mut<'_, Position>,
+    has_scrolling: bool,
+    (showing, target): (f64, IVec2),
+    env: &CoverMoveEnv,
+    (screen, commands): (&mut dyn CoverScreen, &mut Commands),
+) {
+    // A new target while the pictures slide: the slide turns
+    // there from where it shows, at the speed it has. After
+    // they land, the strip already rests at the old target.
+    // A slide shown landed has no speed left to carry on. A
+    // swipe that starts with it gives way to it, as a strip
+    // move during a covered swipe does.
+    let speed = if slide.landing.is_none() && slide.elapsed < slide.length() {
+        slide.speed_at(slide.elapsed)
+    } else {
+        0.0
+    };
+    let (guard, layout) = (slide.guard, slide.layout);
+    let mut hid = std::mem::take(&mut slide.hid);
+    note_hidden(
+        &mut hid,
+        ctx.strip,
+        &env.windows,
+        slide.area,
+        target,
+        env.config.sliver_width(),
+    );
+    let rest = slide.rest;
+    *slide = start_slide(
+        slide.display,
+        (slide.bounds, slide.viewport, slide.area),
+        showing,
+        speed,
+        target,
+        &env.config,
+    );
+    slide.guard = guard;
+    slide.layout = layout;
+    slide.hid = hid;
+    slide.rest = rest;
+    screen.slide(slide.display, &slide.path(), PATH_STEP);
+    debug!("cover over strip {} turned to {}", ctx.entity, target.x);
+    let mut entity_commands = commands.entity(ctx.entity);
+    entity_commands.remove::<RepositionMarker>();
+    if has_scrolling {
+        // The swipe that started with the move gives way, and
+        // the real windows stay where they are laid out, not
+        // where its first frame moved the strip.
+        entity_commands.remove::<Scrolling>();
+        position.0.x = rest;
+    }
+}
+
+fn active_slide_end_reason(
+    ctx: &SlideStripCtx<'_>,
+    slide: &CoverSlide,
+    same_place: bool,
+    (has_scrolling, has_turn, turns_height): (bool, bool, bool),
+    env: &CoverMoveEnv,
+) -> Option<&'static str> {
+    if !cover_enabled(&env.config) {
+        Some("switched off")
+    } else if !has_access(&env.photos) {
+        Some("capture access lost")
+    } else if !ctx.shown_here {
+        Some("strip not shown")
+    } else if !same_place {
+        Some("display or viewport changed")
+    } else if has_scrolling && !has_turn && !turns_height {
+        Some("scroll")
+    } else if env.is_dragging() {
+        Some("drag")
+    } else if env.mission_control.0 {
+        Some("Mission Control")
+    } else if turns_height {
+        Some("vertical move")
+    } else if layout_print(ctx.strip, &env.windows) != slide.layout {
+        Some("layout changed")
+    } else {
+        None
+    }
+}
+
+fn update_active_slide(
+    ctx: &SlideStripCtx<'_>,
+    slide: &mut CoverSlide,
+    mut position: bevy::ecs::world::Mut<'_, Position>,
+    mut scrolling: Option<bevy::ecs::world::Mut<'_, Scrolling>>,
+    (step_secs, env): (f64, &CoverMoveEnv),
+    screen: &mut dyn CoverScreen,
+    commands: &mut Commands,
+) {
+    // Where the pictures show, as Core Animation draws them, which
+    // runs on while the engine stalls.
+    let showing = if slide.landing.is_none() {
+        sample(slide, screen, step_secs, env.time.elapsed())
+    } else {
+        // Landed, the pictures rest at the slide's target, where a
+        // swipe that starts with this frame may have moved `Position`.
+        f64::from(slide.target.x)
+    };
+    let same_place = ctx.display.id() == slide.display
+        && ctx.display.bounds() == slide.bounds
+        && ctx.viewport == slide.viewport;
+    let mut fresh = ctx.fresh;
+    if fresh && ctx.target == Some(slide.target) {
+        // The same target set again, as a Snap can, leaves the slide
+        // as it is, and a swipe that starts with it takes it over.
+        commands.entity(ctx.entity).remove::<RepositionMarker>();
+        fresh = false;
+    }
+    let turns_height = ctx
+        .target
+        .is_some_and(|target| fresh && target.y != position.0.y);
+    let turn = ctx.target.filter(|_| fresh && !turns_height);
+    let keeps = cover_enabled(&env.config)
+        && has_access(&env.photos)
+        && ctx.shown_here
+        && same_place
+        && !env.is_dragging()
+        && !env.mission_control.0
+        && layout_print(ctx.strip, &env.windows) == slide.layout;
+    // Only a swipe with no strip move of its own this frame takes the
+    // pictures over: a move goes to its turn or ends the cover.
+    if keeps
+        && !fresh
+        && scrolling
+            .as_deref()
+            .is_some_and(|scroll| scroll.input == ScrollInput::Gesture)
+        && let Some(scroll) = scrolling.as_deref_mut()
+    {
+        handoff_slide_to_swipe(
+            ctx.entity,
+            slide,
+            &mut position,
+            scroll,
+            showing,
+            screen,
+            commands,
+        );
+        return;
+    }
+    if let Some(reason) = active_slide_end_reason(
+        ctx,
+        slide,
+        same_place,
+        (scrolling.is_some(), turn.is_some(), turns_height),
+        env,
+    ) {
+        debug!("cover over strip {} ended early: {reason}", ctx.entity);
+        // A strip moved to another display keeps where that display put it.
+        if slide.landing.is_none() && ctx.shown_here {
+            if same_place {
+                position.0 = slide.target;
+                spawn_snap_strip_guard(ctx.entity, commands);
+            } else if let Some(focused) = strip_windows(ctx.strip, &env.windows)
+                .iter()
+                .find(|window| window.focused)
+            {
+                // The display or the Dock changed under the slide:
+                // its target is stale, so the layout shows the
+                // focused window again where it now fits.
+                commands.ensure_visible(focused.entity);
+            }
+        }
+        end_guard(slide.guard.take(), commands);
+        if !env.started.0.contains(&slide.display) {
+            screen.hide(slide.display);
+        }
+        commands.entity(ctx.entity).remove::<CoverSlide>();
+        return;
+    }
+    if let Some(target) = turn {
+        turn_active_slide(
+            ctx,
+            slide,
+            &mut position,
+            scrolling.is_some(),
+            (showing, target),
+            env,
+            (screen, commands),
+        );
+        return;
+    }
+    if slide.landing.is_none() && slide.elapsed >= slide.length() {
+        // The pictures have landed: the real windows follow in one
+        // step under the cover.
+        let (area, target) = (slide.area, slide.target);
+        note_hidden(
+            &mut slide.hid,
+            ctx.strip,
+            &env.windows,
+            area,
+            target,
+            env.config.sliver_width(),
+        );
+        position.0 = slide.target;
+        slide.rest = slide.target.x;
+        end_guard(slide.guard.take(), commands);
+        slide.guard = Some(spawn_snap_strip_guard(ctx.entity, commands));
+        slide.landing = Some((env.time.elapsed() + LANDING_TIMEOUT, 0));
+        debug!(
+            "cover over strip {} landed at {}",
+            ctx.entity, slide.target.x
+        );
+    }
+}
+
+fn start_new_slide(
+    ctx: &SlideStripCtx<'_>,
+    position: IVec2,
+    has_scrolling: bool,
+    env: &mut CoverMoveEnv,
+    screen: &mut dyn CoverScreen,
+    commands: &mut Commands,
+) {
+    let Some(target) = ctx.target else {
+        return;
+    };
+    let from = position.x;
+    if target.x == from {
+        // A target where the strip rests moves nothing to cover.
+        return;
+    }
+    let refused = if !cover_enabled(&env.config) {
+        Some("switched off")
+    } else if !has_access(&env.photos) {
+        Some("capture access lost")
+    } else if !ctx.shown_here {
+        Some("strip not shown")
+    } else if has_scrolling {
+        Some("swipe")
+    } else if ctx.fullscreen {
+        Some("fullscreen")
+    } else if env.is_dragging() {
+        Some("drag")
+    } else if env.mission_control.0 {
+        Some("mission control")
+    } else if target.y != position.y {
+        Some("vertical move")
+    } else if env.layouts.0.get(&ctx.entity) != Some(&layout_print(ctx.strip, &env.windows)) {
+        // A layout that changed in this pass shows its windows where
+        // they were, not where the pictures would put them.
+        Some("layout changed")
+    } else {
+        None
+    };
+    if let Some(reason) = refused {
+        debug!("cover skipped over strip {}: {reason}", ctx.entity);
+        return;
+    }
+    let scene = match cover_scene(
+        ctx.strip,
+        ctx.display,
+        ctx.display.visible_bounds(ctx.dock),
+        position,
+        &env.windows,
+        &env.floating,
+        &env.photos,
+    ) {
+        Ok(scene) => scene,
+        Err(reason) => {
+            debug!("cover skipped over strip {}: {reason}", ctx.entity);
+            return;
+        }
+    };
+    let (pictures, area) = (scene.pictures.len(), scene.viewport);
+    screen.show(&scene);
+    env.started.0.push(ctx.display.id());
+    let mut slide = start_slide(
+        ctx.display.id(),
+        (ctx.display.bounds(), ctx.viewport, area),
+        f64::from(from),
+        0.0,
+        target,
+        &env.config,
+    );
+    slide.layout = layout_print(ctx.strip, &env.windows);
+    note_hidden(
+        &mut slide.hid,
+        ctx.strip,
+        &env.windows,
+        area,
+        target,
+        env.config.sliver_width(),
+    );
+    screen.slide(ctx.display.id(), &slide.path(), PATH_STEP);
+    debug!(
+        "cover over strip {}: {pictures} pictures, {from} to {}",
+        ctx.entity, target.x
+    );
+    commands
+        .entity(ctx.entity)
+        .insert(slide)
+        .remove::<RepositionMarker>();
+}
+
 /// Starts a cover for each eligible strip move, steers a cover whose strip
 /// gets a new target, and lands the real windows once the pictures do. A
 /// trackpad swipe that starts while the pictures slide or land takes them
 /// over where they show, on the same cover.
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "Bevy ECS system parameters; cohesive sequential logic"
-)]
 fn cover_strip_moves(
     mut strips: CoveredStrips,
-    shown_strips: ShownStrips,
-    windows: CoverWindows,
-    floating: Query<(&Window, &Unmanaged)>,
     displays: Query<(&Display, Option<&DockPosition>)>,
-    photos: Res<CoverPhotos>,
-    drag: Option<Res<DragState>>,
-    window_manager: Res<WindowManager>,
-    config: Res<Config>,
-    time: Res<Time>,
+    mut env: CoverMoveEnv,
     step: Res<AnimationStep>,
-    mission_control: Res<MissionControlActive>,
-    layouts: Res<StripLayouts>,
-    mut started: ResMut<StartedCovers>,
     screen: Option<NonSendMut<CoverScreenHandle>>,
     mut commands: Commands,
 ) {
     let Some(mut screen) = screen else {
         return;
     };
-    let dragging = drag
-        .as_ref()
-        .is_some_and(|drag| drag.held_window().is_some());
-    for (
-        entity,
-        strip,
-        mut position,
-        marker,
-        slide,
-        child,
-        active,
-        mut scrolling,
-        fullscreen,
-        morphing,
-    ) in &mut strips
+    for (entity, strip, position, marker, slide, child, active, scrolling, fullscreen, morphing) in
+        &mut strips
     {
         let target = marker.as_ref().map(|marker| marker.0);
         let fresh = marker.as_ref().is_some_and(DetectChanges::is_changed);
@@ -1341,282 +1691,40 @@ fn cover_strip_moves(
         let Ok((display, dock)) = displays.get(child.parent()) else {
             continue;
         };
-        let viewport = display.actual_display_bounds(dock, &config);
-        let shown_here = active || shows(&window_manager, display.id(), &shown_strips, entity);
-
-        if let Some(mut slide) = slide {
-            // Where the pictures show, as Core Animation draws them, which
-            // runs on while the engine stalls.
-            let showing = if slide.landing.is_none() {
-                sample(&mut slide, screen.0.as_ref(), step.secs(), time.elapsed())
-            } else {
-                // Landed, the pictures rest at the slide's target, where a
-                // swipe that starts with this frame may have moved `Position`.
-                f64::from(slide.target.x)
-            };
-            // Anything but a new target for the strip ends the cover: the
-            // windows go where the slide headed, at once. A strip no longer
-            // shown keeps where the workspace switch put it.
-            // A display or a Dock that changes under the slide ends it too,
-            // even when the strip's layout stays the same.
-            let same_place = display.id() == slide.display
-                && display.bounds() == slide.bounds
-                && viewport == slide.viewport;
-            let mut fresh = fresh;
-            if fresh && target == Some(slide.target) {
-                // The same target set again, as a Snap can, leaves the slide
-                // as it is, and a swipe that starts with it takes it over.
-                commands.entity(entity).remove::<RepositionMarker>();
-                fresh = false;
-            }
-            let turns_height = target.is_some_and(|target| fresh && target.y != position.0.y);
-            // A new target for the strip, which the slide turns to.
-            let turn = target.filter(|_| fresh && !turns_height);
-            let keeps = cover_enabled(&config)
-                && has_access(&photos)
-                && shown_here
-                && same_place
-                && !dragging
-                && !mission_control.0
-                && layout_print(&strip, &windows) == slide.layout;
-            // Only a swipe with no strip move of its own this frame takes the
-            // pictures over: a move goes to its turn or ends the cover.
-            if keeps
-                && !fresh
-                && let Some(scroll) = scrolling
-                    .as_mut()
-                    .filter(|scroll| scroll.input == ScrollInput::Gesture)
-            {
-                // A swipe that starts while the pictures slide or land takes
-                // them over where they show, on the same cover. Taking the
-                // cover down there showed the real windows at the slide's
-                // target, then jumped them to where the fingers had moved
-                // the strip.
-                end_guard(slide.guard.take(), &mut commands);
-                if slide.landing.is_none() && slide.caught.is_none() {
-                    // The swipe began from the real windows' place, but the
-                    // pictures show the strip elsewhere: the fingers move it
-                    // on from there, and it rests where the slide headed.
-                    // [`catch_slides`] does this before the scroll systems
-                    // run, unless the swipe started without it.
-                    rebase(scroll, showing, slide.target.x);
-                    position.0.x = round_px(scroll.position);
-                }
-                screen.0.place(slide.display, f64::from(position.0.x));
-                debug!(
-                    "cover over strip {entity} carries on under a swipe from {}",
-                    position.0.x
-                );
-                commands
-                    .entity(entity)
-                    .remove::<(CoverSlide, RepositionMarker)>()
-                    .insert(CoverSwipe {
-                        display: slide.display,
-                        shown: position.0.x,
-                        bounds: slide.bounds,
-                        viewport: slide.viewport,
-                        area: slide.area,
-                        hid: std::mem::take(&mut slide.hid),
-                        rest: slide.rest,
-                        layout: slide.layout,
-                    });
-                continue;
-            }
-            let ended = if !cover_enabled(&config) {
-                Some("switched off")
-            } else if !has_access(&photos) {
-                Some("capture access lost")
-            } else if !shown_here {
-                Some("strip not shown")
-            } else if !same_place {
-                Some("display or viewport changed")
-            } else if scrolling.is_some() && turn.is_none() && !turns_height {
-                Some("scroll")
-            } else if dragging {
-                Some("drag")
-            } else if mission_control.0 {
-                Some("Mission Control")
-            } else if turns_height {
-                Some("vertical move")
-            } else if layout_print(&strip, &windows) != slide.layout {
-                Some("layout changed")
-            } else {
-                None
-            };
-            if let Some(reason) = ended {
-                debug!("cover over strip {entity} ended early: {reason}");
-                // A strip moved to another display keeps where that display
-                // put it.
-                if slide.landing.is_none() && shown_here {
-                    if same_place {
-                        position.0 = slide.target;
-                        spawn_snap_strip_guard(entity, &mut commands);
-                    } else if let Some(focused) = strip_windows(&strip, &windows)
-                        .iter()
-                        .find(|window| window.focused)
-                    {
-                        // The display or the Dock changed under the slide:
-                        // its target is stale, so the layout shows the
-                        // focused window again where it now fits.
-                        commands.ensure_visible(focused.entity);
-                    }
-                }
-                end_guard(slide.guard.take(), &mut commands);
-                if !started.0.contains(&slide.display) {
-                    screen.0.hide(slide.display);
-                }
-                commands.entity(entity).remove::<CoverSlide>();
-                continue;
-            }
-            if let Some(target) = turn {
-                // A new target while the pictures slide: the slide turns
-                // there from where it shows, at the speed it has. After
-                // they land, the strip already rests at the old target.
-                // A slide shown landed has no speed left to carry on. A
-                // swipe that starts with it gives way to it, as a strip
-                // move during a covered swipe does.
-                let speed = if slide.landing.is_none() && slide.elapsed < slide.length() {
-                    slide.speed_at(slide.elapsed)
-                } else {
-                    0.0
-                };
-                let (guard, layout) = (slide.guard, slide.layout);
-                let mut hid = std::mem::take(&mut slide.hid);
-                note_hidden(
-                    &mut hid,
-                    &strip,
-                    &windows,
-                    slide.area,
-                    target,
-                    config.sliver_width(),
-                );
-                let rest = slide.rest;
-                *slide = start_slide(
-                    slide.display,
-                    (slide.bounds, slide.viewport, slide.area),
-                    showing,
-                    speed,
-                    target,
-                    &config,
-                );
-                slide.guard = guard;
-                slide.layout = layout;
-                slide.hid = hid;
-                slide.rest = rest;
-                screen.0.slide(slide.display, &slide.path(), PATH_STEP);
-                debug!("cover over strip {entity} turned to {}", target.x);
-                let mut entity_commands = commands.entity(entity);
-                entity_commands.remove::<RepositionMarker>();
-                if scrolling.is_some() {
-                    // The swipe that started with the move gives way, and
-                    // the real windows stay where they are laid out, not
-                    // where its first frame moved the strip.
-                    entity_commands.remove::<Scrolling>();
-                    position.0.x = rest;
-                }
-                continue;
-            }
-            if slide.landing.is_none() && slide.elapsed >= slide.length() {
-                // The pictures have landed: the real windows follow in one
-                // step under the cover.
-                let (area, target) = (slide.area, slide.target);
-                note_hidden(
-                    &mut slide.hid,
-                    &strip,
-                    &windows,
-                    area,
-                    target,
-                    config.sliver_width(),
-                );
-                position.0 = slide.target;
-                slide.rest = slide.target.x;
-                end_guard(slide.guard.take(), &mut commands);
-                slide.guard = Some(spawn_snap_strip_guard(entity, &mut commands));
-                slide.landing = Some((time.elapsed() + LANDING_TIMEOUT, 0));
-                debug!("cover over strip {entity} landed at {}", slide.target.x);
-            }
-            continue;
-        }
-
-        let Some(target) = target else {
-            continue;
-        };
-        let from = position.0.x;
-        if target.x == from {
-            // A target where the strip rests moves nothing to cover.
-            continue;
-        }
-        let refused = if !cover_enabled(&config) {
-            Some("switched off")
-        } else if !has_access(&photos) {
-            Some("capture access lost")
-        } else if !shown_here {
-            Some("strip not shown")
-        } else if scrolling.is_some() {
-            Some("swipe")
-        } else if fullscreen {
-            Some("fullscreen")
-        } else if dragging {
-            Some("drag")
-        } else if mission_control.0 {
-            Some("mission control")
-        } else if target.y != position.0.y {
-            Some("vertical move")
-        } else if layouts.0.get(&entity) != Some(&layout_print(&strip, &windows)) {
-            // A layout that changed in this pass shows its windows where
-            // they were, not where the pictures would put them.
-            Some("layout changed")
-        } else {
-            None
-        };
-        if let Some(reason) = refused {
-            debug!("cover skipped over strip {entity}: {reason}");
-            continue;
-        }
-        let scene = match cover_scene(
-            &strip,
+        let viewport = display.actual_display_bounds(dock, &env.config);
+        let shown_here =
+            active || shows(&env.window_manager, display.id(), &env.shown_strips, entity);
+        let ctx = SlideStripCtx {
+            entity,
+            strip: &strip,
             display,
-            display.visible_bounds(dock),
-            position.0,
-            &windows,
-            &floating,
-            &photos,
-        ) {
-            Ok(scene) => scene,
-            Err(reason) => {
-                debug!("cover skipped over strip {entity}: {reason}");
-                continue;
-            }
+            dock,
+            viewport,
+            target,
+            fresh,
+            shown_here,
+            fullscreen,
         };
-        let (pictures, area) = (scene.pictures.len(), scene.viewport);
-        screen.0.show(&scene);
-        started.0.push(display.id());
-        let mut slide = start_slide(
-            display.id(),
-            (display.bounds(), viewport, area),
-            f64::from(from),
-            0.0,
-            target,
-            &config,
-        );
-        slide.layout = layout_print(&strip, &windows);
-        note_hidden(
-            &mut slide.hid,
-            &strip,
-            &windows,
-            area,
-            target,
-            config.sliver_width(),
-        );
-        screen.0.slide(display.id(), &slide.path(), PATH_STEP);
-        debug!(
-            "cover over strip {entity}: {pictures} pictures, {from} to {}",
-            target.x
-        );
-        commands
-            .entity(entity)
-            .insert(slide)
-            .remove::<RepositionMarker>();
+        if let Some(mut slide) = slide {
+            update_active_slide(
+                &ctx,
+                &mut slide,
+                position,
+                scrolling,
+                (step.secs(), &env),
+                &mut *screen.0,
+                &mut commands,
+            );
+        } else {
+            start_new_slide(
+                &ctx,
+                position.0,
+                scrolling.is_some(),
+                &mut env,
+                &mut *screen.0,
+                &mut commands,
+            );
+        }
     }
 }
 
@@ -1736,43 +1844,29 @@ fn start_slide(
 /// frame the layout committed it to, or once it has waited
 /// [`LANDING_TIMEOUT`]. A write can return before its app shows the new
 /// frame, so the cover came down over a window still where it was.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
 fn lift_covers(
     mut strips: Query<(Entity, &LayoutStrip, &mut CoverSlide)>,
-    windows: CoverWindows,
-    frames: Query<(&Window, &Position, &Bounds, Has<EdgeSlice>)>,
-    shown_frames: Option<Res<ShownFrames>>,
-    config: Res<Config>,
-    time: Res<Time>,
+    env: resize::LiftCoverEnv,
     screen: Option<NonSendMut<CoverScreenHandle>>,
     mut commands: Commands,
 ) {
     let Some(mut screen) = screen else {
         return;
     };
-    let sliver = config.sliver_width();
-    let now = time.elapsed();
     for (entity, strip, mut slide) in &mut strips {
         let Some((deadline, settled)) = slide.landing else {
             continue;
         };
-        if let Some(settled) = resize::check_landing(
-            "cover over strip",
+        let check = resize::LandingCheck {
+            label: "cover over strip",
             entity,
             strip,
-            slide.area,
-            &slide.hid,
+            area: slide.area,
+            hid: &slide.hid,
             deadline,
             settled,
-            now,
-            sliver,
-            &windows,
-            &frames,
-            shown_frames.as_deref(),
-        ) {
+        };
+        if let Some(settled) = resize::check_landing(check, &env) {
             slide.landing = Some((deadline, settled));
         } else {
             screen.0.hide(slide.display);
@@ -1853,42 +1947,286 @@ type SwipedStrips<'w, 's> = Query<
     (With<LayoutStrip>, Without<Window>),
 >;
 
+struct SwipeStripCtx<'a> {
+    entity: Entity,
+    strip: &'a LayoutStrip,
+    display: &'a Display,
+    dock: Option<&'a DockPosition>,
+    shown_here: bool,
+    blocked_start: bool,
+}
+
+fn handoff_swipe_to_slide(
+    ctx: &SwipeStripCtx<'_>,
+    swipe: &mut CoverSwipe,
+    position: &mut Position,
+    scrolling: Option<&Scrolling>,
+    target: IVec2,
+    env: &CoverMoveEnv,
+    (screen, commands): (&mut dyn CoverScreen, &mut Commands),
+) {
+    let from = f64::from(position.0.x);
+    let viewport = ctx.display.actual_display_bounds(ctx.dock, &env.config);
+    // The pictures carry on at the speed the strip had, so the
+    // slide does not start from rest.
+    let speed = scrolling.map_or(0.0, |scrolling| {
+        scroll::strip_speed(
+            scrolling,
+            f64::from(ctx.display.bounds().width()),
+            &env.config,
+        )
+    });
+    let mut slide = start_slide(
+        swipe.display,
+        (ctx.display.bounds(), viewport, swipe.area),
+        from,
+        speed,
+        target,
+        &env.config,
+    );
+    slide.layout = swipe.layout;
+    slide.hid = std::mem::take(&mut swipe.hid);
+    note_hidden(
+        &mut slide.hid,
+        ctx.strip,
+        &env.windows,
+        swipe.area,
+        target,
+        env.config.sliver_width(),
+    );
+    // The real windows wait where the swipe found them until the
+    // slide lands, not where the fingers last took the strip.
+    slide.rest = swipe.rest;
+    position.0.x = swipe.rest;
+    screen.slide(swipe.display, &slide.path(), PATH_STEP);
+    debug!(
+        "cover over swiped strip {} slides on from {from} to {}",
+        ctx.entity, target.x
+    );
+    commands
+        .entity(ctx.entity)
+        .remove::<(CoverSwipe, RepositionMarker, Scrolling)>()
+        .insert(slide);
+}
+
+fn finish_or_abort_swipe(
+    ctx: &SwipeStripCtx<'_>,
+    swipe: &mut CoverSwipe,
+    mut position: bevy::ecs::world::Mut<'_, Position>,
+    ended: Option<&'static str>,
+    stopped: bool,
+    env: &CoverMoveEnv,
+    (screen, commands): (&mut dyn CoverScreen, &mut Commands),
+) {
+    // The swipe has landed, or the cover cannot stay: the real
+    // windows take their places in one step.
+    let guard = spawn_snap_strip_guard(ctx.entity, commands);
+    position.set_changed();
+    let mut entity_commands = commands.entity(ctx.entity);
+    entity_commands.remove::<CoverSwipe>();
+    if stopped {
+        entity_commands.remove::<Scrolling>();
+    }
+    if let Some(reason) = ended {
+        debug!(
+            "cover over swiped strip {} ended early: {reason}",
+            ctx.entity
+        );
+        if !env.started.0.contains(&swipe.display) {
+            screen.hide(swipe.display);
+        }
+        return;
+    }
+    screen.place(swipe.display, f64::from(position.0.x));
+    let mut hid = std::mem::take(&mut swipe.hid);
+    note_hidden(
+        &mut hid,
+        ctx.strip,
+        &env.windows,
+        swipe.area,
+        position.0,
+        env.config.sliver_width(),
+    );
+    entity_commands.insert(CoverSlide {
+        display: swipe.display,
+        from: f64::from(position.0.x),
+        target: position.0,
+        entry: 0.0,
+        elapsed: 0.0,
+        duration: 0.0,
+        landing: Some((env.time.elapsed() + LANDING_TIMEOUT, 0)),
+        guard: Some(guard),
+        bounds: ctx.display.bounds(),
+        viewport: ctx.display.actual_display_bounds(ctx.dock, &env.config),
+        area: swipe.area,
+        hid,
+        caught: None,
+        rest: position.0.x,
+        sampled: None,
+        counted: 0.0,
+        layout: swipe.layout,
+    });
+    debug!(
+        "cover over swiped strip {} landed at {}",
+        ctx.entity, position.0.x
+    );
+}
+
+fn update_active_swipe(
+    ctx: &SwipeStripCtx<'_>,
+    swipe: &mut CoverSwipe,
+    mut position: bevy::ecs::world::Mut<'_, Position>,
+    scrolling: Option<&Scrolling>,
+    marker: Option<Ref<'_, RepositionMarker>>,
+    env: &CoverMoveEnv,
+    (screen, commands): (&mut dyn CoverScreen, &mut Commands),
+) {
+    let has_marker = marker.as_ref().is_some_and(DetectChanges::is_changed);
+    let moved = has_marker && marker.as_ref().is_some_and(|marker| marker.0 != position.0);
+    let goes_on = scrolling.is_some_and(|scrolling| {
+        scrolling.is_user_swiping
+            || scrolling
+                .settle
+                .is_some_and(|target| round_px(target) == position.0.x)
+    });
+    let stopped = has_marker && !moved && !goes_on;
+    if has_marker && !moved {
+        commands.entity(ctx.entity).remove::<RepositionMarker>();
+    }
+    let same_place = ctx.display.bounds() == swipe.bounds
+        && ctx.display.actual_display_bounds(ctx.dock, &env.config) == swipe.viewport;
+    let ended = if !cover_enabled(&env.config) {
+        Some("switched off")
+    } else if !has_access(&env.photos) {
+        Some("capture access lost")
+    } else if !ctx.shown_here {
+        Some("strip not shown")
+    } else if !same_place {
+        Some("display or viewport changed")
+    } else if env.is_dragging() {
+        Some("drag")
+    } else if env.mission_control.0 {
+        Some("Mission Control")
+    } else if layout_print(ctx.strip, &env.windows) != swipe.layout {
+        Some("layout changed")
+    } else if moved {
+        Some("strip move")
+    } else {
+        None
+    };
+    if ended == Some("strip move")
+        && let Some(marker) = marker.as_ref()
+        && marker.0.y == position.0.y
+    {
+        handoff_swipe_to_slide(
+            ctx,
+            swipe,
+            &mut position,
+            scrolling,
+            marker.0,
+            env,
+            (screen, commands),
+        );
+        return;
+    }
+    if ended.is_some() || scrolling.is_none() || stopped {
+        finish_or_abort_swipe(
+            ctx,
+            swipe,
+            position,
+            ended,
+            stopped,
+            env,
+            (screen, commands),
+        );
+        return;
+    }
+    if swipe.shown != position.0.x {
+        swipe.shown = position.0.x;
+        screen.place(swipe.display, f64::from(position.0.x));
+    }
+}
+
+fn start_new_swipe(
+    ctx: &SwipeStripCtx<'_>,
+    position: IVec2,
+    scrolling: Option<&Scrolling>,
+    env: &mut CoverMoveEnv,
+    screen: &mut dyn CoverScreen,
+    commands: &mut Commands,
+) {
+    if ctx.blocked_start
+        || !cover_enabled(&env.config)
+        || !has_access(&env.photos)
+        || !ctx.shown_here
+        || env.is_dragging()
+        || env.mission_control.0
+        || env.layouts.0.get(&ctx.entity) != Some(&layout_print(ctx.strip, &env.windows))
+    {
+        return;
+    }
+    let scene = match cover_scene(
+        ctx.strip,
+        ctx.display,
+        ctx.display.visible_bounds(ctx.dock),
+        position,
+        &env.windows,
+        &env.floating,
+        &env.photos,
+    ) {
+        Ok(scene) => scene,
+        Err(reason) => {
+            debug!("cover skipped over swiped strip {}: {reason}", ctx.entity);
+            return;
+        }
+    };
+    let (pictures, area) = (scene.pictures.len(), scene.viewport);
+    screen.show(&scene);
+    env.started.0.push(ctx.display.id());
+    debug!(
+        "cover over swiped strip {}: {pictures} pictures",
+        ctx.entity
+    );
+    let mut hid = Vec::new();
+    note_hidden(
+        &mut hid,
+        ctx.strip,
+        &env.windows,
+        area,
+        position,
+        env.config.sliver_width(),
+    );
+    commands.entity(ctx.entity).insert(CoverSwipe {
+        display: ctx.display.id(),
+        shown: position.x,
+        bounds: ctx.display.bounds(),
+        viewport: ctx.display.actual_display_bounds(ctx.dock, &env.config),
+        area,
+        hid,
+        // Where the strip was when the fingers moved it first.
+        rest: scrolling.map_or(position.x, |scrolling| round_px(scrolling.origin)),
+        layout: layout_print(ctx.strip, &env.windows),
+    });
+}
+
 /// Puts a trackpad swipe under the cover when it starts with every picture
 /// of its strip ready, moves the pictures with the strip, and lands the
 /// real windows in one step once the swipe settles. Modifier-scroll stays
 /// uncovered: the wheel scrolls in steps that real windows follow well.
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "Bevy ECS system parameters; cohesive sequential logic"
-)]
 fn cover_swipes(
     mut strips: SwipedStrips,
-    shown_strips: ShownStrips,
-    windows: CoverWindows,
-    floating: Query<(&Window, &Unmanaged)>,
     displays: Query<(&Display, Option<&DockPosition>)>,
-    photos: Res<CoverPhotos>,
-    drag: Option<Res<DragState>>,
-    window_manager: Res<WindowManager>,
-    config: Res<Config>,
-    time: Res<Time>,
-    mission_control: Res<MissionControlActive>,
-    layouts: Res<StripLayouts>,
+    mut env: CoverMoveEnv,
     screen: Option<NonSendMut<CoverScreenHandle>>,
-    mut started: ResMut<StartedCovers>,
     mut commands: Commands,
 ) {
     let Some(mut screen) = screen else {
         return;
     };
-    let dragging = drag
-        .as_ref()
-        .is_some_and(|drag| drag.held_window().is_some());
     for (
         entity,
         strip,
-        mut position,
+        position,
         scrolling,
         swipe,
         marker,
@@ -1908,212 +2246,37 @@ fn cover_swipes(
         let Ok((display, dock)) = displays.get(child.parent()) else {
             continue;
         };
-        let shown_here = active || shows(&window_manager, display.id(), &shown_strips, entity);
-        if let Some(mut swipe) = swipe {
-            // A strip move that arrives during the swipe, such as a key or a
-            // press on a picture, ends the cover, as does a display or Dock
-            // that changes under it, or Mission Control. A move to where the
-            // strip already is moves nothing while the fingers drive the
-            // strip or its settle heads there: the swipe goes on. Otherwise
-            // it stops the strip where it is, as it stops one without the
-            // cover, and the swipe lands there.
-            let marked = marker.as_ref().is_some_and(DetectChanges::is_changed);
-            let moved = marked && marker.as_ref().is_some_and(|marker| marker.0 != position.0);
-            let goes_on = scrolling.as_ref().is_some_and(|scrolling| {
-                scrolling.is_user_swiping
-                    || scrolling
-                        .settle
-                        .is_some_and(|target| round_px(target) == position.0.x)
-            });
-            let stopped = marked && !moved && !goes_on;
-            if marked && !moved {
-                commands.entity(entity).remove::<RepositionMarker>();
-            }
-            let same_place = display.bounds() == swipe.bounds
-                && display.actual_display_bounds(dock, &config) == swipe.viewport;
-            let ended = if !cover_enabled(&config) {
-                Some("switched off")
-            } else if !has_access(&photos) {
-                Some("capture access lost")
-            } else if !shown_here {
-                Some("strip not shown")
-            } else if !same_place {
-                Some("display or viewport changed")
-            } else if dragging {
-                Some("drag")
-            } else if mission_control.0 {
-                Some("Mission Control")
-            } else if layout_print(&strip, &windows) != swipe.layout {
-                Some("layout changed")
-            } else if moved {
-                Some("strip move")
-            } else {
-                None
-            };
-            // A strip move that arrives during the swipe, such as the one
-            // that brings the newly focused column into view, carries the
-            // pictures on to where it heads. Taking the cover down there
-            // showed the real windows where the swipe began, then the
-            // desktop between them as each app moved its window.
-            if ended == Some("strip move")
-                && let Some(marker) = marker.as_ref()
-                && marker.0.y == position.0.y
-            {
-                let from = f64::from(position.0.x);
-                let viewport = display.actual_display_bounds(dock, &config);
-                // The pictures carry on at the speed the strip had, so the
-                // slide does not start from rest.
-                let speed = scrolling.as_ref().map_or(0.0, |scrolling| {
-                    scroll::strip_speed(scrolling, f64::from(display.bounds().width()), &config)
-                });
-                let mut slide = start_slide(
-                    swipe.display,
-                    (display.bounds(), viewport, swipe.area),
-                    from,
-                    speed,
-                    marker.0,
-                    &config,
-                );
-                slide.layout = swipe.layout;
-                slide.hid = std::mem::take(&mut swipe.hid);
-                note_hidden(
-                    &mut slide.hid,
-                    &strip,
-                    &windows,
-                    swipe.area,
-                    marker.0,
-                    config.sliver_width(),
-                );
-                // The real windows wait where the swipe found them until the
-                // slide lands, not where the fingers last took the strip.
-                slide.rest = swipe.rest;
-                position.0.x = swipe.rest;
-                screen.0.slide(swipe.display, &slide.path(), PATH_STEP);
-                debug!(
-                    "cover over swiped strip {entity} slides on from {from} to {}",
-                    marker.0.x
-                );
-                commands
-                    .entity(entity)
-                    .remove::<(CoverSwipe, RepositionMarker, Scrolling)>()
-                    .insert(slide);
-                continue;
-            }
-            let aborted = ended.is_some();
-            if aborted || scrolling.is_none() || stopped {
-                // The swipe has landed, or the cover cannot stay: the real
-                // windows take their places in one step.
-                let guard = spawn_snap_strip_guard(entity, &mut commands);
-                position.set_changed();
-                let mut entity_commands = commands.entity(entity);
-                entity_commands.remove::<CoverSwipe>();
-                if stopped {
-                    entity_commands.remove::<Scrolling>();
-                }
-                if let Some(reason) = ended {
-                    debug!("cover over swiped strip {entity} ended early: {reason}");
-                    if !started.0.contains(&swipe.display) {
-                        screen.0.hide(swipe.display);
-                    }
-                } else {
-                    screen.0.place(swipe.display, f64::from(position.0.x));
-                    let mut hid = std::mem::take(&mut swipe.hid);
-                    note_hidden(
-                        &mut hid,
-                        &strip,
-                        &windows,
-                        swipe.area,
-                        position.0,
-                        config.sliver_width(),
-                    );
-                    entity_commands.insert(CoverSlide {
-                        display: swipe.display,
-                        from: f64::from(position.0.x),
-                        target: position.0,
-                        entry: 0.0,
-                        elapsed: 0.0,
-                        duration: 0.0,
-                        landing: Some((time.elapsed() + LANDING_TIMEOUT, 0)),
-                        guard: Some(guard),
-                        bounds: display.bounds(),
-                        viewport: display.actual_display_bounds(dock, &config),
-                        area: swipe.area,
-                        hid,
-                        caught: None,
-                        rest: position.0.x,
-                        sampled: None,
-                        counted: 0.0,
-                        layout: swipe.layout,
-                    });
-                    let x = position.0.x;
-                    debug!("cover over swiped strip {entity} landed at {x}");
-                }
-                continue;
-            }
-            if swipe.shown != position.0.x {
-                swipe.shown = position.0.x;
-                screen.0.place(swipe.display, f64::from(position.0.x));
-            }
-            continue;
-        }
-
-        // A strip move on its way takes the strip: a swipe that starts with
-        // it gets no cover, which would hold the move back until it lands.
+        let shown_here =
+            active || shows(&env.window_manager, display.id(), &env.shown_strips, entity);
         let moving = marker.as_ref().is_some_and(|marker| marker.0 != position.0);
-        if sliding
-            || morphing
-            || moving
-            || !cover_enabled(&config)
-            || !has_access(&photos)
-            || !shown_here
-            || fullscreen
-            || dragging
-            || mission_control.0
-            || layouts.0.get(&entity) != Some(&layout_print(&strip, &windows))
-        {
-            continue;
-        }
-        let scene = match cover_scene(
-            &strip,
+        let ctx = SwipeStripCtx {
+            entity,
+            strip: &strip,
             display,
-            display.visible_bounds(dock),
-            position.0,
-            &windows,
-            &floating,
-            &photos,
-        ) {
-            Ok(scene) => scene,
-            Err(reason) => {
-                debug!("cover skipped over swiped strip {entity}: {reason}");
-                continue;
-            }
+            dock,
+            shown_here,
+            blocked_start: sliding || morphing || moving || fullscreen,
         };
-        let (pictures, area) = (scene.pictures.len(), scene.viewport);
-        screen.0.show(&scene);
-        started.0.push(display.id());
-        debug!("cover over swiped strip {entity}: {pictures} pictures");
-        let mut hid = Vec::new();
-        note_hidden(
-            &mut hid,
-            &strip,
-            &windows,
-            area,
-            position.0,
-            config.sliver_width(),
-        );
-        commands.entity(entity).insert(CoverSwipe {
-            display: display.id(),
-            shown: position.0.x,
-            bounds: display.bounds(),
-            viewport: display.actual_display_bounds(dock, &config),
-            area,
-            hid,
-            // Where the strip was when the fingers moved it first.
-            rest: scrolling
-                .as_ref()
-                .map_or(position.0.x, |scrolling| round_px(scrolling.origin)),
-            layout: layout_print(&strip, &windows),
-        });
+        if let Some(mut swipe) = swipe {
+            update_active_swipe(
+                &ctx,
+                &mut swipe,
+                position,
+                scrolling.as_deref(),
+                marker,
+                &env,
+                (&mut *screen.0, &mut commands),
+            );
+        } else {
+            start_new_swipe(
+                &ctx,
+                position.0,
+                scrolling.as_deref(),
+                &mut env,
+                &mut *screen.0,
+                &mut commands,
+            );
+        }
     }
 }
 
@@ -2123,43 +2286,50 @@ pub type UnderCover = Or<(With<CoverSlide>, With<CoverSwipe>, With<CoverMorph>)>
 /// Every strip under a cover that a move or a swipe put up.
 type MovingCovers<'w, 's> = Query<'w, 's, (), Or<(With<CoverSlide>, With<CoverSwipe>)>>;
 
+#[derive(SystemParam)]
+struct RefreshCoverEnv<'w, 's> {
+    shown_strips: ShownStrips<'w, 's>,
+    windows: CoverWindows<'w, 's>,
+    all_windows: Query<'w, 's, &'static Window>,
+    displays: Query<'w, 's, &'static Display>,
+    window_manager: Res<'w, WindowManager>,
+    photos: ResMut<'w, CoverPhotos>,
+    config: Res<'w, Config>,
+    time: Res<'w, Time>,
+}
+
 /// Asks for the next picture the cover needs, one at a time: a missing or
 /// outgrown one first, then the desktop, then the focused window, then the
 /// oldest.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
 fn refresh_cover_photos(
-    shown_strips: ShownStrips,
     moves: MovingCovers,
     mut morphs: Query<&mut resize::CoverMorph>,
-    windows: CoverWindows,
-    all_windows: Query<&Window>,
-    displays: Query<&Display>,
-    window_manager: Res<WindowManager>,
-    mut photos: ResMut<CoverPhotos>,
-    config: Res<Config>,
-    time: Res<Time>,
+    mut env: RefreshCoverEnv,
     screen: Option<NonSendMut<CoverScreenHandle>>,
 ) {
     let Some(mut screen) = screen else {
         return;
     };
-    let now = time.elapsed();
-    let config_changed = std::mem::take(&mut photos.config_reloaded);
+    let now = env.time.elapsed();
+    let config_changed = std::mem::take(&mut env.photos.config_reloaded);
     if config_changed {
-        photos.checked_at = None;
+        env.photos.checked_at = None;
     }
-    check_access(&mut photos, &config, config_changed, screen.0.as_ref(), now);
-    if photos.access != Access::Allowed || !cover_enabled(&config) {
+    check_access(
+        &mut env.photos,
+        &env.config,
+        config_changed,
+        screen.0.as_ref(),
+        now,
+    );
+    if env.photos.access != Access::Allowed || !cover_enabled(&env.config) {
         // A resize's cover forgets the fresh pictures it asked for or holds
         // until its frame fits, as the kept ones go.
         for mut morph in &mut morphs {
             morph.clear_pending();
         }
-        if !photos.is_clear() {
-            photos.clear();
+        if !env.photos.is_clear() {
+            env.photos.clear();
             screen.0.forget(None);
         }
         return;
@@ -2168,38 +2338,40 @@ fn refresh_cover_photos(
         // A capture now would cost the slide frames.
         return;
     }
-    if let Some(asked) = &photos.asked {
+    if let Some(asked) = &env.photos.asked {
         if now.saturating_sub(asked.at) < ASK_TIMEOUT {
             return;
         }
         let subject = asked.subject;
-        if !photos.timed_out.insert(subject) {
-            photos.timed_out.remove(&subject);
-            photos.failed_until.insert(subject, now + FAILED_RETRY);
+        if !env.photos.timed_out.insert(subject) {
+            env.photos.timed_out.remove(&subject);
+            env.photos.failed_until.insert(subject, now + FAILED_RETRY);
         }
     }
-    photos.asked = None;
-    let alive = all_windows
+    env.photos.asked = None;
+    let alive = env
+        .all_windows
         .iter()
         .map(|window| window.id())
         .collect::<Vec<_>>();
-    forget_closed_windows(&alive, &mut photos, screen.0.as_mut());
+    forget_closed_windows(&alive, &mut env.photos, screen.0.as_mut());
 
     // The strip each display shows, so every display's next move is ready.
-    let rows = displays
+    let rows = env
+        .displays
         .iter()
         .filter_map(|display| {
-            let entity = shown_strip(&window_manager, display.id(), shown_strips.iter())?;
-            let (_, strip, _) = shown_strips.get(entity).ok()?;
+            let entity = shown_strip(&env.window_manager, display.id(), env.shown_strips.iter())?;
+            let (_, strip, _) = env.shown_strips.get(entity).ok()?;
             Some((display, strip))
         })
         .collect::<Vec<_>>();
-    let Some(want) = next_picture(&rows, &windows, &photos, now) else {
+    let Some(want) = next_picture(&rows, &env.windows, &env.photos, now) else {
         return;
     };
-    photos.generation = photos.generation.wrapping_add(1);
-    let generation = photos.generation;
-    photos.supersede(want.subject);
+    env.photos.generation = env.photos.generation.wrapping_add(1);
+    let generation = env.photos.generation;
+    env.photos.supersede(want.subject);
     match want.subject {
         CoverSubject::Window(id) => {
             screen
@@ -2213,10 +2385,10 @@ fn refresh_cover_photos(
         }
     }
     let title_epoch = match want.subject {
-        CoverSubject::Window(id) => photos.title_epoch(id),
+        CoverSubject::Window(id) => env.photos.title_epoch(id),
         CoverSubject::Desktop(_) => 0,
     };
-    photos.asked = Some(Asked {
+    env.photos.asked = Some(Asked {
         subject: want.subject,
         generation,
         at: now,

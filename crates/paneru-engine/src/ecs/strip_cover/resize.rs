@@ -25,7 +25,7 @@ use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::query::{Has, With, Without};
 use bevy::ecs::resource::Resource;
-use bevy::ecs::system::{Commands, Local, NonSendMut, Query, Res, ResMut};
+use bevy::ecs::system::{Commands, Local, NonSendMut, Query, Res, ResMut, SystemParam};
 use bevy::ecs::world::{Mut, Ref};
 use bevy::math::{IRect, IVec2};
 use bevy::time::Time;
@@ -471,32 +471,496 @@ fn snap(
     spawn_snap_strip_guard(strip, commands)
 }
 
+#[derive(SystemParam)]
+pub(super) struct CoverResizeEnv<'w, 's> {
+    shown_strips: ShownStrips<'w, 's>,
+    windows: CoverWindows<'w, 's>,
+    floating: Query<'w, 's, (&'static Window, &'static Unmanaged)>,
+    photos: ResMut<'w, CoverPhotos>,
+    resting: Res<'w, RestingStrips>,
+    drag: Option<Res<'w, DragState>>,
+    window_manager: Res<'w, WindowManager>,
+    config: Res<'w, Config>,
+    time: Res<'w, Time>,
+    step: Res<'w, AnimationStep>,
+    mission_control: Res<'w, MissionControlActive>,
+    started: ResMut<'w, StartedCovers>,
+}
+
+impl CoverResizeEnv<'_, '_> {
+    fn is_dragging(&self) -> bool {
+        self.drag
+            .as_ref()
+            .is_some_and(|drag| drag.held_window().is_some())
+    }
+}
+
+struct MorphStripCtx<'a> {
+    entity: Entity,
+    display: &'a Display,
+    dock: Option<&'a DockPosition>,
+    viewport: IRect,
+    target: IVec2,
+    row: Vec<StripWindow>,
+    maximize_target: Option<Entity>,
+    shown_here: bool,
+    scrolling: bool,
+    blocked_start: Option<&'static str>,
+}
+
+fn turn_active_morph(
+    ctx: &MorphStripCtx<'_>,
+    morph: &mut CoverMorph,
+    position: &mut Mut<Position>,
+    prev_frames: &[Reframe],
+    heading: &[(Entity, WinID, IRect)],
+    env: &mut CoverResizeEnv,
+    (screen, commands): (&mut dyn CoverScreen, &mut Commands),
+) {
+    // New frames while covered, such as another resize, maximize,
+    // or focus move: the pictures turn there from where they show,
+    // at the speed they have, and the real windows go at once.
+    let (share, rate) = morph.progress();
+    let shown = prev_frames
+        .iter()
+        .map(|frame| frame.at(share))
+        .collect::<Vec<_>>();
+    let duration = ease::duration(&env.config);
+    let entry = turn_entry(prev_frames, &shown, heading, rate, duration);
+    // Drop any pending fresh-picture ask (and any reply that
+    // arrived in this frame's Events pass) whose window changed
+    // its target size on this turn.
+    morph
+        .refresh_ask
+        .retain(|&(win_entity, ask_size, generation)| {
+            let unchanged = heading
+                .iter()
+                .find(|&&(e, _, _)| e == win_entity)
+                .is_some_and(|&(_, _, to)| to.size() == ask_size);
+            if !unchanged {
+                env.photos
+                    .morph_asked
+                    .retain(|asked| asked.generation != generation);
+                env.photos
+                    .morph_replies
+                    .retain(|reply| reply.generation != generation);
+            }
+            unchanged
+        });
+    morph.pending_unveil.retain(|&(win_entity, _, size, _)| {
+        heading
+            .iter()
+            .find(|&&(e, _, _)| e == win_entity)
+            .is_some_and(|&(_, _, to)| to.size() == size)
+    });
+    // Drop any in-flight background or morph capture for windows
+    // whose size is changing on this turn, so a capture taken at
+    // the old size cannot land after `snap` resizes the window.
+    for (frame, &(.., to)) in prev_frames.iter().zip(heading) {
+        if frame.to.size() != to.size() {
+            env.photos.supersede(CoverSubject::Window(frame.id));
+        }
+    }
+    morph.frames = heading
+        .iter()
+        .zip(shown)
+        .map(|(&(entity, id, to), from)| Reframe {
+            entity,
+            id,
+            from,
+            to,
+        })
+        .collect();
+    morph.note_hidden();
+    // The frames head elsewhere, onto pictures.
+    morph.open.clear();
+    morph.entry = entry;
+    morph.elapsed = 0.0;
+    morph.counted = 0.0;
+    morph.duration = duration;
+    morph.stage = if morph.frames.iter().all(|frame| frame.from == frame.to) {
+        Stage::Landing {
+            deadline: env.time.elapsed() + LANDING_TIMEOUT,
+            settled: 0,
+        }
+    } else {
+        Stage::Moving
+    };
+    let guard = morph.guard.take();
+    morph.guard = Some(snap(
+        ctx.entity, position, ctx.target, &ctx.row, guard, commands,
+    ));
+    head_pictures(morph, screen, &env.photos, env.time.elapsed(), &[]);
+    screen.morph(morph.display, &morph.sent(), &morph.shares(), PATH_STEP);
+    debug!("cover over resized strip {} turned", ctx.entity);
+}
+
+fn active_morph_end_reason(
+    ctx: &MorphStripCtx<'_>,
+    morph: &CoverMorph,
+    env: &CoverResizeEnv,
+    prev_frames: &[Reframe],
+    heading: &[(Entity, WinID, IRect)],
+) -> Option<&'static str> {
+    let maximize_morph = ctx.maximize_target.is_some();
+    let same_windows = ctx.row.len() == morph.frames.len()
+        && if maximize_morph {
+            ctx.row.iter().all(|window| {
+                morph
+                    .frames
+                    .iter()
+                    .any(|frame| frame.entity == window.entity)
+            })
+        } else {
+            ctx.row
+                .iter()
+                .zip(&morph.frames)
+                .all(|(window, frame)| window.entity == frame.entity)
+        };
+    if !cover_enabled(&env.config) {
+        Some("switched off")
+    } else if !has_access(&env.photos) {
+        Some("capture access lost")
+    } else if !ctx.shown_here {
+        Some("strip not shown")
+    } else if ctx.display.id() != morph.display
+        || ctx.display.bounds() != morph.bounds
+        || ctx.viewport != morph.viewport
+    {
+        Some("display or viewport changed")
+    } else if ctx.scrolling {
+        Some("scroll")
+    } else if env.is_dragging() {
+        Some("drag")
+    } else if env.mission_control.0 {
+        Some("Mission Control")
+    } else if !same_windows || prev_frames.len() != heading.len() {
+        Some("windows changed")
+    } else if ctx.row.iter().any(|window| window.tabbed) {
+        Some("tabbed windows")
+    } else if !maximize_morph && ctx.row.iter().any(StripWindow::turns_height) {
+        Some("height changes")
+    } else if ctx.row.iter().any(StripWindow::asks_refused_width) {
+        Some("a width the window refused before")
+    } else if !maximize_morph
+        && heading
+            .iter()
+            .zip(prev_frames)
+            .any(|((.., to), frame)| !same_rows(*to, frame.to))
+    {
+        Some("a window moves up or down")
+    } else {
+        None
+    }
+}
+
+fn update_active_morph(
+    ctx: &MorphStripCtx<'_>,
+    morph: &mut CoverMorph,
+    position: &mut Mut<Position>,
+    env: &mut CoverResizeEnv,
+    screen: &mut dyn CoverScreen,
+    commands: &mut Commands,
+) {
+    if morph.stage == Stage::Moving {
+        morph.counted += env.step.secs();
+        // Core Animation runs on while the engine stalls, so the
+        // morph's clock is where the screen shows it.
+        morph.elapsed = match screen.morph_share(morph.display) {
+            Some(share) if morph.counted < morph.length() + SHOWN_GRACE => {
+                if share >= 1.0 {
+                    morph.length()
+                } else {
+                    morph.phase_of(share)
+                }
+            }
+            _ => morph.counted,
+        };
+    }
+    let heading = headings(&ctx.row, ctx.target);
+    let prev_frames = heading
+        .iter()
+        .filter_map(|&(win_entity, ..)| {
+            morph
+                .frames
+                .iter()
+                .find(|frame| frame.entity == win_entity)
+                .copied()
+        })
+        .collect::<Vec<_>>();
+    if let Some(reason) = active_morph_end_reason(ctx, morph, env, &prev_frames, &heading) {
+        // The real windows are where the layout put them already, or
+        // ease on from there.
+        debug!(
+            "cover over resized strip {} ended early: {reason}",
+            ctx.entity
+        );
+        for &(_, _, generation) in &morph.refresh_ask {
+            env.photos
+                .morph_asked
+                .retain(|asked| asked.generation != generation);
+            env.photos
+                .morph_replies
+                .retain(|reply| reply.generation != generation);
+        }
+        end_guard(morph.guard.take(), commands);
+        if !env.started.0.contains(&morph.display) {
+            screen.hide(morph.display);
+        }
+        commands.entity(ctx.entity).remove::<CoverMorph>();
+        return;
+    }
+    if heading
+        .iter()
+        .zip(&prev_frames)
+        .any(|((.., to), frame)| *to != frame.to)
+    {
+        turn_active_morph(
+            ctx,
+            morph,
+            position,
+            &prev_frames,
+            &heading,
+            env,
+            (screen, commands),
+        );
+        return;
+    }
+    if morph.stage == Stage::Moving && morph.elapsed >= morph.length() {
+        debug!("cover over resized strip {} landed", ctx.entity);
+        morph.stage = Stage::Landing {
+            deadline: env.time.elapsed() + LANDING_TIMEOUT,
+            settled: 0,
+        };
+    }
+}
+
+struct PreparedMorph {
+    frames: Vec<Reframe>,
+    matched_rest: Vec<IRect>,
+    rest_origin: IVec2,
+}
+
+fn prepare_new_morph_frames(
+    ctx: &MorphStripCtx<'_>,
+    env: &CoverResizeEnv,
+) -> Result<PreparedMorph, Option<&'static str>> {
+    let maximize_morph = ctx.maximize_target.is_some();
+    if !cover_enabled(&env.config) {
+        return Err(Some("switched off"));
+    }
+    if !has_access(&env.photos) {
+        return Err(Some("capture access lost"));
+    }
+    if !ctx.shown_here {
+        return Err(Some("strip not shown"));
+    }
+    if let Some(reason) = ctx.blocked_start {
+        return Err(Some(reason));
+    }
+    if env.is_dragging() {
+        return Err(Some("drag"));
+    }
+    if env.mission_control.0 {
+        return Err(Some("Mission Control"));
+    }
+    if !maximize_morph && ctx.row.iter().any(StripWindow::turns_height) {
+        return Err(Some("height changes"));
+    }
+    if ctx.row.iter().any(StripWindow::asks_refused_width) {
+        return Err(Some("a width the window refused before"));
+    }
+    let Some(rest) = env.resting.0.get(&ctx.entity) else {
+        return Err(Some("it did not rest"));
+    };
+    let same_windows = rest.frames.len() == ctx.row.len()
+        && if maximize_morph {
+            ctx.row.iter().all(|window| {
+                rest.frames
+                    .iter()
+                    .any(|(rested, _)| *rested == window.entity)
+            })
+        } else {
+            rest.frames
+                .iter()
+                .zip(&ctx.row)
+                .all(|((rested, _), window)| *rested == window.entity)
+        };
+    let matched_rest = ctx
+        .row
+        .iter()
+        .filter_map(|window| {
+            rest.frames
+                .iter()
+                .find(|(rested, _)| *rested == window.entity)
+                .map(|(_, frame)| *frame)
+        })
+        .collect::<Vec<_>>();
+    if !same_windows || matched_rest.len() != ctx.row.len() {
+        return Err(Some("windows changed"));
+    }
+    let heading = headings(&ctx.row, ctx.target);
+    let frames = heading
+        .iter()
+        .zip(&matched_rest)
+        .map(|(&(entity, id, to), frame)| Reframe {
+            entity,
+            id,
+            from: IRect::from_corners(frame.min + rest.origin, frame.max + rest.origin),
+            to,
+        })
+        .collect::<Vec<_>>();
+    if frames.iter().all(|frame| frame.from == frame.to) {
+        return Err(None);
+    }
+    if !maximize_morph && frames.iter().any(|frame| !same_rows(frame.from, frame.to)) {
+        return Err(Some("a window moves up or down"));
+    }
+    Ok(PreparedMorph {
+        frames,
+        matched_rest,
+        rest_origin: rest.origin,
+    })
+}
+
+fn start_new_morph(
+    ctx: &MorphStripCtx<'_>,
+    position: &mut Mut<Position>,
+    env: &mut CoverResizeEnv,
+    screen: &mut dyn CoverScreen,
+    commands: &mut Commands,
+) {
+    let PreparedMorph {
+        frames,
+        matched_rest,
+        rest_origin,
+    } = match prepare_new_morph_frames(ctx, env) {
+        Ok(prepared) => prepared,
+        Err(Some(reason)) => {
+            debug!("cover skipped over resized strip {}: {reason}", ctx.entity);
+            return;
+        }
+        Err(None) => return,
+    };
+    // The pictures show where the windows rested.
+    let before = ctx
+        .row
+        .iter()
+        .zip(&matched_rest)
+        .map(|(window, frame)| StripWindow {
+            id: window.id,
+            entity: window.entity,
+            frame: *frame,
+            heading: window.heading,
+            size: window.size,
+            resize: window.resize,
+            limits: window.limits,
+            at_rest: true,
+            tabbed: window.tabbed,
+            focused: window.focused,
+        })
+        .collect();
+    let scene = match scene_of(
+        before,
+        ctx.display,
+        ctx.display.visible_bounds(ctx.dock),
+        rest_origin,
+        &env.floating,
+        &env.photos,
+    ) {
+        Ok(scene) => scene,
+        Err(reason) => {
+            debug!("cover skipped over resized strip {}: {reason}", ctx.entity);
+            return;
+        }
+    };
+    let shown = scene.pictures.len();
+    let area = scene.viewport;
+    screen.show(&scene);
+    env.started.0.push(ctx.display.id());
+    // Supersede any in-flight background capture for windows whose size
+    // changes here, so an old-size ask cannot capture the snapped window.
+    for frame in &frames {
+        if frame.to.size() != frame.from.size() {
+            env.photos.supersede(CoverSubject::Window(frame.id));
+        }
+    }
+    let duration = ease::duration(&env.config);
+    let pictured = frames
+        .iter()
+        .map(|frame| (frame.entity, frame.from.size()))
+        .collect::<Vec<_>>();
+    let mut morph = CoverMorph {
+        display: ctx.display.id(),
+        bounds: ctx.display.bounds(),
+        viewport: ctx.viewport,
+        area,
+        frames,
+        hid: Vec::new(),
+        backed: pictured.clone(),
+        pictured,
+        refresh_ask: Vec::new(),
+        pending_unveil: Vec::new(),
+        stale_title: Vec::new(),
+        entry: 0.0,
+        elapsed: 0.0,
+        duration,
+        counted: 0.0,
+        stage: Stage::Moving,
+        open: Vec::new(),
+        guard: None,
+    };
+    morph.note_hidden();
+    morph.guard = Some(snap(
+        ctx.entity, position, ctx.target, &ctx.row, None, commands,
+    ));
+    let now = env.time.elapsed();
+    morph.open = morph_open_windows(ctx.maximize_target, &morph, &env.photos, now);
+    if morph.open.is_empty() {
+        launch(&mut morph, screen, &env.photos, now, &[]);
+    } else {
+        morph.stage = Stage::Waiting { waited: 0.0 };
+    }
+    debug!("cover over resized strip {}: {shown} pictures", ctx.entity);
+    commands.entity(ctx.entity).insert(morph);
+}
+
+/// A window that a maximize grows has no picture of its new layout
+/// unless it was this size before. Its old picture would open onto a
+/// fill, so the pictures rest until the window has its new frame,
+/// and the frame then opens onto the window itself.
+fn morph_open_windows(
+    maximize_target: Option<Entity>,
+    morph: &CoverMorph,
+    photos: &CoverPhotos,
+    now: Duration,
+) -> Vec<WinID> {
+    let Some(target_entity) = maximize_target else {
+        return Vec::new();
+    };
+    morph
+        .frames
+        .iter()
+        .filter(|frame| frame.entity == target_entity && frame.grows())
+        .filter(|frame| {
+            photos
+                .heading(frame.id, frame.to.size(), true, now)
+                .is_none()
+        })
+        .map(|frame| frame.id)
+        .collect()
+}
+
 /// Starts a cover for each eligible resize, turns a covered resize that
 /// gets new frames, and ends one the cover can no longer show.
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "Bevy ECS system parameters; cohesive sequential logic"
-)]
 pub(super) fn cover_resizes(
     mut strips: MorphStrips,
-    shown_strips: ShownStrips,
-    windows: CoverWindows,
-    floating: Query<(&Window, &Unmanaged)>,
     displays: Query<(&Display, Option<&DockPosition>)>,
-    mut photos: ResMut<CoverPhotos>,
-    resting: Res<RestingStrips>,
-    drag: Option<Res<DragState>>,
-    window_manager: Res<WindowManager>,
-    config: Res<Config>,
-    time: Res<Time>,
-    step: Res<AnimationStep>,
-    mission_control: Res<MissionControlActive>,
-    mut started: ResMut<StartedCovers>,
+    mut env: CoverResizeEnv,
     screen: Option<NonSendMut<CoverScreenHandle>>,
     mut commands: Commands,
 ) {
-    started.0.clear();
+    env.started.0.clear();
     let Some(mut screen) = screen else {
         for (entity, .., maximize_morph) in &strips {
             if maximize_morph.is_some() {
@@ -505,9 +969,6 @@ pub(super) fn cover_resizes(
         }
         return;
     };
-    let dragging = drag
-        .as_ref()
-        .is_some_and(|drag| drag.held_window().is_some());
     for (
         entity,
         strip,
@@ -524,405 +985,54 @@ pub(super) fn cover_resizes(
     ) in &mut strips
     {
         let maximize_target = maximize_morph.map(|morph| morph.0);
-        let maximize_morph = maximize_target.is_some();
-        if maximize_morph {
+        if maximize_target.is_some() {
             commands.entity(entity).remove::<MaximizeMorph>();
         }
-        let row = strip_windows(strip, &windows);
-        if morph.is_none() && !maximize_morph && row.iter().all(|window| window.resize.is_none()) {
+        let row = strip_windows(strip, &env.windows);
+        if morph.is_none()
+            && maximize_target.is_none()
+            && row.iter().all(|window| window.resize.is_none())
+        {
             continue;
         }
         let Ok((display, dock)) = displays.get(child.parent()) else {
             continue;
         };
         let target = marker.as_ref().map_or(position.0, |marker| marker.0);
-        let viewport = display.actual_display_bounds(dock, &config);
-        let shown_here = active || shows(&window_manager, display.id(), &shown_strips, entity);
-
-        if let Some(mut morph) = morph {
-            if morph.stage == Stage::Moving {
-                morph.counted += step.secs();
-                // Core Animation runs on while the engine stalls, so the
-                // morph's clock is where the screen shows it.
-                morph.elapsed = match screen.0.morph_share(morph.display) {
-                    Some(share) if morph.counted < morph.length() + SHOWN_GRACE => {
-                        if share >= 1.0 {
-                            morph.length()
-                        } else {
-                            morph.phase_of(share)
-                        }
-                    }
-                    _ => morph.counted,
-                };
-            }
-            let same_windows = row.len() == morph.frames.len()
-                && if maximize_morph {
-                    row.iter().all(|window| {
-                        morph
-                            .frames
-                            .iter()
-                            .any(|frame| frame.entity == window.entity)
-                    })
-                } else {
-                    row.iter()
-                        .zip(&morph.frames)
-                        .all(|(window, frame)| window.entity == frame.entity)
-                };
-            let ended = if !cover_enabled(&config) {
-                Some("switched off")
-            } else if !has_access(&photos) {
-                Some("capture access lost")
-            } else if !shown_here {
-                Some("strip not shown")
-            } else if display.id() != morph.display
-                || display.bounds() != morph.bounds
-                || viewport != morph.viewport
-            {
-                Some("display or viewport changed")
-            } else if scrolling {
-                Some("scroll")
-            } else if dragging {
-                Some("drag")
-            } else if mission_control.0 {
-                Some("Mission Control")
-            } else if !same_windows {
-                Some("windows changed")
-            } else if row.iter().any(|window| window.tabbed) {
-                Some("tabbed windows")
-            } else if !maximize_morph && row.iter().any(StripWindow::turns_height) {
-                Some("height changes")
-            } else if row.iter().any(StripWindow::asks_refused_width) {
-                Some("a width the window refused before")
-            } else {
-                None
-            };
-            // A change that moves a window up or down, such as a stack or a
-            // vertical strip move, is no resize: the real windows take it,
-            // except when a maximize or restore toggle explicitly morphs height.
-            let heading = headings(&row, target);
-            let prev_frames = heading
-                .iter()
-                .filter_map(|&(win_entity, ..)| {
-                    morph
-                        .frames
-                        .iter()
-                        .find(|frame| frame.entity == win_entity)
-                        .copied()
-                })
-                .collect::<Vec<_>>();
-            let ended = ended.or_else(|| {
-                if prev_frames.len() != heading.len() {
-                    Some("windows changed")
-                } else if !maximize_morph
-                    && heading
-                        .iter()
-                        .zip(&prev_frames)
-                        .any(|((.., to), frame)| !same_rows(*to, frame.to))
-                {
-                    Some("a window moves up or down")
-                } else {
-                    None
-                }
-            });
-            if let Some(reason) = ended {
-                // The real windows are where the layout put them already, or
-                // ease on from there.
-                debug!("cover over resized strip {entity} ended early: {reason}");
-                for &(_, _, generation) in &morph.refresh_ask {
-                    photos
-                        .morph_asked
-                        .retain(|asked| asked.generation != generation);
-                    photos
-                        .morph_replies
-                        .retain(|reply| reply.generation != generation);
-                }
-                end_guard(morph.guard.take(), &mut commands);
-                if !started.0.contains(&morph.display) {
-                    screen.0.hide(morph.display);
-                }
-                commands.entity(entity).remove::<CoverMorph>();
-                continue;
-            }
-            let turned = heading
-                .iter()
-                .zip(&prev_frames)
-                .any(|((.., to), frame)| *to != frame.to);
-            if turned {
-                // New frames while covered, such as another resize, maximize,
-                // or focus move: the pictures turn there from where they show,
-                // at the speed they have, and the real windows go at once.
-                let (share, rate) = morph.progress();
-                let shown = prev_frames
-                    .iter()
-                    .map(|frame| frame.at(share))
-                    .collect::<Vec<_>>();
-                let duration = ease::duration(&config);
-                let entry = turn_entry(&prev_frames, &shown, &heading, rate, duration);
-                // Drop any pending fresh-picture ask (and any reply that
-                // arrived in this frame's Events pass) whose window changed
-                // its target size on this turn.
-                morph
-                    .refresh_ask
-                    .retain(|&(win_entity, ask_size, generation)| {
-                        let unchanged = heading
-                            .iter()
-                            .find(|&&(e, _, _)| e == win_entity)
-                            .is_some_and(|&(_, _, to)| to.size() == ask_size);
-                        if !unchanged {
-                            photos
-                                .morph_asked
-                                .retain(|asked| asked.generation != generation);
-                            photos
-                                .morph_replies
-                                .retain(|reply| reply.generation != generation);
-                        }
-                        unchanged
-                    });
-                morph.pending_unveil.retain(|&(win_entity, _, size, _)| {
-                    heading
-                        .iter()
-                        .find(|&&(e, _, _)| e == win_entity)
-                        .is_some_and(|&(_, _, to)| to.size() == size)
-                });
-                // Drop any in-flight background or morph capture for windows
-                // whose size is changing on this turn, so a capture taken at
-                // the old size cannot land after `snap` resizes the window.
-                for (frame, &(.., to)) in prev_frames.iter().zip(&heading) {
-                    if frame.to.size() != to.size() {
-                        photos.supersede(CoverSubject::Window(frame.id));
-                    }
-                }
-                morph.frames = heading
-                    .iter()
-                    .zip(shown)
-                    .map(|(&(entity, id, to), from)| Reframe {
-                        entity,
-                        id,
-                        from,
-                        to,
-                    })
-                    .collect();
-                morph.note_hidden();
-                // The frames head elsewhere, onto pictures.
-                morph.open.clear();
-                morph.entry = entry;
-                morph.elapsed = 0.0;
-                morph.counted = 0.0;
-                morph.duration = duration;
-                morph.stage = if morph.frames.iter().all(|frame| frame.from == frame.to) {
-                    Stage::Landing {
-                        deadline: time.elapsed() + LANDING_TIMEOUT,
-                        settled: 0,
-                    }
-                } else {
-                    Stage::Moving
-                };
-                let guard = morph.guard.take();
-                morph.guard = Some(snap(
-                    entity,
-                    &mut position,
-                    target,
-                    &row,
-                    guard,
-                    &mut commands,
-                ));
-                head_pictures(&mut morph, &mut *screen.0, &photos, time.elapsed(), &[]);
-                screen
-                    .0
-                    .morph(morph.display, &morph.sent(), &morph.shares(), PATH_STEP);
-                debug!("cover over resized strip {entity} turned");
-                continue;
-            }
-            if morph.stage == Stage::Moving && morph.elapsed >= morph.length() {
-                debug!("cover over resized strip {entity} landed");
-                morph.stage = Stage::Landing {
-                    deadline: time.elapsed() + LANDING_TIMEOUT,
-                    settled: 0,
-                };
-            }
-            continue;
-        }
-
-        let refused = if !cover_enabled(&config) {
-            Some("switched off")
-        } else if !has_access(&photos) {
-            Some("capture access lost")
-        } else if !shown_here {
-            Some("strip not shown")
-        } else if sliding || swiping || scrolling {
+        let viewport = display.actual_display_bounds(dock, &env.config);
+        let shown_here =
+            active || shows(&env.window_manager, display.id(), &env.shown_strips, entity);
+        let blocked_start = if sliding || swiping || scrolling {
             Some("strip moves")
         } else if fullscreen {
             Some("fullscreen")
-        } else if dragging {
-            Some("drag")
-        } else if mission_control.0 {
-            Some("Mission Control")
-        } else if !maximize_morph && row.iter().any(StripWindow::turns_height) {
-            Some("height changes")
-        } else if row.iter().any(StripWindow::asks_refused_width) {
-            Some("a width the window refused before")
         } else {
             None
         };
-        if let Some(reason) = refused {
-            debug!("cover skipped over resized strip {entity}: {reason}");
-            continue;
-        }
-        let Some(rest) = resting.0.get(&entity) else {
-            debug!("cover skipped over resized strip {entity}: it did not rest");
-            continue;
-        };
-        let same_windows = rest.frames.len() == row.len()
-            && if maximize_morph {
-                row.iter().all(|window| {
-                    rest.frames
-                        .iter()
-                        .any(|(rested, _)| *rested == window.entity)
-                })
-            } else {
-                rest.frames
-                    .iter()
-                    .zip(&row)
-                    .all(|((rested, _), window)| *rested == window.entity)
-            };
-        if !same_windows {
-            debug!("cover skipped over resized strip {entity}: windows changed");
-            continue;
-        }
-        let matched_rest = row
-            .iter()
-            .filter_map(|window| {
-                rest.frames
-                    .iter()
-                    .find(|(rested, _)| *rested == window.entity)
-                    .map(|(_, frame)| *frame)
-            })
-            .collect::<Vec<_>>();
-        if matched_rest.len() != row.len() {
-            debug!("cover skipped over resized strip {entity}: windows changed");
-            continue;
-        }
-        let heading = headings(&row, target);
-        let frames = heading
-            .iter()
-            .zip(&matched_rest)
-            .map(|(&(entity, id, to), frame)| Reframe {
-                entity,
-                id,
-                from: IRect::from_corners(frame.min + rest.origin, frame.max + rest.origin),
-                to,
-            })
-            .collect::<Vec<_>>();
-        if frames.iter().all(|frame| frame.from == frame.to) {
-            continue;
-        }
-        if !maximize_morph && frames.iter().any(|frame| !same_rows(frame.from, frame.to)) {
-            debug!("cover skipped over resized strip {entity}: a window moves up or down");
-            continue;
-        }
-        // The pictures show where the windows rested.
-        let before = row
-            .iter()
-            .zip(&matched_rest)
-            .map(|(window, frame)| StripWindow {
-                id: window.id,
-                entity: window.entity,
-                frame: *frame,
-                heading: window.heading,
-                size: window.size,
-                resize: window.resize,
-                limits: window.limits,
-                at_rest: true,
-                tabbed: window.tabbed,
-                focused: window.focused,
-            })
-            .collect();
-        let scene = match scene_of(
-            before,
-            display,
-            display.visible_bounds(dock),
-            rest.origin,
-            &floating,
-            &photos,
-        ) {
-            Ok(scene) => scene,
-            Err(reason) => {
-                debug!("cover skipped over resized strip {entity}: {reason}");
-                continue;
-            }
-        };
-        let shown = scene.pictures.len();
-        let area = scene.viewport;
-        screen.0.show(&scene);
-        started.0.push(display.id());
-        // Supersede any in-flight background capture for windows whose size
-        // changes here, so an old-size ask cannot capture the snapped window.
-        for frame in &frames {
-            if frame.to.size() != frame.from.size() {
-                photos.supersede(CoverSubject::Window(frame.id));
-            }
-        }
-        let duration = ease::duration(&config);
-        let pictured = frames
-            .iter()
-            .map(|frame| (frame.entity, frame.from.size()))
-            .collect::<Vec<_>>();
-        let mut morph = CoverMorph {
-            display: display.id(),
-            bounds: display.bounds(),
-            viewport,
-            area,
-            frames,
-            hid: Vec::new(),
-            backed: pictured.clone(),
-            pictured,
-            refresh_ask: Vec::new(),
-            pending_unveil: Vec::new(),
-            stale_title: Vec::new(),
-            entry: 0.0,
-            elapsed: 0.0,
-            duration,
-            counted: 0.0,
-            stage: Stage::Moving,
-            open: Vec::new(),
-            guard: None,
-        };
-        morph.note_hidden();
-        morph.guard = Some(snap(
+        let ctx = MorphStripCtx {
             entity,
-            &mut position,
+            display,
+            dock,
+            viewport,
             target,
-            &row,
-            None,
-            &mut commands,
-        ));
-        // A window that a maximize grows has no picture of its new layout
-        // unless it was this size before. Its old picture would open onto a
-        // fill, so the pictures rest until the window has its new frame,
-        // and the frame then opens onto the window itself.
-        let now = time.elapsed();
-        morph.open = if let Some(target_entity) = maximize_target {
-            morph
-                .frames
-                .iter()
-                .filter(|frame| frame.entity == target_entity && frame.grows())
-                .filter(|frame| {
-                    photos
-                        .heading(frame.id, frame.to.size(), true, now)
-                        .is_none()
-                })
-                .map(|frame| frame.id)
-                .collect()
-        } else {
-            Vec::new()
+            row,
+            maximize_target,
+            shown_here,
+            scrolling,
+            blocked_start,
         };
-        if morph.open.is_empty() {
-            launch(&mut morph, &mut *screen.0, &photos, now, &[]);
+        if let Some(mut morph) = morph {
+            update_active_morph(
+                &ctx,
+                &mut morph,
+                &mut position,
+                &mut env,
+                &mut *screen.0,
+                &mut commands,
+            );
         } else {
-            morph.stage = Stage::Waiting { waited: 0.0 };
+            start_new_morph(&ctx, &mut position, &mut env, &mut *screen.0, &mut commands);
         }
-        debug!("cover over resized strip {entity}: {shown} pictures");
-        commands.entity(entity).insert(morph);
     }
 }
 
@@ -1010,39 +1120,40 @@ fn shows_new_frame(
     })
 }
 
+#[derive(SystemParam)]
+pub(super) struct WaitingMorphEnv<'w, 's> {
+    frames: Query<'w, 's, (&'static Window, &'static Position, &'static Bounds)>,
+    refusing: Query<'w, 's, (), With<RefusingWidth>>,
+    shown_frames: Option<Res<'w, ShownFrames>>,
+    photos: Res<'w, CoverPhotos>,
+    time: Res<'w, Time>,
+    step: Res<'w, AnimationStep>,
+}
+
 /// Starts each waiting morph once the windows it waits for show their new
 /// frames, with their frames open onto them. One that has waited
 /// [`OPEN_WAIT`] starts as any other resize does, onto pictures and a fill.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
 pub(super) fn start_waiting_morphs(
     mut morphs: Query<&mut CoverMorph>,
-    frames: Query<(&Window, &Position, &Bounds)>,
-    refusing: Query<(), With<RefusingWidth>>,
-    shown_frames: Option<Res<ShownFrames>>,
-    photos: Res<CoverPhotos>,
-    time: Res<Time>,
-    step: Res<AnimationStep>,
+    env: WaitingMorphEnv,
     screen: Option<NonSendMut<CoverScreenHandle>>,
 ) {
     let Some(mut screen) = screen else {
         return;
     };
-    let now = time.elapsed();
+    let now = env.time.elapsed();
     for mut morph in &mut morphs {
         let Stage::Waiting { waited } = morph.stage else {
             continue;
         };
         // Counted in animation steps, as the morph's own clock is: the
         // engine's time can leap after a pause.
-        let waited = waited + step.secs();
+        let waited = waited + env.step.secs();
         let ready = morph
             .frames
             .iter()
             .filter(|frame| morph.open.contains(&frame.id))
-            .all(|frame| shows_new_frame(frame, &frames, shown_frames.as_deref()));
+            .all(|frame| shows_new_frame(frame, &env.frames, env.shown_frames.as_deref()));
         // An app that answered with a narrower frame refuses the width: the
         // pictures rest on while the engine undoes the maximize.
         let refused = !ready
@@ -1050,7 +1161,7 @@ pub(super) fn start_waiting_morphs(
                 .frames
                 .iter()
                 .filter(|frame| morph.open.contains(&frame.id))
-                .any(|frame| refusing.contains(frame.entity));
+                .any(|frame| env.refusing.contains(frame.entity));
         let limit = if refused { REFUSED_WAIT } else { OPEN_WAIT };
         if !ready && waited < limit {
             morph.stage = Stage::Waiting { waited };
@@ -1066,7 +1177,7 @@ pub(super) fn start_waiting_morphs(
             morph.open.clear();
         }
         let open = morph.open.clone();
-        launch(&mut morph, &mut *screen.0, &photos, now, &open);
+        launch(&mut morph, &mut *screen.0, &env.photos, now, &open);
         morph.counted = 0.0;
         morph.elapsed = 0.0;
         morph.stage = Stage::Moving;
@@ -1224,47 +1335,67 @@ pub(super) fn uncommitted_frames(
         .collect()
 }
 
+#[derive(SystemParam)]
+pub(super) struct LiftCoverEnv<'w, 's> {
+    windows: CoverWindows<'w, 's>,
+    frames: Query<
+        'w,
+        's,
+        (
+            &'static Window,
+            &'static Position,
+            &'static Bounds,
+            Has<EdgeSlice>,
+        ),
+    >,
+    shown_frames: Option<Res<'w, ShownFrames>>,
+    config: Res<'w, Config>,
+    time: Res<'w, Time>,
+}
+
+pub(super) struct LandingCheck<'a> {
+    pub(super) label: &'static str,
+    pub(super) entity: Entity,
+    pub(super) strip: &'a LayoutStrip,
+    pub(super) area: IRect,
+    pub(super) hid: &'a [Entity],
+    pub(super) deadline: Duration,
+    pub(super) settled: u8,
+}
+
 /// Checks whether a landed cover's real windows have settled at their committed
 /// frames (or hit `deadline`), returning the updated settled count when it must
 /// keep waiting, or `None` once the cover should lift (after logging any
 /// timeout mismatches).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
-pub(super) fn check_landing(
-    label: &str,
-    entity: Entity,
-    strip: &LayoutStrip,
-    area: IRect,
-    hid: &[Entity],
-    deadline: Duration,
-    settled: u8,
-    now: Duration,
-    sliver: i32,
-    windows: &CoverWindows,
-    frames: &Query<(&Window, &Position, &Bounds, Has<EdgeSlice>)>,
-    shown_frames: Option<&ShownFrames>,
-) -> Option<u8> {
-    let row = strip_windows(strip, windows);
+pub(super) fn check_landing(check: LandingCheck<'_>, env: &LiftCoverEnv) -> Option<u8> {
+    let sliver = env.config.sliver_width();
+    let now = env.time.elapsed();
+    let shown_frames = env.shown_frames.as_deref();
+    let row = strip_windows(check.strip, &env.windows);
     let in_place = row.iter().all(|window| window.at_rest)
-        && shown_frames.is_none_or(|shown| shows_committed(&row, frames, area, hid, shown, sliver));
-    let settled = if in_place { settled + 1 } else { 0 };
-    if settled < LANDED_FRAMES && now < deadline {
+        && shown_frames.is_none_or(|shown| {
+            shows_committed(&row, &env.frames, check.area, check.hid, shown, sliver)
+        });
+    let settled = if in_place { check.settled + 1 } else { 0 };
+    if settled < LANDED_FRAMES && now < check.deadline {
         return Some(settled);
     }
     let late = if settled >= LANDED_FRAMES {
         ""
     } else {
         if let Some(shown) = shown_frames {
-            let mismatches = uncommitted_frames(&row, frames, area, hid, shown, sliver);
+            let mismatches =
+                uncommitted_frames(&row, &env.frames, check.area, check.hid, shown, sliver);
             if !mismatches.is_empty() {
-                debug!("{label} {entity} landing mismatch: {mismatches:?}");
+                debug!(
+                    "{} {} landing mismatch: {mismatches:?}",
+                    check.label, check.entity
+                );
             }
         }
         " at its time limit"
     };
-    debug!("{label} {entity} lifted{late}");
+    debug!("{} {} lifted{late}", check.label, check.entity);
     None
 }
 
@@ -1272,43 +1403,29 @@ pub(super) fn check_landing(
 /// and its windows rest at their new frames, or when it has waited
 /// [`LANDING_TIMEOUT`]. It never fades: a fade over the real windows shows
 /// the old picture and the new layout as one blurred double image.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
 pub(super) fn lift_morphs(
     mut strips: Query<(Entity, &LayoutStrip, &mut CoverMorph)>,
-    windows: CoverWindows,
-    frames: Query<(&Window, &Position, &Bounds, Has<EdgeSlice>)>,
-    shown_frames: Option<Res<ShownFrames>>,
-    config: Res<Config>,
-    time: Res<Time>,
+    env: LiftCoverEnv,
     screen: Option<NonSendMut<CoverScreenHandle>>,
     mut commands: Commands,
 ) {
     let Some(mut screen) = screen else {
         return;
     };
-    let sliver = config.sliver_width();
-    let now = time.elapsed();
     for (entity, strip, mut morph) in &mut strips {
         let Stage::Landing { deadline, settled } = morph.stage else {
             continue;
         };
-        if let Some(settled) = check_landing(
-            "cover over resized strip",
+        let check = LandingCheck {
+            label: "cover over resized strip",
             entity,
             strip,
-            morph.area,
-            &morph.hid,
+            area: morph.area,
+            hid: &morph.hid,
             deadline,
             settled,
-            now,
-            sliver,
-            &windows,
-            &frames,
-            shown_frames.as_deref(),
-        ) {
+        };
+        if let Some(settled) = check_landing(check, &env) {
             morph.stage = Stage::Landing { deadline, settled };
         } else {
             screen.0.hide(morph.display);
@@ -1318,53 +1435,54 @@ pub(super) fn lift_morphs(
     }
 }
 
+#[derive(SystemParam)]
+pub(super) struct RefreshMorphEnv<'w, 's> {
+    slides: Query<'w, 's, &'static CoverSlide>,
+    frames: Query<'w, 's, (&'static Window, &'static Position, &'static Bounds)>,
+    shown_frames: Option<Res<'w, ShownFrames>>,
+    photos: ResMut<'w, CoverPhotos>,
+    config: Res<'w, Config>,
+    time: Res<'w, Time>,
+    watching_morph: Local<'s, bool>,
+}
+
 /// Asks for a fresh picture of each window a resize's cover shows widening
 /// past its picture, once the window server shows the window at its new
 /// frame, so the frame opens onto the window's new layout rather than onto
 /// the fill. It asks once a window and size, and the picture arrives
 /// through [`keep_cover_photos`](super::keep_cover_photos), which hands it
 /// to [`unveil`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
 pub(super) fn refresh_morph_pictures(
     mut morphs: Query<&mut CoverMorph>,
-    slides: Query<&CoverSlide>,
-    frames: Query<(&Window, &Position, &Bounds)>,
-    shown_frames: Option<Res<ShownFrames>>,
-    mut photos: ResMut<CoverPhotos>,
-    config: Res<Config>,
-    time: Res<Time>,
+    mut env: RefreshMorphEnv,
     screen: Option<NonSendMut<CoverScreenHandle>>,
-    mut watching_morph: Local<bool>,
 ) {
     let Some(mut screen) = screen else {
         return;
     };
-    let now = time.elapsed();
-    if !photos.morph_asked.is_empty() {
-        photos
+    let now = env.time.elapsed();
+    if !env.photos.morph_asked.is_empty() {
+        env.photos
             .morph_asked
             .retain(|asked| now.saturating_sub(asked.at) < ASK_TIMEOUT);
     }
     // A resize's cover and a landing slide's both watch where the window
     // server shows their windows: the watch stops once neither is left.
-    let watched = !morphs.is_empty() || slides.iter().any(CoverSlide::lands);
+    let watched = !morphs.is_empty() || env.slides.iter().any(CoverSlide::lands);
     if !watched {
-        if *watching_morph {
-            if let Some(shown) = shown_frames.as_ref() {
+        if *env.watching_morph {
+            if let Some(shown) = env.shown_frames.as_ref() {
                 shown.stop_morph();
             }
-            *watching_morph = false;
+            *env.watching_morph = false;
         }
         return;
     }
-    *watching_morph = true;
+    *env.watching_morph = true;
     if morphs.is_empty() {
         return;
     }
-    if !cover_enabled(&config) || photos.access != Access::Allowed {
+    if !cover_enabled(&env.config) || env.photos.access != Access::Allowed {
         return;
     }
     for mut morph in &mut morphs {
@@ -1372,7 +1490,7 @@ pub(super) fn refresh_morph_pictures(
             morph
                 .outgrown()
                 .filter_map(|frame| {
-                    let (window, position, bounds) = frames.get(frame.entity).ok()?;
+                    let (window, position, bounds) = env.frames.get(frame.entity).ok()?;
                     let cell = IRect::from_corners(position.0, position.0 + bounds.0);
                     // The layout's committed frame (which may sit at an off-screen
                     // sliver) matches the target size, and no write is pending.
@@ -1386,7 +1504,10 @@ pub(super) fn refresh_morph_pictures(
         }
         // Sample off the main thread via the background shown-frame sampler.
         let ids = ready.iter().map(|(_, id, ..)| *id).collect::<Vec<_>>();
-        let read = shown_frames.as_ref().map(|shown| shown.watch_morph(&ids));
+        let read = env
+            .shown_frames
+            .as_ref()
+            .map(|shown| shown.watch_morph(&ids));
         for (entity, id, committed, to) in ready {
             let shows = read.as_ref().is_none_or(|read| {
                 read.iter().any(|(shown, frame)| {
@@ -1398,15 +1519,15 @@ pub(super) fn refresh_morph_pictures(
             if !shows {
                 continue;
             }
-            photos.generation = photos.generation.wrapping_add(1);
-            let generation = photos.generation;
+            env.photos.generation = env.photos.generation.wrapping_add(1);
+            let generation = env.photos.generation;
             let subject = CoverSubject::Window(id);
-            let title_epoch = photos.title_epoch(id);
-            photos.supersede(subject);
+            let title_epoch = env.photos.title_epoch(id);
+            env.photos.supersede(subject);
             screen
                 .0
                 .photograph_window(id, to.size(), morph.display, generation);
-            photos.morph_asked.push(Asked {
+            env.photos.morph_asked.push(Asked {
                 subject,
                 generation,
                 at: now,

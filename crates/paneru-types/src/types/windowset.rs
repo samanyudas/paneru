@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::state::Frame;
+use crate::types::state::{Frame, WindowPresence};
 
 /// A window's id, as the accessibility layer reports it.
 pub type WinID = i32;
@@ -143,12 +143,6 @@ pub enum ColumnKind {
 }
 
 /// One window, as a script sees it.
-// The four flags are genuinely independent -- a window can be any combination
-// of floating, managed, visible and focused -- so there is no enum hiding here.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "flat flags mirror serialized state or configuration fields"
-)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowRec {
     pub id: WinID,
@@ -166,9 +160,9 @@ pub struct WindowRec {
     pub floating: bool,
     /// Laid out by the window manager at all.
     pub managed: bool,
-    /// More than a sliver of it is actually showing.
-    pub visible: bool,
-    pub focused: bool,
+    /// Focus and on-screen visibility state.
+    #[serde(flatten)]
+    pub presence: WindowPresence,
 }
 
 /// One column of a workspace's layout strip.
@@ -447,7 +441,9 @@ impl WindowSet {
     #[must_use]
     pub fn focus(&self, window: WinID) -> Self {
         let mut next = self.with(LayoutOp::Focus(window), |displays| {
-            for_each_window(displays, |record| record.focused = record.id == window);
+            for_each_window(displays, |record| {
+                record.presence.focused = record.id == window;
+            });
         });
         next.focused = Some(window);
         next
@@ -467,13 +463,13 @@ impl WindowSet {
             };
             for_each_window(displays, |record| {
                 if record.id == first {
-                    let focused = record.focused;
+                    let focused = record.presence.focused;
                     *record = right.clone();
-                    record.focused = focused;
+                    record.presence.focused = focused;
                 } else if record.id == second {
-                    let focused = record.focused;
+                    let focused = record.presence.focused;
                     *record = left.clone();
-                    record.focused = focused;
+                    record.presence.focused = focused;
                 }
             });
         })
@@ -813,8 +809,10 @@ mod tests {
             frame: None,
             floating: false,
             managed: true,
-            visible: true,
-            focused: false,
+            presence: WindowPresence {
+                visible: true,
+                focused: false,
+            },
         }
     }
 
@@ -825,7 +823,7 @@ mod tests {
             .into_iter()
             .map(|(id, name)| {
                 let mut record = window(id, name);
-                record.focused = id == 1;
+                record.presence.focused = id == 1;
                 ColumnSet::single(record, 0.33)
             })
             .collect();
@@ -885,8 +883,8 @@ mod tests {
         );
         assert_eq!(after.focused(), Some(3));
         assert_eq!(after.ops(), vec![LayoutOp::Focus(3)]);
-        assert!(after.window(3).unwrap().focused);
-        assert!(!after.window(1).unwrap().focused);
+        assert!(after.window(3).unwrap().presence.focused);
+        assert!(!after.window(1).unwrap().presence.focused);
     }
 
     #[test]

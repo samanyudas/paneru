@@ -555,26 +555,27 @@ fn clear_visit_batch_suppressed(mut history: ResMut<FocusHistory>) {
     history.clear_visit_batch_suppressed();
 }
 
+#[derive(SystemParam)]
+struct FocusSingletonEnv<'w> {
+    app_config: Option<Res<'w, Config>>,
+    initializing: Option<Res<'w, super::Initializing>>,
+    retained: Option<ResMut<'w, RetainedStackSelection>>,
+    global_state: GlobalState<'w>,
+    history: ResMut<'w, FocusHistory>,
+}
+
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
 fn maintain_focus_singleton(
     trigger: On<Add<FocusedMarker>>,
     windows: Query<(Entity, &Window, Option<&ChildOf>, Has<FocusedMarker>)>,
     applications: Query<&Application>,
     strips: Query<&LayoutStrip>,
-    app_config: Option<Res<Config>>,
-    initializing: Option<Res<super::Initializing>>,
-    mut retained: Option<ResMut<RetainedStackSelection>>,
-    mut config: GlobalState,
-    mut history: ResMut<FocusHistory>,
+    mut env: FocusSingletonEnv,
     mut commands: Commands,
 ) {
     let focused_entity = trigger.event().entity;
-    if initializing.is_none()
-        && let Some(retained) = retained.as_deref_mut()
+    if env.initializing.is_none()
+        && let Some(retained) = env.retained.as_deref_mut()
         && let Some(Column::Stack(items)) = strips.iter().flat_map(LayoutStrip::columns).find(
             |column| matches!(column, Column::Stack(items) if items.iter().any(|item| item.contains(focused_entity))),
         )
@@ -582,13 +583,13 @@ fn maintain_focus_singleton(
         retained.select(focused_entity, items);
     }
     if let Ok((_, window, child_of, _)) = windows.get(focused_entity) {
-        history.record_window_focus(focused_entity);
-        if let Some(app_config) = app_config
+        env.history.record_window_focus(focused_entity);
+        if let Some(app_config) = env.app_config.as_deref()
             && let Some(child_of) = child_of
             && let Ok(app) = applications.get(child_of.parent())
             && app.is_frontmost()
         {
-            super::triggers::update_passthrough(window, app, &app_config);
+            super::triggers::update_passthrough(window, app, app_config);
         }
     }
 
@@ -604,13 +605,13 @@ fn maintain_focus_singleton(
 
     // Check if the reshuffle was caused by a keyboard switch or mouse move.
     // Skip reshuffle if caused by mouse - because then it won't center.
-    if config.ffm_flag().is_none() {
-        config.set_skip_reshuffle(false);
+    if env.global_state.ffm_flag().is_none() {
+        env.global_state.set_skip_reshuffle(false);
         commands
             .entity(focused_entity)
             .try_insert(PendingFocusLayout);
     }
-    config.set_ffm_flag(None);
+    env.global_state.set_ffm_flag(None);
 }
 
 /// Whether two windows are members of one native tab group: the app shows one
@@ -703,28 +704,28 @@ fn maintain_verify_focus_singleton(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "Bevy ECS system parameters; cohesive sequential logic"
-)]
-#[instrument(level = Level::DEBUG, skip_all)]
-fn detect_focus_rejection(
-    mut pending: Populated<(Entity, &Window, &ChildOf, &mut Timeout, &mut VerifyFocus)>,
-    apps: Query<&Application>,
-    mut workspaces: Query<(Entity, &mut LayoutStrip)>,
-    windows: Windows,
-    events: Option<Res<Messages<Event>>>,
-    mut event_cursor: Local<MessageCursor<Event>>,
-    mut history: Option<ResMut<FocusHistory>>,
-    mut commands: Commands,
-) {
+#[derive(SystemParam)]
+struct FocusRejectionEnv<'w, 's> {
+    apps: Query<'w, 's, &'static Application>,
+    workspaces: Query<'w, 's, (Entity, &'static mut LayoutStrip)>,
+    windows: Windows<'w, 's>,
+    events: Option<Res<'w, Messages<Event>>>,
+    event_cursor: Local<'s, MessageCursor<Event>>,
+    history: Option<ResMut<'w, FocusHistory>>,
+}
+
+struct FocusRejectionSignals {
+    focused_apps: Vec<Entity>,
+    untracked_focus: bool,
+}
+
+fn collect_focus_rejection_signals(env: &mut FocusRejectionEnv) -> FocusRejectionSignals {
     let mut focused_apps = Vec::new();
     let mut untracked_focus = false;
-    if let Some(events) = &events {
-        for event in event_cursor.read(events) {
+    if let Some(events) = &env.events {
+        for event in env.event_cursor.read(events) {
             if let Event::WindowFocused { window_id } = *event {
-                match windows.find_parent(window_id) {
+                match env.windows.find_parent(window_id) {
                     Some((_, _, parent)) => {
                         if !focused_apps.contains(&parent) {
                             focused_apps.push(parent);
@@ -737,6 +738,61 @@ fn detect_focus_rejection(
             }
         }
     }
+    FocusRejectionSignals {
+        focused_apps,
+        untracked_focus,
+    }
+}
+
+fn end_focus_check(
+    target_entity: Entity,
+    commands: &mut Commands,
+    history: &mut Option<ResMut<FocusHistory>>,
+    clear_stepping: bool,
+) {
+    if let Ok(mut entity_commands) = commands.get_entity(target_entity) {
+        entity_commands.try_remove::<(Timeout, VerifyFocus)>();
+    }
+    if clear_stepping && let Some(history) = history.as_deref_mut() {
+        history.visits_mut().clear_stepping();
+    }
+}
+
+fn float_rejected_window(
+    target_entity: Entity,
+    target_id: WinID,
+    actual_entity: Entity,
+    actual_id: WinID,
+    env: &mut FocusRejectionEnv,
+    commands: &mut Commands,
+) {
+    info!(
+        "focus rejection detected: requested window {target_id} ({target_entity}), app focused window {actual_id} ({actual_entity}) instead; floating {target_entity}.",
+    );
+    if let Ok(mut entity_commands) = commands.get_entity(target_entity) {
+        entity_commands
+            .try_remove::<(Timeout, VerifyFocus)>()
+            .try_insert(Unmanaged::Floating);
+    }
+    for (_, mut strip) in &mut env.workspaces {
+        if strip.contains(target_entity) {
+            strip.remove(target_entity);
+        }
+    }
+    if let Some(history) = &mut env.history {
+        history.forget_window_recency(target_entity);
+        history.visits_mut().clear_stepping();
+    }
+    commands.focus_entity(actual_entity, false);
+}
+
+#[instrument(level = Level::DEBUG, skip_all)]
+fn detect_focus_rejection(
+    mut pending: Populated<(Entity, &Window, &ChildOf, &mut Timeout, &mut VerifyFocus)>,
+    mut env: FocusRejectionEnv,
+    mut commands: Commands,
+) {
+    let signals = collect_focus_rejection_signals(&mut env);
 
     for (target_entity, target_window, child_of, mut timeout, mut verify) in &mut pending {
         // An answer on its way is read in the first frame it is there.
@@ -746,32 +802,23 @@ fn detect_focus_rejection(
         // The answer or leaving frontmost ends the check, unless it asks again
         // below. A settle timeout that waited for the answer would otherwise
         // keep running frames until it expired.
-        let end_check = |commands: &mut Commands,
-                         history: &mut Option<ResMut<FocusHistory>>,
-                         clear_stepping: bool| {
-            if let Ok(mut entity_commands) = commands.get_entity(target_entity) {
-                entity_commands.try_remove::<(Timeout, VerifyFocus)>();
-            }
-            if clear_stepping && let Some(history) = history.as_deref_mut() {
-                history.visits_mut().clear_stepping();
-            }
-        };
-        let Ok(app) = apps.get(child_of.parent()) else {
-            end_check(&mut commands, &mut history, true);
+        let Ok(app) = env.apps.get(child_of.parent()) else {
+            end_focus_check(target_entity, &mut commands, &mut env.history, true);
             continue;
         };
         // Only treat as a rejection if the target window's application is
         // currently frontmost and reports a different window of the same app
         // as focused.
         if !app.is_frontmost() {
-            end_check(&mut commands, &mut history, true);
+            end_focus_check(target_entity, &mut commands, &mut env.history, true);
             continue;
         }
         // A newer focus notification from the same app (or an untracked window
         // such as a newly focused dialog) can outdate an answer captured before
         // the app finished switching, so ask again instead of floating on a
         // stale mismatch.
-        if verify.answer.is_some() && (untracked_focus || focused_apps.contains(&child_of.parent()))
+        if verify.answer.is_some()
+            && (signals.untracked_focus || signals.focused_apps.contains(&child_of.parent()))
         {
             verify.answer = None;
         }
@@ -791,54 +838,48 @@ fn detect_focus_rejection(
         };
         verify.answer = None;
         let Ok(actual_window_id) = answer else {
-            end_check(&mut commands, &mut history, true);
+            end_focus_check(target_entity, &mut commands, &mut env.history, true);
             continue;
         };
         if actual_window_id == target_window.id() {
-            end_check(&mut commands, &mut history, false);
+            end_focus_check(target_entity, &mut commands, &mut env.history, false);
             continue;
         }
         let Some((actual_window, actual_entity, actual_parent)) =
-            windows.find_parent(actual_window_id)
+            env.windows.find_parent(actual_window_id)
         else {
-            end_check(&mut commands, &mut history, true);
+            end_focus_check(target_entity, &mut commands, &mut env.history, true);
             continue;
         };
-        if actual_parent != child_of.parent() {
-            end_check(&mut commands, &mut history, true);
-            continue;
-        }
-        // If focus in the ECS world has already moved to a third window (neither
-        // `target_entity` nor `actual_entity`), do not treat it as a rejection.
-        if windows
-            .focused()
-            .is_some_and(|(_, focused)| focused != target_entity && focused != actual_entity)
+        let actual_id = actual_window.id();
+        if actual_parent != child_of.parent()
+            || env
+                .windows
+                .focused()
+                .is_some_and(|(_, focused)| focused != target_entity && focused != actual_entity)
         {
-            end_check(&mut commands, &mut history, true);
+            end_focus_check(target_entity, &mut commands, &mut env.history, true);
             continue;
         }
-
         // Native tabs share one slot: asking for a background tab makes the app
         // select it, and the focus notification names whichever tab of the group
         // the app ended up showing. That is the app doing what was asked, not
         // refusing it — floating the window here is how a tabbed terminal ends up
         // scattered across the layout as windows nothing tiles.
-        if shares_a_tab_group(&workspaces, &windows, target_entity, actual_entity) {
+        if shares_a_tab_group(&env.workspaces, &env.windows, target_entity, actual_entity) {
             debug!(
                 "focus landed on tab sibling {actual_entity} of {target_entity}; not a rejection.",
             );
-            end_check(&mut commands, &mut history, false);
+            end_focus_check(target_entity, &mut commands, &mut env.history, false);
             continue;
         }
-
         // A busy application, such as a browser playing video, can take longer
         // than the first wait to act on the request, and then still reports the
         // window it had focused before. Ask once more and wait longer, so only
         // an application that keeps refusing gets its window floated.
         if !verify.asked_again {
             debug!(
-                "app focused window {} instead of {}; asking again.",
-                actual_window.id(),
+                "app focused window {actual_id} instead of {}; asking again.",
                 target_window.id(),
             );
             verify.asked_again = true;
@@ -850,41 +891,29 @@ fn detect_focus_rejection(
             });
             continue;
         }
-
-        info!(
-            "focus rejection detected: requested window {} ({target_entity}), app focused window {} ({actual_entity}) instead; floating {target_entity}.",
+        float_rejected_window(
+            target_entity,
             target_window.id(),
-            actual_window.id(),
+            actual_entity,
+            actual_id,
+            &mut env,
+            &mut commands,
         );
-        if let Ok(mut entity_commands) = commands.get_entity(target_entity) {
-            entity_commands
-                .try_remove::<(Timeout, VerifyFocus)>()
-                .try_insert(Unmanaged::Floating);
-        }
-        for (_, mut strip) in &mut workspaces {
-            if strip.contains(target_entity) {
-                strip.remove(target_entity);
-            }
-        }
-        if let Some(history) = &mut history {
-            history.forget_window_recency(target_entity);
-            history.visits_mut().clear_stepping();
-        }
-        commands.focus_entity(actual_entity, false);
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
+#[derive(SystemParam)]
+struct AutocenterGuards<'w, 's> {
+    mouse_held: Query<'w, 's, &'static MouseHeldMarker>,
+    released_outside: Query<'w, 's, (Entity, &'static DragReleasedOutsideMarker)>,
+    drag: Option<Res<'w, DragState>>,
+    restored: Query<'w, 's, &'static RestoreFocusMarker>,
+}
+
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn autocenter_window_on_focus(
     focused: Single<(Entity, Has<PointerFollowsFocus>), Added<FocusedMarker>>,
-    mouse_held: Query<&MouseHeldMarker>,
-    released_outside: Query<(Entity, &DragReleasedOutsideMarker)>,
-    drag: Option<Res<DragState>>,
-    restored: Query<&RestoreFocusMarker>,
+    guards: AutocenterGuards,
     strips: Query<(Option<&RepositionMarker>, Option<&Scrolling>), With<LayoutStrip>>,
     global_state: GlobalState,
     active_display: ActiveDisplay,
@@ -895,7 +924,7 @@ fn autocenter_window_on_focus(
     // Skip auto-centering when this focus came from a workspace restore, since
     // the strip is already at its saved origin. window_focused_trigger and
     // timeout_ticker are responsible for clearing the marker.
-    if restored.iter().any(|marker| marker.entity == entity) {
+    if guards.restored.iter().any(|marker| marker.entity == entity) {
         return;
     }
 
@@ -904,7 +933,7 @@ fn autocenter_window_on_focus(
     }
     // A pressed window waits for the release. Another window that gains focus
     // meanwhile, as an app switch during a file drag does, shows now.
-    if mouse_held.iter().any(|held| held.0 == entity) {
+    if guards.mouse_held.iter().any(|held| held.0 == entity) {
         return;
     }
     // macOS activates an unfocused window on mouse-up after a content drag out
@@ -913,7 +942,7 @@ fn autocenter_window_on_focus(
     // acknowledgments in `apply_window_focus` are also absorbed; command focus
     // or a new `MouseDown` clears it.
     let mut suppressed_post_drag = false;
-    for (marker_entity, released) in &released_outside {
+    for (marker_entity, released) in &guards.released_outside {
         if released.0 == entity {
             if from_command {
                 if let Ok(mut entity_commands) = ctx.commands.get_entity(marker_entity) {
@@ -928,7 +957,10 @@ fn autocenter_window_on_focus(
         return;
     }
     // Preserve the held window's position and the settling drop's chosen position.
-    if drag.is_some_and(|drag| drag.holds_window() || drag.settling_window() == Some(entity)) {
+    if guards
+        .drag
+        .is_some_and(|drag| drag.holds_window() || drag.settling_window() == Some(entity))
+    {
         return;
     }
     if active_display.active_strip().tabbed(entity) {
@@ -1077,134 +1109,126 @@ struct WindowDimState {
     did_startup_reset: bool,
 }
 
-/// Reconciles per-window `WindowServer` brightness (`SLSSetWindowListBrightness`)
-/// across all displays whenever focus, floating state, theme, or dimming
-/// settings change.
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "Bevy ECS system parameters; cohesive sequential logic"
-)]
-fn sync_window_dimming(
-    windows: Query<(&Window, Option<&Unmanaged>, Has<FocusedMarker>)>,
-    mut events: MessageReader<Event>,
-    confirmed_focus: Option<Res<ConfirmedTrackedFocus>>,
-    mut unconfirmed_fallback: Option<ResMut<UnconfirmedFallbackFocus>>,
-    window_manager: Res<WindowManager>,
-    config: Res<Config>,
-    theme: Option<Res<SystemTheme>>,
-    mut state: Local<WindowDimState>,
-    mut live_ids: Local<std::collections::HashSet<WinID>>,
-) {
-    let dark = theme.is_some_and(|theme| theme.is_dark);
-    let active_ratio = config
-        .window_dim_ratio(dark)
-        .filter(|ratio| ratio.is_finite() && *ratio != 0.0)
-        .map(|ratio| ratio.clamp(-1.0, 1.0));
-    let dim_floating = config.dim_floating_windows();
+#[derive(SystemParam)]
+struct DimmingEnv<'w, 's> {
+    events: MessageReader<'w, 's, Event>,
+    confirmed_focus: Option<Res<'w, ConfirmedTrackedFocus>>,
+    unconfirmed_fallback: Option<ResMut<'w, UnconfirmedFallbackFocus>>,
+    window_manager: Res<'w, WindowManager>,
+    config: Res<'w, Config>,
+    theme: Option<Res<'w, SystemTheme>>,
+    state: Local<'s, WindowDimState>,
+    live_ids: Local<'s, std::collections::HashSet<WinID>>,
+}
 
-    live_ids.clear();
-    live_ids.extend(windows.iter().map(|(window, _, _)| window.id()));
+#[derive(Clone, Copy)]
+struct DimPolicy {
+    active_ratio: Option<f32>,
+    dim_floating: bool,
+    focused_id: Option<WinID>,
+    force_poll: bool,
+}
+
+fn update_dim_focus_tracking(
+    windows: &Query<(&Window, Option<&Unmanaged>, Has<FocusedMarker>)>,
+    env: &mut DimmingEnv,
+) -> (Option<WinID>, bool) {
+    env.live_ids.clear();
+    env.live_ids
+        .extend(windows.iter().map(|(window, _, _)| window.id()));
     // Transfer any brightness record for a window that just transitioned from
     // untracked floating/PiP into ECS tracking before reconciling tracked windows.
-    if !state.extra_applied.is_empty() {
-        for &id in &*live_ids {
-            if let Some(level) = state.extra_applied.remove(&id) {
-                state.applied.entry(id).or_insert(level);
+    if !env.state.extra_applied.is_empty() {
+        for &id in &*env.live_ids {
+            if let Some(level) = env.state.extra_applied.remove(&id) {
+                env.state.applied.entry(id).or_insert(level);
             }
         }
     }
-    if !state.applied.is_empty() {
-        state.applied.retain(|id, _| live_ids.contains(id));
+    if !env.state.applied.is_empty() {
+        env.state.applied.retain(|id, _| env.live_ids.contains(id));
     }
 
-    for event in events.read() {
+    for event in env.events.read() {
         if let Event::WindowFocused { window_id } = *event
-            && !live_ids.contains(&window_id)
+            && !env.live_ids.contains(&window_id)
         {
-            state.untracked_focused = Some(window_id);
+            env.state.untracked_focused = Some(window_id);
         }
     }
     let tracked_focused = windows
         .iter()
         .find_map(|(window, _, focused)| focused.then_some(window.id()));
-    let confirmed_gen = confirmed_focus.map_or(0, |c| c.0);
-    let fallback_id = unconfirmed_fallback.as_deref_mut().and_then(|f| f.0.take());
-    let confirmed_changed = confirmed_gen != state.last_confirmed_generation;
-    let marker_changed = tracked_focused != state.last_tracked_focused;
+    let confirmed_gen = env.confirmed_focus.as_deref().map_or(0, |c| c.0);
+    let fallback_id = env
+        .unconfirmed_fallback
+        .as_deref_mut()
+        .and_then(|f| f.0.take());
+    let confirmed_changed = confirmed_gen != env.state.last_confirmed_generation;
+    let marker_changed = tracked_focused != env.state.last_tracked_focused;
     if confirmed_changed || marker_changed {
         let is_unconfirmed_fallback =
             !confirmed_changed && fallback_id.is_some() && fallback_id == tracked_focused;
-        state.last_tracked_focused = tracked_focused;
-        state.last_confirmed_generation = confirmed_gen;
+        env.state.last_tracked_focused = tracked_focused;
+        env.state.last_confirmed_generation = confirmed_gen;
         if !is_unconfirmed_fallback {
-            state.untracked_focused = None;
+            env.state.untracked_focused = None;
         }
     }
-    if state
+    if env
+        .state
         .untracked_focused
-        .is_some_and(|id| live_ids.contains(&id))
+        .is_some_and(|id| env.live_ids.contains(&id))
     {
-        state.untracked_focused = None;
+        env.state.untracked_focused = None;
     }
 
-    let focused_id = state.untracked_focused.or(tracked_focused);
-    let has_focused = focused_id.is_some();
-    let focus_changed = state.last_effective_focused != focused_id;
-    state.last_effective_focused = focused_id;
+    let focused_id = env.state.untracked_focused.or(tracked_focused);
+    let focus_changed = env.state.last_effective_focused != focused_id;
+    env.state.last_effective_focused = focused_id;
+    (focused_id, focus_changed)
+}
 
-    if !state.did_startup_reset {
-        state.did_startup_reset = true;
-        if active_ratio.is_none() {
-            let ids = window_manager.all_window_ids();
-            if !ids.is_empty() {
-                window_manager.dim_windows(&ids, 0.0);
-            }
-            return;
-        }
-    }
-
-    // Fast path: dimming is off and all tracked/extra brightness state is already clean,
-    // while focus state above stays up to date if dimming turns on later (e.g. theme change).
-    if active_ratio.is_none() && state.applied.is_empty() && state.extra_applied.is_empty() {
-        return;
-    }
-
-    let mut to_dim = Vec::new();
-    let mut to_undim = Vec::new();
-
-    for (window, unmanaged, _) in &windows {
+fn reconcile_tracked_dimming(
+    windows: &Query<(&Window, Option<&Unmanaged>, Has<FocusedMarker>)>,
+    policy: DimPolicy,
+    state: &mut WindowDimState,
+    to_dim: &mut Vec<WinID>,
+    to_undim: &mut Vec<WinID>,
+) {
+    let has_focused = policy.focused_id.is_some();
+    for (window, unmanaged, _) in windows {
         let id = window.id();
-        let is_focused = focused_id == Some(id);
+        let is_focused = policy.focused_id == Some(id);
         // Keep hidden/minimized windows in `state.applied` while dimmed so
         // disabling dimming still resets their brightness before they return.
         if matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden))
-            && active_ratio.is_some()
+            && policy.active_ratio.is_some()
         {
             continue;
         }
         let eligible = match unmanaged {
             None => true,
-            Some(Unmanaged::Floating) => dim_floating,
+            Some(Unmanaged::Floating) => policy.dim_floating,
             Some(Unmanaged::Minimized | Unmanaged::Hidden) => false,
         };
-        let desired = match active_ratio {
+        let desired = match policy.active_ratio {
             Some(ratio) if has_focused && !is_focused && eligible => ratio,
             _ => 0.0,
         };
         let previous = state.applied.get(&id).copied();
         if previous == Some(desired) {
-            if active_ratio.is_none() && desired == 0.0 {
+            if policy.active_ratio.is_none() && desired == 0.0 {
                 state.applied.remove(&id);
             }
             continue;
         }
-        if desired == 0.0 && previous.is_none() && active_ratio.is_none() {
+        if desired == 0.0 && previous.is_none() && policy.active_ratio.is_none() {
             continue;
         }
         if desired == 0.0 {
             to_undim.push(id);
-            if active_ratio.is_none() {
+            if policy.active_ratio.is_none() {
                 state.applied.remove(&id);
             } else {
                 state.applied.insert(id, 0.0);
@@ -1214,51 +1238,87 @@ fn sync_window_dimming(
             state.applied.insert(id, desired);
         }
     }
+}
 
-    reconcile_extra_floating_dimming(
-        &window_manager,
+/// Reconciles per-window `WindowServer` brightness (`SLSSetWindowListBrightness`)
+/// across all displays whenever focus, floating state, theme, or dimming
+/// settings change.
+fn sync_window_dimming(
+    windows: Query<(&Window, Option<&Unmanaged>, Has<FocusedMarker>)>,
+    mut env: DimmingEnv,
+) {
+    let dark = env.theme.as_deref().is_some_and(|theme| theme.is_dark);
+    let active_ratio = env
+        .config
+        .window_dim_ratio(dark)
+        .filter(|ratio| ratio.is_finite() && *ratio != 0.0)
+        .map(|ratio| ratio.clamp(-1.0, 1.0));
+    let dim_floating = env.config.dim_floating_windows();
+
+    let (focused_id, focus_changed) = update_dim_focus_tracking(&windows, &mut env);
+
+    if !env.state.did_startup_reset {
+        env.state.did_startup_reset = true;
+        if active_ratio.is_none() {
+            let ids = env.window_manager.all_window_ids();
+            if !ids.is_empty() {
+                env.window_manager.dim_windows(&ids, 0.0);
+            }
+            return;
+        }
+    }
+
+    // Fast path: dimming is off and all tracked/extra brightness state is already clean,
+    // while focus state above stays up to date if dimming turns on later (e.g. theme change).
+    if active_ratio.is_none() && env.state.applied.is_empty() && env.state.extra_applied.is_empty()
+    {
+        return;
+    }
+
+    let policy = DimPolicy {
         active_ratio,
         dim_floating,
         focused_id,
-        config.is_changed() || focus_changed,
-        &live_ids,
-        &mut state,
+        force_poll: env.config.is_changed() || focus_changed,
+    };
+    let mut to_dim = Vec::new();
+    let mut to_undim = Vec::new();
+
+    reconcile_tracked_dimming(&windows, policy, &mut env.state, &mut to_dim, &mut to_undim);
+    reconcile_extra_floating_dimming(
+        &env.window_manager,
+        policy,
+        &env.live_ids,
+        &mut env.state,
         &mut to_dim,
         &mut to_undim,
     );
 
     if !to_undim.is_empty() {
-        window_manager.dim_windows(&to_undim, 0.0);
+        env.window_manager.dim_windows(&to_undim, 0.0);
     }
     if let Some(ratio) = active_ratio
         && !to_dim.is_empty()
     {
-        window_manager.dim_windows(&to_dim, ratio);
+        env.window_manager.dim_windows(&to_dim, ratio);
     }
 }
 
 /// Reconciles untracked floating/PiP overlay windows (such as Chromium or
 /// `PIPAgent` Picture-in-Picture windows) that are not ECS entities.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
 fn reconcile_extra_floating_dimming(
     window_manager: &WindowManager,
-    active_ratio: Option<f32>,
-    dim_floating: bool,
-    focused_id: Option<WinID>,
-    force_poll: bool,
+    policy: DimPolicy,
     live_ids: &std::collections::HashSet<WinID>,
     state: &mut WindowDimState,
     to_dim: &mut Vec<WinID>,
     to_undim: &mut Vec<WinID>,
 ) {
-    if let Some(ratio) = active_ratio
-        && dim_floating
-        && focused_id.is_some()
+    if let Some(ratio) = policy.active_ratio
+        && policy.dim_floating
+        && policy.focused_id.is_some()
     {
-        let should_poll = force_poll
+        let should_poll = policy.force_poll
             || state
                 .last_extra_poll
                 .is_none_or(|t| t.elapsed() >= EXTRA_DIM_POLL_INTERVAL);
@@ -1292,13 +1352,13 @@ fn reconcile_extra_floating_dimming(
             }
         }
         // If an untracked floating window just took focus, undim it immediately.
-        if let Some(fid) = focused_id
+        if let Some(fid) = policy.focused_id
             && state.extra_applied.remove(&fid).is_some()
         {
             to_undim.push(fid);
         }
         for &id in &state.cached_extra_ids {
-            if live_ids.contains(&id) || Some(id) == focused_id {
+            if live_ids.contains(&id) || Some(id) == policy.focused_id {
                 continue;
             }
             if state.extra_applied.get(&id) != Some(&ratio) {
@@ -1546,43 +1606,46 @@ fn overlapping_stack_order(
 /// front. A stack already in the order it needs is not raised again. Raising
 /// can move an app's focus and emit focus notifications, so raising an
 /// ordered stack again on each of them would never settle.
-#[instrument(level = Level::DEBUG, skip_all)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential state-machine or test logic kept cohesive in one function"
-)]
-fn order_overlapping_stacks(
-    mut changes: FocusChanges,
-    strips: Query<(Ref<LayoutStrip>, Has<ActiveWorkspaceMarker>)>,
-    windows: Query<(&Window, &LayoutPosition, &Bounds, &ChildOf)>,
-    apps: Query<&Application>,
-    focused: Query<Entity, With<FocusedMarker>>,
-    window_manager: Res<WindowManager>,
-    mut retained: ResMut<RetainedStackSelection>,
-    mut wait: ResMut<StackOrderWait>,
-    time: Res<Time>,
-    mut applied: Local<Vec<Vec<Entity>>>,
-) {
-    let touched = changes.read();
-    let now = time.elapsed();
-    let waited = wait.0.take();
-    // A focus change waits afresh.
-    let until = waited.filter(|_| touched.is_empty());
-    let waited_long_enough = until.is_some_and(|until| now >= until);
+#[derive(SystemParam)]
+struct StackOrderEnv<'w, 's> {
+    window_manager: Res<'w, WindowManager>,
+    retained: ResMut<'w, RetainedStackSelection>,
+    wait: ResMut<'w, StackOrderWait>,
+    time: Res<'w, Time>,
+    applied: Local<'s, Vec<Vec<Entity>>>,
+}
+
+type StackWindows<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Window,
+        &'static LayoutPosition,
+        &'static Bounds,
+        &'static ChildOf,
+    ),
+>;
+
+struct StackOrderInputs {
+    touched: Vec<Entity>,
+    focus: Option<Entity>,
+    now: Duration,
+    waited: Option<Duration>,
+    until: Option<Duration>,
+}
+
+fn collect_stack_raises(
+    strips: &Query<(Ref<LayoutStrip>, Has<ActiveWorkspaceMarker>)>,
+    windows: &StackWindows,
+    inputs: &StackOrderInputs,
+    env: &mut StackOrderEnv,
+) -> Vec<Entity> {
+    let waited_long_enough = inputs.until.is_some_and(|until| inputs.now >= until);
     let frame = |entity| {
         windows
             .get(entity)
             .ok()
             .map(|(_, position, bounds, _)| IRect::from_corners(position.0, position.0 + bounds.0))
-    };
-    let frontmost = |entity: Entity| {
-        windows
-            .get(entity)
-            .is_ok_and(|(_, _, _, app)| apps.get(app.parent()).is_ok_and(|app| app.is_frontmost()))
     };
     // A native tab group shows one tab, and raising a background tab would
     // switch to it.
@@ -1590,18 +1653,14 @@ fn order_overlapping_stacks(
         StackItem::Single(entity) => Some(*entity),
         StackItem::Tabs(tabs) => tabs.iter().copied().find(|entity| {
             windows.get(*entity).is_ok_and(|(window, _, _, _)| {
-                matches!(window_manager.window_ordered_in(window.id()), Ok(true))
+                matches!(env.window_manager.window_ordered_in(window.id()), Ok(true))
             })
         }),
     };
-    let focus = focused.iter().next();
-    // Prune retained members that are no longer in any stack (closed,
-    // unstacked, dragged out, floated, or maximized).
-    retained.prune_outside_stacks(&strips);
     let front_to_back = std::cell::OnceCell::new();
     let shows_in_front = |entity: Entity, others: &[Entity]| {
-        let z =
-            front_to_back.get_or_init(|| window_manager.windows_on_screen().unwrap_or_default());
+        let z = front_to_back
+            .get_or_init(|| env.window_manager.windows_on_screen().unwrap_or_default());
         let pos = |e| {
             windows
                 .get(e)
@@ -1617,7 +1676,7 @@ fn order_overlapping_stacks(
     };
 
     let mut back_to_front = vec![];
-    for (strip, active) in &strips {
+    for (strip, active) in strips {
         if !active {
             continue;
         }
@@ -1626,48 +1685,91 @@ fn order_overlapping_stacks(
                 continue;
             };
             let affected = strip.is_changed()
-                || waited.is_some()
-                || touched
+                || inputs.waited.is_some()
+                || inputs
+                    .touched
                     .iter()
                     .any(|entity| items.iter().any(|item| item.contains(*entity)));
             if !affected {
                 continue;
             }
-            let front = focus
+            let front = inputs
+                .focus
                 .filter(|entity| items.iter().any(|item| item.contains(*entity)))
-                .or_else(|| retained.front_in(items));
+                .or_else(|| env.retained.front_in(items));
             let tops = items.iter().filter_map(StackItem::top).collect::<Vec<_>>();
             let tabbed_display = tops.iter().any(|top| strip.is_tabbed_display(*top));
             let order = (!tabbed_display && stack_overlaps(&tops, &frame))
                 .then(|| overlapping_stack_order(items, front, shown));
             let waiting = !waited_long_enough
-                && focus
+                && inputs
+                    .focus
                     .zip(order.as_ref())
                     .is_some_and(|(focus, order)| !shows_in_front(focus, order));
-            if !waiting && order.as_ref().is_some_and(|order| applied.contains(order)) {
+            if !waiting
+                && order
+                    .as_ref()
+                    .is_some_and(|order| env.applied.contains(order))
+            {
                 continue;
             }
-            applied.retain(|order| {
+            env.applied.retain(|order| {
                 !order
                     .iter()
                     .any(|entity| items.iter().any(|item| item.contains(*entity)))
             });
             if waiting {
-                wait.0 = Some(until.unwrap_or(now + STACK_ORDER_WAIT));
+                env.wait.0 = Some(inputs.until.unwrap_or(inputs.now + STACK_ORDER_WAIT));
                 continue;
             }
             if let Some(order) = order {
                 back_to_front.extend(order.iter().copied());
-                applied.push(order);
+                env.applied.push(order);
             }
         }
     }
+    back_to_front
+}
+
+#[instrument(level = Level::DEBUG, skip_all)]
+fn order_overlapping_stacks(
+    mut changes: FocusChanges,
+    strips: Query<(Ref<LayoutStrip>, Has<ActiveWorkspaceMarker>)>,
+    windows: StackWindows,
+    apps: Query<&Application>,
+    focused: Query<Entity, With<FocusedMarker>>,
+    mut env: StackOrderEnv,
+) {
+    let touched = changes.read();
+    let now = env.time.elapsed();
+    let waited = env.wait.0.take();
+    // A focus change waits afresh.
+    let until = waited.filter(|_| touched.is_empty());
+    let focus = focused.iter().next();
+    // Prune retained members that are no longer in any stack (closed,
+    // unstacked, dragged out, floated, or maximized).
+    env.retained.prune_outside_stacks(&strips);
+
+    let inputs = StackOrderInputs {
+        touched,
+        focus,
+        now,
+        waited,
+        until,
+    };
+    let back_to_front = collect_stack_raises(&strips, &windows, &inputs, &mut env);
     // Forget windows that are gone.
-    applied.retain(|order| order.iter().all(|entity| windows.contains(*entity)));
+    env.applied
+        .retain(|order| order.iter().all(|entity| windows.contains(*entity)));
     if back_to_front.is_empty() {
         return;
     }
 
+    let frontmost = |entity: Entity| {
+        windows
+            .get(entity)
+            .is_ok_and(|(_, _, _, app)| apps.get(app.parent()).is_ok_and(|app| app.is_frontmost()))
+    };
     // The focused window last, because a raised window can take its app's
     // focus.
     let raises = back_to_front
@@ -1679,7 +1781,7 @@ fn order_overlapping_stacks(
             Some((window, frontmost(entity)))
         })
         .collect::<Vec<_>>();
-    raise_in_order(&raises, &window_manager);
+    raise_in_order(&raises, &env.window_manager);
 }
 
 /// How long a raised window gets to show where it was raised to.
@@ -2102,10 +2204,32 @@ mod tests {
         assert_eq!(history.entries(), (&[d, b][..], 1));
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "randomized VisitHistory state-machine property test"
-    )]
+    fn assert_visit_history_invariants(history: &VisitHistory, seed: u64, step: usize) {
+        let (entries, cursor) = history.entries();
+        assert!(
+            entries.len() <= VISIT_HISTORY_CAP,
+            "seed={seed} step={step}: history exceeded cap"
+        );
+        if entries.is_empty() {
+            assert_eq!(
+                cursor, 0,
+                "seed={seed} step={step}: non-zero cursor on empty"
+            );
+        } else {
+            assert!(
+                cursor < entries.len(),
+                "seed={seed} step={step}: cursor {cursor} out of bounds for len {}",
+                entries.len()
+            );
+        }
+        for pair in entries.windows(2) {
+            assert_ne!(
+                pair[0], pair[1],
+                "seed={seed} step={step}: consecutive duplicate in VisitHistory: {entries:?}"
+            );
+        }
+    }
+
     #[test]
     fn prop_visit_history_multi_step_forget_and_click_invariants() {
         let multiplier = std::env::var("PANERU_PROP_MULTIPLIER")
@@ -2130,12 +2254,10 @@ mod tests {
                 let pick = pool[usize::try_from(next_u64() % 10).unwrap()];
                 match next_u64() % 8 {
                     0 | 1 => {
-                        // Genuine focus arrival.
                         history.visit(pick);
                         focused = Some(pick);
                     }
                     2 | 3 => {
-                        // Back or Forward step followed by finish_step_batch.
                         let back = (next_u64() & 1) == 0;
                         let blocked = pool[usize::try_from(next_u64() % 10).unwrap()];
                         if let Some(target) = history.step(back, focused, |e| e != blocked) {
@@ -2146,21 +2268,15 @@ mod tests {
                             };
                             history.finish_step_batch(target, focused, &batch_visited);
                             if (next_u64() & 1) == 0 {
-                                // Simulate normal landing.
                                 history.visit(target);
                                 focused = Some(target);
                             }
                         }
                     }
-                    4 => {
-                        history.clear_batch_suppressed();
-                    }
+                    4 => history.clear_batch_suppressed(),
                     5 => {
-                        // Non-step command supersedes in-flight stepping.
                         history.clear_stepping();
                         history.clear_batch_suppressed();
-                        // Any genuine click after clearing stepping and batch
-                        // suppression must land at the cursor!
                         history.visit(pick);
                         focused = Some(pick);
                         let (entries, cursor) = history.entries();
@@ -2187,38 +2303,13 @@ mod tests {
                         }
                     }
                     _ => {
-                        // Same-batch step superseded by a non-step command restores cursor.
                         let saved = history.cursor();
                         let _ = history.step(true, focused, |_| true);
                         history.restore_cursor(saved);
                         history.clear_stepping();
                     }
                 }
-
-                // Core structural invariants after every single step:
-                let (entries, cursor) = history.entries();
-                assert!(
-                    entries.len() <= VISIT_HISTORY_CAP,
-                    "seed={seed} step={step}: history exceeded cap"
-                );
-                if entries.is_empty() {
-                    assert_eq!(
-                        cursor, 0,
-                        "seed={seed} step={step}: non-zero cursor on empty"
-                    );
-                } else {
-                    assert!(
-                        cursor < entries.len(),
-                        "seed={seed} step={step}: cursor {cursor} out of bounds for len {}",
-                        entries.len()
-                    );
-                }
-                for pair in entries.windows(2) {
-                    assert_ne!(
-                        pair[0], pair[1],
-                        "seed={seed} step={step}: consecutive duplicate in VisitHistory: {entries:?}"
-                    );
-                }
+                assert_visit_history_invariants(&history, seed, step);
             }
         }
     }
@@ -2818,20 +2909,31 @@ bindings_passthrough = ["ctrl-h"]
         );
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "sequential state-machine or test logic kept cohesive in one function"
-    )]
-    fn sync_window_dimming_reconciles_focus_floating_and_disable() {
-        use std::sync::{Arc, Mutex};
-        type DimCalls = Arc<Mutex<Vec<(Vec<WinID>, f32)>>>;
+    type DimCalls = std::sync::Arc<std::sync::Mutex<Vec<(Vec<WinID>, f32)>>>;
 
-        let calls: DimCalls = Arc::new(Mutex::new(Vec::new()));
+    struct DimmingTestWorld {
+        world: World,
+        calls: DimCalls,
+        onscreen_extra: std::sync::Arc<std::sync::Mutex<Vec<WinID>>>,
+        onscreen_all: std::sync::Arc<std::sync::Mutex<Vec<WinID>>>,
+        front_app: Entity,
+        tiled_a: Entity,
+        tiled_b: Entity,
+    }
+
+    fn make_dim_win(id: WinID) -> Window {
+        let mut api = MockWindowApi::new();
+        api.expect_id().returning(move || id);
+        Window::new(Box::new(api))
+    }
+
+    fn setup_dimming_world() -> DimmingTestWorld {
+        use std::sync::{Arc, Mutex};
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let recorded = calls.clone();
-        let onscreen_extra: Arc<Mutex<Vec<WinID>>> = Arc::new(Mutex::new(vec![99, 100]));
+        let onscreen_extra = Arc::new(Mutex::new(vec![99, 100]));
         let extra_reader = onscreen_extra.clone();
-        let onscreen_all: Arc<Mutex<Vec<WinID>>> = Arc::new(Mutex::new(vec![1, 2, 3, 99, 100]));
+        let onscreen_all = Arc::new(Mutex::new(vec![1, 2, 3, 99, 100]));
         let onscreen_reader = onscreen_all.clone();
 
         let mut wm = crate::manager::MockWindowManagerApi::new();
@@ -2853,14 +2955,8 @@ bindings_passthrough = ["ctrl-h"]
         world.init_resource::<UnconfirmedFallbackFocus>();
         world.insert_resource(WindowManager(Box::new(wm)));
         world.insert_resource(
-            Config::try_from(
-                r"
-                [decorations.inactive.dim]
-                opacity = -0.5
-                dim_floating = false
-                ",
-            )
-            .unwrap(),
+            Config::try_from("[decorations.inactive.dim]\nopacity = -0.5\ndim_floating = false")
+                .unwrap(),
         );
 
         let front_app = {
@@ -2873,21 +2969,33 @@ bindings_passthrough = ["ctrl-h"]
             app.expect_is_frontmost().returning(|| false);
             world.spawn(Application::new(Box::new(app))).id()
         };
-
-        let make_win = |id: WinID| {
-            let mut api = MockWindowApi::new();
-            api.expect_id().returning(move || id);
-            Window::new(Box::new(api))
-        };
-
         let tiled_a = world
-            .spawn((make_win(1), FocusedMarker, ChildOf(bg_app)))
+            .spawn((make_dim_win(1), FocusedMarker, ChildOf(bg_app)))
             .id();
-        let tiled_b = world.spawn((make_win(2), ChildOf(front_app))).id();
-        let _floating_c = world
-            .spawn((make_win(3), Unmanaged::Floating, ChildOf(front_app)))
-            .id();
+        let tiled_b = world.spawn((make_dim_win(2), ChildOf(front_app))).id();
+        world.spawn((make_dim_win(3), Unmanaged::Floating, ChildOf(front_app)));
+        DimmingTestWorld {
+            world,
+            calls,
+            onscreen_extra,
+            onscreen_all,
+            front_app,
+            tiled_a,
+            tiled_b,
+        }
+    }
 
+    #[test]
+    fn sync_window_dimming_reconciles_focus_floating_and_disable() {
+        let DimmingTestWorld {
+            mut world,
+            calls,
+            onscreen_extra,
+            onscreen_all,
+            front_app,
+            tiled_a,
+            tiled_b,
+        } = setup_dimming_world();
         let sys = world.register_system(sync_window_dimming);
 
         // Initial run: tiled_b dims; tiled_a (focused) and floating_c (dim_floating=false) stay bright.
@@ -2914,14 +3022,8 @@ bindings_passthrough = ["ctrl-h"]
 
         // Enable dim_floating: floating_c (ECS) and untracked PiP windows 99, 100 dim immediately.
         world.insert_resource(
-            Config::try_from(
-                r"
-                [decorations.inactive.dim]
-                opacity = -0.5
-                dim_floating = true
-                ",
-            )
-            .unwrap(),
+            Config::try_from("[decorations.inactive.dim]\nopacity = -0.5\ndim_floating = true")
+                .unwrap(),
         );
         world.run_system(sys).unwrap();
         assert_eq!(*calls.lock().unwrap(), vec![(vec![3, 99, 100], -0.5)]);
@@ -2963,14 +3065,8 @@ bindings_passthrough = ["ctrl-h"]
             .resource_mut::<Messages<Event>>()
             .write(Event::WindowFocused { window_id: 2 });
         world.insert_resource(
-            Config::try_from(
-                r"
-                [decorations.inactive.dim]
-                opacity = -0.5
-                dim_floating = true
-                ",
-            )
-            .unwrap(),
+            Config::try_from("[decorations.inactive.dim]\nopacity = -0.5\ndim_floating = true")
+                .unwrap(),
         );
         world.run_system(sys).unwrap();
         assert_eq!(*calls.lock().unwrap(), vec![(vec![100], 0.0)]);
@@ -2980,7 +3076,7 @@ bindings_passthrough = ["ctrl-h"]
         // transferred brightness and hidden record both reset to 0.0.
         *onscreen_extra.lock().unwrap() = vec![];
         *onscreen_all.lock().unwrap() = vec![1, 2, 3, 100];
-        world.spawn((make_win(99), ChildOf(front_app)));
+        world.spawn((make_dim_win(99), ChildOf(front_app)));
         world.entity_mut(tiled_a).insert(Unmanaged::Hidden);
         world.insert_resource(Config::default());
         world.run_system(sys).unwrap();

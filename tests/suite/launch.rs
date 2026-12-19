@@ -84,7 +84,7 @@ fn an_app_busy_past_the_launch_watch_is_tiled_once_it_answers() {
     let mut harness = TestHarness::new().with_windows(1);
     let state = harness.mock_state.clone();
     state.spawn_app(BUSY_APP, "com.example.busy", "Busy");
-    state.update_app(BUSY_APP, |app| app.ax_busy = true);
+    state.update_app(BUSY_APP, |app| app.ax.busy = true);
     state.spawn_window(
         BUSY_APP,
         TEST_WORKSPACE_ID,
@@ -105,7 +105,7 @@ fn an_app_busy_past_the_launch_watch_is_tiled_once_it_answers() {
         "the main loop asked a busy app once"
     );
 
-    state.update_app(BUSY_APP, |app| app.ax_busy = false);
+    state.update_app(BUSY_APP, |app| app.ax.busy = false);
     harness.advance(Duration::from_secs(2));
     assert!(
         tiled(&mut harness, RESTORED),
@@ -124,8 +124,8 @@ fn an_app_that_answers_probes_but_stays_busy_is_asked_less_often() {
     let state = harness.mock_state.clone();
     state.spawn_app(BUSY_APP, "com.example.busy", "Busy");
     state.update_app(BUSY_APP, |app| {
-        app.ax_busy = true;
-        app.answers_probes = true;
+        app.ax.busy = true;
+        app.ax.answers_probes = true;
     });
     state.spawn_window(
         BUSY_APP,
@@ -148,7 +148,7 @@ fn an_app_that_answers_probes_but_stays_busy_is_asked_less_often() {
         "the main loop asked a busy app {calls} times in 60 s, at most 7 expected"
     );
 
-    state.update_app(BUSY_APP, |app| app.ax_busy = false);
+    state.update_app(BUSY_APP, |app| app.ax.busy = false);
     harness.advance(Duration::from_secs(32));
     assert!(
         tiled(&mut harness, RESTORED),
@@ -177,7 +177,7 @@ fn a_window_that_answers_late_at_launch_is_tiled() {
             IRect::new(x, 100, x + 700, 600),
         );
     }
-    state.update_window(LATE, |window| window.ax_unanswered = true);
+    state.update_window(LATE, |window| window.ax.unanswered = true);
 
     let world = harness.world();
     let mut commands = world.commands();
@@ -195,7 +195,7 @@ fn a_window_that_answers_late_at_launch_is_tiled() {
     );
     assert!(!tiled(&mut harness, LATE), "the unanswered window waits");
 
-    state.update_window(LATE, |window| window.ax_unanswered = false);
+    state.update_window(LATE, |window| window.ax.unanswered = false);
     harness.advance(Duration::from_secs(1));
     assert!(
         tiled(&mut harness, LATE),
@@ -375,7 +375,7 @@ fn launch_hidden(harness: &mut TestHarness) {
         IRect::new(200, 100, 900, 600),
     );
     state.update_window(LAUNCHED_HIDDEN_WINDOW, |window| {
-        window.listed_as_dialog = true;
+        window.ax.listed_as_dialog = true;
     });
     let world = harness.world();
     let mut commands = world.commands();
@@ -398,7 +398,7 @@ fn show_launched_hidden_app(harness: &mut TestHarness) {
     });
     harness.advance(Duration::from_millis(100));
     state.update_window(LAUNCHED_HIDDEN_WINDOW, |window| {
-        window.listed_as_dialog = false;
+        window.ax.listed_as_dialog = false;
     });
 }
 

@@ -70,22 +70,16 @@ impl From<&PaneruActiveState> for FocusBroadcastSnapshot {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct StateBroadcastSignals {
     virtual_workspace_changed: bool,
     windows_changed: bool,
     window_focused: bool,
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "flat flags mirror serialized state or configuration fields"
-)]
 #[derive(Clone, Debug, Default, PartialEq)]
 struct StateBroadcastIntent {
-    virtual_workspace_changed: bool,
-    windows_changed: bool,
-    window_focused: bool,
+    signals: StateBroadcastSignals,
     on_screen_changed: bool,
     title_changes: BTreeSet<WinID>,
     display_changes: Vec<Option<u32>>,
@@ -98,9 +92,7 @@ impl StateBroadcastIntent {
         signals: StateBroadcastSignals,
     ) -> Self {
         let mut intent = Self {
-            virtual_workspace_changed: signals.virtual_workspace_changed,
-            windows_changed: signals.windows_changed,
-            window_focused: signals.window_focused,
+            signals,
             ..Self::default()
         };
 
@@ -114,7 +106,7 @@ impl StateBroadcastIntent {
                             | Operation::VirtualNumber(_)
                             | Operation::VirtualAdd,
                         ),
-                } => intent.virtual_workspace_changed = true,
+                } => intent.signals.virtual_workspace_changed = true,
                 Event::WindowCreated { .. }
                 | Event::WindowSpawned { .. }
                 | Event::WindowDestroyed { .. }
@@ -137,8 +129,8 @@ impl StateBroadcastIntent {
                             | Operation::Expel
                             | Operation::ToggleTabbedDisplay,
                         ),
-                } => intent.windows_changed = true,
-                Event::WindowFocused { .. } => intent.window_focused = true,
+                } => intent.signals.windows_changed = true,
+                Event::WindowFocused { .. } => intent.signals.window_focused = true,
                 // Geometry alone decides what's on screen, so plain moves and
                 // resizes can change the visible set on their own.
                 Event::WindowMoved { .. } | Event::WindowResized { .. } => {
@@ -166,8 +158,8 @@ impl StateBroadcastIntent {
 
         // Anything that rearranges windows, rows or displays also rearranges
         // what is on screen; titles ride along in the on-screen payload.
-        intent.on_screen_changed |= intent.windows_changed
-            || intent.virtual_workspace_changed
+        intent.on_screen_changed |= intent.signals.windows_changed
+            || intent.signals.virtual_workspace_changed
             || intent.active_display_changed
             || !intent.title_changes.is_empty();
 
@@ -175,9 +167,9 @@ impl StateBroadcastIntent {
     }
 
     fn requires_state(&self) -> bool {
-        self.virtual_workspace_changed
-            || self.windows_changed
-            || self.window_focused
+        self.signals.virtual_workspace_changed
+            || self.signals.windows_changed
+            || self.signals.window_focused
             || self.on_screen_changed
             || self.active_display_changed
     }
@@ -289,7 +281,7 @@ fn collect_state_broadcast_events_for_intent(
 
     let mut outgoing = Vec::new();
 
-    if intent.virtual_workspace_changed {
+    if intent.signals.virtual_workspace_changed {
         let workspace = WorkspaceBroadcastSnapshot::from(&state.active);
         if cache.workspace.as_ref() != Some(&workspace)
             && (workspace.native_workspace_id.is_some()
@@ -302,7 +294,7 @@ fn collect_state_broadcast_events_for_intent(
         }
     }
 
-    if intent.windows_changed
+    if intent.signals.windows_changed
         && cache.virtual_workspaces.as_ref() != Some(&state.virtual_workspaces)
     {
         outgoing.push(StateEvent::WindowsChanged {
@@ -323,7 +315,7 @@ fn collect_state_broadcast_events_for_intent(
         }
     }
 
-    if intent.window_focused {
+    if intent.signals.window_focused {
         let focus = FocusBroadcastSnapshot::from(&state.active);
         if focus.window_id.is_some() && cache.focus.as_ref() != Some(&focus) {
             outgoing.push(StateEvent::WindowFocused {
@@ -452,7 +444,10 @@ mod tests {
                 title: title.to_string(),
                 role: Some("AXWindow".to_string()),
                 subrole: Some("AXStandardWindow".to_string()),
-                focused: active.focused_window_id == Some(window_id),
+                presence: crate::types::state::WindowPresence {
+                    focused: active.focused_window_id == Some(window_id),
+                    visible: true,
+                },
                 floating: false,
                 display_id: Some(1),
                 frame: Some(Frame {
@@ -461,7 +456,6 @@ mod tests {
                     width: 800,
                     height: 600,
                 }),
-                visible: true,
                 column: Some(0),
                 row: Some(0),
                 tabbed: false,
@@ -611,7 +605,7 @@ mod tests {
         assert!(intent.on_screen_changed);
         assert!(intent.requires_state());
         assert!(
-            !intent.windows_changed,
+            !intent.signals.windows_changed,
             "a move is not a window-list change"
         );
 
@@ -710,9 +704,9 @@ mod tests {
             StateBroadcastSignals::default(),
         );
 
-        assert!(intent.virtual_workspace_changed);
-        assert!(intent.windows_changed);
-        assert!(intent.window_focused);
+        assert!(intent.signals.virtual_workspace_changed);
+        assert!(intent.signals.windows_changed);
+        assert!(intent.signals.window_focused);
         assert_eq!(intent.title_changes, [12].into());
         assert_eq!(intent.display_changes, vec![Some(2)]);
         assert!(intent.requires_state());
@@ -730,7 +724,7 @@ mod tests {
                 .iter(),
                 StateBroadcastSignals::default(),
             );
-            assert!(stack_intent.windows_changed);
+            assert!(stack_intent.signals.windows_changed);
             assert!(stack_intent.on_screen_changed);
         }
     }

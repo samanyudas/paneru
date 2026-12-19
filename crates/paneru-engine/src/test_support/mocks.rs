@@ -22,11 +22,31 @@ use std::task::Poll;
 
 use super::*;
 
+/// Queued-write behavior for a mocked application.
+#[derive(Default)]
+pub struct MockAppWrites {
+    /// The app's window writes go through the engine's per-app writers,
+    /// like `WindowOS`'s, instead of landing before each call returns.
+    /// Takes effect for windows created after it is set.
+    pub queued: bool,
+    /// Reads of the app's window frames and focused window wait while its
+    /// writes are held, as a busy app answers neither. A read that would
+    /// wait on the engine's thread fails the test.
+    pub reads_wait_on_hold: bool,
+}
+
+/// Accessibility responsiveness of a mocked application.
+#[derive(Default)]
+pub struct MockAppAx {
+    /// The app does not answer Accessibility in time, like an app whose main
+    /// thread is blocked restoring tabs. Registration and window reads time out.
+    pub busy: bool,
+    /// While `busy`, the app still answers the engine's one-question probe,
+    /// like an app whose main thread is free only briefly between long blocks.
+    pub answers_probes: bool,
+}
+
 /// Data for a mocked application.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "flat flags mirror serialized state or configuration fields"
-)]
 pub struct MockAppData {
     pub psn: ProcessSerialNumber,
     pub bundle_id: String,
@@ -36,35 +56,56 @@ pub struct MockAppData {
     /// The user hid the app, as with Command-H.
     pub is_hidden: bool,
     pub connection: Option<crate::platform::ConnID>,
-    /// The app's window writes go through the engine's per-app writers,
-    /// like `WindowOS`'s, instead of landing before each call returns.
-    /// Takes effect for windows created after it is set.
-    pub queued_writes: bool,
+    pub writes: MockAppWrites,
     /// How long each queued position or size write takes, like a busy app.
     pub write_delay: std::time::Duration,
     /// How long `sink.finish()` takes for this app, e.g. restoring
     /// `AXEnhancedUserInterface`.
     pub finish_delay: std::time::Duration,
-    /// Reads of the app's window frames and focused window wait while its
-    /// writes are held, as a busy app answers neither. A read that would
-    /// wait on the engine's thread fails the test.
-    pub reads_wait_on_hold: bool,
     /// macOS reports a regular activation policy, as for an app with a Dock
     /// icon. A menu-bar-only app reports another policy.
     pub regular: bool,
-    /// The app does not answer Accessibility in time, like an app whose main
-    /// thread is blocked restoring tabs. Registration and window reads time out.
-    pub ax_busy: bool,
-    /// While `ax_busy`, the app still answers the engine's one-question probe,
-    /// like an app whose main thread is free only briefly between long blocks.
-    pub answers_probes: bool,
+    pub ax: MockAppAx,
+}
+
+/// Static capability/auto-float traits of a mocked window.
+#[derive(Default)]
+pub struct MockWindowTraits {
+    /// The window has no full-screen button, as a Picture-in-Picture window.
+    pub no_full_screen_button: bool,
+    /// The app does not let the window's size change.
+    pub fixed_size: bool,
+    /// The app keeps the window above ordinary windows.
+    pub above_ordinary: bool,
+}
+
+/// Space and macOS-specific quirks of a mocked window.
+#[derive(Default)]
+pub struct MockWindowQuirks {
+    /// Listed in every space, like a window assigned to all desktops.
+    pub on_all_spaces: bool,
+    /// Finder is showing a mounted disk image without a toolbar.
+    pub mounted_disk_image: bool,
+    /// Models Accessibility failing to read the window, such as while its
+    /// app is busy.
+    pub top_bar_unreadable: bool,
+}
+
+/// Accessibility fault-injection flags for a mocked window.
+#[derive(Default)]
+pub struct MockWindowAx {
+    /// The app has not put the window's current AX element in its window
+    /// list yet.
+    pub unlisted: bool,
+    /// The engine rejects the window as not real when it lists the app's
+    /// windows, as when a hidden app's window reads as `AXDialog`.
+    pub listed_as_dialog: bool,
+    /// The app lists the window but does not answer reads of its details in
+    /// time, like a window asked while its app's main thread is blocked.
+    pub unanswered: bool,
 }
 
 /// Data for a mocked window.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "flat flags mirror serialized state or configuration fields"
-)]
 pub struct MockWindowData {
     pub id: WinID,
     pub pid: Pid,
@@ -103,28 +144,17 @@ pub struct MockWindowData {
     pub title: String,
     pub minimized: bool,
     pub workspace_id: WorkspaceId,
-    /// Listed in every space, like a window assigned to all desktops.
-    pub on_all_spaces: bool,
     pub visible: bool,
     pub role: String,
     pub subrole: String,
     pub identifier: String,
     pub is_full_screen: bool,
-    /// The window has no full-screen button, as a Picture-in-Picture window.
-    pub no_full_screen_button: bool,
-    /// The app does not let the window's size change.
-    pub fixed_size: bool,
-    /// The app keeps the window above ordinary windows.
-    pub above_ordinary: bool,
-    /// Finder is showing a mounted disk image without a toolbar.
-    pub mounted_disk_image: bool,
+    pub traits: MockWindowTraits,
+    pub quirks: MockWindowQuirks,
     pub border_radius: Option<f64>,
     /// What Accessibility reports as the window's top bar height. `None`
     /// models a window whose top bar cannot be measured.
     pub top_bar_height: Option<i32>,
-    /// Models Accessibility failing to read the window, such as while its
-    /// app is busy.
-    pub top_bar_unreadable: bool,
     pub top_bar_reads: usize,
     /// Screen areas where a press lands on a control, such as a toolbar button.
     pub controls: Vec<IRect>,
@@ -139,15 +169,7 @@ pub struct MockWindowData {
     /// Bumped when the app replaces the window's AX element. A `Window`
     /// handle created before the bump is stale and its `role()` fails.
     pub ax_generation: u32,
-    /// The app has not put the window's current AX element in its window
-    /// list yet.
-    pub ax_unlisted: bool,
-    /// The engine rejects the window as not real when it lists the app's
-    /// windows, as when a hidden app's window reads as `AXDialog`.
-    pub listed_as_dialog: bool,
-    /// The app lists the window but does not answer reads of its details in
-    /// time, like a window asked while its app's main thread is blocked.
-    pub ax_unanswered: bool,
+    pub ax: MockWindowAx,
 }
 
 /// A write that [`MockWindowData::late_writes`] holds back.
@@ -210,19 +232,15 @@ impl Default for MockWindowData {
             title: String::new(),
             minimized: false,
             workspace_id: 0,
-            on_all_spaces: false,
             visible: true,
             role: "AXWindow".to_string(),
             subrole: "AXStandardWindow".to_string(),
             identifier: "testid".to_string(),
             is_full_screen: false,
-            no_full_screen_button: false,
-            fixed_size: false,
-            above_ordinary: false,
-            mounted_disk_image: false,
+            traits: MockWindowTraits::default(),
+            quirks: MockWindowQuirks::default(),
             border_radius: None,
             top_bar_height: None,
-            top_bar_unreadable: false,
             top_bar_reads: 0,
             controls: Vec::new(),
             horizontal_padding: 0,
@@ -230,9 +248,7 @@ impl Default for MockWindowData {
             padding_set: (None, None),
             fill: None,
             ax_generation: 0,
-            ax_unlisted: false,
-            listed_as_dialog: false,
-            ax_unanswered: false,
+            ax: MockWindowAx::default(),
         }
     }
 }
@@ -266,11 +282,33 @@ impl Default for MockDisplayIdentity {
     }
 }
 
+/// OS-level state toggles for the virtual macOS environment.
+struct MockOsState {
+    /// While locked, every AX read from another process fails as an invalid
+    /// element and every app's window list is empty, as on a real lock screen.
+    screen_locked: bool,
+    accessibility_trusted: bool,
+    /// Whether the window server sees the left mouse button down.
+    left_button_down: bool,
+}
+
+/// Simulated macOS window-server behavior toggles.
+#[derive(Default)]
+struct MockBehaviorFlags {
+    /// Whether macOS ignores a desktop focus, as it does for a desktop window
+    /// whose owner is already the front app.
+    ignores_desktop_focus: bool,
+    /// Whether raising a window also makes it its app's focused window, as
+    /// `AXRaise` does for a window of the frontmost app.
+    raise_takes_focus: bool,
+    /// Whether apps answer a moment late, as on macOS: focusing a window
+    /// activates its app only when the engine next reads platform events, and
+    /// an app in the background reorders a window it was asked to raise only
+    /// after `AXRaise` has returned.
+    lags: bool,
+}
+
 /// The internal state of our "Virtual macOS".
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "flat flags mirror serialized state or configuration fields"
-)]
 struct MockStateInner {
     apps: HashMap<Pid, MockAppData>,
     windows: HashMap<WinID, MockWindowData>,
@@ -289,11 +327,8 @@ struct MockStateInner {
     cursor_position: Origin,
     /// The display bounds whose desktop the engine last focused.
     focused_desktop: Option<IRect>,
-    /// Whether macOS ignores a desktop focus, as it does for a desktop window
-    /// whose owner is already the front app.
-    ignores_desktop_focus: bool,
-    /// Whether the window server sees the left mouse button down.
-    left_button_down: bool,
+    os: MockOsState,
+    behavior: MockBehaviorFlags,
     /// The presses the engine posted, oldest first, each where it posted it.
     posted_presses: Vec<(SlicePress, CGPoint)>,
     cancelled_presses: Vec<u32>,
@@ -306,10 +341,6 @@ struct MockStateInner {
     /// modelling the lag real apps show right after a window closes.
     stale_window_ids: HashMap<WinID, Pid>,
     unordered_windows: HashSet<WinID>,
-    /// While locked, every AX read from another process fails as an invalid
-    /// element and every app's window list is empty, as on a real lock screen.
-    screen_locked: bool,
-    accessibility_trusted: bool,
     /// How many more role reads of each window go unanswered, like an app
     /// still waking up that answers the next read as an invalid element.
     unanswered_role_reads: HashMap<WinID, u32>,
@@ -319,14 +350,6 @@ struct MockStateInner {
     background_tabs: HashSet<WinID>,
     /// How many times any window was raised.
     raise_count: usize,
-    /// Whether raising a window also makes it its app's focused window, as
-    /// `AXRaise` does for a window of the frontmost app.
-    raise_takes_focus: bool,
-    /// Whether apps answer a moment late, as on macOS: focusing a window
-    /// activates its app only when the engine next reads platform events, and
-    /// an app in the background reorders a window it was asked to raise only
-    /// after `AXRaise` has returned.
-    lags: bool,
     /// Windows focused and waiting for their app to activate.
     pending_activations: Vec<WinID>,
     /// Windows whose app activated, shown in front at the next drain.
@@ -632,22 +655,22 @@ impl MockState {
             active_display_id: 0,
             cursor_position: Origin::ZERO,
             focused_desktop: None,
-            ignores_desktop_focus: false,
-            left_button_down: false,
+            os: MockOsState {
+                screen_locked: false,
+                accessibility_trusted: true,
+                left_button_down: false,
+            },
+            behavior: MockBehaviorFlags::default(),
             posted_presses: Vec::new(),
             cancelled_presses: Vec::new(),
             raised: Vec::new(),
             event_queue: VecDeque::new(),
             stale_window_ids: HashMap::new(),
             unordered_windows: HashSet::new(),
-            screen_locked: false,
-            accessibility_trusted: true,
             unanswered_role_reads: HashMap::new(),
             dock_frame: None,
             background_tabs: HashSet::new(),
             raise_count: 0,
-            raise_takes_focus: false,
-            lags: false,
             pending_activations: Vec::new(),
             activated: Vec::new(),
             pending_raises: Vec::new(),
@@ -675,12 +698,10 @@ impl MockState {
     }
 
     /// The windows raised since this was last called, in the order they were.
-    #[allow(dead_code)]
     pub fn take_raised(&self) -> Vec<WinID> {
         std::mem::take(&mut self.inner.force_write().raised)
     }
 
-    #[allow(dead_code)]
     pub fn set_window_unordered(&self, window_id: WinID, unordered: bool) {
         let mut inner = self.inner.force_write();
         if unordered {
@@ -693,7 +714,6 @@ impl MockState {
     /// Makes `window_id` a background native tab: on screen as far as the
     /// window server is concerned, absent from the app's accessibility window
     /// list. This is what Ghostty does with every tab but the selected one.
-    #[allow(unused)]
     pub fn set_background_tab(&self, window_id: WinID, background: bool) {
         let mut inner = self.inner.force_write();
         if background {
@@ -726,13 +746,11 @@ impl MockState {
                 is_frontmost: true,
                 is_hidden: false,
                 connection: Some(0),
-                queued_writes: false,
+                writes: MockAppWrites::default(),
                 write_delay: std::time::Duration::ZERO,
                 finish_delay: std::time::Duration::ZERO,
-                reads_wait_on_hold: false,
                 regular: true,
-                ax_busy: false,
-                answers_probes: false,
+                ax: MockAppAx::default(),
             },
         );
     }
@@ -800,7 +818,7 @@ impl MockState {
     /// draining events shows the rest, newest first.
     pub fn lag_like_macos(&self, pid: Pid) {
         let mut inner = self.inner.force_write();
-        inner.lags = true;
+        inner.behavior.lags = true;
         for (app_pid, app) in &mut inner.apps {
             app.is_frontmost = *app_pid == pid;
         }
@@ -838,7 +856,7 @@ impl MockState {
     /// Makes a raised window take its app's focus and report it, as `AXRaise`
     /// does for a window of the frontmost app.
     pub fn set_raise_takes_focus(&self, takes_focus: bool) {
-        self.inner.force_write().raise_takes_focus = takes_focus;
+        self.inner.force_write().behavior.raise_takes_focus = takes_focus;
     }
 
     /// Makes a position write that puts a window's center on another display
@@ -878,14 +896,14 @@ impl MockState {
                 .get(&id)
                 .and_then(|window| inner.apps.get(&window.pid))
                 .is_some_and(|app| !app.is_frontmost);
-            if inner.lags && background {
+            if inner.behavior.lags && background {
                 inner.pending_raises.push(id);
                 return;
             }
         }
         self.raise_window(id);
         let mut inner = self.inner.force_write();
-        if !inner.raise_takes_focus {
+        if !inner.behavior.raise_takes_focus {
             return;
         }
         let Some(pid) = inner.windows.get(&id).map(|window| window.pid) else {
@@ -912,7 +930,7 @@ impl MockState {
 
     pub fn focus_window(&self, id: WinID) {
         let mut inner = self.inner.force_write();
-        if inner.lags {
+        if inner.behavior.lags {
             inner.pending_activations.push(id);
             return;
         }
@@ -989,7 +1007,6 @@ impl MockState {
         );
     }
 
-    #[allow(unused)]
     pub fn set_display_scale(&self, id: u32, backing_scale: f64) {
         let mut inner = self.inner.force_write();
         if let Some(display) = inner.displays.get_mut(&id) {
@@ -1005,7 +1022,6 @@ impl MockState {
     /// Gives display `id` the identity macOS reports for a physical monitor:
     /// its UUID, its localized name, and whether it is the built-in screen.
     /// The display keeps it while unplugged.
-    #[allow(unused)]
     pub fn set_display_metadata(
         &self,
         id: u32,
@@ -1022,7 +1038,6 @@ impl MockState {
 
     /// Makes display `id` show native Space `workspace`, without telling the
     /// engine, as when it has not yet seen the switch.
-    #[allow(unused)]
     pub fn show_space(&self, id: u32, workspace: WorkspaceId) {
         let mut inner = self.inner.force_write();
         let display = inner.displays.get_mut(&id).expect("finding display");
@@ -1035,7 +1050,6 @@ impl MockState {
         inner.displays.get_mut(&id).expect("finding display").bounds = bounds;
     }
 
-    #[allow(unused)]
     pub fn remove_display(&self, id: u32) {
         let mut inner = self.inner.force_write();
         inner.displays.remove(&id);
@@ -1117,7 +1131,6 @@ impl MockState {
         }
     }
 
-    #[allow(unused)]
     pub fn update_app(&self, pid: Pid, f: impl FnOnce(&mut MockAppData)) {
         let mut inner = self.inner.force_write();
         if let Some(a) = inner.apps.get_mut(&pid) {
@@ -1127,7 +1140,6 @@ impl MockState {
 
     // --- OS Behavior Methods ---
 
-    #[allow(unused)]
     pub fn os_move_window(&self, id: WinID, origin: Origin) {
         let mut inner = self.inner.force_write();
         if let Some(w) = inner.windows.get_mut(&id) {
@@ -1140,7 +1152,6 @@ impl MockState {
         }
     }
 
-    #[allow(unused)]
     pub fn os_resize_window(&self, id: WinID, size: Size) {
         let mut inner = self.inner.force_write();
         if let Some(w) = inner.windows.get_mut(&id) {
@@ -1199,7 +1210,6 @@ impl MockState {
         }
     }
 
-    #[allow(unused)]
     pub fn os_minimize_window(&self, id: WinID, minimized: bool) {
         let mut inner = self.inner.force_write();
         if let Some(w) = inner.windows.get_mut(&id) {
@@ -1220,7 +1230,6 @@ impl MockState {
     /// actually reports it: the SLS space notification first, then the AX
     /// element teardown, with the AX element and the app's window list still
     /// reporting the window for a while after, as they do on real apps.
-    #[allow(unused)]
     pub fn os_close_window(&self, id: WinID) {
         let mut inner = self.inner.force_write();
         let Some(window) = inner.windows.remove(&id) else {
@@ -1262,13 +1271,13 @@ impl MockState {
     pub fn os_transfer_window_late(&self, id: WinID, workspace_id: WorkspaceId) {
         self.os_transfer_window(id, workspace_id);
         if let Some(window) = self.inner.force_write().windows.get_mut(&id) {
-            window.ax_unlisted = true;
+            window.ax.unlisted = true;
         }
     }
 
     pub fn os_list_window(&self, id: WinID) {
         if let Some(window) = self.inner.force_write().windows.get_mut(&id) {
-            window.ax_unlisted = false;
+            window.ax.unlisted = false;
         }
     }
 
@@ -1301,7 +1310,6 @@ impl MockState {
     /// Makes a window disappear with no notification at all, modelling a
     /// destroy event that never arrived — a lost notification, or a window
     /// closed while paneru was not running.
-    #[allow(unused)]
     pub fn os_vanish_window(&self, id: WinID) {
         let mut inner = self.inner.force_write();
         inner.windows.remove(&id);
@@ -1322,17 +1330,11 @@ impl MockState {
     }
 
     pub fn os_lock_screen(&self, locked: bool) {
-        self.inner.force_write().screen_locked = locked;
+        self.inner.force_write().os.screen_locked = locked;
     }
 
     pub fn os_set_accessibility_trusted(&self, trusted: bool) {
-        self.inner.force_write().accessibility_trusted = trusted;
-    }
-
-    /// Lets the app's window list catch up with reality after a close.
-    #[allow(unused)]
-    pub fn os_settle_window_list(&self) {
-        self.inner.force_write().stale_window_ids.clear();
+        self.inner.force_write().os.accessibility_trusted = trusted;
     }
 
     // --- Interaction Helpers ---
@@ -1343,7 +1345,6 @@ impl MockState {
         top_window_at(&self.inner.force_read(), point)
     }
 
-    #[allow(unused)]
     pub fn simulate_click(&self, point: Origin) {
         let mut inner = self.inner.force_write();
         let point = CGPoint::new(point.x.into(), point.y.into());
@@ -1364,7 +1365,6 @@ impl MockState {
     }
 
     /// Presses `point` twice in a row, as a double-click does.
-    #[allow(unused)]
     pub fn simulate_double_click(&self, point: Origin) {
         let mut inner = self.inner.force_write();
         let point = CGPoint::new(point.x.into(), point.y.into());
@@ -1384,44 +1384,6 @@ impl MockState {
                 button: MouseButton::Left,
             });
         }
-    }
-
-    #[allow(unused)]
-    pub fn simulate_window_click(&self, id: WinID) {
-        let inner = self.inner.force_read();
-        if let Some(w) = inner.windows.get(&id) {
-            let center = w.frame.center();
-            drop(inner);
-            self.simulate_click(center);
-        }
-    }
-
-    #[allow(unused)]
-    pub fn simulate_drag(&self, start: Origin, end: Origin) {
-        let mut inner = self.inner.force_write();
-        let start_p = CGPoint::new(start.x.into(), start.y.into());
-        let end_p = CGPoint::new(end.x.into(), end.y.into());
-        let window_id = top_window_at(&inner, start);
-        inner.event_queue.push_back(Event::MouseDown {
-            point: start_p,
-            modifiers: Modifiers::empty(),
-            button: MouseButton::Left,
-            window_id,
-            clicks: 1,
-            hold: None,
-        });
-        inner.event_queue.push_back(Event::MouseDragged {
-            point: end_p,
-            delta_y: 0,
-            timestamp: std::time::Instant::now(),
-            modifiers: Modifiers::empty(),
-            button: MouseButton::Left,
-        });
-        inner.event_queue.push_back(Event::MouseUp {
-            point: end_p,
-            modifiers: Modifiers::empty(),
-            button: MouseButton::Left,
-        });
     }
 
     /// Makes the next `failures` native membership reads of `space` fail.
@@ -1475,7 +1437,7 @@ impl MockState {
     /// Sets whether the window server sees the left mouse button down. Only
     /// the button state changes: no mouse event is sent.
     pub fn set_left_button_down(&self, down: bool) {
-        self.inner.force_write().left_button_down = down;
+        self.inner.force_write().os.left_button_down = down;
     }
 
     pub fn cursor_position(&self) -> IVec2 {
@@ -1498,7 +1460,7 @@ impl MockState {
     /// Makes macOS ignore every later desktop focus: the request still
     /// returns success, but the active display stays where it is.
     pub fn ignore_desktop_focus(&self) {
-        self.inner.force_write().ignores_desktop_focus = true;
+        self.inner.force_write().behavior.ignores_desktop_focus = true;
     }
 
     // --- Mock Factory Methods ---
@@ -1514,7 +1476,7 @@ impl MockState {
     /// Sends the window writes of `pid`'s windows created from now on
     /// through the engine's per-app writers.
     pub fn queue_writes(&self, pid: Pid) {
-        self.update_app(pid, |app| app.queued_writes = true);
+        self.update_app(pid, |app| app.writes.queued = true);
     }
 
     /// Makes each queued write to `pid`'s windows take `delay`.
@@ -1540,7 +1502,7 @@ impl MockState {
     /// Makes reads of `pid`'s window frames and focused window wait while
     /// its writes are held, like an app too busy to answer either.
     pub fn hold_reads_with_writes(&self, pid: Pid) {
-        self.update_app(pid, |app| app.reads_wait_on_hold = true);
+        self.update_app(pid, |app| app.writes.reads_wait_on_hold = true);
     }
 
     /// Waits while `pid` is held, if its reads wait on holds.
@@ -1550,7 +1512,7 @@ impl MockState {
             .force_read()
             .apps
             .get(&pid)
-            .is_some_and(|app| app.reads_wait_on_hold);
+            .is_some_and(|app| app.writes.reads_wait_on_hold);
         if waits {
             self.holds.wait_while_held(pid);
         }
@@ -1758,7 +1720,7 @@ impl MockState {
         let to = window.clone();
         mw.expect_focus_with_raise().returning(move |_psn| {
             s.focus_window(id);
-            if !s.inner.force_read().lags {
+            if !s.inner.force_read().behavior.lags {
                 lock(&w).raise(Some(pid), to());
             }
         });
@@ -1804,10 +1766,6 @@ impl MockState {
         });
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "sequential state-machine or test logic kept cohesive in one function"
-    )]
     pub fn create_window(&self, id: WinID) -> Window {
         let mut mw = MockWindowApi::new();
         let ax_generation = self
@@ -1835,7 +1793,7 @@ impl MockState {
                 .windows
                 .get(&id)
                 .map(|w| w.pid)
-                .filter(|pid| inner.apps.get(pid).is_some_and(|app| app.queued_writes))
+                .filter(|pid| inner.apps.get(pid).is_some_and(|app| app.writes.queued))
         };
         if let Some(pid) = queued_pid {
             self.expect_queued_writes(&mut mw, id, pid, ax_generation);
@@ -1843,7 +1801,7 @@ impl MockState {
             self.expect_inline_writes(&mut mw, id, ax_generation);
             let s = self.clone();
             mw.expect_focus_with_raise().returning(move |_psn| {
-                if !s.inner.force_read().lags {
+                if !s.inner.force_read().behavior.lags {
                     s.raise_window(id);
                 }
                 s.focus_window(id);
@@ -1919,13 +1877,13 @@ impl MockState {
                 .windows
                 .get(&id)
                 .and_then(|window| inner.apps.get(&window.pid))
-                .is_some_and(|app| app.ax_busy);
+                .is_some_and(|app| app.ax.busy);
             if busy {
                 return Err(crate::errors::Error::CannotComplete(format!(
                     "window {id} role"
                 )));
             }
-            if inner.screen_locked {
+            if inner.os.screen_locked {
                 return Err(crate::errors::Error::Generic(format!(
                     "window {id} role: invalid element while locked"
                 )));
@@ -2016,7 +1974,7 @@ impl MockState {
                 .force_read()
                 .windows
                 .get(&id)
-                .is_some_and(|w| w.no_full_screen_button)
+                .is_some_and(|w| w.traits.no_full_screen_button)
         });
 
         let s = self.clone();
@@ -2025,7 +1983,7 @@ impl MockState {
                 .force_read()
                 .windows
                 .get(&id)
-                .is_some_and(|w| w.fixed_size)
+                .is_some_and(|w| w.traits.fixed_size)
         });
 
         let s = self.clone();
@@ -2037,7 +1995,7 @@ impl MockState {
                 .force_read()
                 .windows
                 .get(&id)
-                .is_some_and(|w| w.above_ordinary)
+                .is_some_and(|w| w.traits.above_ordinary)
         };
         let (cache, read) = (cached_above.clone(), read_above.clone());
         mw.expect_is_above_ordinary_windows()
@@ -2055,7 +2013,7 @@ impl MockState {
                 .force_read()
                 .windows
                 .get(&id)
-                .is_some_and(|w| w.mounted_disk_image)
+                .is_some_and(|w| w.quirks.mounted_disk_image)
         });
 
         let s = self.clone();
@@ -2082,7 +2040,7 @@ impl MockState {
                 .get_mut(&id)
                 .ok_or_else(|| Error::NotFound(format!("window {id} is gone")))?;
             window.top_bar_reads += 1;
-            if window.top_bar_unreadable {
+            if window.quirks.top_bar_unreadable {
                 return Err(Error::Generic(format!("window {id} is unreadable")));
             }
             Ok(window.top_bar_height)
@@ -2126,10 +2084,6 @@ impl MockState {
         self.create_application_with_observer(pid, || Ok(true))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "sequential state-machine or test logic kept cohesive in one function"
-    )]
     pub fn create_application_with_observer(
         &self,
         pid: Pid,
@@ -2154,7 +2108,7 @@ impl MockState {
                 .force_read()
                 .apps
                 .get(&pid)
-                .is_some_and(|app| app.queued_writes);
+                .is_some_and(|app| app.writes.queued);
             if !queued {
                 return Answer::ready(s.focused_window_id_of(pid));
             }
@@ -2177,7 +2131,7 @@ impl MockState {
                 inner
                     .windows
                     .get(&focused_id)
-                    .is_some_and(|w| !w.ax_unanswered)
+                    .is_some_and(|w| !w.ax.unanswered)
                     .then_some(focused_id)
             }?;
             Some(s.create_window(focused_id))
@@ -2232,20 +2186,20 @@ impl MockState {
         ma.expect_observe().returning(move || {
             let mut inner = s.inner.force_write();
             *inner.observe_calls.entry(pid).or_default() += 1;
-            Ok(!inner.apps.get(&pid).is_some_and(|a| a.ax_busy))
+            Ok(!inner.apps.get(&pid).is_some_and(|a| a.ax.busy))
         });
         ma.expect_observe_window().returning(|_| Ok(true));
         ma.expect_unobserve_window().return_const(());
         let s = self.clone();
         let window_ids = move || {
             let inner = s.inner.force_read();
-            if inner.screen_locked {
+            if inner.os.screen_locked {
                 return Vec::new();
             }
             inner
                 .windows
                 .values()
-                .filter(|w| w.pid == pid && !w.ax_unlisted)
+                .filter(|w| w.pid == pid && !w.ax.unlisted)
                 .map(|w| w.id)
                 .chain(
                     inner
@@ -2262,7 +2216,7 @@ impl MockState {
             let busy = {
                 let mut inner = s.inner.force_write();
                 *inner.window_list_reads.entry(pid).or_default() += 1;
-                inner.apps.get(&pid).is_some_and(|a| a.ax_busy)
+                inner.apps.get(&pid).is_some_and(|a| a.ax.busy)
             };
             if busy {
                 return WindowList {
@@ -2275,14 +2229,14 @@ impl MockState {
                     .force_read()
                     .windows
                     .get(&id)
-                    .is_some_and(|w| w.ax_unanswered)
+                    .is_some_and(|w| w.ax.unanswered)
             };
             let rejected = |id| {
                 s.inner
                     .force_read()
                     .windows
                     .get(&id)
-                    .is_some_and(|w| w.listed_as_dialog)
+                    .is_some_and(|w| w.ax.listed_as_dialog)
             };
             let ids: Vec<_> = ids().into_iter().filter(|&id| !rejected(id)).collect();
             WindowList {
@@ -2307,10 +2261,6 @@ impl MockState {
         Application::new(Box::new(ma))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "sequential state-machine or test logic kept cohesive in one function"
-    )]
     pub fn create_window_manager(&self) -> MockWindowManagerApi {
         let mut wm = MockWindowManagerApi::new();
 
@@ -2329,7 +2279,7 @@ impl MockState {
                     .force_read()
                     .apps
                     .get(&pid)
-                    .is_some_and(|a| a.ax_busy && !a.answers_probes)
+                    .is_some_and(|a| a.ax.busy && !a.ax.answers_probes)
             })
         });
 
@@ -2342,11 +2292,11 @@ impl MockState {
 
         let s = self.clone();
         wm.expect_screen_locked()
-            .returning(move || s.inner.force_read().screen_locked);
+            .returning(move || s.inner.force_read().os.screen_locked);
 
         let s = self.clone();
         wm.expect_accessibility_trusted()
-            .returning(move || s.inner.force_read().accessibility_trusted);
+            .returning(move || s.inner.force_read().os.accessibility_trusted);
 
         let s = self.clone();
         wm.expect_dock_frame()
@@ -2434,7 +2384,7 @@ impl MockState {
                     .windows
                     .values()
                     .filter_map(|w| {
-                        (w.on_all_spaces || w.workspace_id == workspace_id).then_some(w.id)
+                        (w.quirks.on_all_spaces || w.workspace_id == workspace_id).then_some(w.id)
                     })
                     .collect::<Vec<_>>();
                 // Sort the windows to keep the tests consistent
@@ -2487,7 +2437,7 @@ impl MockState {
                 .values()
                 .find(|display| display.bounds.contains(bounds.center()))
                 .map(|display| display.id);
-            if !inner.ignores_desktop_focus
+            if !inner.behavior.ignores_desktop_focus
                 && let Some(id) = shown
             {
                 inner.active_display_id = id;
@@ -2502,7 +2452,7 @@ impl MockState {
 
         let s = self.clone();
         wm.expect_left_button_down()
-            .returning(move || s.inner.force_read().left_button_down);
+            .returning(move || s.inner.force_read().os.left_button_down);
 
         let s = self.clone();
         wm.expect_finish_window_sinks_except()

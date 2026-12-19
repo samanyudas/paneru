@@ -28,6 +28,7 @@ use crate::ecs::{
 };
 use crate::events::Event;
 use crate::manager::{Display, Origin, Size};
+use crate::platform::WinID;
 use crate::util::round_px;
 
 type Workspaces<'w, 's> = Query<
@@ -82,11 +83,255 @@ pub(crate) fn apply_layout_ops(
     }
 }
 
+fn apply_set_width(
+    op: &LayoutOp,
+    entity: Entity,
+    ratio: f64,
+    windows: &Windows,
+    workspaces: &mut Workspaces,
+    displays: &Displays,
+    (config, commands): (&Config, &mut Commands),
+) {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        debug!(target: "paneru::lua", "skipping {op:?}: a width ratio must be positive");
+        return;
+    }
+    let focused = windows
+        .focused()
+        .is_some_and(|(_, focused)| focused == entity);
+    if !focused {
+        restore_first(
+            entity,
+            |viewport| RestoreTo::Home {
+                limit: effective_stack_limit(config, viewport.height()),
+            },
+            workspaces,
+            displays,
+            config,
+            commands,
+        );
+    }
+    if let Some((_, strip, ..)) = workspaces
+        .iter()
+        .find(|(_, strip, ..)| strip.contains(entity))
+        && let Some(column) = strip
+            .index_of(entity)
+            .ok()
+            .and_then(|index| strip.get(index).ok())
+    {
+        for member in column.window_iter() {
+            if let Ok(mut entity_commands) = commands.get_entity(member) {
+                entity_commands.try_remove::<NativeResizeStart>();
+            }
+        }
+    }
+    if focused {
+        commands.trigger(SendMessageTrigger(Event::Command {
+            command: Command::Window(Operation::SetWidth(ratio)),
+        }));
+        return;
+    }
+    let Some((_, strip, _, parent)) = workspaces
+        .iter()
+        .find(|(_, strip, ..)| strip.contains(entity))
+    else {
+        debug!(target: "paneru::lua", "skipping {op:?}: the window is in no strip");
+        return;
+    };
+    let Some(viewport) = parent
+        .and_then(|parent| displays.get(parent.parent()).ok())
+        .map(|(display, dock)| display.actual_display_bounds(dock, config))
+    else {
+        debug!(target: "paneru::lua", "skipping {op:?}: the strip is on no display");
+        return;
+    };
+    let width = round_px(ratio * f64::from(viewport.width()));
+    let members: Vec<Entity> = strip
+        .index_of(entity)
+        .ok()
+        .and_then(|index| strip.get(index).ok())
+        .map_or_else(|| vec![entity], |column| column.window_iter().collect());
+    let oversized = ratio > 1.0;
+    for member in members {
+        if let Some(size) = windows.size(member) {
+            commands.resize_entity(member, size.with_x(width));
+        }
+        commands.set_oversized_width(member, oversized);
+    }
+    commands.reshuffle_around(entity);
+}
+
+fn apply_stack(
+    op: &LayoutOp,
+    entity: Entity,
+    onto: WinID,
+    windows: &Windows,
+    workspaces: &mut Workspaces,
+    displays: &Displays,
+    (config, commands): (&Config, &mut Commands),
+) {
+    let Some((_, onto_entity)) = windows.find(onto) else {
+        debug!(target: "paneru::lua", "skipping {op:?}: window {onto} is gone");
+        return;
+    };
+    // The window, and a maximized column it would join, are restored
+    // where they stand first, as for the stack commands.
+    for window in [entity, onto_entity] {
+        restore_first(
+            window,
+            |_| RestoreTo::Here,
+            workspaces,
+            displays,
+            config,
+            commands,
+        );
+    }
+    let Some((_, mut strip, ..)) = workspaces
+        .iter_mut()
+        .find(|(_, strip, ..)| strip.contains(entity) && strip.contains(onto_entity))
+    else {
+        debug!(target: "paneru::lua", "skipping {op:?}: the two windows share no strip");
+        return;
+    };
+    let (Ok(entity_index), Ok(onto_index)) = (strip.index_of(entity), strip.index_of(onto_entity))
+    else {
+        return;
+    };
+    if entity_index == onto_index
+        || [entity_index, onto_index]
+            .iter()
+            .any(|&at| matches!(strip.get(at), Ok(Column::Fullscreen(_))))
+    {
+        return;
+    }
+    strip.remove(entity);
+    let Ok(index) = strip.index_of(onto_entity) else {
+        return;
+    };
+    strip.insert_at(index + 1, entity);
+    if strip.stack(entity, Side::West).is_err() {
+        debug!(target: "paneru::lua", "skipping {op:?}: the layout refused the stack");
+        return;
+    }
+    commands.reshuffle_around(entity);
+}
+
+fn apply_swap(
+    op: &LayoutOp,
+    entity: Entity,
+    other: WinID,
+    windows: &Windows,
+    workspaces: &mut Workspaces,
+    commands: &mut Commands,
+) {
+    let Some((_, other_entity)) = windows.find(other) else {
+        debug!(target: "paneru::lua", "skipping {op:?}: window {other} is gone");
+        return;
+    };
+    let Some((_, mut strip, ..)) = workspaces
+        .iter_mut()
+        .find(|(_, strip, ..)| strip.contains(entity) && strip.contains(other_entity))
+    else {
+        debug!(target: "paneru::lua", "skipping {op:?}: the two windows share no strip");
+        return;
+    };
+    if let (Ok(left), Ok(right)) = (strip.index_of(entity), strip.index_of(other_entity)) {
+        strip.swap(left, right);
+        commands.reshuffle_around(entity);
+    }
+}
+
+fn apply_set_frame(
+    op: &LayoutOp,
+    entity: Entity,
+    frame: crate::types::state::Frame,
+    windows: &Windows,
+    workspaces: &Workspaces,
+    floated: &HashSet<Entity>,
+    commands: &mut Commands,
+) {
+    if !floated.contains(&entity)
+        && windows
+            .get_managed(entity)
+            .is_some_and(|(_, _, unmanaged)| unmanaged.is_none())
+    {
+        debug!(
+            target: "paneru::lua",
+            "{op:?} targets a tiled window; float it first or the layout will move it back"
+        );
+    }
+    let origin = Origin::new(frame.x, frame.y);
+    let size = Size::new(frame.width.max(1), frame.height.max(1));
+    let group = workspaces
+        .iter()
+        .find_map(|(_, strip, ..)| strip.tab_group(entity))
+        .unwrap_or_else(|| vec![entity]);
+    for member in group {
+        if let Ok(mut entity_commands) = commands.get_entity(member) {
+            entity_commands.try_remove::<NativeResizeStart>();
+        }
+    }
+    commands.reposition_entity(entity, origin);
+    commands.resize_entity(entity, size);
+}
+
+fn apply_unstack(
+    op: &LayoutOp,
+    entity: Entity,
+    workspaces: &mut Workspaces,
+    displays: &Displays,
+    config: &Config,
+    commands: &mut Commands,
+) {
+    restore_first(
+        entity,
+        |_| RestoreTo::Here,
+        workspaces,
+        displays,
+        config,
+        commands,
+    );
+    let Some((_, mut strip, ..)) = workspaces
+        .iter_mut()
+        .find(|(_, strip, ..)| strip.contains(entity))
+    else {
+        return;
+    };
+    if strip.unstack(entity, Side::East).is_err() {
+        debug!(target: "paneru::lua", "skipping {op:?}: the window is not in a stack");
+        return;
+    }
+    commands.reshuffle_around(entity);
+}
+
+fn resolve_window(windows: &Windows, window_id: WinID, op: &LayoutOp) -> Option<Entity> {
+    let Some((_, entity)) = windows.find(window_id) else {
+        debug!(
+            target: "paneru::lua",
+            "skipping {op:?}: window {window_id} is gone since the handler ran"
+        );
+        return None;
+    };
+    Some(entity)
+}
+
+fn apply_float_flag(
+    entity: Entity,
+    floating: bool,
+    floated: &mut HashSet<Entity>,
+    workspaces: &mut Workspaces,
+    displays: &Displays,
+    (config, commands): (&Config, &mut Commands),
+) {
+    if floating {
+        floated.insert(entity);
+    } else {
+        floated.remove(&entity);
+    }
+    set_floating(entity, floating, workspaces, displays, config, commands);
+}
+
 /// Applies one op, or explains why it could not be.
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential state-machine or test logic kept cohesive in one function"
-)]
 fn apply(
     op: LayoutOp,
     windows: &Windows,
@@ -96,52 +341,20 @@ fn apply(
     floated: &mut HashSet<Entity>,
     commands: &mut Commands,
 ) {
-    let resolve = |window_id, op: &LayoutOp| -> Option<Entity> {
-        let Some((_, entity)) = windows.find(window_id) else {
-            debug!(
-                target: "paneru::lua",
-                "skipping {op:?}: window {window_id} is gone since the handler ran"
-            );
-            return None;
-        };
-        Some(entity)
-    };
-
     match op {
         LayoutOp::Focus(window_id) => {
-            let Some(entity) = resolve(window_id, &op) else {
-                return;
-            };
-            commands.focus_entity(entity, true);
+            if let Some(entity) = resolve_window(windows, window_id, &op) {
+                commands.focus_entity(entity, true);
+            }
         }
-
         LayoutOp::Swap(window_id, other) => {
-            let Some(entity) = resolve(window_id, &op) else {
-                return;
-            };
-            let Some((_, other_entity)) = windows.find(other) else {
-                debug!(target: "paneru::lua", "skipping {op:?}: window {other} is gone");
-                return;
-            };
-            let Some((_, mut strip, ..)) = workspaces
-                .iter_mut()
-                .find(|(_, strip, ..)| strip.contains(entity) && strip.contains(other_entity))
-            else {
-                debug!(target: "paneru::lua", "skipping {op:?}: the two windows share no strip");
-                return;
-            };
-            let (Ok(left), Ok(right)) = (strip.index_of(entity), strip.index_of(other_entity))
-            else {
-                return;
-            };
-            strip.swap(left, right);
-            commands.reshuffle_around(entity);
+            if let Some(entity) = resolve_window(windows, window_id, &op) {
+                apply_swap(&op, entity, other, windows, workspaces, commands);
+            }
         }
-
         LayoutOp::MoveToWorkspace { .. } => {
             warn!(target: "paneru::lua", "Virtual workspaces are disabled, so {op:?} does nothing");
         }
-
         LayoutOp::View { workspace } => {
             let Some(index) = workspace.checked_sub(1) else {
                 debug!(target: "paneru::lua", "skipping {op:?}: workspaces are numbered from 1");
@@ -151,240 +364,74 @@ fn apply(
                 command: Command::Window(Operation::VirtualNumber(index)),
             }));
         }
-
         LayoutOp::SetFloating {
             window: window_id,
             floating,
-        } => {
-            let Some(entity) = resolve(window_id, &op) else {
-                return;
-            };
-            if floating {
-                floated.insert(entity);
-            } else {
-                floated.remove(&entity);
-            }
-            set_floating(entity, floating, workspaces, displays, config, commands);
         }
-
-        LayoutOp::SetManaged {
+        | LayoutOp::SetManaged {
             window: window_id,
-            managed,
+            managed: floating,
         } => {
-            let Some(entity) = resolve(window_id, &op) else {
-                return;
+            let floating = match op {
+                LayoutOp::SetManaged { managed, .. } => !managed,
+                _ => floating,
             };
-            if managed {
-                floated.remove(&entity);
-            } else {
-                floated.insert(entity);
+            if let Some(entity) = resolve_window(windows, window_id, &op) {
+                apply_float_flag(
+                    entity,
+                    floating,
+                    floated,
+                    workspaces,
+                    displays,
+                    (config, commands),
+                );
             }
-            set_floating(entity, !managed, workspaces, displays, config, commands);
         }
-
         LayoutOp::SetWidth {
             window: window_id,
             ratio,
         } => {
-            let Some(entity) = resolve(window_id, &op) else {
-                return;
-            };
-            if !ratio.is_finite() || ratio <= 0.0 {
-                debug!(target: "paneru::lua", "skipping {op:?}: a width ratio must be positive");
-                return;
-            }
-            let focused = windows
-                .focused()
-                .is_some_and(|(_, focused)| focused == entity);
-            // A maximized window goes back to its stack first, as for the
-            // width commands. The focused one takes `resize_window` below,
-            // which restores it itself.
-            if !focused {
-                restore_first(
+            if let Some(entity) = resolve_window(windows, window_id, &op) {
+                apply_set_width(
+                    &op,
                     entity,
-                    |viewport| RestoreTo::Home {
-                        limit: effective_stack_limit(config, viewport.height()),
-                    },
+                    ratio,
+                    windows,
                     workspaces,
                     displays,
-                    config,
-                    commands,
+                    (config, commands),
                 );
             }
-            if let Some((_, strip, ..)) = workspaces
-                .iter()
-                .find(|(_, strip, ..)| strip.contains(entity))
-                && let Some(column) = strip
-                    .index_of(entity)
-                    .ok()
-                    .and_then(|index| strip.get(index).ok())
-            {
-                for member in column.window_iter() {
-                    if let Ok(mut entity_commands) = commands.get_entity(member) {
-                        entity_commands.try_remove::<NativeResizeStart>();
-                    }
-                }
-            }
-            // The interactive resize path (`resize_window`, used by the menubar
-            // width picker) does the real work for the focused window: pixel
-            // size, viewport clamping, stacked siblings, reshuffle.
-            if focused {
-                commands.trigger(SendMessageTrigger(Event::Command {
-                    command: Command::Window(Operation::SetWidth(ratio)),
-                }));
-                return;
-            }
-            // Any other window is resized here, against the usable width of
-            // the display its strip is on. Storing a `WidthRatio` would not
-            // do: nothing reacts to it, and the next bounds sync recomputes it
-            // from the live frame.
-            let Some((_, strip, _, parent)) = workspaces
-                .iter()
-                .find(|(_, strip, ..)| strip.contains(entity))
-            else {
-                debug!(target: "paneru::lua", "skipping {op:?}: the window is in no strip");
-                return;
-            };
-            let Some(viewport) = parent
-                .and_then(|parent| displays.get(parent.parent()).ok())
-                .map(|(display, dock)| display.actual_display_bounds(dock, config))
-            else {
-                debug!(target: "paneru::lua", "skipping {op:?}: the strip is on no display");
-                return;
-            };
-            let width = round_px(ratio * f64::from(viewport.width()));
-            // Stacked siblings share a column, and so its width.
-            let members: Vec<Entity> = strip
-                .index_of(entity)
-                .ok()
-                .and_then(|index| strip.get(index).ok())
-                .map_or_else(|| vec![entity], |column| column.window_iter().collect());
-            let oversized = ratio > 1.0;
-            for member in members {
-                if let Some(size) = windows.size(member) {
-                    commands.resize_entity(member, size.with_x(width));
-                }
-                commands.set_oversized_width(member, oversized);
-            }
-            commands.reshuffle_around(entity);
         }
-
         LayoutOp::SetFrame {
             window: window_id,
             frame,
         } => {
-            let Some(entity) = resolve(window_id, &op) else {
-                return;
-            };
-            // The layout engine owns a tiled window's geometry and will move
-            // it back, so warn if the target isn't floated.
-            if !floated.contains(&entity)
-                && windows
-                    .get_managed(entity)
-                    .is_some_and(|(_, _, unmanaged)| unmanaged.is_none())
-            {
-                debug!(
-                    target: "paneru::lua",
-                    "{op:?} targets a tiled window; float it first or the layout will move it back"
-                );
+            if let Some(entity) = resolve_window(windows, window_id, &op) {
+                apply_set_frame(&op, entity, frame, windows, workspaces, floated, commands);
             }
-            let origin = Origin::new(frame.x, frame.y);
-            let size = Size::new(frame.width.max(1), frame.height.max(1));
-            let group = workspaces
-                .iter()
-                .find_map(|(_, strip, ..)| strip.tab_group(entity))
-                .unwrap_or_else(|| vec![entity]);
-            for member in group {
-                if let Ok(mut entity_commands) = commands.get_entity(member) {
-                    entity_commands.try_remove::<NativeResizeStart>();
-                }
-            }
-            commands.reposition_entity(entity, origin);
-            commands.resize_entity(entity, size);
         }
-
         LayoutOp::Stack {
             window: window_id,
             onto,
             ..
         } => {
-            let Some(entity) = resolve(window_id, &op) else {
-                return;
-            };
-            let Some((_, onto_entity)) = windows.find(onto) else {
-                debug!(target: "paneru::lua", "skipping {op:?}: window {onto} is gone");
-                return;
-            };
-            // The window, and a maximized column it would join, are restored
-            // where they stand first, as for the stack commands.
-            for window in [entity, onto_entity] {
-                restore_first(
-                    window,
-                    |_| RestoreTo::Here,
+            if let Some(entity) = resolve_window(windows, window_id, &op) {
+                apply_stack(
+                    &op,
+                    entity,
+                    onto,
+                    windows,
                     workspaces,
                     displays,
-                    config,
-                    commands,
+                    (config, commands),
                 );
             }
-            let Some((_, mut strip, ..)) = workspaces
-                .iter_mut()
-                .find(|(_, strip, ..)| strip.contains(entity) && strip.contains(onto_entity))
-            else {
-                debug!(target: "paneru::lua", "skipping {op:?}: the two windows share no strip");
-                return;
-            };
-            let (Ok(entity_index), Ok(onto_index)) =
-                (strip.index_of(entity), strip.index_of(onto_entity))
-            else {
-                return;
-            };
-            if entity_index == onto_index
-                || [entity_index, onto_index]
-                    .iter()
-                    .any(|&at| matches!(strip.get(at), Ok(Column::Fullscreen(_))))
-            {
-                return;
-            }
-            // `LayoutStrip::stack` joins a column onto its left neighbour, so
-            // first bring the window, alone, to just right of `onto`'s column:
-            // the window set told the script it would land in `onto`'s column,
-            // not in whichever one happened to sit to its left.
-            strip.remove(entity);
-            let Ok(index) = strip.index_of(onto_entity) else {
-                return;
-            };
-            strip.insert_at(index + 1, entity);
-            if strip.stack(entity, Side::West).is_err() {
-                debug!(target: "paneru::lua", "skipping {op:?}: the layout refused the stack");
-                return;
-            }
-            commands.reshuffle_around(entity);
         }
-
         LayoutOp::Unstack(window_id) => {
-            let Some(entity) = resolve(window_id, &op) else {
-                return;
-            };
-            restore_first(
-                entity,
-                |_| RestoreTo::Here,
-                workspaces,
-                displays,
-                config,
-                commands,
-            );
-            let Some((_, mut strip, ..)) = workspaces
-                .iter_mut()
-                .find(|(_, strip, ..)| strip.contains(entity))
-            else {
-                return;
-            };
-            if strip.unstack(entity, Side::East).is_err() {
-                debug!(target: "paneru::lua", "skipping {op:?}: the window is not in a stack");
-                return;
+            if let Some(entity) = resolve_window(windows, window_id, &op) {
+                apply_unstack(&op, entity, workspaces, displays, config, commands);
             }
-            commands.reshuffle_around(entity);
         }
     }
 }

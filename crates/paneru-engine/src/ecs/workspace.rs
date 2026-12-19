@@ -9,7 +9,9 @@ use bevy::ecs::observer::On;
 use bevy::ecs::query::{Added, Changed, Has, With, Without};
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::{not, resource_exists};
-use bevy::ecs::system::{Commands, Local, ParamSet, Populated, Query, Res, ResMut, Single};
+use bevy::ecs::system::{
+    Commands, Local, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
+};
 use bevy::ecs::world::World;
 use bevy::time::Time;
 use bevy::time::common_conditions::on_timer;
@@ -403,28 +405,41 @@ fn should_float_after_fullscreen(
     }
 }
 
+#[derive(SystemParam)]
+struct WorkspaceDestroyEnv<'w, 's> {
+    displays: Query<'w, 's, (Entity, &'static Display, Has<ActiveDisplayMarker>)>,
+    windows: Query<
+        'w,
+        's,
+        (
+            &'static Window,
+            &'static ChildOf,
+            Option<&'static crate::ecs::ManualPlacementOverride>,
+        ),
+    >,
+    apps: Query<'w, 's, &'static crate::manager::Application>,
+    config: Res<'w, Config>,
+    overrides: Res<'w, crate::ecs::tile_overrides::TileOverrides>,
+    window_manager: Res<'w, WindowManager>,
+    focus_history: ResMut<'w, FocusHistory>,
+    display_homes: ResMut<'w, crate::ecs::display_homes::DisplayHomes>,
+    native: ResMut<'w, NativeMembership>,
+    time: Res<'w, Time>,
+}
+
+struct FullscreenReturn {
+    destroyed: Entity,
+    fs_parent: Option<Entity>,
+    was_active: bool,
+    window: Entity,
+    marker: NativeFullscreenMarker,
+}
+
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
 fn workspace_destroyed_handler(
     mut messages: MessageReader<Event>,
     mut workspaces: DestroyableStrips,
-    displays: Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
-    windows: Query<(
-        &Window,
-        &ChildOf,
-        Option<&crate::ecs::ManualPlacementOverride>,
-    )>,
-    apps: Query<&crate::manager::Application>,
-    config: Res<Config>,
-    overrides: Res<crate::ecs::tile_overrides::TileOverrides>,
-    window_manager: Res<WindowManager>,
-    mut focus_history: ResMut<FocusHistory>,
-    mut display_homes: ResMut<crate::ecs::display_homes::DisplayHomes>,
-    mut native: ResMut<NativeMembership>,
-    time: Res<Time>,
+    mut env: WorkspaceDestroyEnv,
     mut commands: Commands,
 ) {
     let mut present_display_ids = None;
@@ -432,15 +447,15 @@ fn workspace_destroyed_handler(
         let Event::SpaceDestroyed { space_id } = event else {
             continue;
         };
-        focus_history.forget_workspace(*space_id);
-        display_homes.space_destroyed(*space_id);
+        env.focus_history.forget_workspace(*space_id);
+        env.display_homes.space_destroyed(*space_id);
 
         let matching: Vec<_> = workspaces
             .iter()
             .filter(|(strip, _, _, _, _, _)| strip.id() == *space_id)
             .map(|(strip, entity, parent, fullscreen, _, active)| {
                 if fullscreen.is_none() {
-                    native.space_destroyed(strip, time.elapsed());
+                    env.native.space_destroyed(strip, env.time.elapsed());
                 }
                 let window = strip.first().ok().and_then(|col| col.top());
                 (
@@ -463,14 +478,14 @@ fn workspace_destroyed_handler(
                 && !strip.is_empty()
             {
                 let present_ids = present_display_ids.get_or_insert_with(|| {
-                    window_manager
+                    env.window_manager
                         .present_displays()
                         .into_iter()
                         .map(|(present, _)| present.id())
                         .collect::<HashSet<_>>()
                 });
                 let display_present = parent
-                    .and_then(|parent| displays.get(parent).ok())
+                    .and_then(|parent| env.displays.get(parent).ok())
                     .is_some_and(|(_, display, _)| present_ids.contains(&display.id()));
                 if !display_present {
                     debug!("Workspace destroyed {space_id} with its display; keeping its windows");
@@ -488,29 +503,37 @@ fn workspace_destroyed_handler(
             }
 
             if let Some((window, marker)) = fullscreen {
-                if should_float_after_fullscreen(window, &windows, &apps, &config, &overrides) {
+                if should_float_after_fullscreen(
+                    window,
+                    &env.windows,
+                    &env.apps,
+                    &env.config,
+                    &env.overrides,
+                ) {
                     debug!("previously fullscreened window {window} floats under current rules");
                     if let Ok(mut entity_commands) = commands.get_entity(window) {
                         entity_commands.try_insert(Unmanaged::Floating);
                     }
                 } else {
                     let present_ids = present_display_ids.get_or_insert_with(|| {
-                        window_manager
+                        env.window_manager
                             .present_displays()
                             .into_iter()
                             .map(|(present, _)| present.id())
                             .collect::<HashSet<_>>()
                     });
                     restore_exited_fullscreen(
-                        entity,
-                        parent,
-                        was_active,
-                        window,
-                        marker,
+                        FullscreenReturn {
+                            destroyed: entity,
+                            fs_parent: parent,
+                            was_active,
+                            window,
+                            marker,
+                        },
                         present_ids,
                         &mut workspaces,
-                        &displays,
-                        &window_manager,
+                        &env.displays,
+                        &env.window_manager,
                         &mut commands,
                     );
                 }
@@ -525,36 +548,22 @@ fn workspace_destroyed_handler(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "helper called from workspace_destroyed_handler with its ECS queries"
-)]
 fn restore_exited_fullscreen(
-    destroyed: Entity,
-    fs_parent: Option<Entity>,
-    was_active: bool,
-    window: Entity,
-    NativeFullscreenMarker {
-        layout_strip,
-        workspace_id,
-        index,
-    }: NativeFullscreenMarker,
+    ret: FullscreenReturn,
     present_ids: &HashSet<objc2_core_graphics::CGDirectDisplayID>,
     workspaces: &mut DestroyableStrips,
     displays: &Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
     window_manager: &WindowManager,
     commands: &mut Commands,
 ) {
-    let target = find_fullscreen_return_strip(
-        destroyed,
-        fs_parent,
-        layout_strip,
-        workspace_id,
-        present_ids,
-        workspaces,
-        displays,
-        window_manager,
-    );
+    let target =
+        find_fullscreen_return_strip(&ret, present_ids, workspaces, displays, window_manager);
+    let FullscreenReturn {
+        was_active,
+        window,
+        marker: NativeFullscreenMarker { index, .. },
+        ..
+    } = ret;
     if let Some((target_entity, preserve_index, on_shown_space)) = target
         && let Ok((mut strip, _, _, _, _, _)) = workspaces.get_mut(target_entity)
     {
@@ -592,20 +601,17 @@ fn restore_exited_fullscreen(
 /// a present display, otherwise falls back to the fullscreen strip's display
 /// or the active display so a display unplug/replug never leaves the window
 /// detached. Returns `(strip_entity, preserve_index, on_shown_space)`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "helper called from restore_exited_fullscreen with its ECS queries"
-)]
 fn find_fullscreen_return_strip(
-    destroyed: Entity,
-    fs_parent: Option<Entity>,
-    layout_strip: Entity,
-    workspace_id: WorkspaceId,
+    ret: &FullscreenReturn,
     present_ids: &HashSet<objc2_core_graphics::CGDirectDisplayID>,
     workspaces: &DestroyableStrips,
     displays: &Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
     window_manager: &WindowManager,
 ) -> Option<(Entity, bool, bool)> {
+    let destroyed = ret.destroyed;
+    let fs_parent = ret.fs_parent;
+    let layout_strip = ret.marker.layout_strip;
+    let workspace_id = ret.marker.workspace_id;
     let live_desktop = |entity: Entity,
                         parent: Option<&ChildOf>,
                         fullscreen: Option<&NativeFullscreenMarker>|
@@ -800,10 +806,6 @@ fn find_orphaned_workspaces(
     }
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Bevy system or mlua callback signature requires by-value parameter"
-)]
 pub(crate) fn cleanup_unordered_windows(
     windows: Query<&Window>,
     workspaces: Query<&LayoutStrip>,
@@ -979,53 +981,46 @@ fn column_closest_to_center(
         .map(|(candidate, _)| candidate)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
-#[instrument(level = Level::DEBUG, skip_all)]
-pub(crate) fn show_active_workspace(
-    activated: Single<Entity, Added<ActiveWorkspaceMarker>>,
-    windows: Windows,
-    mut workspaces: RestorableStrips,
-    displays: Query<(&Display, Option<&DockPosition>)>,
-    focus_markers: Query<Ref<FocusedMarker>>,
-    scrollings: Query<&Scrolling>,
-    pointer_follows: Query<(), With<PointerFollowsFocus>>,
-    config: Res<Config>,
-    mut commands: Commands,
+#[derive(SystemParam)]
+pub(crate) struct ShowWorkspaceEnv<'w, 's> {
+    displays: Query<'w, 's, (&'static Display, Option<&'static DockPosition>)>,
+    focus_markers: Query<'w, 's, Ref<'static, FocusedMarker>>,
+    scrollings: Query<'w, 's, &'static Scrolling>,
+    pointer_follows: Query<'w, 's, (), With<PointerFollowsFocus>>,
+    config: Res<'w, Config>,
+}
+
+fn park_other_strips(
+    workspace_id: WorkspaceId,
+    activated: Entity,
+    windows: &Windows,
+    workspaces: &mut RestorableStrips,
+    env: &ShowWorkspaceEnv,
+    commands: &mut Commands,
 ) {
-    // A command that switched to this strip moves the pointer to the focus it
-    // restores. `clear_pointer_follows_focus` drops the tag after this frame.
-    let from_command = pointer_follows.contains(*activated);
-
-    let Some(workspace_id) = workspaces
-        .iter()
-        .find_map(|(entity, _, strip, _, _, _)| (entity == *activated).then_some(strip.id()))
-    else {
-        return;
-    };
-
-    // Hide other strips on the current workspace
     let current_focus = windows.focused();
     let current_workspace = workspaces
         .iter_mut()
-        .filter(|(entity, _, strip, _, _, _)| strip.id() == workspace_id && *entity != *activated);
+        .filter(|(entity, _, strip, _, _, _)| strip.id() == workspace_id && *entity != activated);
 
     for (entity, mut position, strip, child, previous, moving) in current_workspace {
-        let Ok((active_display, _)) = displays.get(child.parent()) else {
+        let Ok((active_display, _)) = env.displays.get(child.parent()) else {
             continue;
         };
         if previous.is_none() {
             let mut focus =
                 current_focus.and_then(|(_, entity)| strip.contains(entity).then_some(entity));
             if focus.is_none() {
-                focus = column_closest_to_center(strip, active_display, &windows);
+                focus = column_closest_to_center(strip, active_display, windows);
                 debug!("No previous focus, taking centered one {focus:?}.");
             }
 
             // An unfinished settle is where the strip was headed.
-            let settle = scrollings.get(entity).ok().and_then(|scroll| scroll.settle);
+            let settle = env
+                .scrollings
+                .get(entity)
+                .ok()
+                .and_then(|scroll| scroll.settle);
             let origin = match (settle, &moving) {
                 (Some(target), _) => Origin::new(round_px(target), position.0.y),
                 (None, Some(RepositionMarker(destination))) => *destination,
@@ -1044,12 +1039,42 @@ pub(crate) fn show_active_workspace(
                 .try_remove::<ManualStripOffset>();
         }
 
-        if config.virtual_workspace_animations() {
+        if env.config.virtual_workspace_animations() {
             commands.reposition_entity(entity, bounds.max - PARKED_STRIP_SLIVER);
         } else {
             position.0 = bounds.max - PARKED_STRIP_SLIVER;
         }
     }
+}
+
+#[instrument(level = Level::DEBUG, skip_all)]
+pub(crate) fn show_active_workspace(
+    activated: Single<Entity, Added<ActiveWorkspaceMarker>>,
+    windows: Windows,
+    mut workspaces: RestorableStrips,
+    env: ShowWorkspaceEnv,
+    mut commands: Commands,
+) {
+    // A command that switched to this strip moves the pointer to the focus it
+    // restores. `clear_pointer_follows_focus` drops the tag after this frame.
+    let from_command = env.pointer_follows.contains(*activated);
+
+    let Some(workspace_id) = workspaces
+        .iter()
+        .find_map(|(entity, _, strip, _, _, _)| (entity == *activated).then_some(strip.id()))
+    else {
+        return;
+    };
+
+    // Hide other strips on the current workspace
+    park_other_strips(
+        workspace_id,
+        *activated,
+        &windows,
+        &mut workspaces,
+        &env,
+        &mut commands,
+    );
 
     let Ok((_, mut position, strip, child, previous_position, _)) = workspaces.get_mut(*activated)
     else {
@@ -1078,7 +1103,7 @@ pub(crate) fn show_active_workspace(
         // empty workspace, say - keeps the offset the user left behind, even
         // if they had scrolled it out of sight.
         let arriving_focus = focused.filter(|entity| {
-            focus_markers
+            env.focus_markers
                 .get(*entity)
                 .is_ok_and(|marker| marker.is_added())
         });
@@ -1093,13 +1118,13 @@ pub(crate) fn show_active_workspace(
             .and_then(|focus_entity| {
                 let layout = windows.layout_position(focus_entity)?.0;
                 let size = windows.size(focus_entity)?;
-                let (display, dock) = displays.get(child.parent()).ok()?;
-                let viewport = display.actual_display_bounds(dock, &config);
+                let (display, dock) = env.displays.get(child.parent()).ok()?;
+                let viewport = display.actual_display_bounds(dock, &env.config);
                 Some(origin_exposing(layout, size, *origin, viewport))
             })
             .unwrap_or(*origin);
 
-        if config.virtual_workspace_animations() {
+        if env.config.virtual_workspace_animations() {
             commands.reposition_entity(*activated, origin);
         } else {
             position.0 = origin;
@@ -1123,7 +1148,8 @@ pub(crate) fn show_active_workspace(
             // (and everything in it) visibly slides on top of the restore
             // this function just did instantly.
             if let Some(focus_entity) = arriving_focus {
-                commands.ensure_visible_snap(focus_entity, !config.virtual_workspace_animations());
+                commands
+                    .ensure_visible_snap(focus_entity, !env.config.virtual_workspace_animations());
             }
             return;
         }

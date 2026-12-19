@@ -14,7 +14,7 @@ use bevy::ecs::schedule::common_conditions::{
     any_with_component, not, on_message, resource_changed, resource_exists,
 };
 use bevy::ecs::schedule::{ScheduleLabel as _, SingleThreadedExecutor, SystemSet};
-use bevy::ecs::system::{Commands, EntityCommands, Local, Query, Res, SystemId};
+use bevy::ecs::system::{Commands, EntityCommands, Local, Query, Res, SystemId, SystemParam};
 use bevy::prelude::Event as BevyEvent;
 use bevy::tasks::Task;
 use bevy::time::Timer;
@@ -163,65 +163,55 @@ type OverlayFocusedMoved<'w, 's> = Query<
 ///
 /// # Arguments
 ///
-/// * `app` - The Bevy application to register the systems with.
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential state-machine or test logic kept cohesive in one function"
-)]
-pub fn register_systems(app: &mut bevy::app::App) {
-    const CLOSED_WINDOW_CHECK_FREQ: Duration = Duration::from_secs(1);
-    const LOW_POWER_MODE_CHECK: Duration = Duration::from_mins(1);
-    const APP_OBSERVABILITY_CHECK_FREQ: Duration = Duration::from_millis(200);
+#[derive(SystemParam)]
+struct OverlaysDirtyParams<'w, 's> {
+    config: Option<Res<'w, Config>>,
+    theme: Option<Res<'w, SystemTheme>>,
+    mission_control: Option<Res<'w, MissionControlActive>>,
+    drag: Option<Res<'w, drag::DragState>>,
+    was_dragging: Local<'s, bool>,
+    strip_changed: OverlayStripChanged<'w, 's>,
+    scrolling_removed: RemovedComponents<'w, 's, Scrolling>,
+    covers_removed: RemovedComponents<'w, 's, strip_cover::CoverSlide>,
+    covers_added: Query<'w, 's, (), Added<strip_cover::CoverSlide>>,
+    morphs_removed: RemovedComponents<'w, 's, strip_cover::CoverMorph>,
+    morphs_added: Query<'w, 's, (), Added<strip_cover::CoverMorph>>,
+    focus_gained: Query<'w, 's, (), Added<FocusedMarker>>,
+    workspace_changed: Query<'w, 's, (), Added<ActiveWorkspaceMarker>>,
+    focused_moved: OverlayFocusedMoved<'w, 's>,
+}
 
-    native_membership::register(app);
-    app.init_resource::<pacing::SlideHolds>();
-    app.init_resource::<systems::AnimationStep>();
-    shared_edge::register(app);
-    slice_photos::register(app);
-    strip_cover::register(app);
-    slice_input::register(app);
-
-    let overlays_dirty = |config: Option<Res<Config>>,
-                          theme: Option<Res<SystemTheme>>,
-                          mission_control: Option<Res<MissionControlActive>>,
-                          drag: Option<Res<drag::DragState>>,
-                          mut was_dragging: Local<bool>,
-                          strip_changed: OverlayStripChanged,
-                          mut scrolling_removed: RemovedComponents<Scrolling>,
-                          mut covers_removed: RemovedComponents<strip_cover::CoverSlide>,
-                          covers_added: Query<(), Added<strip_cover::CoverSlide>>,
-                          mut morphs_removed: RemovedComponents<strip_cover::CoverMorph>,
-                          morphs_added: Query<(), Added<strip_cover::CoverMorph>>,
-                          focus_gained: Query<(), Added<FocusedMarker>>,
-                          workspace_changed: Query<(), Added<ActiveWorkspaceMarker>>,
-                          focused_moved: OverlayFocusedMoved| {
-        let scrolling_ended = scrolling_removed.read().count() > 0
-            || covers_removed.read().count() > 0
-            || !covers_added.is_empty()
-            || morphs_removed.read().count() > 0
-            || !morphs_added.is_empty();
-        let dragging = drag.is_some_and(|drag| drag.is_dragging());
-        let drag_toggled = dragging != *was_dragging;
-        *was_dragging = dragging;
-        let Some(config) = config else {
-            return false;
-        };
-        let enabled = config.has_dim_inactive_color() || config.border_active_window();
-        config.is_changed()
-            || (enabled
-                && (drag_toggled
-                    || (!dragging
-                        && (theme.is_some_and(|theme| theme.is_changed())
-                            || mission_control.is_some_and(|mc| mc.is_changed())
-                            || scrolling_ended
-                            || !strip_changed.is_empty()
-                            || !focus_gained.is_empty()
-                            || !workspace_changed.is_empty()
-                            || !focused_moved.is_empty()))))
+fn overlays_dirty(mut params: OverlaysDirtyParams) -> bool {
+    let scrolling_ended = params.scrolling_removed.read().count() > 0
+        || params.covers_removed.read().count() > 0
+        || !params.covers_added.is_empty()
+        || params.morphs_removed.read().count() > 0
+        || !params.morphs_added.is_empty();
+    let dragging = params.drag.as_ref().is_some_and(|drag| drag.is_dragging());
+    let drag_toggled = dragging != *params.was_dragging;
+    *params.was_dragging = dragging;
+    let Some(config) = params.config else {
+        return false;
     };
-    let native_tabs_enabled =
-        |config: Option<Res<Config>>| config.is_none_or(|config| config.native_tabs_enabled());
+    let enabled = config.has_dim_inactive_color() || config.border_active_window();
+    config.is_changed()
+        || (enabled
+            && (drag_toggled
+                || (!dragging
+                    && (params.theme.is_some_and(|theme| theme.is_changed())
+                        || params.mission_control.is_some_and(|mc| mc.is_changed())
+                        || scrolling_ended
+                        || !params.strip_changed.is_empty()
+                        || !params.focus_gained.is_empty()
+                        || !params.workspace_changed.is_empty()
+                        || !params.focused_moved.is_empty()))))
+}
 
+fn native_tabs_enabled(config: Option<Res<Config>>) -> bool {
+    config.is_none_or(|config| config.native_tabs_enabled())
+}
+
+fn configure_schedule_sets(app: &mut bevy::app::App) {
     app.configure_sets(
         First,
         FirstSet::Pump
@@ -254,34 +244,13 @@ pub fn register_systems(app: &mut bevy::app::App) {
         )
             .chain(),
     );
+}
 
-    app.add_systems(
-        Startup,
-        (systems::gather_displays, systems::gather_initial_processes).chain(),
-    );
-    // Registered with `add_message`, not `init_resource`, so the buffer is
-    // double-buffered and dropped after a frame like any other message stream.
-    app.add_message::<InputEvent>();
-    app.add_message::<crate::events::PointerMotion>();
-    app.init_resource::<systems::PumpedPointerMotion>();
-    app.init_resource::<systems::FrameWorkStart>();
-    app.add_message::<state::SaveSession>();
-    // Sample Bevy time after the blocking OS wait, so this frame uses its own
-    // elapsed interval rather than the previous frame's sleep.
-    app.add_systems(First, systems::pump_events.in_set(FirstSet::Pump));
-    app.add_systems(
-        PreUpdate,
-        (
-            systems::step_animation_clock.in_set(PreUpdateSet::Demux),
-            systems::demux_input_events.in_set(PreUpdateSet::Demux),
-            // Read creation notifications in the same frame that pumps them.
-            // Otherwise an idle pump can wait up to its next timeout before
-            // the first resize of a newly visible window.
-            systems::window_creation_event
-                .run_if(on_message::<Event>)
-                .in_set(PreUpdateSet::Dispatch),
-        ),
-    );
+fn register_update_systems(app: &mut bevy::app::App) {
+    const CLOSED_WINDOW_CHECK_FREQ: Duration = Duration::from_secs(1);
+    const LOW_POWER_MODE_CHECK: Duration = Duration::from_mins(1);
+    const APP_OBSERVABILITY_CHECK_FREQ: Duration = Duration::from_millis(200);
+
     app.add_systems(
         Update,
         (
@@ -356,6 +325,9 @@ pub fn register_systems(app: &mut bevy::app::App) {
         )
             .in_set(UpdateSet::Housekeeping),
     );
+}
+
+fn register_post_update_systems(app: &mut bevy::app::App) {
     app.add_systems(
         PostUpdate,
         ((
@@ -396,6 +368,49 @@ pub fn register_systems(app: &mut bevy::app::App) {
     // only once the frame has finished, so an animation still running would
     // otherwise overwrite the frames cleanup restores.
     app.add_systems(Last, (systems::report_slow_frame, systems::cleanup_on_exit));
+}
+
+/// * `app` - The Bevy application to register the systems with.
+pub fn register_systems(app: &mut bevy::app::App) {
+    native_membership::register(app);
+    app.init_resource::<pacing::SlideHolds>();
+    app.init_resource::<systems::AnimationStep>();
+    shared_edge::register(app);
+    slice_photos::register(app);
+    strip_cover::register(app);
+    slice_input::register(app);
+
+    configure_schedule_sets(app);
+
+    app.add_systems(
+        Startup,
+        (systems::gather_displays, systems::gather_initial_processes).chain(),
+    );
+    // Registered with `add_message`, not `init_resource`, so the buffer is
+    // double-buffered and dropped after a frame like any other message stream.
+    app.add_message::<InputEvent>();
+    app.add_message::<crate::events::PointerMotion>();
+    app.init_resource::<systems::PumpedPointerMotion>();
+    app.init_resource::<systems::FrameWorkStart>();
+    app.add_message::<state::SaveSession>();
+    // Sample Bevy time after the blocking OS wait, so this frame uses its own
+    // elapsed interval rather than the previous frame's sleep.
+    app.add_systems(First, systems::pump_events.in_set(FirstSet::Pump));
+    app.add_systems(
+        PreUpdate,
+        (
+            systems::step_animation_clock.in_set(PreUpdateSet::Demux),
+            systems::demux_input_events.in_set(PreUpdateSet::Demux),
+            // Read creation notifications in the same frame that pumps them.
+            // Otherwise an idle pump can wait up to its next timeout before
+            // the first resize of a newly visible window.
+            systems::window_creation_event
+                .run_if(on_message::<Event>)
+                .in_set(PreUpdateSet::Dispatch),
+        ),
+    );
+    register_update_systems(app);
+    register_post_update_systems(app);
 }
 
 /// Registers all the event triggers for the window manager.
@@ -1443,15 +1458,9 @@ pub(crate) fn run_frame_schedules_inline(app: &mut BevyApp) {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential state-machine or test logic kept cohesive in one function"
-)]
-pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<BevyApp> {
-    crate::manager::app::bound_ax_messaging_timeout()?;
-
-    let window_manager: Box<dyn WindowManagerApi> = Box::new(WindowManagerOS::new(sender.clone()));
-
+fn setup_watchers(
+    window_manager: &dyn WindowManagerApi,
+) -> Result<(Box<dyn notify::Watcher>, Option<std::path::PathBuf>)> {
     // Discover (or create) the Lua init script first: whether it exists decides
     // whether the TOML path runs at all, so it has to be settled before
     // `CONFIGURATION_FILE` is first read.
@@ -1460,28 +1469,90 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
         .inspect_err(|err| warn!("preparing Lua script: {err}"))
         .ok()
         .flatten();
+    #[cfg(not(feature = "lua"))]
+    let lua_path: Option<std::path::PathBuf> = None;
 
     // With an init.lua there is no TOML at all, so watch whichever config files
     // actually exist. Both feed the same `ConfigRefresh` event.
     let toml_path = CONFIGURATION_FILE.as_deref();
-    #[cfg(feature = "lua")]
-    let primary = toml_path.or(lua_path.as_deref());
-    #[cfg(not(feature = "lua"))]
-    let primary = toml_path;
-    let primary = primary.ok_or_else(|| {
+    let primary = toml_path.or(lua_path.as_deref()).ok_or_else(|| {
         crate::errors::Error::InvalidConfig("no configuration file to watch".to_string())
     })?;
 
-    #[cfg_attr(not(feature = "lua"), allow(unused_mut))]
-    let mut watcher = window_manager.setup_config_watcher(primary)?;
+    let watcher = window_manager.setup_config_watcher(primary)?;
 
     #[cfg(feature = "lua")]
-    if let Some(path) = &lua_path
-        && path.as_path() != primary
-        && let Err(err) = watcher.watch(path, notify::RecursiveMode::NonRecursive)
-    {
-        warn!("watching Lua script '{}': {err}", path.display());
+    let watcher = {
+        let mut watcher = watcher;
+        if let Some(path) = &lua_path
+            && path.as_path() != primary
+            && let Err(err) = watcher.watch(path, notify::RecursiveMode::NonRecursive)
+        {
+            warn!("watching Lua script '{}': {err}", path.display());
+        }
+        watcher
+    };
+
+    Ok((watcher, lua_path))
+}
+
+fn install_platform_resources(
+    app: &mut BevyApp,
+    sender: EventSender,
+    receiver: Receiver<Event>,
+) -> Result<(Config, objc2::MainThreadMarker, EventSender)> {
+    crate::menubar::load_menu_bar_preference(app);
+    let menu_events = sender.clone();
+    let slice_events = sender.clone();
+    let cover_events = sender.clone();
+    let mut platform_callbacks = PlatformCallbacks::new(sender);
+    let config = platform_callbacks.setup_handlers()?;
+    let mtm = platform_callbacks.main_thread_marker;
+    let overlay_manager = OverlayManager::new(mtm);
+    let flash_message_manager = FlashMessageManager::new(mtm);
+    app.insert_non_send(platform_callbacks)
+        .insert_non_send(overlay_manager)
+        .insert_non_send(flash_message_manager)
+        .insert_non_send(drag::DragOverlayHandle(Box::new(DragOverlay::new(mtm))))
+        .insert_non_send(slice_photos::SliceScreenHandle(Box::new(
+            crate::slice_screen::SliceScreenOS::new(mtm, slice_events),
+        )))
+        .insert_non_send(strip_cover::CoverScreenHandle(Box::new(
+            crate::cover_screen::CoverScreenOS::new(mtm, cover_events),
+        )))
+        .insert_non_send(receiver);
+    Ok((config, mtm, menu_events))
+}
+
+fn install_persisted_state(app: &mut BevyApp) {
+    // `CONFIGURATION_FILE` is `None` exactly when an `init.lua` took the TOML
+    // file out of play, so copied rules have to be written in Lua instead.
+    app.insert_resource(if CONFIGURATION_FILE.is_none() {
+        SnippetDialect::Lua
+    } else {
+        SnippetDialect::Toml
+    });
+
+    let state_file = state::StateFile(PaneruState::default_state_file_path());
+    if let Some(previous_state) = PaneruState::load_from_file(&state_file.0) {
+        app.insert_resource(previous_state);
     }
+    app.insert_resource(state_file);
+
+    // Overwrites the empty store `register_commands` put there, which is what
+    // the mock harness keeps: only the real app reads the user's file.
+    app.insert_resource(script_state::ScriptStateStore::load());
+    app.insert_resource(tile_overrides::TileOverrides::load());
+
+    // Do not insert this in mocks.
+    app.insert_resource(LowPowerMode(false));
+}
+
+pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<BevyApp> {
+    crate::manager::app::bound_ax_messaging_timeout()?;
+
+    let window_manager: Box<dyn WindowManagerApi> = Box::new(WindowManagerOS::new(sender.clone()));
+    let (watcher, lua_path) = setup_watchers(&*window_manager)?;
 
     let launch_windows = LaunchWindows(window_manager.all_window_ids().into_iter().collect());
     let mut app = BevyApp::new();
@@ -1517,57 +1588,18 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
         .add_plugins((register_triggers, register_systems, register_commands));
 
     run_frame_schedules_inline(&mut app);
-
     app.set_runner(autorelease_runner);
 
-    crate::menubar::load_menu_bar_preference(&mut app);
-    let menu_events = sender.clone();
-    let slice_events = sender.clone();
-    let cover_events = sender.clone();
-    let mut platform_callbacks = PlatformCallbacks::new(sender);
-    let config = platform_callbacks.setup_handlers()?;
-    let mtm = platform_callbacks.main_thread_marker;
-    let overlay_manager = OverlayManager::new(mtm);
-    let flash_message_manager = FlashMessageManager::new(mtm);
-    app.insert_non_send(platform_callbacks)
-        .insert_non_send(overlay_manager)
-        .insert_non_send(flash_message_manager)
-        .insert_non_send(drag::DragOverlayHandle(Box::new(DragOverlay::new(mtm))))
-        .insert_non_send(slice_photos::SliceScreenHandle(Box::new(
-            crate::slice_screen::SliceScreenOS::new(mtm, slice_events),
-        )))
-        .insert_non_send(strip_cover::CoverScreenHandle(Box::new(
-            crate::cover_screen::CoverScreenOS::new(mtm, cover_events),
-        )))
-        .insert_non_send(receiver);
-
-    // `CONFIGURATION_FILE` is `None` exactly when an `init.lua` took the TOML
-    // file out of play, so copied rules have to be written in Lua instead.
-    app.insert_resource(if CONFIGURATION_FILE.is_none() {
-        SnippetDialect::Lua
-    } else {
-        SnippetDialect::Toml
-    });
-
-    let state_file = state::StateFile(PaneruState::default_state_file_path());
-    if let Some(previous_state) = PaneruState::load_from_file(&state_file.0) {
-        app.insert_resource(previous_state);
-    }
-    app.insert_resource(state_file);
-
-    // Overwrites the empty store `register_commands` put there, which is what
-    // the mock harness keeps: only the real app reads the user's file.
-    app.insert_resource(script_state::ScriptStateStore::load());
-    app.insert_resource(tile_overrides::TileOverrides::load());
-
-    // Do not insert this in mocks.
-    app.insert_resource(LowPowerMode(false));
+    let (config, mtm, menu_events) = install_platform_resources(&mut app, sender, receiver)?;
+    install_persisted_state(&mut app);
 
     // Start the Lua worker and install its hot-reload plugin (kept out of the
     // mock harness). A missing/broken script falls back to an empty runtime so
     // the watcher can still pick up a later fix. `spawn` blocks until the
     // script finishes loading, so its keybinds are published before the event
     // tap can see a keypress.
+    #[cfg(not(feature = "lua"))]
+    let _ = lua_path;
     #[cfg(feature = "lua")]
     if let Some(path) = lua_path {
         // `paneru.bind` resolves chords on the worker, and the layout-aware
@@ -1990,18 +2022,18 @@ floating = false
             }),
             spawn_test_window(&harness, NOTION_PID, 201, (64, 64), |w| {
                 w.title = String::new();
-                w.fixed_size = true;
+                w.traits.fixed_size = true;
             }),
             spawn_test_window(&harness, NOTION_PID, 202, (64, 64), |w| {
                 w.title = String::new();
-                w.above_ordinary = true;
+                w.traits.above_ordinary = true;
             }),
             spawn_test_window(&harness, FINDER_PID, 203, (800, 600), |w| {
                 w.title = "Applications".to_string();
             }),
             spawn_test_window(&harness, FINDER_PID, 204, (540, 380), |w| {
                 w.title = "MiriDMGBranded".to_string();
-                w.mounted_disk_image = true;
+                w.quirks.mounted_disk_image = true;
             }),
         ];
         harness.world().trigger(SpawnWindowTrigger(windows));

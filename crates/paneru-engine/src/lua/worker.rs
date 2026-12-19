@@ -179,17 +179,17 @@ impl LuaWorker {
             std::thread::Builder::new()
                 .name("paneru-lua".to_string())
                 .spawn(move || {
-                    run(
-                        &source,
-                        &from_main,
-                        &to_main,
-                        &world_tx,
-                        &store_tx,
-                        &subscribed_events,
-                        &built_config,
-                        &revision,
-                        &ready_tx,
-                    );
+                    run(&WorkerContext {
+                        source: &source,
+                        from_main: &from_main,
+                        to_main: &to_main,
+                        world_queries: &world_tx,
+                        store_queries: &store_tx,
+                        subscribed_events: &subscribed_events,
+                        built_config: &built_config,
+                        revision: &revision,
+                        ready: &ready_tx,
+                    });
                 })
                 .inspect_err(|err| error!("spawning the Lua worker thread failed: {err}"))
                 .ok()
@@ -362,25 +362,32 @@ fn flash(to_main: &Sender<FromLua>, message: String, duration: f32) {
     let _ = to_main.try_send(FromLua::Flash { message, duration });
 }
 
+struct WorkerContext<'a> {
+    source: &'a LuaSource,
+    from_main: &'a Receiver<ToLua>,
+    to_main: &'a Sender<FromLua>,
+    world_queries: &'a Sender<WorldRequest>,
+    store_queries: &'a Sender<StoreRequest>,
+    subscribed_events: &'a AtomicU64,
+    built_config: &'a Mutex<Option<Config>>,
+    revision: &'a ScriptStateRevision,
+    ready: &'a Sender<()>,
+}
+
 /// The worker thread itself: load, then dispatch whatever arrives until the
 /// main thread goes away.
-// One parameter per channel and per shared cell, all owned by `spawn`;
-// bundling them into a struct would only move the same list elsewhere.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
-fn run(
-    source: &LuaSource,
-    from_main: &Receiver<ToLua>,
-    to_main: &Sender<FromLua>,
-    world_queries: &Sender<WorldRequest>,
-    store_queries: &Sender<StoreRequest>,
-    subscribed_events: &AtomicU64,
-    built_config: &Mutex<Option<Config>>,
-    revision: &ScriptStateRevision,
-    ready: &Sender<()>,
-) {
+fn run(ctx: &WorkerContext<'_>) {
+    let WorkerContext {
+        source,
+        from_main,
+        to_main,
+        world_queries,
+        store_queries,
+        subscribed_events,
+        built_config,
+        revision,
+        ready,
+    } = *ctx;
     let world = DispatchWorld::new(WorldAccess::new(
         world_queries.clone(),
         store_queries.clone(),
@@ -644,11 +651,13 @@ mod tests {
                     title: "window".to_string(),
                     role: Some("AXWindow".to_string()),
                     subrole: Some("AXStandardWindow".to_string()),
-                    focused: true,
+                    presence: crate::types::state::WindowPresence {
+                        focused: true,
+                        visible: true,
+                    },
                     floating: false,
                     display_id: Some(1),
                     frame: None,
-                    visible: true,
                     column: Some(0),
                     row: Some(0),
                     tabbed: false,
@@ -870,8 +879,10 @@ mod tests {
                                     frame: None,
                                     floating: false,
                                     managed: true,
-                                    visible: number == 1,
-                                    focused: false,
+                                    presence: crate::types::state::WindowPresence {
+                                        visible: number == 1,
+                                        focused: false,
+                                    },
                                 },
                                 1.0,
                             )
@@ -935,8 +946,10 @@ mod tests {
             frame: None,
             floating: false,
             managed: true,
-            visible: true,
-            focused: true,
+            presence: crate::types::state::WindowPresence {
+                visible: true,
+                focused: true,
+            },
         };
         WindowSet::new(
             vec![DisplaySet {

@@ -27,7 +27,7 @@ use crate::events::{Event, EventSender};
 use crate::platform::WinID;
 use crate::platform::cocoa_ui::{OverlayLevel, cocoa_frame, make_layer_panel, scale_at};
 use crate::platform::slice_tap::{SlicePanel, set_cover_panel_ids};
-use crate::slice_screen::{CaptureOptions, WindowFilterCache, capture};
+use crate::slice_screen::{CaptureOptions, CaptureTarget, WindowFilterCache, capture};
 use crate::types::commands::Side;
 
 /// The key of the slide animation on a cover's strip layer. A new slide
@@ -801,10 +801,12 @@ impl CoverScreen for CoverScreenOS {
         let reply = self.reply(CoverSubject::Window(window), generation);
         let scale = scale_at(self.mtm, Self::display_bounds(display));
         self.filters.capture_window(
-            window,
-            size,
-            scale,
-            true,
+            CaptureTarget {
+                window,
+                size,
+                scale,
+                reuse_filter: true,
+            },
             CaptureOptions {
                 check_blank: true,
                 digest: false,

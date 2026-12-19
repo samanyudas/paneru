@@ -3446,7 +3446,7 @@ fn test_move_to_display_keeps_a_window_that_refused_its_width_visible() {
         // resized: such a window floats when it appears.
         if fixed {
             harness.mock_state.update_window(0, |window| {
-                window.fixed_size = true;
+                window.traits.fixed_size = true;
                 window.maximum_size = Some(Size::new(width, i32::MAX));
             });
         }

@@ -2874,7 +2874,7 @@ fn clicks_read_no_native_membership_and_leave_other_windows_in_place() {
     let mut harness = two_displays("", EXT_DISPLAY_HEIGHT);
     harness
         .mock_state
-        .update_window(1, |window| window.on_all_spaces = true);
+        .update_window(1, |window| window.quirks.on_all_spaces = true);
     let reads = membership_reads(&harness);
     for _ in 0..5 {
         let body = frame(harness.world(), 0).center();
@@ -2987,7 +2987,7 @@ fn an_ignored_native_window_is_checked_again_after_a_while() {
     );
     harness
         .mock_state
-        .update_window(7, |window| window.ax_unlisted = true);
+        .update_window(7, |window| window.ax.unlisted = true);
     harness.world().write_message(Event::SpaceChanged);
     harness.advance(SETTLE);
     assert!(!has_window(&mut harness, 7));

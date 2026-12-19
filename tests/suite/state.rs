@@ -620,7 +620,7 @@ fn test_query_state_contract_exposes_active_virtual_workspace_and_windows() {
     assert_eq!(state.virtual_workspaces[0].windows.len(), 1);
     assert_eq!(state.virtual_workspaces[0].windows[0].window_id, 0);
     assert_eq!(state.virtual_workspaces[0].windows[0].bundle_id, "test");
-    assert!(state.virtual_workspaces[0].windows[0].focused);
+    assert!(state.virtual_workspaces[0].windows[0].presence.focused);
     assert_eq!(state.virtual_workspaces[1].number, 2);
     assert!(
         state.virtual_workspaces[1].windows.is_empty(),
@@ -701,7 +701,7 @@ fn test_query_state_includes_floating_windows() {
 
     assert_eq!(state.active.focused_window_id, Some(0));
     assert_eq!(state.virtual_workspaces[0].windows.len(), 1);
-    assert!(state.virtual_workspaces[0].windows[0].focused);
+    assert!(state.virtual_workspaces[0].windows[0].presence.focused);
     assert!(state.virtual_workspaces[0].windows[0].floating);
     assert_eq!(state.virtual_workspaces[0].windows[0].column, None);
     assert_eq!(state.virtual_workspaces[0].windows[0].row, None);
@@ -997,7 +997,7 @@ fn test_query_state_tracks_float_after_virtual_workspace_is_reaped() {
                 "the empty remembered row should be reaped"
             );
             assert_eq!(active.windows.len(), 1);
-            assert!(active.windows[0].focused);
+            assert!(active.windows[0].presence.focused);
             assert!(active.windows[0].floating);
         })
         .on_iteration(4, |world, state| {
@@ -1085,13 +1085,15 @@ fn test_window_set_reports_focus_and_window_identity() {
     let window = set
         .window(focused)
         .expect("the focused window is in the set");
-    assert!(window.focused);
+    assert!(window.presence.focused);
     assert!(window.managed, "a tiled window is managed");
     assert!(!window.floating);
     assert_eq!(window.bundle_id, "test");
     assert!(window.frame.is_some(), "a laid-out window has a frame");
     assert_eq!(
-        set.windows().filter(|window| window.focused).count(),
+        set.windows()
+            .filter(|window| window.presence.focused)
+            .count(),
         1,
         "exactly one window is focused"
     );

@@ -1100,7 +1100,7 @@ fn a_top_bar_that_grows_after_it_was_measured_moves_the_window_below() {
 fn a_top_bar_that_cannot_be_read_yet_is_measured_again_later() {
     let mut harness = overflowing_harness();
     harness.mock_state.update_window(0, |window| {
-        window.top_bar_unreadable = true;
+        window.quirks.top_bar_unreadable = true;
     });
     stack_three(&mut harness);
     // 58 points are left above the last window, 29 for each strip.
@@ -1117,7 +1117,7 @@ fn a_top_bar_that_cannot_be_read_yet_is_measured_again_later() {
     assert_eq!(rows(harness.world(), &[0, 1, 2]), fallback_rows);
 
     harness.mock_state.update_window(0, |window| {
-        window.top_bar_unreadable = false;
+        window.quirks.top_bar_unreadable = false;
     });
     harness.advance(Duration::from_secs(30));
     assert_eq!(rows(harness.world(), &[0, 1, 2]), SIXTY_POINT_ROWS);
@@ -1128,7 +1128,7 @@ fn resizing_a_busy_window_waits_for_its_top_bar_retry() {
     let mut harness = overflowing_harness();
     stack_three(&mut harness);
     harness.mock_state.update_window(0, |window| {
-        window.top_bar_unreadable = true;
+        window.quirks.top_bar_unreadable = true;
     });
     let size = frame(harness.world(), 0).size();
     let before = top_bar_reads(&harness, 0);
@@ -1163,7 +1163,7 @@ fn a_failed_refresh_keeps_the_last_top_bar_until_a_retry_reads_it() {
 
     // Window 0 resizes while its app is busy.
     harness.mock_state.update_window(0, |window| {
-        window.top_bar_unreadable = true;
+        window.quirks.top_bar_unreadable = true;
         window.top_bar_height = Some(60);
     });
     let reads = top_bar_reads(&harness, 0);
@@ -1184,7 +1184,7 @@ fn a_failed_refresh_keeps_the_last_top_bar_until_a_retry_reads_it() {
     assert_eq!(rows(harness.world(), &[0, 1, 2]), ninety_six_point_rows);
 
     harness.mock_state.update_window(0, |window| {
-        window.top_bar_unreadable = false;
+        window.quirks.top_bar_unreadable = false;
     });
     harness.advance(Duration::from_secs(30));
     assert_eq!(rows(harness.world(), &[0, 1, 2]), SIXTY_POINT_ROWS);
@@ -1535,7 +1535,7 @@ fn a_column_of_fixed_widths_reserves_the_widest() {
 fn fix_size(harness: &mut TestHarness, id: WinID, size: Size) {
     harness.advance(SETTLE);
     harness.mock_state.update_window(id, |window| {
-        window.fixed_size = true;
+        window.traits.fixed_size = true;
         window.minimum_size = Some(size);
         window.maximum_size = Some(size);
     });

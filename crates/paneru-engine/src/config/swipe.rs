@@ -43,7 +43,6 @@ pub struct SwipeOptions {
 
     /// Swiping keeps sliding windows until the first or last window.
     /// Set to false to clamp so edge windows stay on-screen. Default: true.
-    #[allow(dead_code)]
     pub continuous: Option<bool>,
 
     pub gesture: Option<GestureOptions>,

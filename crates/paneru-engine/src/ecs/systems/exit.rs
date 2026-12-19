@@ -1,0 +1,264 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use bevy::app::AppExit;
+use bevy::ecs::entity::Entity;
+use bevy::ecs::hierarchy::ChildOf;
+use bevy::ecs::message::MessageReader;
+use bevy::ecs::query::Has;
+use bevy::ecs::system::{NonSendMut, Query, Res, SystemParam};
+use bevy::math::IRect;
+use tracing::{info, warn};
+
+use crate::ecs::drag::DragOverlayHandle;
+use crate::ecs::layout::LayoutStrip;
+use crate::ecs::{PreLaunchFrame, Unmanaged};
+use crate::manager::{Display, Window, WindowManager};
+use crate::overlay::OverlayManager;
+use crate::platform::{Pid, WinID};
+
+type ExitWindow = (
+    Entity,
+    &'static mut Window,
+    Has<Unmanaged>,
+    Option<&'static PreLaunchFrame>,
+);
+
+#[derive(SystemParam)]
+pub struct ExitOverlays<'w> {
+    overlay_mgr: Option<NonSendMut<'w, OverlayManager>>,
+    drag_overlay: Option<NonSendMut<'w, DragOverlayHandle>>,
+    covers: Option<NonSendMut<'w, crate::ecs::strip_cover::CoverScreenHandle>>,
+}
+
+/// Restores user-visible window state before Paneru shuts down: clears any
+/// brightness dim, removes the drag overlay and the dim/border overlay window,
+/// and puts every tiled window where [`exit_frame`] says, so none is left
+/// parked off-screen. A window in a strip stays on that strip's display.
+/// Floating, minimized, and hidden windows stay where they are.
+pub fn cleanup_on_exit(
+    mut exit_events: MessageReader<AppExit>,
+    mut all_windows: Query<ExitWindow>,
+    strips: Query<(&LayoutStrip, &ChildOf)>,
+    displays: Query<&Display>,
+    window_manager: Res<WindowManager>,
+    mut overlays: ExitOverlays,
+) {
+    for _ in exit_events.read() {
+        if let Some(ref mut covers) = overlays.covers {
+            for display in covers.0.shown() {
+                covers.0.hide(display);
+            }
+        }
+        // First, because restoring windows below goes through slow
+        // accessibility calls, and a drag line or symbol must not stay on
+        // screen meanwhile.
+        if let Some(ref mut drag_overlay) = overlays.drag_overlay {
+            drag_overlay.0.remove();
+        }
+        let ids = all_windows
+            .iter()
+            .map(|(_, w, _, _)| w.id())
+            .collect::<Vec<_>>();
+        info!("exit cleanup: restoring {} window(s)", ids.len());
+        window_manager.dim_windows(&ids, 0.0);
+
+        if let Some(ref mut overlay_mgr) = overlays.overlay_mgr {
+            overlay_mgr.remove_all();
+        }
+
+        if !window_manager.accessibility_trusted() {
+            info!("exit cleanup: Accessibility permission revoked; skipping window placement");
+            continue;
+        }
+
+        let display_bounds = displays.iter().map(Display::bounds).collect::<Vec<_>>();
+        let strip_display = |entity: Entity| {
+            strips
+                .iter()
+                .find(|(strip, _)| strip.contains(entity))
+                .and_then(|(_, child)| displays.get(child.parent()).ok())
+                .map(Display::bounds)
+        };
+        let mut targets = Vec::new();
+        for (entity, mut window, unmanaged, pre_launch) in &mut all_windows {
+            if unmanaged {
+                continue;
+            }
+            let home = strip_display(entity);
+            let candidates = home
+                .as_ref()
+                .map_or(display_bounds.as_slice(), std::slice::from_ref);
+            let Some(target) =
+                exit_frame(window.shown_frame(), pre_launch.map(|f| f.0), candidates)
+            else {
+                break;
+            };
+            info!(
+                "exit cleanup: window {} -> origin {:?}, size {:?}",
+                window.id(),
+                target.min,
+                target.size()
+            );
+            let target = window.margins().tracked(target);
+            window.place(target);
+            targets.push((window.id(), window.pid().ok(), target));
+        }
+        settle_exit_frames(&mut all_windows, &window_manager, targets);
+    }
+}
+
+/// Some apps, Chromium browsers among them, apply a frame only after the
+/// accessibility call returns, and can drop a size that arrives mid-change. The
+/// engine is exiting, so it rechecks every window a few times and places again
+/// any that has not landed. A window whose frame cannot be read is not checked
+/// again, and the whole pass stops at a deadline, so an app that does not
+/// respond cannot hold up Stop or Quit.
+///
+/// Each app's writer carries the writes off this thread, and the process ends
+/// once this returns, so every check, and the return, first waits for the
+/// writes asked for so far to reach their apps, within the same deadline.
+fn settle_exit_frames(
+    all_windows: &mut Query<ExitWindow>,
+    window_manager: &WindowManager,
+    mut pending: Vec<(WinID, Option<Pid>, IRect)>,
+) {
+    const ROUNDS: usize = 5;
+    const WAIT: Duration = Duration::from_millis(60);
+    const BUDGET: Duration = Duration::from_secs(1);
+    // `AxApp::finish()` restores `AXEnhancedUserInterface` via one AX write
+    // plus an optional verification read on error, each bounded by
+    // `AX_MESSAGING_TIMEOUT` (250 ms). Reserve bounded grace after retries
+    // stop for both calls plus scheduling slack so responsive apps finish
+    // restoring even if a blocked app exhausted the retry budget (total
+    // worst-case exit cleanup 1.6 s, well under Miri's 3 s stop timeout).
+    const FINISH_GRACE: Duration = crate::manager::app::AX_MESSAGING_TIMEOUT
+        .saturating_mul(2)
+        .saturating_add(Duration::from_millis(100));
+
+    let start = Instant::now();
+    let retry_deadline = start + BUDGET;
+    let writes_landed = || {
+        window_manager
+            .wait_window_writes_landed(retry_deadline.saturating_duration_since(Instant::now()))
+    };
+    let mut remaining_by_pid: HashMap<Pid, usize> = HashMap::new();
+    let mut unknown_pid: usize = 0;
+    for (_, pid, _) in &pending {
+        match pid {
+            Some(pid) => *remaining_by_pid.entry(*pid).or_insert(0) += 1,
+            None => unknown_pid += 1,
+        }
+    }
+    let finish_settled_sinks = |remaining: &HashMap<Pid, usize>, unknown: usize| {
+        if unknown == 0 {
+            let keep_open: Vec<Pid> = remaining.keys().copied().collect();
+            window_manager.finish_window_sinks_except(&keep_open);
+        }
+    };
+    if !pending.is_empty() {
+        finish_settled_sinks(&remaining_by_pid, unknown_pid);
+    }
+    for _ in 0..ROUNDS {
+        if pending.is_empty() || !writes_landed() || Instant::now() + WAIT > retry_deadline {
+            break;
+        }
+        std::thread::sleep(WAIT);
+        pending.retain(|(id, pid, target)| {
+            let mut drop_target = |pid: Option<Pid>| {
+                let mut settled = false;
+                if let Some(pid) = pid {
+                    if let Some(count) = remaining_by_pid.get_mut(&pid) {
+                        *count -= 1;
+                        if *count == 0 {
+                            remaining_by_pid.remove(&pid);
+                            settled = true;
+                        }
+                    }
+                } else {
+                    unknown_pid = unknown_pid.saturating_sub(1);
+                    if unknown_pid == 0 {
+                        settled = true;
+                    }
+                }
+                if settled {
+                    finish_settled_sinks(&remaining_by_pid, unknown_pid);
+                }
+                false
+            };
+            if Instant::now() > retry_deadline {
+                return true;
+            }
+            let Some((_, mut window, _, _)) =
+                all_windows.iter_mut().find(|(_, w, _, _)| w.id() == *id)
+            else {
+                return drop_target(*pid);
+            };
+            match window.update_frame() {
+                Ok(actual) if actual == *target => drop_target(*pid),
+                // The read itself can outlast the deadline.
+                Ok(_) if Instant::now() > retry_deadline => true,
+                Ok(_) => {
+                    window.place(*target);
+                    true
+                }
+                Err(err) => {
+                    warn!("exit cleanup: window {id} cannot be checked: {err}");
+                    drop_target(*pid)
+                }
+            }
+        });
+    }
+    let flush_timeout = retry_deadline
+        .saturating_duration_since(Instant::now())
+        .max(FINISH_GRACE);
+    if !window_manager.flush_window_writes(flush_timeout) {
+        warn!("exit cleanup: window writer cleanup timed out before exit");
+    }
+    for (id, _, target) in pending {
+        warn!("exit cleanup: window {id} did not reach {target:?}");
+    }
+}
+
+/// The frame Paneru tracks for a window whose macOS frame is `frame`.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn padded(frame: IRect, (horizontal, vertical): (i32, i32)) -> IRect {
+    let padding = bevy::math::IVec2::new(horizontal, vertical);
+    IRect::from_corners(frame.min - padding, frame.max + padding)
+}
+
+/// Where a tiled window goes when the engine exits, as a macOS frame. A window
+/// open before the engine started goes back to that frame, and a window opened
+/// later keeps its current one. Either moves only as far as it must to sit
+/// fully on one display, and shrinks to 90% of that display if it is larger. A
+/// recorded frame no display overlaps any more is dropped for the current one.
+/// `None` when no display is connected.
+pub fn exit_frame(current: IRect, pre_launch: Option<IRect>, displays: &[IRect]) -> Option<IRect> {
+    let overlap = |frame: IRect, bounds: &IRect| {
+        let shared = frame.intersect(*bounds).size();
+        i64::from(shared.x.max(0)) * i64::from(shared.y.max(0))
+    };
+    let frame = pre_launch
+        .filter(|saved| displays.iter().any(|bounds| overlap(*saved, bounds) > 0))
+        .unwrap_or(current);
+    displays
+        .iter()
+        .map(|bounds| (overlap(frame, bounds), fit_on_display(frame, *bounds)))
+        .max_by_key(|(shared, fitted)| {
+            let shift = (fitted.min - frame.min).as_i64vec2().length_squared();
+            (*shared, std::cmp::Reverse(shift))
+        })
+        .map(|(_, fitted)| fitted)
+}
+
+/// `frame` moved the least distance that puts it fully inside `bounds`, shrunk
+/// to 90% of `bounds` first if it is larger.
+fn fit_on_display(frame: IRect, bounds: IRect) -> IRect {
+    let mut size = frame.size();
+    if size.x > bounds.width() || size.y > bounds.height() {
+        size = size.min(bounds.size() * 9 / 10);
+    }
+    let origin = frame.min.clamp(bounds.min, bounds.max - size);
+    IRect::from_corners(origin, origin + size)
+}

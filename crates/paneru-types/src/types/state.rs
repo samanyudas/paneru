@@ -115,11 +115,17 @@ pub struct Frame {
     pub height: i32,
 }
 
+/// Focus and on-screen visibility state of a window.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowPresence {
+    pub focused: bool,
+    /// Whether the window is meaningfully on screen right now: not minimized or
+    /// hidden, and showing more than the sliver Paneru leaves poking out for
+    /// off-screen windows.
+    pub visible: bool,
+}
+
 /// A window, as reported by queries and subscription events.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "flat flags mirror serialized state or configuration fields"
-)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WindowState {
     pub window_id: i32,
@@ -131,16 +137,13 @@ pub struct WindowState {
     /// Accessibility subrole (e.g. `AXStandardWindow`, `AXDialog`), when the
     /// window reports one.
     pub subrole: Option<String>,
-    pub focused: bool,
+    #[serde(flatten)]
+    pub presence: WindowPresence,
     pub floating: bool,
     /// Display the window is (mostly) on, when it overlaps one at all.
     pub display_id: Option<u32>,
     /// Frame in global display coordinates, when known.
     pub frame: Option<Frame>,
-    /// Whether the window is meaningfully on screen right now: not minimized or
-    /// hidden, and showing more than the sliver Paneru leaves poking out for
-    /// off-screen windows.
-    pub visible: bool,
     /// Zero-based column of a tiled window in its strip, left to right; `None`
     /// for floating windows.
     pub column: Option<u32>,
@@ -173,7 +176,7 @@ impl QueryState {
             .virtual_workspaces
             .iter()
             .flat_map(|workspace| workspace.windows.iter())
-            .filter(|window| window.visible)
+            .filter(|window| window.presence.visible)
             .collect::<Vec<_>>();
         on_screen.sort_by_key(|window| {
             (
@@ -316,7 +319,10 @@ mod tests {
                 title: "window".into(),
                 role: Some("AXWindow".into()),
                 subrole: Some("AXStandardWindow".into()),
-                focused: true,
+                presence: WindowPresence {
+                    focused: true,
+                    visible: true,
+                },
                 floating: false,
                 display_id: Some(1),
                 frame: Some(Frame {
@@ -325,7 +331,6 @@ mod tests {
                     width: 800,
                     height: 600,
                 }),
-                visible: true,
                 column: Some(0),
                 row: Some(0),
                 tabbed: false,
@@ -401,7 +406,10 @@ mod tests {
             title: String::new(),
             role: None,
             subrole: None,
-            focused: false,
+            presence: WindowPresence {
+                focused: false,
+                visible,
+            },
             floating: false,
             display_id: Some(1),
             frame: Some(Frame {
@@ -410,7 +418,6 @@ mod tests {
                 width: 100,
                 height: 100,
             }),
-            visible,
             column: None,
             row: None,
             tabbed: false,

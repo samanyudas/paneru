@@ -710,76 +710,21 @@ fn display_change_handler(
     commands.trigger(SendMessageTrigger(Event::SpaceChanged));
 }
 
-/// Full reconciliation of the ECS display set against the OS truth.
-///
-/// Runs after a brief quiet period following wake or a display notification.
-/// macOS may report an empty or incomplete display list during reconfiguration;
-/// applying that transient list would orphan every workspace. A successful
-/// scan refreshes both display ownership and the positions of its strips.
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "Bevy ECS system parameters; cohesive sequential logic"
-)]
-pub(crate) fn reconcile_displays(
-    mut messages: MessageReader<Event>,
-    workspaces: Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
-    mut displays: Query<(&mut Display, Entity)>,
-    docks: Query<&DockPosition>,
-    config: Res<Config>,
-    window_manager: Res<WindowManager>,
-    time: Res<Time>,
-    mut state: ResMut<DisplayReconcileState>,
-    mut commands: Commands,
-) {
-    let needs_reconcile = messages.read().fold(false, |changed, event| {
-        changed
-            | matches!(
-                event,
-                Event::SystemWoke { .. }
-                    | Event::DisplayAdded { .. }
-                    | Event::DisplayRemoved { .. }
-                    | Event::DisplayMoved { .. }
-                    | Event::DisplayResized { .. }
-                    | Event::DisplayConfigured { .. }
-            )
-    });
-    if needs_reconcile {
-        state.restart(&mut commands);
-        return;
-    }
+#[derive(SystemParam)]
+pub(crate) struct ReconcileDisplaysEnv<'w, 's> {
+    docks: Query<'w, 's, &'static DockPosition>,
+    config: Res<'w, Config>,
+    window_manager: Res<'w, WindowManager>,
+    time: Res<'w, Time>,
+    state: ResMut<'w, DisplayReconcileState>,
+}
 
-    let Some(timer) = state.pending.as_mut() else {
-        return;
-    };
-    timer.tick(time.delta());
-    if !timer.is_finished() {
-        return;
-    }
-    state.pending = None;
-
-    debug!("Reconciling displays against OS after wake / resize / configure");
-
-    let mut present_displays: HashMap<CGDirectDisplayID, _> = window_manager
-        .0
-        .present_displays()
-        .into_iter()
-        .map(|(display, workspaces)| (display.id(), (display, workspaces)))
-        .collect();
-    if present_displays.is_empty()
-        || present_displays
-            .values()
-            .any(|(_, spaces)| spaces.is_empty())
-    {
-        if state.retries_left > 0 {
-            state.retries_left -= 1;
-            warn!("Display list is incomplete; retrying in {DISPLAY_RETRY_DELAY:?}");
-            state.pending = Some(Timer::new(DISPLAY_RETRY_DELAY, TimerMode::Once));
-            return;
-        }
-        warn!("Display list is still incomplete after retries; applying the latest scan");
-    }
-
+fn snapshot_previous_displays(
+    workspaces: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
+    displays: &Query<(&mut Display, Entity)>,
+    docks: &Query<&DockPosition>,
+    config: &Config,
+) -> (ViewportWidths, HashMap<Entity, PreviousParent>) {
     let previous_bounds: HashMap<Entity, IRect> = displays
         .iter()
         .map(|(display, entity)| (entity, display.bounds()))
@@ -789,7 +734,7 @@ pub(crate) fn reconcile_displays(
     let previous_viewports: HashMap<Entity, IRect> = displays
         .iter()
         .map(|(display, entity)| {
-            let viewport = display.actual_display_bounds(docks.get(entity).ok(), &config);
+            let viewport = display.actual_display_bounds(docks.get(entity).ok(), config);
             (entity, viewport)
         })
         .collect();
@@ -806,12 +751,77 @@ pub(crate) fn reconcile_displays(
             Some((entity, PreviousParent { bounds, viewport }))
         })
         .collect();
+    (previous_widths, previous_parents)
+}
 
+/// Full reconciliation of the ECS display set against the OS truth.
+///
+/// Runs after a brief quiet period following wake or a display notification.
+/// macOS may report an empty or incomplete display list during reconfiguration;
+/// applying that transient list would orphan every workspace. A successful
+/// scan refreshes both display ownership and the positions of its strips.
+pub(crate) fn reconcile_displays(
+    mut messages: MessageReader<Event>,
+    workspaces: Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
+    mut displays: Query<(&mut Display, Entity)>,
+    mut env: ReconcileDisplaysEnv,
+    mut commands: Commands,
+) {
+    let needs_reconcile = messages.read().fold(false, |changed, event| {
+        changed
+            | matches!(
+                event,
+                Event::SystemWoke { .. }
+                    | Event::DisplayAdded { .. }
+                    | Event::DisplayRemoved { .. }
+                    | Event::DisplayMoved { .. }
+                    | Event::DisplayResized { .. }
+                    | Event::DisplayConfigured { .. }
+            )
+    });
+    if needs_reconcile {
+        env.state.restart(&mut commands);
+        return;
+    }
+
+    let Some(timer) = env.state.pending.as_mut() else {
+        return;
+    };
+    timer.tick(env.time.delta());
+    if !timer.is_finished() {
+        return;
+    }
+    env.state.pending = None;
+
+    debug!("Reconciling displays against OS after wake / resize / configure");
+
+    let mut present_displays: HashMap<CGDirectDisplayID, _> = env
+        .window_manager
+        .0
+        .present_displays()
+        .into_iter()
+        .map(|(display, workspaces)| (display.id(), (display, workspaces)))
+        .collect();
+    if present_displays.is_empty()
+        || present_displays
+            .values()
+            .any(|(_, spaces)| spaces.is_empty())
+    {
+        if env.state.retries_left > 0 {
+            env.state.retries_left -= 1;
+            warn!("Display list is incomplete; retrying in {DISPLAY_RETRY_DELAY:?}");
+            env.state.pending = Some(Timer::new(DISPLAY_RETRY_DELAY, TimerMode::Once));
+            return;
+        }
+        warn!("Display list is still incomplete after retries; applying the latest scan");
+    }
+
+    let (previous_widths, previous_parents) =
+        snapshot_previous_displays(&workspaces, &displays, &env.docks, &env.config);
     let existing_displays: HashMap<CGDirectDisplayID, _> = displays
         .iter()
         .map(|(display, workspaces)| (display.id(), (display, workspaces)))
         .collect();
-
     let present_ids = present_displays.keys().copied().collect::<HashSet<_>>();
     let existing_ids = existing_displays.keys().copied().collect::<HashSet<_>>();
 
@@ -851,28 +861,28 @@ pub(crate) fn reconcile_displays(
             &mut displays,
             &workspaces,
             DisplayContext {
-                docks: &docks,
-                config: &config,
+                docks: &env.docks,
+                config: &env.config,
                 previous_widths: &previous_widths,
             },
             &mut commands,
         );
     }
 
-    let pass = state.pass();
+    let pass = env.state.pass();
     commands.queue(move |world: &mut World| {
         finish_display_reconcile(world, pass, &previous_parents);
     });
     commands.trigger(SendMessageTrigger(Event::DisplayChanged));
-    if state.verify_again {
+    if env.state.verify_again {
         // A begin-configuration callback can precede the final macOS space
         // assignment even after a quiet period. Verify once more without
         // requiring a second notification from Core Graphics, with a fresh
         // incomplete-scan retry budget so Pass::Final never applies an empty
         // scan immediately after Pass::First exhausted its retries.
-        state.verify_again = false;
-        state.retries_left = DISPLAY_RETRIES;
-        state.pending = Some(Timer::new(DISPLAY_VERIFY_DELAY, TimerMode::Once));
+        env.state.verify_again = false;
+        env.state.retries_left = DISPLAY_RETRIES;
+        env.state.pending = Some(Timer::new(DISPLAY_VERIFY_DELAY, TimerMode::Once));
     }
 }
 

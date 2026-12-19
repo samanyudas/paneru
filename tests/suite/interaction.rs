@@ -1157,7 +1157,7 @@ fn a_window_opened_with_a_focused_dialog_comes_into_view_and_takes_focus_when_it
         DIALOG,
         IRect::new(300, 300, 300 + 300, 300 + 150),
     );
-    state.update_window(DIALOG, |window| window.fixed_size = true);
+    state.update_window(DIALOG, |window| window.traits.fixed_size = true);
     state.set_focused_window(DIALOG);
     harness
         .world()
@@ -2593,7 +2593,7 @@ fn a_focused_window_no_app_owns_asks_no_app() {
         TestHarness::new()
             .with_windows(1)
             .with_app(BUSY_APP, "com.example.busy", "Busy", |app| {
-                app.ax_busy = true;
+                app.ax.busy = true;
             });
     let state = harness.mock_state.clone();
     state.spawn_window(
@@ -2687,7 +2687,7 @@ fn a_focused_window_its_app_did_not_answer_for_is_found_at_its_next_focus() {
         MISSED,
         IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT),
     );
-    state.update_window(MISSED, |window| window.ax_unanswered = true);
+    state.update_window(MISSED, |window| window.ax.unanswered = true);
     let managed = |harness: &mut TestHarness| {
         let world = harness.world();
         world
@@ -2705,7 +2705,7 @@ fn a_focused_window_its_app_did_not_answer_for_is_found_at_its_next_focus() {
         "an unanswered window is not managed"
     );
 
-    state.update_window(MISSED, |window| window.ax_unanswered = false);
+    state.update_window(MISSED, |window| window.ax.unanswered = false);
     harness
         .world()
         .write_message(Event::WindowFocused { window_id: MISSED });

@@ -627,6 +627,33 @@ pub enum NativeFrame {
     KeptRefusal,
 }
 
+struct TileSnapFlags {
+    tile: bool,
+    third_tile: bool,
+    matches_third_rect: bool,
+}
+
+struct ObserveInput<'a> {
+    entity: Entity,
+    frame: IRect,
+    managed: IRect,
+    origin: IVec2,
+    margins: Margins,
+    now: Duration,
+    strip_x: Option<i32>,
+    resize: Option<&'a ResizeMarker>,
+    reposition: Option<&'a RepositionMarker>,
+    verifying: bool,
+    moving: bool,
+    snap: TileSnapFlags,
+}
+
+impl ObserveInput<'_> {
+    fn engine(&self) -> bool {
+        self.resize.is_some() || self.verifying
+    }
+}
+
 impl TilingRestore<'_, '_> {
     /// Whether the user is resizing `entity` by an edge with the pointer.
     pub fn user_resizes(&self, entity: Entity) -> bool {
@@ -674,10 +701,6 @@ impl TilingRestore<'_, '_> {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "sequential state-machine or test logic kept cohesive in one function"
-    )]
     pub fn observe(
         &self,
         entity: Entity,
@@ -729,183 +752,239 @@ impl TilingRestore<'_, '_> {
             }
             entity_commands.try_remove::<NativeResizeStart>();
         }
+        let obs = ObserveInput {
+            entity,
+            frame,
+            managed,
+            origin: origin.0,
+            margins,
+            now,
+            strip_x,
+            resize,
+            reposition,
+            verifying,
+            moving,
+            snap: TileSnapFlags {
+                tile,
+                third_tile,
+                matches_third_rect,
+            },
+        };
         let Some(&start) = start.filter(|start| start.refused().is_none()) else {
-            if frame == managed {
-                return NativeFrame::Moved;
-            }
-            let slot = NativeResizeStart::new(
-                origin.0,
-                resize.map_or(managed.size(), |resize| resize.0),
-                None,
-                Phase::Holding {
-                    until: now + TILE_RESTORE_HOLD,
-                },
-            );
-            if tile && frame != slot.slot() {
-                let slot = NativeResizeStart {
-                    tile: Some(frame.size()),
-                    ..slot
-                };
-                return Self::restore(entity, slot, commands);
-            }
-            if engine {
-                return NativeFrame::Ordinary;
-            }
-            if frame.size() == managed.size() {
-                return NativeFrame::Moved;
-            }
-            let mut observing = NativeResizeStart::new(
-                origin.0,
-                managed.size(),
-                strip_x,
-                Phase::Observing {
-                    frame,
-                    changed: now,
-                    echo: moving.then_some(now),
-                },
-            );
-            observing.snap_candidate = third_tile;
-            entity_commands.try_insert(observing);
-            return NativeFrame::Deferred;
+            return Self::observe_fresh_frame(&obs, commands);
         };
         // The app caught up with the engine's writes (or a transient echo cleared).
         if matches!(start.phase, Phase::Observing { .. }) && frame == managed {
             entity_commands.try_remove::<NativeResizeStart>();
             return NativeFrame::Moved;
         }
-        let settlement = start.settlement(now);
-        if !matches!(settlement, Some(Settlement::Refused))
-            && let Some(again) = start.again(tile, frame, now)
+        self.observe_active_resize(start, &obs, commands)
+    }
+
+    fn observe_fresh_frame(obs: &ObserveInput<'_>, commands: &mut Commands) -> NativeFrame {
+        if obs.frame == obs.managed {
+            return NativeFrame::Moved;
+        }
+        let slot = NativeResizeStart::new(
+            obs.origin,
+            obs.resize.map_or(obs.managed.size(), |resize| resize.0),
+            None,
+            Phase::Holding {
+                until: obs.now + TILE_RESTORE_HOLD,
+            },
+        );
+        if obs.snap.tile && obs.frame != slot.slot() {
+            let slot = NativeResizeStart {
+                tile: Some(obs.frame.size()),
+                ..slot
+            };
+            return Self::restore(obs.entity, slot, commands);
+        }
+        if obs.engine() {
+            return NativeFrame::Ordinary;
+        }
+        if obs.frame.size() == obs.managed.size() {
+            return NativeFrame::Moved;
+        }
+        let mut observing = NativeResizeStart::new(
+            obs.origin,
+            obs.managed.size(),
+            obs.strip_x,
+            Phase::Observing {
+                frame: obs.frame,
+                changed: obs.now,
+                echo: obs.moving.then_some(obs.now),
+            },
+        );
+        observing.snap_candidate = obs.snap.third_tile;
+        if let Ok(mut entity_commands) = commands.get_entity(obs.entity) {
+            entity_commands.try_insert(observing);
+        }
+        NativeFrame::Deferred
+    }
+
+    fn observe_refused_settlement(
+        start: NativeResizeStart,
+        obs: &ObserveInput<'_>,
+        commands: &mut Commands,
+    ) -> NativeFrame {
+        if Self::blocks(&start, obs.now, obs.resize, obs.reposition, obs.verifying)
+            || (obs.verifying && start.misses_only_height(obs.frame))
         {
-            return Self::restore(entity, again, commands);
+            return NativeFrame::Deferred;
+        }
+        let tile = obs.snap.tile || start.tile == Some(obs.frame.size());
+        if let Some(again) = start.retile(tile, obs.frame, obs.now) {
+            return Self::restore(obs.entity, again, commands);
+        }
+        if let Some((waiting, write)) = start.catching_up(obs.frame, obs.now) {
+            if write {
+                return Self::restore(obs.entity, waiting, commands);
+            }
+            if let Ok(mut entity_commands) = commands.get_entity(obs.entity) {
+                entity_commands.try_insert(waiting);
+            }
+            return NativeFrame::Deferred;
+        }
+        if let Ok(mut entity_commands) = commands.get_entity(obs.entity) {
+            entity_commands.try_remove::<(ResizeMarker, RepositionMarker, VerifyWindowSize)>();
+            entity_commands.try_insert(start.with_phase(Phase::Refused { frame: obs.frame }));
+        }
+        NativeFrame::Refused(start.size)
+    }
+
+    fn observe_active_resize(
+        &self,
+        start: NativeResizeStart,
+        obs: &ObserveInput<'_>,
+        commands: &mut Commands,
+    ) -> NativeFrame {
+        let settlement = start.settlement(obs.now);
+        if !matches!(settlement, Some(Settlement::Refused))
+            && let Some(again) = start.again(obs.snap.tile, obs.frame, obs.now)
+        {
+            return Self::restore(obs.entity, again, commands);
         }
         match settlement {
             Some(Settlement::Refused) => {
-                if Self::blocks(&start, now, resize, reposition, verifying)
-                    || (verifying && start.misses_only_height(frame))
-                {
-                    return NativeFrame::Deferred;
-                }
-                let tile = tile || start.tile == Some(frame.size());
-                if let Some(again) = start.retile(tile, frame, now) {
-                    return Self::restore(entity, again, commands);
-                }
-                if let Some((waiting, write)) = start.catching_up(frame, now) {
-                    // The app may have lost the move to the slot or the
-                    // last write of it, so it gets the slot once more.
-                    if write {
-                        return Self::restore(entity, waiting, commands);
-                    }
-                    entity_commands.try_insert(waiting);
-                    return NativeFrame::Deferred;
-                }
-                entity_commands.try_remove::<(ResizeMarker, RepositionMarker, VerifyWindowSize)>();
-                entity_commands.try_insert(start.with_phase(Phase::Refused { frame }));
-                return NativeFrame::Refused(start.size);
+                return Self::observe_refused_settlement(start, obs, commands);
             }
-            // A size check of the restore can still be pending when the app
-            // shows a frame beside the slot, so the wait starts then and
-            // the write waits for the check.
-            _ if resize.is_none() && !moving && matches!(start.phase, Phase::Holding { .. }) => {
-                let shown = start.shown(frame, now);
-                if !verifying && shown.rewrites(now) {
+            _ if obs.resize.is_none()
+                && !obs.moving
+                && matches!(start.phase, Phase::Holding { .. }) =>
+            {
+                let shown = start.shown(obs.frame, obs.now);
+                if !obs.verifying && shown.rewrites(obs.now) {
                     let written = NativeResizeStart {
-                        written: Some(frame),
+                        written: Some(obs.frame),
                         ..shown
                     };
-                    return Self::restore(entity, written, commands);
+                    return Self::restore(obs.entity, written, commands);
                 }
-                if shown.beside != start.beside {
+                if shown.beside != start.beside
+                    && let Ok(mut entity_commands) = commands.get_entity(obs.entity)
+                {
                     entity_commands.try_insert(shown);
                 }
                 return NativeFrame::Deferred;
             }
-            _ if engine || moving || matches!(start.phase, Phase::Holding { .. }) => {
-                // An observation the move began after is the app catching up
-                // from now on.
-                if moving
+            _ if obs.engine() || obs.moving || matches!(start.phase, Phase::Holding { .. }) => {
+                if obs.moving
                     && let Phase::Observing {
                         frame,
                         changed,
                         echo: None,
                     } = start.phase
+                    && let Ok(mut entity_commands) = commands.get_entity(obs.entity)
                 {
                     entity_commands.try_insert(start.with_phase(Phase::Observing {
                         frame,
                         changed,
-                        echo: Some(now),
+                        echo: Some(obs.now),
                     }));
                 }
                 return NativeFrame::Deferred;
             }
-            None if start.reasserts(now)
-                && matches!(start.phase, Phase::Observing { frame: seen, .. } if seen == frame) =>
+            None if start.reasserts(obs.now)
+                && matches!(start.phase, Phase::Observing { frame: seen, .. } if seen == obs.frame) =>
             {
-                entity_commands.try_insert(NativeResizeStart {
-                    phase: Phase::Observing {
-                        frame,
-                        changed: now,
-                        echo: start.echo(),
-                    },
-                    reasserted: true,
-                    ..start
-                });
-                commands.reposition_entity(entity, managed.min);
-                commands.resize_entity(entity, managed.size());
+                if let Ok(mut entity_commands) = commands.get_entity(obs.entity) {
+                    entity_commands.try_insert(NativeResizeStart {
+                        phase: Phase::Observing {
+                            frame: obs.frame,
+                            changed: obs.now,
+                            echo: start.echo(),
+                        },
+                        reasserted: true,
+                        ..start
+                    });
+                }
+                commands.reposition_entity(obs.entity, obs.managed.min);
+                commands.resize_entity(obs.entity, obs.managed.size());
                 return NativeFrame::Deferred;
             }
-            Some(Settlement::Adopt(seen)) if seen == frame => {
-                // A size that came with a move off every edge of the slot is
-                // an app's size while the user drags the window, not a
-                // resize. `managed` follows the app's own moves, so only the
-                // slot still shows the move. A same-origin thirds snap
-                // candidate that persisted past observation also restores.
-                if !kept_an_edge(start.slot(), frame)
-                    || (start.snap_candidate && frame.size() != managed.size())
+            Some(Settlement::Adopt(seen)) if seen == obs.frame => {
+                if !kept_an_edge(start.slot(), obs.frame)
+                    || (start.snap_candidate && obs.frame.size() != obs.managed.size())
                 {
                     let hold = start.with_phase(Phase::Holding {
-                        until: now + TILE_RESTORE_HOLD,
+                        until: obs.now + TILE_RESTORE_HOLD,
                     });
-                    return Self::restore(entity, hold, commands);
+                    return Self::restore(obs.entity, hold, commands);
                 }
-                entity_commands.try_remove::<NativeResizeStart>();
+                if let Ok(mut entity_commands) = commands.get_entity(obs.entity) {
+                    entity_commands.try_remove::<NativeResizeStart>();
+                }
                 return NativeFrame::Settled;
             }
             _ => {}
         }
-        if !matches!(start.phase, Phase::Observing { frame: seen, .. } if seen == frame) {
-            let one_pt_jitter = matches!(
-                start.phase,
-                Phase::Observing { frame: seen, .. }
-                    | Phase::Settling {
-                        settlement: Settlement::Adopt(seen),
-                        ..
-                    }
-                    if (frame.min - seen.min).abs().max_element() <= 1
-                        && (frame.max - seen.max).abs().max_element() <= 1
-            );
-            let within_third_jitter = !engine
-                && frame.size() != managed.size()
-                && one_pt_jitter
-                && self.displays.iter().any(|(display, dock)| {
-                    is_third_tile_within(
-                        margins.shown(frame),
-                        display.visible_bounds(dock),
-                        TILE_TOLERANCE + 1,
-                    )
-                });
+        self.record_observing_change(start, obs, commands);
+        NativeFrame::Deferred
+    }
+
+    fn record_observing_change(
+        &self,
+        start: NativeResizeStart,
+        obs: &ObserveInput<'_>,
+        commands: &mut Commands,
+    ) {
+        if matches!(start.phase, Phase::Observing { frame: seen, .. } if seen == obs.frame) {
+            return;
+        }
+        let one_pt_jitter = matches!(
+            start.phase,
+            Phase::Observing { frame: seen, .. }
+                | Phase::Settling {
+                    settlement: Settlement::Adopt(seen),
+                    ..
+                }
+                if (obs.frame.min - seen.min).abs().max_element() <= 1
+                    && (obs.frame.max - seen.max).abs().max_element() <= 1
+        );
+        let within_third_jitter = !obs.engine()
+            && obs.frame.size() != obs.managed.size()
+            && one_pt_jitter
+            && self.displays.iter().any(|(display, dock)| {
+                is_third_tile_within(
+                    obs.margins.shown(obs.frame),
+                    display.visible_bounds(dock),
+                    TILE_TOLERANCE + 1,
+                )
+            });
+        if let Ok(mut entity_commands) = commands.get_entity(obs.entity) {
             entity_commands.try_insert(NativeResizeStart {
                 phase: Phase::Observing {
-                    frame,
-                    changed: now,
-                    echo: start.echo().or(moving.then_some(now)),
+                    frame: obs.frame,
+                    changed: obs.now,
+                    echo: start.echo().or(obs.moving.then_some(obs.now)),
                 },
-                snap_candidate: third_tile
-                    || (start.snap_candidate && (matches_third_rect || within_third_jitter)),
+                snap_candidate: obs.snap.third_tile
+                    || (start.snap_candidate
+                        && (obs.snap.matches_third_rect || within_third_jitter)),
                 ..start
             });
         }
-        NativeFrame::Deferred
     }
 
     fn is_tile(

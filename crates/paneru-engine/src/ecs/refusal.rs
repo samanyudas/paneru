@@ -465,10 +465,12 @@ fn compensate_refused_column_width(world: &mut World, entity: Entity, delta: i32
                 (!config.auto_center() && !has_manual_offset).then_some(viewport_min_x);
             crate::ecs::scroll::absorb_column_delta(
                 strip,
-                col_idx,
-                delta,
-                shift_current,
-                clamp_rightward,
+                crate::ecs::scroll::ColumnDelta {
+                    column_index: col_idx,
+                    delta_width: delta,
+                    shift_current,
+                    clamp_rightward,
+                },
                 &mut position,
                 reposition.map(Mut::into_inner),
                 scrolling.map(Mut::into_inner),

@@ -160,13 +160,111 @@ fn spawn_exec_pool() -> async_channel::Sender<ExecJob> {
 /// before giving up; looping forever would wedge the handler's dispatch.
 const MUTATE_ATTEMPTS: usize = 8;
 
+fn install_exec(lua: &Lua, paneru: &Table) -> mlua::Result<()> {
+    // paneru.exec(program[, args]) — run a program without holding the
+    // interpreter while it runs.
+    let pool: Rc<RefCell<Option<async_channel::Sender<ExecJob>>>> = Rc::new(RefCell::new(None));
+    let exec =
+        lua.create_async_function(move |lua, (program, args): (String, Option<Vec<String>>)| {
+            let jobs = pool
+                .borrow_mut()
+                .get_or_insert_with(spawn_exec_pool)
+                .clone();
+            async move {
+                let (reply, answer) = async_channel::bounded(1);
+                let job = ExecJob {
+                    program,
+                    args: args.unwrap_or_default(),
+                    reply,
+                };
+                jobs.send(job)
+                    .await
+                    .map_err(|_| mlua::Error::RuntimeError("exec worker is gone".to_string()))?;
+                let output = answer
+                    .recv()
+                    .await
+                    .map_err(|_| mlua::Error::RuntimeError("exec worker is gone".to_string()))?
+                    .map_err(|err| mlua::Error::RuntimeError(format!("exec: {err}")))?;
+
+                let result = lua.create_table()?;
+                result.set("code", output.code)?;
+                result.set(
+                    "stdout",
+                    String::from_utf8_lossy(&output.stdout).into_owned(),
+                )?;
+                result.set(
+                    "stderr",
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                )?;
+                Ok(result)
+            }
+        })?;
+    paneru.set("exec", exec)
+}
+
+fn install_on(lua: &Lua, paneru: &Table, registry: &SharedRegistry) -> mlua::Result<()> {
+    // paneru.on(event_name, [filter,] handler) — run `handler` on matching events.
+    let registry = Rc::clone(registry);
+    let on = lua.create_function(move |lua, args: mlua::Variadic<Value>| {
+        if args.len() < 2 || args.len() > 3 {
+            return Err(mlua::Error::RuntimeError(
+                "paneru.on requires 2 or 3 arguments: (event_name, [filter,] handler)".into(),
+            ));
+        }
+        let name = match &args[0] {
+            Value::String(s) => s.to_str()?.to_string(),
+            _ => {
+                return Err(mlua::Error::RuntimeError(
+                    "paneru.on: expected event name string as 1st argument".into(),
+                ));
+            }
+        };
+        if !LuaEvent::is_known(&name) {
+            return Err(mlua::Error::RuntimeError(format!(
+                "paneru.on: unknown event '{name}'; known events are {}",
+                LuaEvent::NAMES.join(", ")
+            )));
+        }
+
+        let (filter, handler) = if args.len() == 2 {
+            let Value::Function(handler) = args[1].clone() else {
+                return Err(mlua::Error::RuntimeError(
+                    "paneru.on: expected handler function as 2nd argument".into(),
+                ));
+            };
+            (None, handler)
+        } else {
+            let Value::Function(handler) = args[2].clone() else {
+                return Err(mlua::Error::RuntimeError(
+                    "paneru.on: expected handler function as 3rd argument".into(),
+                ));
+            };
+            let filter_fn = match &args[1] {
+                Value::Table(table) => Some(shared::matcher(lua, table.clone())?),
+                Value::Function(f) => Some(f.clone()),
+                _ => {
+                    return Err(mlua::Error::RuntimeError(
+                        "paneru.on: expected table or function as filter".into(),
+                    ));
+                }
+            };
+            (filter_fn, handler)
+        };
+
+        registry
+            .borrow_mut()
+            .handlers
+            .entry(name)
+            .or_default()
+            .push(HandlerEntry { filter, handler });
+        Ok(())
+    })?;
+    paneru.set("on", on)
+}
+
 /// Installs the `paneru` API into `lua`, wiring the Rust-backed functions to the
 /// shared `outbox` (queued commands/flashes) and `registry` (registered handlers
 /// and chords).
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential state-machine or test logic kept cohesive in one function"
-)]
 pub(super) fn install(
     lua: &Lua,
     outbox: &Rc<RefCell<Outbox>>,
@@ -214,113 +312,8 @@ pub(super) fn install(
     };
     paneru.set("flash", flash)?;
 
-    // paneru.exec(program[, args]) — run a program without holding the
-    // interpreter while it runs.
-    //
-    // Async so the handler suspends and other handlers/world reads aren't
-    // blocked behind it. A synchronous binding cannot be suspended — there is
-    // no yield point inside a plain C function for mlua to resume from — so it
-    // would stop every other handler until the child exits.
-    let exec = {
-        // Started lazily on first use; only ever touched from the Lua thread.
-        let pool: Rc<RefCell<Option<async_channel::Sender<ExecJob>>>> = Rc::new(RefCell::new(None));
-        lua.create_async_function(move |lua, (program, args): (String, Option<Vec<String>>)| {
-            let jobs = pool
-                .borrow_mut()
-                .get_or_insert_with(spawn_exec_pool)
-                .clone();
-            async move {
-                let (reply, answer) = async_channel::bounded(1);
-                let job = ExecJob {
-                    program,
-                    args: args.unwrap_or_default(),
-                    reply,
-                };
-                jobs.send(job)
-                    .await
-                    .map_err(|_| mlua::Error::RuntimeError("exec worker is gone".to_string()))?;
-                let output = answer
-                    .recv()
-                    .await
-                    .map_err(|_| mlua::Error::RuntimeError("exec worker is gone".to_string()))?
-                    .map_err(|err| mlua::Error::RuntimeError(format!("exec: {err}")))?;
-
-                let result = lua.create_table()?;
-                result.set("code", output.code)?;
-                result.set(
-                    "stdout",
-                    String::from_utf8_lossy(&output.stdout).into_owned(),
-                )?;
-                result.set(
-                    "stderr",
-                    String::from_utf8_lossy(&output.stderr).into_owned(),
-                )?;
-                Ok(result)
-            }
-        })?
-    };
-    paneru.set("exec", exec)?;
-
-    // paneru.on(event_name, [filter,] handler) — run `handler` on matching events.
-    // Accepts either (name, handler), (name, filter_table, handler), or (name, filter_fn, handler).
-    let on = {
-        let registry = Rc::clone(registry);
-        lua.create_function(move |lua, args: mlua::Variadic<Value>| {
-            if args.len() < 2 || args.len() > 3 {
-                return Err(mlua::Error::RuntimeError(
-                    "paneru.on requires 2 or 3 arguments: (event_name, [filter,] handler)".into(),
-                ));
-            }
-            let name = match &args[0] {
-                Value::String(s) => s.to_str()?.to_string(),
-                _ => {
-                    return Err(mlua::Error::RuntimeError(
-                        "paneru.on: expected event name string as 1st argument".into(),
-                    ));
-                }
-            };
-            if !LuaEvent::is_known(&name) {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "paneru.on: unknown event '{name}'; known events are {}",
-                    LuaEvent::NAMES.join(", ")
-                )));
-            }
-
-            let (filter, handler) = if args.len() == 2 {
-                let Value::Function(handler) = args[1].clone() else {
-                    return Err(mlua::Error::RuntimeError(
-                        "paneru.on: expected handler function as 2nd argument".into(),
-                    ));
-                };
-                (None, handler)
-            } else {
-                let Value::Function(handler) = args[2].clone() else {
-                    return Err(mlua::Error::RuntimeError(
-                        "paneru.on: expected handler function as 3rd argument".into(),
-                    ));
-                };
-                let filter_fn = match &args[1] {
-                    Value::Table(table) => Some(shared::matcher(lua, table.clone())?),
-                    Value::Function(f) => Some(f.clone()),
-                    _ => {
-                        return Err(mlua::Error::RuntimeError(
-                            "paneru.on: expected table or function as filter".into(),
-                        ));
-                    }
-                };
-                (filter_fn, handler)
-            };
-
-            registry
-                .borrow_mut()
-                .handlers
-                .entry(name)
-                .or_default()
-                .push(HandlerEntry { filter, handler });
-            Ok(())
-        })?
-    };
-    paneru.set("on", on)?;
+    install_exec(lua, &paneru)?;
+    install_on(lua, &paneru, registry)?;
 
     // paneru.bind(chord, handler) — register a keybind. `handler` is a Lua
     // function (receives a state snapshot) or a command string.
@@ -338,11 +331,7 @@ pub(super) fn install(
     let default_config = Config::defaults().unwrap_or_default();
     paneru.set("config", config_to_lua_table(lua, &default_config)?)?;
 
-    // paneru.setup(table) — declare the whole configuration from Lua. Mirrors
-    // the TOML sections; a `bindings` sub-table is desugared onto the same
-    // path as `paneru.bind` and stripped before the rest is deserialized into
-    // a `Config`. Updates `paneru.config` with the resolved configuration merged
-    // with the user's table.
+    // paneru.setup(table) — declare the whole configuration from Lua.
     let setup = {
         let registry = Rc::clone(registry);
         let config_cell = Rc::clone(config_cell);
@@ -368,10 +357,6 @@ pub(super) fn install(
 
     // paneru.windows(fn) — xmonad's `windows`: hand the window set to `fn` and
     // commit whatever it returns.
-    //
-    // Async because `fn` may itself query and fetching the set is a round
-    // trip to the main thread; concurrent callers share one fetch via the
-    // batch's cached copy.
     let windows = {
         let outbox = Rc::clone(outbox);
         let world = Rc::clone(world);
@@ -393,9 +378,6 @@ pub(super) fn install(
     };
     paneru.set("windows", windows)?;
 
-    // The embedded runtime already has the full API. Let scripts use the
-    // conventional `local paneru = require("paneru")` form without looking for
-    // the separately built client extension (`paneru.so`).
     let package: Table = lua.globals().get("package")?;
     let loaded: Table = package.get("loaded")?;
     loaded.set("paneru", paneru)?;
@@ -619,25 +601,64 @@ fn install_script_state(
     Ok(())
 }
 
-/// Builds a Lua table mirroring the configuration schema with all effective defaults
-/// resolved from `config`.
-///
-/// Uses exhaustive destructuring of the option structs (without `..`) so adding a
-/// new field to `MainOptions`, `PaddingOptions`, `SwipeOptions`, `GestureOptions`,
-/// `ScrollOptions`, or `RestoreOptions` fails to compile until handled here.
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential state-machine or test logic kept cohesive in one function"
-)]
-fn config_to_lua_table(lua: &Lua, config: &Config) -> mlua::Result<Table> {
-    use crate::config::{
-        MainOptions, MaximizedWindowSide, RestoreOptions, StackLimit, format_modifiers,
-        padding::PaddingOptions,
-        swipe::{GestureOptions, ScrollOptions, SwipeOptions},
-    };
+fn populate_main_options_behavior(lua: &Lua, config: &Config, options: &Table) -> mlua::Result<()> {
+    use crate::config::{MaximizedWindowSide, StackLimit, format_modifiers};
 
-    let root = lua.create_table()?;
-    root.set("default_workspaces", config.default_workspaces())?;
+    options.set(
+        "mouse_resize_modifier",
+        config.mouse_resize_modifier().map(format_modifiers),
+    )?;
+    options.set("menubar_height", config.menubar_height())?;
+    options.set("window_hidden_ratio", config.window_hidden_ratio())?;
+    options.set("window_resize_cycle", config.window_resize_cycle())?;
+    options.set("window_resize_step", config.window_resize_step())?;
+    options.set("new_window_width", config.new_window_width())?;
+    let stack_limit = match config.stack_limit() {
+        StackLimit::Count(count) => count.get().into_lua(lua)?,
+        StackLimit::Fit => "fit".into_lua(lua)?,
+    };
+    options.set("stack_limit", stack_limit)?;
+    let maximized_window_side = match config.maximized_window_side() {
+        MaximizedWindowSide::Left => "left",
+        MaximizedWindowSide::Right => "right",
+    };
+    options.set("maximized_window_side", maximized_window_side)?;
+    let focus_on_close = match config.focus_on_close() {
+        crate::config::FocusOnClose::Left => "left",
+        crate::config::FocusOnClose::Right => "right",
+    };
+    options.set("focus_on_close", focus_on_close)?;
+    options.set("reap_empty_workspaces", config.reap_empty_workspaces())?;
+    options.set("disable_native_tabs", !config.native_tabs_enabled())?;
+    options.set(
+        "virtual_workspace_animations",
+        config.virtual_workspace_animations(),
+    )?;
+    options.set(
+        "insert_windows_mid_strip",
+        config.insert_windows_mid_strip(),
+    )?;
+    options.set(
+        "create_virtual_workspace_automatically",
+        config.create_workspace_automatically(),
+    )?;
+    options.set("shared_edge_slices", config.shared_edge_slices())?;
+    options.set("slide_window_pictures", config.slide_window_pictures())?;
+    let display_layout_policy = match config.display_layout_policy() {
+        crate::config::DisplayLayoutPolicy::Restore => "restore",
+        crate::config::DisplayLayoutPolicy::Keep => "keep",
+        crate::config::DisplayLayoutPolicy::Rules => "rules",
+    };
+    options.set("display_layout_policy", display_layout_policy)?;
+    options.set(
+        "portable_display_transfer",
+        config.portable_display_transfer(),
+    )?;
+    Ok(())
+}
+
+fn main_options_to_lua(lua: &Lua, config: &Config) -> mlua::Result<Table> {
+    use crate::config::MainOptions;
 
     let options = lua.create_table()?;
     let raw_opts = config.options();
@@ -708,71 +729,13 @@ fn config_to_lua_table(lua: &Lua, config: &Config) -> mlua::Result<Table> {
     options.set("auto_center", config.auto_center())?;
     options.set("sliver_height", config.sliver_height())?;
     options.set("sliver_width", config.sliver_width())?;
-    options.set(
-        "mouse_resize_modifier",
-        config.mouse_resize_modifier().map(format_modifiers),
-    )?;
-    options.set("menubar_height", config.menubar_height())?;
-    options.set("window_hidden_ratio", config.window_hidden_ratio())?;
-    options.set("window_resize_cycle", config.window_resize_cycle())?;
-    options.set("window_resize_step", config.window_resize_step())?;
-    options.set("new_window_width", config.new_window_width())?;
-    let stack_limit = match config.stack_limit() {
-        StackLimit::Count(count) => count.get().into_lua(lua)?,
-        StackLimit::Fit => "fit".into_lua(lua)?,
-    };
-    options.set("stack_limit", stack_limit)?;
-    let maximized_window_side = match config.maximized_window_side() {
-        MaximizedWindowSide::Left => "left",
-        MaximizedWindowSide::Right => "right",
-    };
-    options.set("maximized_window_side", maximized_window_side)?;
-    let focus_on_close = match config.focus_on_close() {
-        crate::config::FocusOnClose::Left => "left",
-        crate::config::FocusOnClose::Right => "right",
-    };
-    options.set("focus_on_close", focus_on_close)?;
-    options.set("reap_empty_workspaces", config.reap_empty_workspaces())?;
-    options.set("disable_native_tabs", !config.native_tabs_enabled())?;
-    options.set(
-        "virtual_workspace_animations",
-        config.virtual_workspace_animations(),
-    )?;
-    options.set(
-        "insert_windows_mid_strip",
-        config.insert_windows_mid_strip(),
-    )?;
-    options.set(
-        "create_virtual_workspace_automatically",
-        config.create_workspace_automatically(),
-    )?;
-    options.set("shared_edge_slices", config.shared_edge_slices())?;
-    options.set("slide_window_pictures", config.slide_window_pictures())?;
-    let display_layout_policy = match config.display_layout_policy() {
-        crate::config::DisplayLayoutPolicy::Restore => "restore",
-        crate::config::DisplayLayoutPolicy::Keep => "keep",
-        crate::config::DisplayLayoutPolicy::Rules => "rules",
-    };
-    options.set("display_layout_policy", display_layout_policy)?;
-    options.set(
-        "portable_display_transfer",
-        config.portable_display_transfer(),
-    )?;
-    root.set("options", options)?;
+    populate_main_options_behavior(lua, config, &options)?;
+    Ok(options)
+}
 
-    let PaddingOptions {
-        top: _,
-        bottom: _,
-        left: _,
-        right: _,
-    } = PaddingOptions::default();
-    let padding = lua.create_table()?;
-    let (top, right, bottom, left) = config.edge_padding();
-    padding.set("top", top)?;
-    padding.set("right", right)?;
-    padding.set("bottom", bottom)?;
-    padding.set("left", left)?;
-    root.set("padding", padding)?;
+fn swipe_options_to_lua(lua: &Lua, config: &Config) -> mlua::Result<Table> {
+    use crate::config::format_modifiers;
+    use crate::config::swipe::{GestureOptions, ScrollOptions, SwipeOptions};
 
     let SwipeOptions {
         sensitivity: _,
@@ -830,7 +793,36 @@ fn config_to_lua_table(lua: &Lua, config: &Config) -> mlua::Result<Table> {
             .map(format_modifiers),
     )?;
     swipe.set("scroll", scroll)?;
-    root.set("swipe", swipe)?;
+    Ok(swipe)
+}
+
+/// Builds a Lua table mirroring the configuration schema with all effective defaults
+/// resolved from `config`.
+///
+/// Uses exhaustive destructuring of the option structs (without `..`) so adding a
+/// new field to `MainOptions`, `PaddingOptions`, `SwipeOptions`, `GestureOptions`,
+/// `ScrollOptions`, or `RestoreOptions` fails to compile until handled here.
+fn config_to_lua_table(lua: &Lua, config: &Config) -> mlua::Result<Table> {
+    use crate::config::{RestoreOptions, padding::PaddingOptions};
+
+    let root = lua.create_table()?;
+    root.set("default_workspaces", config.default_workspaces())?;
+    root.set("options", main_options_to_lua(lua, config)?)?;
+
+    let PaddingOptions {
+        top: _,
+        bottom: _,
+        left: _,
+        right: _,
+    } = PaddingOptions::default();
+    let padding = lua.create_table()?;
+    let (top, right, bottom, left) = config.edge_padding();
+    padding.set("top", top)?;
+    padding.set("right", right)?;
+    padding.set("bottom", bottom)?;
+    padding.set("left", left)?;
+    root.set("padding", padding)?;
+    root.set("swipe", swipe_options_to_lua(lua, config)?)?;
 
     let decorations = lua.create_table()?;
     decorations.set("workspace_menu_status", config.workspace_menu_status())?;
