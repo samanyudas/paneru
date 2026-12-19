@@ -6,7 +6,7 @@ use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::observer::On;
 use bevy::ecs::query::Has;
 use bevy::ecs::resource::Resource;
-use bevy::ecs::system::{Commands, Query, Res, ResMut};
+use bevy::ecs::system::{Commands, Query, Res, ResMut, SystemParam};
 use bevy::math::IRect;
 use bevy::time::{Time, Timer, TimerMode, Virtual};
 use objc2_core_graphics::CGDirectDisplayID;
@@ -460,33 +460,273 @@ pub fn matches_startup_restore_state(
     saved_windows_in_state(state).any(|saved| saved.hard_match(window.id(), pid, &bundle_id))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "Bevy ECS system parameters; cohesive sequential logic"
-)]
+#[derive(SystemParam)]
+pub(super) struct RestoreEnv<'w, 's> {
+    displays: Query<'w, 's, (Entity, &'static Display, Has<ActiveDisplayMarker>)>,
+    docks: Query<'w, 's, &'static DockPosition>,
+    width_limits: Query<'w, 's, &'static WidthLimits>,
+    apps: Query<'w, 's, &'static Application>,
+    session: Option<Res<'w, SessionRestore>>,
+    restoration: Option<Res<'w, PaneruState>>,
+    overrides: Res<'w, TileOverrides>,
+}
+
+type RestoreWorkspaces<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut LayoutStrip,
+        Option<&'static ChildOf>,
+        Has<ActiveWorkspaceMarker>,
+    ),
+>;
+
+struct RestoreColumnSizing<'a, 'w1, 's1, 'w2, 's2> {
+    windows: &'a Windows<'w1, 's1>,
+    widths: &'a HashMap<Entity, ViewportShare>,
+    limits: &'a Query<'w2, 's2, &'static WidthLimits>,
+    viewport_width: i32,
+}
+
+impl ColumnWidthSource for RestoreColumnSizing<'_, '_, '_, '_, '_> {
+    fn window_frame(&self, entity: Entity) -> Option<IRect> {
+        let mut frame = self.windows.moving_frame(entity)?;
+        if let Some(width) = self.widths.get(&entity) {
+            frame.max.x = frame.min.x
+                + width
+                    .of_viewport(self.viewport_width)
+                    .min(self.viewport_width);
+        }
+        Some(frame)
+    }
+
+    fn width_limits(&self, entity: Entity) -> WidthLimits {
+        self.limits.get(entity).copied().unwrap_or_default()
+    }
+}
+
+struct RestorePassState {
+    existing_workspace_parents: HashMap<WorkspaceId, Entity>,
+    active_workspace_ids: HashSet<WorkspaceId>,
+    emptied_existing_strips: HashSet<Entity>,
+}
+
+fn prepare_restore_strips(
+    plan: &RestorePlan,
+    workspaces: &mut RestoreWorkspaces,
+    commands: &mut Commands,
+) -> RestorePassState {
+    let mut existing_workspace_parents = HashMap::new();
+    let mut active_workspace_ids = HashSet::new();
+    let mut emptied_existing_strips = HashSet::new();
+    for (entity, mut strip, child, active) in workspaces {
+        if active {
+            active_workspace_ids.insert(strip.id());
+        }
+        if let Some(child) = child {
+            existing_workspace_parents
+                .entry(strip.id())
+                .or_insert_with(|| child.parent());
+        }
+        let had_consumed_window = plan
+            .consumed_entities
+            .iter()
+            .any(|entity| strip.contains(*entity));
+        for entity in &plan.consumed_entities {
+            strip.remove(*entity);
+        }
+        // Row 0 is the row every space is created with; keep and reuse it.
+        if had_consumed_window && strip.all_windows().is_empty() && strip.virtual_index > 0 {
+            emptied_existing_strips.insert(entity);
+        }
+    }
+    for entity in &emptied_existing_strips {
+        if let Ok(mut entity_commands) = commands.get_entity(*entity) {
+            entity_commands.try_despawn();
+        }
+    }
+    for entity in &plan.consumed_entities {
+        if let Ok(mut entity_commands) = commands.get_entity(*entity) {
+            entity_commands
+                .try_remove::<Unmanaged>()
+                .try_remove::<AwaitsTitleMatch>();
+        }
+    }
+    RestorePassState {
+        existing_workspace_parents,
+        active_workspace_ids,
+        emptied_existing_strips,
+    }
+}
+
+fn park_competing_strips(
+    workspace_id: WorkspaceId,
+    display: &Display,
+    viewport: IRect,
+    emptied_existing_strips: &HashSet<Entity>,
+    workspaces: &mut RestoreWorkspaces,
+    commands: &mut Commands,
+) {
+    let parked = display.bounds().max - PARKED_STRIP_SLIVER;
+    for (entity, strip, _, _) in workspaces.iter_mut() {
+        if strip.id() == workspace_id
+            && !emptied_existing_strips.contains(&entity)
+            && let Ok(mut entity_commands) = commands.get_entity(entity)
+        {
+            let existing_previous = PreviousStripPosition {
+                origin: viewport.min,
+                focus: strip.all_windows().first().copied(),
+            };
+            entity_commands
+                .try_remove::<ActiveWorkspaceMarker>()
+                .try_remove::<SelectedVirtualMarker>()
+                .try_insert((Position(parked), existing_previous));
+        }
+    }
+}
+
+fn restore_view_anchor(
+    planned: &PlannedStrip,
+    plan: &RestorePlan,
+    strip: &LayoutStrip,
+    display: &Display,
+    viewport: IRect,
+    env: &RestoreEnv,
+    windows: &Windows,
+) -> Option<(Entity, i32)> {
+    let view = planned.view?;
+    let anchor = *plan.matched.get(&view.window_id)?;
+    let sizing = RestoreColumnSizing {
+        windows,
+        widths: &plan.widths,
+        limits: &env.width_limits,
+        viewport_width: viewport.width(),
+    };
+    let (_, x) = strip
+        .column_positions(viewport.width(), &sizing)
+        .find(|(column, _)| column.position_of(anchor).is_some())?;
+    Some((anchor, display.bounds().min.x + view.x - x))
+}
+
+fn restore_planned_strip(
+    planned: &PlannedStrip,
+    plan: &RestorePlan,
+    state: &mut RestorePassState,
+    workspaces: &mut RestoreWorkspaces,
+    env: &RestoreEnv,
+    ctx: &mut WindowCtx,
+) -> bool {
+    let Some((display_entity, display)) = select_display(
+        planned.workspace_id,
+        planned.display_id,
+        &state.existing_workspace_parents,
+        &env.displays,
+    ) else {
+        warn!(
+            "Skipping restore for workspace {} virtual {} because no display exists",
+            planned.workspace_id, planned.virtual_index
+        );
+        return false;
+    };
+
+    let mut strip = layout_strip_from_plan(planned, &plan.matched);
+    if strip.all_windows().is_empty() {
+        return false;
+    }
+
+    // Keep unmatched startup windows on the same normal row. Fullscreen
+    // strips must remain single-column, so leave those rows separate.
+    if !strip.is_fullscreen()
+        && let Some((entity, mut existing, _, _)) =
+            workspaces.iter_mut().find(|(entity, existing, _, _)| {
+                !state.emptied_existing_strips.contains(entity)
+                    && existing.id() == planned.workspace_id
+                    && existing.virtual_index == planned.virtual_index
+                    && !existing.is_fullscreen()
+            })
+    {
+        strip.append_strip(&mut existing);
+        state.emptied_existing_strips.insert(entity);
+        if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
+            entity_commands.try_despawn();
+        }
+    }
+
+    let is_active = plan
+        .active_virtual_by_workspace
+        .get(&planned.workspace_id)
+        .is_some_and(|active| *active == planned.virtual_index);
+    let is_global_active = is_active && state.active_workspace_ids.contains(&planned.workspace_id);
+    let viewport = display.actual_display_bounds(env.docks.get(display_entity).ok(), &ctx.config);
+    let view = restore_view_anchor(planned, plan, &strip, display, viewport, env, &ctx.windows);
+    let shown = view.map_or(viewport.min, |(_, x)| viewport.min.with_x(x));
+    let origin = if is_active {
+        park_competing_strips(
+            planned.workspace_id,
+            display,
+            viewport,
+            &state.emptied_existing_strips,
+            workspaces,
+            &mut ctx.commands,
+        );
+        shown
+    } else {
+        display.bounds().max - PARKED_STRIP_SLIVER
+    };
+    for entity in strip.all_windows() {
+        if let Some(width) = plan.widths.get(&entity)
+            && let Some(frame) = ctx.windows.frame(entity)
+        {
+            ctx.commands.resize_entity(
+                entity,
+                Size::new(
+                    width.of_viewport(viewport.width()).min(viewport.width()),
+                    frame.height(),
+                ),
+            );
+        }
+    }
+    let previous = PreviousStripPosition {
+        origin: shown,
+        focus: view
+            .map(|(anchor, _)| anchor)
+            .or_else(|| strip.all_windows().first().copied()),
+    };
+    let focused = ctx
+        .windows
+        .focused()
+        .map(|(_, entity)| entity)
+        .filter(|entity| is_active && strip.contains(*entity));
+    if let Some(entity) = focused {
+        ctx.commands.ensure_visible(entity);
+    }
+
+    let mut spawned =
+        ctx.commands
+            .spawn_layout_strip(strip, origin, display_entity, is_global_active);
+    if is_global_active {
+        spawned.insert(RestoredActivation);
+    } else if is_active {
+        spawned.insert(SelectedVirtualMarker);
+    } else {
+        spawned.remove::<SelectedVirtualMarker>();
+        spawned.insert(previous);
+    }
+    true
+}
+
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 pub(super) fn restore_window_state(
     _: On<RestoreWindowState>,
-    mut workspaces: Query<(
-        Entity,
-        &mut LayoutStrip,
-        Option<&ChildOf>,
-        Has<ActiveWorkspaceMarker>,
-    )>,
-    displays: Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
-    docks: Query<&DockPosition>,
-    width_limits: Query<&'static WidthLimits>,
-    apps: Query<&Application>,
-    session: Option<Res<SessionRestore>>,
-    restoration: Option<Res<PaneruState>>,
-    overrides: Res<TileOverrides>,
+    mut workspaces: RestoreWorkspaces,
+    env: RestoreEnv,
     mut ctx: WindowCtx,
 ) {
-    let restoration = if let Some(session) = session.as_deref() {
+    let restoration = if let Some(session) = env.session.as_deref() {
         &session.state
     } else {
-        let Some(restoration) = restoration.as_deref() else {
+        let Some(restoration) = env.restoration.as_deref() else {
             return;
         };
         if !ctx.config.restore_enabled() {
@@ -516,10 +756,10 @@ pub(super) fn restore_window_state(
         .collect::<HashMap<_, _>>();
     let current = current_window_identities(
         &ctx.windows,
-        &apps,
+        &env.apps,
         restoration,
         &ctx.config,
-        &overrides,
+        &env.overrides,
         &current_spaces,
     );
     let mut plan = RestorePlanner::new(restoration).plan(&current);
@@ -534,203 +774,12 @@ pub(super) fn restore_window_state(
         return;
     }
 
-    let mut existing_workspace_parents = HashMap::new();
-    let mut active_workspace_ids = HashSet::new();
-    let mut emptied_existing_strips = HashSet::new();
-    for (entity, mut strip, child, active) in &mut workspaces {
-        if active {
-            active_workspace_ids.insert(strip.id());
-        }
-        if let Some(child) = child {
-            existing_workspace_parents
-                .entry(strip.id())
-                .or_insert_with(|| child.parent());
-        }
-
-        let had_consumed_window = plan
-            .consumed_entities
-            .iter()
-            .any(|entity| strip.contains(*entity));
-        for entity in &plan.consumed_entities {
-            strip.remove(*entity);
-        }
-
-        // Row 0 is the row every space is created with. Emptying it is normal
-        // (its windows move onto the restored rows), but despawning it leaves
-        // the space numbered from "2" with no row that any later switch or
-        // reap path recreates, so it is kept and reused instead.
-        if had_consumed_window && strip.all_windows().is_empty() && strip.virtual_index > 0 {
-            emptied_existing_strips.insert(entity);
-        }
-    }
-
-    for entity in &emptied_existing_strips {
-        if let Ok(mut entity_commands) = ctx.commands.get_entity(*entity) {
-            entity_commands.try_despawn();
-        }
-    }
-
-    for entity in &plan.consumed_entities {
-        if let Ok(mut entity_commands) = ctx.commands.get_entity(*entity) {
-            entity_commands
-                .try_remove::<Unmanaged>()
-                .try_remove::<AwaitsTitleMatch>();
-        }
-    }
-
+    let mut state = prepare_restore_strips(&plan, &mut workspaces, &mut ctx.commands);
     let mut restored_strips = 0;
     for planned in &plan.strips {
-        let Some((display_entity, display)) = select_display(
-            planned.workspace_id,
-            planned.display_id,
-            &existing_workspace_parents,
-            &displays,
-        ) else {
-            warn!(
-                "Skipping restore for workspace {} virtual {} because no display exists",
-                planned.workspace_id, planned.virtual_index
-            );
-            continue;
-        };
-
-        let mut strip = layout_strip_from_plan(planned, &plan.matched);
-        if strip.all_windows().is_empty() {
-            continue;
+        if restore_planned_strip(planned, &plan, &mut state, &mut workspaces, &env, &mut ctx) {
+            restored_strips += 1;
         }
-
-        // Keep unmatched startup windows on the same normal row. Fullscreen
-        // strips must remain single-column, so leave those rows separate.
-        if !strip.is_fullscreen()
-            && let Some((entity, mut existing, _, _)) =
-                workspaces.iter_mut().find(|(entity, existing, _, _)| {
-                    !emptied_existing_strips.contains(entity)
-                        && existing.id() == planned.workspace_id
-                        && existing.virtual_index == planned.virtual_index
-                        && !existing.is_fullscreen()
-                })
-        {
-            strip.append_strip(&mut existing);
-            emptied_existing_strips.insert(entity);
-            if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
-                entity_commands.try_despawn();
-            }
-        }
-
-        let is_active = plan
-            .active_virtual_by_workspace
-            .get(&planned.workspace_id)
-            .is_some_and(|active| *active == planned.virtual_index);
-        let is_global_active = is_active && active_workspace_ids.contains(&planned.workspace_id);
-        let viewport = display.actual_display_bounds(docks.get(display_entity).ok(), &ctx.config);
-        // The saved window in view goes back where it was on the display.
-        let view = planned.view.and_then(|view| {
-            struct RestoreColumnSizing<'a, 'w1, 's1, 'w2, 's2> {
-                windows: &'a Windows<'w1, 's1>,
-                widths: &'a HashMap<Entity, ViewportShare>,
-                limits: &'a Query<'w2, 's2, &'static WidthLimits>,
-                viewport_width: i32,
-            }
-
-            impl ColumnWidthSource for RestoreColumnSizing<'_, '_, '_, '_, '_> {
-                fn window_frame(&self, entity: Entity) -> Option<IRect> {
-                    let mut frame = self.windows.moving_frame(entity)?;
-                    if let Some(width) = self.widths.get(&entity) {
-                        frame.max.x = frame.min.x
-                            + width
-                                .of_viewport(self.viewport_width)
-                                .min(self.viewport_width);
-                    }
-                    Some(frame)
-                }
-
-                fn width_limits(&self, entity: Entity) -> WidthLimits {
-                    self.limits.get(entity).copied().unwrap_or_default()
-                }
-            }
-
-            let anchor = *plan.matched.get(&view.window_id)?;
-            // Columns get their saved widths below, so measure them at those.
-            let sizing = RestoreColumnSizing {
-                windows: &ctx.windows,
-                widths: &plan.widths,
-                limits: &width_limits,
-                viewport_width: viewport.width(),
-            };
-            let (_, x) = strip
-                .column_positions(viewport.width(), &sizing)
-                .find(|(column, _)| column.position_of(anchor).is_some())?;
-            Some((anchor, display.bounds().min.x + view.x - x))
-        });
-        let shown = view.map_or(viewport.min, |(_, x)| viewport.min.with_x(x));
-        // macOS hides the windows of a Space that is not showing, so only the
-        // rows of a Space that are not selected get parked.
-        let origin = if is_active {
-            shown
-        } else {
-            display.bounds().max - PARKED_STRIP_SLIVER
-        };
-        if is_active {
-            let parked = display.bounds().max - PARKED_STRIP_SLIVER;
-            for (entity, strip, _, _) in &mut workspaces {
-                if strip.id() == planned.workspace_id
-                    && !emptied_existing_strips.contains(&entity)
-                    && let Ok(mut entity_commands) = ctx.commands.get_entity(entity)
-                {
-                    let existing_previous = PreviousStripPosition {
-                        origin: viewport.min,
-                        focus: strip.all_windows().first().copied(),
-                    };
-                    entity_commands
-                        .try_remove::<ActiveWorkspaceMarker>()
-                        .try_remove::<SelectedVirtualMarker>()
-                        .try_insert((Position(parked), existing_previous));
-                }
-            }
-        }
-
-        for entity in strip.all_windows() {
-            if let Some(width) = plan.widths.get(&entity)
-                && let Some(frame) = ctx.windows.frame(entity)
-            {
-                ctx.commands.resize_entity(
-                    entity,
-                    Size::new(
-                        width.of_viewport(viewport.width()).min(viewport.width()),
-                        frame.height(),
-                    ),
-                );
-            }
-        }
-
-        let previous = PreviousStripPosition {
-            origin: shown,
-            focus: view
-                .map(|(anchor, _)| anchor)
-                .or_else(|| strip.all_windows().first().copied()),
-        };
-
-        let focused = ctx
-            .windows
-            .focused()
-            .map(|(_, entity)| entity)
-            .filter(|entity| is_active && strip.contains(*entity));
-        if let Some(entity) = focused {
-            ctx.commands.ensure_visible(entity);
-        }
-
-        let mut spawned =
-            ctx.commands
-                .spawn_layout_strip(strip, origin, display_entity, is_global_active);
-
-        if is_global_active {
-            spawned.insert(RestoredActivation);
-        } else if is_active {
-            spawned.insert(SelectedVirtualMarker);
-        } else {
-            spawned.remove::<SelectedVirtualMarker>();
-            spawned.insert(previous);
-        }
-        restored_strips += 1;
     }
     info!(
         "Session restore applied: matched={}, strips={}, missing={}, ambiguous={}",

@@ -8,6 +8,7 @@ use bevy::app::{App, PostUpdate, Update};
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::{on_message, resource_exists};
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::{Commands, Entity, Has, Query, Res, Resource, Time, With};
 use tracing::debug;
 
@@ -84,24 +85,25 @@ fn reveal_pressed(
     }
 }
 
+#[derive(SystemParam)]
+struct DeliverPressEnv<'w, 's> {
+    covered: Query<'w, 's, &'static LayoutStrip, crate::ecs::strip_cover::UnderCover>,
+    sliding: Query<'w, 's, (), With<Slide>>,
+    displays: Query<'w, 's, &'static Display>,
+    window_manager: Res<'w, WindowManager>,
+    time: Res<'w, Time>,
+}
+
 /// Posts the press once its window rests on a display where the window
 /// server sends the press to it, with no photo of it sliding or over it.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
 fn deliver_press(
     pending: Res<PendingPress>,
     windows: Query<(&Window, Has<RepositionMarker>, Has<ResizeMarker>)>,
-    covered: Query<&LayoutStrip, crate::ecs::strip_cover::UnderCover>,
-    sliding: Query<(), With<Slide>>,
-    displays: Query<&Display>,
-    window_manager: Res<WindowManager>,
-    time: Res<Time>,
+    env: DeliverPressEnv,
     mut commands: Commands,
 ) {
     let press = &pending.press;
-    if time.elapsed() >= pending.give_up_at {
+    if env.time.elapsed() >= pending.give_up_at {
         debug!(
             "edge slice press gave up: press {} window {} did not reach the pressed point",
             press.id, press.window_id
@@ -114,17 +116,20 @@ fn deliver_press(
             "edge slice press dropped: window {} is gone",
             press.window_id
         );
-        window_manager.cancel_press(press.id);
+        env.window_manager.cancel_press(press.id);
         commands.remove_resource::<PendingPress>();
         return;
     };
     // A window under a picture cover sits where the move began until the
     // cover lifts, so its press waits for that.
-    let under_cover = covered.iter().any(|strip| strip.contains(pending.window));
+    let under_cover = env
+        .covered
+        .iter()
+        .any(|strip| strip.contains(pending.window));
     if moving
         || resizing
         || under_cover
-        || sliding.contains(pending.window)
+        || env.sliding.contains(pending.window)
         || window.write_pending()
     {
         return;
@@ -140,18 +145,19 @@ fn deliver_press(
             "edge slice press dropped: press {} window {} shrank past ({:.0}, {:.0})",
             press.id, press.window_id, press.at.x, press.at.y
         );
-        window_manager.cancel_press(press.id);
+        env.window_manager.cancel_press(press.id);
         commands.remove_resource::<PendingPress>();
         return;
     }
     let point = press.point_in(shown);
-    let on_display = displays
+    let on_display = env
+        .displays
         .iter()
         .any(|display| display.bounds().contains(origin_from(point)));
-    if !on_display || window_manager.find_window_at_point(&point).ok() != Some(window.id()) {
+    if !on_display || env.window_manager.find_window_at_point(&point).ok() != Some(window.id()) {
         return;
     }
-    window_manager.post_press(press, point);
+    env.window_manager.post_press(press, point);
     debug!(
         "edge slice press arrived: press {} window {} at ({:.0}, {:.0})",
         press.id, press.window_id, point.x, point.y

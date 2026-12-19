@@ -21,7 +21,7 @@ use paneru_engine::ecs::setup_bevy_app;
 use paneru_engine::ecs::state::StateQueryKind;
 use paneru_engine::errors::{self, Result};
 use paneru_engine::events::{self, Event, EventSender};
-use paneru_engine::manager::{check_ax_privilege, screen_is_locked};
+use paneru_engine::manager::{PERMISSION_REVOKED_EXIT_CODE, check_ax_privilege, screen_is_locked};
 use paneru_engine::menubar::MenuBarManager;
 use paneru_engine::miri_ax_probe;
 use paneru_engine::parent_watch;
@@ -177,6 +177,28 @@ fn exit_code_from_app_exit(exit: bevy::app::AppExit) -> std::process::ExitCode {
     }
 }
 
+fn handle_launch_setup_error<F>(
+    err: &errors::Error,
+    stop_service: F,
+) -> Result<std::process::ExitCode>
+where
+    F: FnOnce() -> Result<()>,
+{
+    if matches!(err, errors::Error::PermissionDenied(_)) {
+        warn!(
+            "Accessibility permission was denied while launching Paneru: {err}. \
+             Exiting with status {PERMISSION_REVOKED_EXIT_CODE} so the service supervisor can restart into permission wait."
+        );
+        Ok(std::process::ExitCode::from(PERMISSION_REVOKED_EXIT_CODE))
+    } else {
+        error!(
+            "Error launching Paneru: {err}.\nStopping the service for now. You can restart it again with 'paneru restart'."
+        );
+        stop_service()?;
+        Ok(std::process::ExitCode::SUCCESS)
+    }
+}
+
 /// The main entry point of the `paneru` application.
 /// It sets up logging and dispatches commands accordingly.
 fn main() -> std::process::ExitCode {
@@ -243,10 +265,10 @@ fn run_main() -> Result<std::process::ExitCode> {
                     return Ok(exit_code_from_app_exit(exit));
                 }
                 Err(err) => {
-                    error!(
-                        "Error launching Paneru: {err}.\nStopping the service for now. You can restart it again with 'paneru restart'."
-                    );
-                    service()?.stop()?;
+                    return handle_launch_setup_error(&err, || {
+                        service()?.stop()?;
+                        Ok(())
+                    });
                 }
             }
         }
@@ -400,11 +422,15 @@ fn maybe_warn_deprecated_options_for_service(subcmd: &SubCmd) {
 
 #[cfg(test)]
 mod exit_code_tests {
-    use super::{Paneru, SubCmd, exit_code_from_app_exit};
+    use super::{
+        PERMISSION_REVOKED_EXIT_CODE, Paneru, SubCmd, exit_code_from_app_exit,
+        handle_launch_setup_error,
+    };
     use bevy::app::AppExit;
     use clap::Parser;
     use objc2_foundation::NSBundle;
-    use paneru_engine::manager::{PERMISSION_REVOKED_EXIT_CODE, accessibility_reset_command};
+    use paneru_engine::errors::Error;
+    use paneru_engine::manager::accessibility_reset_command;
     use std::process::ExitCode;
 
     #[test]
@@ -418,6 +444,39 @@ mod exit_code_tests {
             exit_code_from_app_exit(AppExit::from_code(PERMISSION_REVOKED_EXIT_CODE)),
             ExitCode::SUCCESS
         );
+    }
+
+    #[test]
+    fn permission_denied_setup_error_exits_77_without_stopping_service() {
+        let mut stop_called = false;
+        let code = handle_launch_setup_error(
+            &Error::PermissionDenied("accessibility revoked during unlock wait".into()),
+            || {
+                stop_called = true;
+                Ok(())
+            },
+        )
+        .expect("permission denied should return EX_NOPERM instead of erroring");
+        assert_eq!(code, ExitCode::from(PERMISSION_REVOKED_EXIT_CODE));
+        assert!(!stop_called);
+    }
+
+    #[test]
+    fn non_permission_setup_error_stops_service_and_propagates_stop_errors() {
+        let mut stop_called = false;
+        let code = handle_launch_setup_error(&Error::Generic("config error".into()), || {
+            stop_called = true;
+            Ok(())
+        })
+        .expect("non-permission setup error should succeed after stopping service");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(stop_called);
+
+        let err = handle_launch_setup_error(&Error::Generic("config error".into()), || {
+            Err(Error::Generic("launchctl stop failed".into()))
+        })
+        .expect_err("service stop failure should propagate");
+        assert!(matches!(err, Error::Generic(msg) if msg.contains("launchctl stop failed")));
     }
 
     #[test]

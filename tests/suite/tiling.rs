@@ -1378,7 +1378,7 @@ fn a_new_floating_window_takes_focus() {
         .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
     harness
         .mock_state
-        .update_window(1, |window| window.fixed_size = true);
+        .update_window(1, |window| window.traits.fixed_size = true);
     harness.mock_state.focus_window_unreported(1);
     harness.world().trigger(SpawnWindowTrigger(vec![window]));
     harness.advance(Duration::from_millis(500));
@@ -1407,7 +1407,7 @@ fn spawned_above_ordinary_window(config: Config) -> TestHarness {
         .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 3, frame);
     harness
         .mock_state
-        .update_window(3, |window| window.above_ordinary = true);
+        .update_window(3, |window| window.traits.above_ordinary = true);
     harness.world().trigger(SpawnWindowTrigger(vec![window]));
     harness.advance(Duration::from_millis(500));
     harness
@@ -1491,7 +1491,7 @@ fn assert_corner_resize_holds(min_shift: IVec2, max_shift: IVec2) {
     );
     harness
         .mock_state
-        .update_window(3, |window| window.above_ordinary = true);
+        .update_window(3, |window| window.traits.above_ordinary = true);
     harness.world().trigger(SpawnWindowTrigger(vec![window]));
     harness.advance(Duration::from_millis(500));
     assert!(harness.mock_state.flush_writes(Duration::from_secs(1)));
@@ -1573,7 +1573,7 @@ fn a_window_raised_just_after_it_opens_floats_and_takes_focus() {
     let opened = spawned_ordinary_window(&mut harness);
     harness
         .mock_state
-        .update_window(3, |window| window.above_ordinary = true);
+        .update_window(3, |window| window.traits.above_ordinary = true);
     harness.advance(Duration::from_millis(500));
 
     let world = harness.world();
@@ -1638,7 +1638,7 @@ fn a_background_app_window_above_ordinary_windows_does_not_take_focus() {
         .spawn_window(BACKGROUND_PID, TEST_WORKSPACE_ID, 3, frame);
     harness
         .mock_state
-        .update_window(3, |window| window.above_ordinary = true);
+        .update_window(3, |window| window.traits.above_ordinary = true);
     harness.world().trigger(SpawnWindowTrigger(vec![window]));
     harness.advance(Duration::from_millis(500));
 
@@ -1661,7 +1661,7 @@ fn a_background_app_window_raised_after_it_opens_does_not_take_focus() {
     harness.advance(Duration::from_millis(40));
     harness
         .mock_state
-        .update_window(3, |window| window.above_ordinary = true);
+        .update_window(3, |window| window.traits.above_ordinary = true);
     harness.advance(Duration::from_millis(500));
 
     assert_floats_and_focus_stays_on_0(&mut harness);
@@ -1693,7 +1693,7 @@ fn a_window_that_stays_ordinary_stays_tiled() {
     // A raise after the check ends no longer floats the window.
     harness
         .mock_state
-        .update_window(3, |window| window.above_ordinary = true);
+        .update_window(3, |window| window.traits.above_ordinary = true);
     harness.advance(Duration::from_millis(500));
     let world = harness.world();
     let entity = find_window_entity(3, world);
@@ -1710,13 +1710,13 @@ fn a_window_without_a_full_screen_button_floats_untouched_when_raised() {
     let mut harness = TestHarness::new().with_windows(3).with_focused_window(0);
     harness.mock_state.queue_writes(TEST_PROCESS_ID);
     let opened = spawned_ordinary_window_with(&mut harness, |window| {
-        window.no_full_screen_button = true;
+        window.traits.no_full_screen_button = true;
     });
     assert!(!in_a_strip(harness.world(), 3));
 
     harness
         .mock_state
-        .update_window(3, |window| window.above_ordinary = true);
+        .update_window(3, |window| window.traits.above_ordinary = true);
     harness.advance(Duration::from_millis(500));
     assert!(harness.mock_state.flush_writes(Duration::from_secs(1)));
 
@@ -1738,7 +1738,7 @@ fn a_window_without_a_full_screen_button_floats_untouched_when_raised() {
 fn a_window_without_a_full_screen_button_tiles_when_it_stays_ordinary() {
     let mut harness = TestHarness::new().with_windows(3).with_focused_window(0);
     spawned_ordinary_window_with(&mut harness, |window| {
-        window.no_full_screen_button = true;
+        window.traits.no_full_screen_button = true;
     });
     harness.advance(Duration::from_secs(2));
 
@@ -1784,7 +1784,7 @@ fn a_window_shown_without_a_size_floats_at_the_frame_its_app_gives_it() {
         .os_resize_window(3, bevy::math::IVec2::new(400, 225));
     harness
         .mock_state
-        .update_window(3, |window| window.above_ordinary = true);
+        .update_window(3, |window| window.traits.above_ordinary = true);
     harness.advance(Duration::from_millis(500));
 
     let world = harness.world();
@@ -1841,7 +1841,7 @@ fn a_rule_keeps_a_window_raised_after_it_opens_tiled() {
     spawned_ordinary_window(&mut harness);
     harness
         .mock_state
-        .update_window(3, |window| window.above_ordinary = true);
+        .update_window(3, |window| window.traits.above_ordinary = true);
     harness.advance(Duration::from_millis(500));
 
     let world = harness.world();
@@ -3015,7 +3015,7 @@ fn spawned_finder_window(config: Config, mounted_disk_image: bool, frame: IRect)
         .spawn_window(FINDER_PID, TEST_WORKSPACE_ID, 2, frame);
     harness.mock_state.update_window(2, |window| {
         window.title = "MiriDMGBranded".to_string();
-        window.mounted_disk_image = mounted_disk_image;
+        window.quirks.mounted_disk_image = mounted_disk_image;
     });
     harness.world().trigger(SpawnWindowTrigger(vec![window]));
     harness.advance(Duration::from_millis(500));
@@ -3073,7 +3073,7 @@ fn a_non_finder_window_is_not_treated_as_mounted_disk_image() {
         .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 2, frame);
     harness
         .mock_state
-        .update_window(2, |window| window.mounted_disk_image = true);
+        .update_window(2, |window| window.quirks.mounted_disk_image = true);
     harness.world().trigger(SpawnWindowTrigger(vec![window]));
     harness.advance(Duration::from_millis(500));
 
@@ -4255,18 +4255,18 @@ floating = false
         }),
         spawn_rule_window(&harness, NOTION_PID, 101, (64, 64), |w| {
             w.title = String::new();
-            w.fixed_size = true;
+            w.traits.fixed_size = true;
         }),
         spawn_rule_window(&harness, NOTION_PID, 102, (64, 64), |w| {
             w.title = String::new();
-            w.above_ordinary = true;
+            w.traits.above_ordinary = true;
         }),
         spawn_rule_window(&harness, FINDER_PID, 103, (800, 600), |w| {
             w.title = "Applications".to_string();
         }),
         spawn_rule_window(&harness, FINDER_PID, 104, (540, 380), |w| {
             w.title = "MiriDMGBranded".to_string();
-            w.mounted_disk_image = true;
+            w.quirks.mounted_disk_image = true;
         }),
     ];
     harness.world().trigger(SpawnWindowTrigger(windows));
@@ -4339,11 +4339,11 @@ floating = false
         }),
         spawn_rule_window(&harness, NOTION_PID, 112, (64, 64), |w| {
             w.title = String::new();
-            w.fixed_size = true;
+            w.traits.fixed_size = true;
         }),
         spawn_rule_window(&harness, NOTION_PID, 113, (64, 64), |w| {
             w.title = String::new();
-            w.above_ordinary = true;
+            w.traits.above_ordinary = true;
         }),
     ];
     harness.world().trigger(SpawnWindowTrigger(windows));
@@ -4388,15 +4388,15 @@ floating = true
         }),
         spawn_rule_window(&harness, NOTION_PID, 121, (64, 64), |w| {
             w.title = String::new();
-            w.fixed_size = true;
+            w.traits.fixed_size = true;
         }),
         spawn_rule_window(&harness, NOTION_PID, 122, (64, 64), |w| {
             w.title = String::new();
-            w.above_ordinary = true;
+            w.traits.above_ordinary = true;
         }),
         spawn_rule_window(&harness, FINDER_PID, 123, (540, 380), |w| {
             w.title = "MiriDMGBranded".to_string();
-            w.mounted_disk_image = true;
+            w.quirks.mounted_disk_image = true;
         }),
     ];
     harness.world().trigger(SpawnWindowTrigger(windows));
@@ -4494,30 +4494,30 @@ floating = false
         spawn_rule_window(&harness, TOOLS_PID, 130, (300, 400), |w| {
             w.title = "Panel".to_string();
             w.identifier = "fixed-panel".to_string();
-            w.fixed_size = true;
+            w.traits.fixed_size = true;
         }),
         spawn_rule_window(&harness, TOOLS_PID, 131, (300, 400), |w| {
             w.title = "Palette".to_string();
             w.subrole = "AXFloatingWindow".to_string();
-            w.fixed_size = true;
+            w.traits.fixed_size = true;
         }),
         spawn_rule_window(&harness, ROLE_TOOLS_PID, 132, (300, 400), |w| {
             w.title = "RoleFixed".to_string();
             w.role = "AXWindow".to_string();
-            w.fixed_size = true;
+            w.traits.fixed_size = true;
         }),
         spawn_rule_window(&harness, TOOLS_PID, 133, (300, 400), |w| {
             w.title = "Fixed Tool".to_string();
-            w.fixed_size = true;
+            w.traits.fixed_size = true;
         }),
         spawn_rule_window(&harness, FINDER_PID, 134, (540, 380), |w| {
             w.title = "MiriDMGBranded".to_string();
-            w.mounted_disk_image = true;
+            w.quirks.mounted_disk_image = true;
         }),
         spawn_rule_window(&harness, TOOLS_PID, 135, (64, 64), |w| {
             w.title = "Unmatched Helper".to_string();
             w.identifier = "other-id".to_string();
-            w.fixed_size = true;
+            w.traits.fixed_size = true;
         }),
     ];
     harness.world().trigger(SpawnWindowTrigger(windows));

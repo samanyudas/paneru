@@ -4,7 +4,7 @@ use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::With;
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
-use bevy::ecs::system::{Commands, Local, Query, Res, Single};
+use bevy::ecs::system::{Commands, Local, Query, Res, Single, SystemParam};
 use bevy::math::IRect;
 use bevy::time::Time;
 use std::time::{Duration, Instant};
@@ -98,23 +98,24 @@ fn is_in_corner_dead_zone(
 /// * `focused_window` - A query for the currently focused window.
 /// * `main_cid` - The main connection ID resource.
 /// * `config` - The optional configuration resource.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
+#[derive(SystemParam)]
+struct MouseMovedEnv<'w, 's> {
+    displays: Query<'w, 's, (&'static Display, Option<&'static DockPosition>)>,
+    window_manager: Res<'w, WindowManager>,
+    config: Res<'w, Config>,
+    time: Res<'w, Time>,
+    last_find_query: Local<'s, Option<Duration>>,
+    pending_focus_layout: Query<'w, 's, (), With<PendingFocusLayout>>,
+    moving: Query<'w, 's, Entity, With<RepositionMarker>>,
+    active_workspaces: Query<'w, 's, (Entity, &'static LayoutStrip), With<ActiveWorkspaceMarker>>,
+}
+
 fn mouse_moved_trigger(
     mut messages: MessageReader<InputEvent>,
     windows: Windows,
-    displays: Query<(&Display, Option<&DockPosition>)>,
-    window_manager: Res<WindowManager>,
-    config: Res<Config>,
-    time: Res<Time>,
+    mut env: MouseMovedEnv,
     mut global_state: GlobalState,
     mut commands: Commands,
-    mut last_find_query: Local<Option<Duration>>,
-    pending_focus_layout: Query<(), With<PendingFocusLayout>>,
-    moving: Query<Entity, With<RepositionMarker>>,
-    active_workspaces: Query<(Entity, &LayoutStrip), With<ActiveWorkspaceMarker>>,
 ) {
     const FIND_WINDOW_THROTTLE: Duration = Duration::from_millis(50);
 
@@ -126,7 +127,8 @@ fn mouse_moved_trigger(
             continue;
         };
 
-        if config
+        if env
+            .config
             .mouse_resize_modifier()
             .is_some_and(|modifier| modifier.matches(*modifiers))
         {
@@ -139,15 +141,15 @@ fn mouse_moved_trigger(
         // the bottom-right of any display (where hidden virtual workspace
         // slivers park). See is_in_corner_dead_zone for details.
         let cursor = origin_from(*point);
-        if displays.iter().any(|(display, dock)| {
+        if env.displays.iter().any(|(display, dock)| {
             display.bounds().contains(cursor)
-                && is_in_corner_dead_zone(cursor, display, dock, &config)
+                && is_in_corner_dead_zone(cursor, display, dock, &env.config)
         }) {
             trace!("mouse moved suppressed in corner dead-zone {point:?}");
             continue;
         }
 
-        if !config.focus_follows_mouse() {
+        if !env.config.focus_follows_mouse() {
             continue;
         }
         if global_state.ffm_flag().is_some() {
@@ -160,9 +162,9 @@ fn mouse_moved_trigger(
         // geometry and can undo that focus by selecting the previous window.
         // Mouse-driven focus keeps skip_reshuffle set and remains unaffected.
         if !global_state.skip_reshuffle()
-            && (!pending_focus_layout.is_empty()
-                || active_workspaces.iter().any(|(entity, strip)| {
-                    moving
+            && (!env.pending_focus_layout.is_empty()
+                || env.active_workspaces.iter().any(|(entity, strip)| {
+                    env.moving
                         .iter()
                         .any(|moving| moving == entity || strip.contains(moving))
                 }))
@@ -183,16 +185,16 @@ fn mouse_moved_trigger(
             }
         }
 
-        let now = time.elapsed();
-        if let Some(last_time) = *last_find_query
+        let now = env.time.elapsed();
+        if let Some(last_time) = *env.last_find_query
             && now.saturating_sub(last_time) < FIND_WINDOW_THROTTLE
         {
             trace!("find_window_at_point throttled.");
             continue;
         }
-        *last_find_query = Some(now);
+        *env.last_find_query = Some(now);
 
-        let Ok(window_id) = window_manager.find_window_at_point(point) else {
+        let Ok(window_id) = env.window_manager.find_window_at_point(point) else {
             debug!("can not find window at point {point:?}");
             continue;
         };
@@ -351,25 +353,26 @@ fn mouse_down_trigger(
     }
 }
 
+#[derive(SystemParam)]
+pub(super) struct MouseUpEnv<'w, 's> {
+    focused: Query<'w, 's, (), With<FocusedMarker>>,
+    focus_questions: Query<'w, 's, &'static WindowFocusQuestion>,
+    front_switch_questions: Query<'w, 's, &'static FrontSwitchQuestion>,
+    windows: Windows<'w, 's>,
+    window_manager: Res<'w, WindowManager>,
+    drag: Option<Res<'w, DragState>>,
+}
+
 /// Handles mouse-up events. Triggers the deferred reshuffle so the clicked
 /// window slides into view after the user releases the button. A title-bar
 /// drop that awaits confirmation or just finished owns its placement, a
 /// window that lost focus while held leaves the strip to the window that has
 /// it, and a release outside the pressed window's shown bounds (such as
 /// dragging content into a neighbor) leaves the strip where the user dropped.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
 pub(super) fn mouse_up_trigger(
     mut messages: MessageReader<InputEvent>,
     mouse_held: Query<(Entity, &MouseHeldMarker)>,
-    focused: Query<(), With<FocusedMarker>>,
-    focus_questions: Query<&WindowFocusQuestion>,
-    front_switch_questions: Query<&FrontSwitchQuestion>,
-    windows: Windows,
-    window_manager: Res<WindowManager>,
-    drag: Option<Res<DragState>>,
+    env: MouseUpEnv,
     mut commands: Commands,
 ) {
     const POST_DRAG_FOCUS_SUPPRESS_MS: u64 = 250;
@@ -380,30 +383,31 @@ pub(super) fn mouse_up_trigger(
             continue;
         };
 
-        let dropped = drag.as_ref().and_then(|drag| match &**drag {
+        let dropped = env.drag.as_ref().and_then(|drag| match &**drag {
             DragState::Released { press, .. } => Some(press.window),
             _ => drag.settling_window(),
         });
         let released_window_id = (!mouse_held.is_empty())
-            .then(|| window_manager.find_window_at_point(point).ok())
+            .then(|| env.window_manager.find_window_at_point(point).ok())
             .flatten();
         for (held_entity, marker) in &mouse_held {
-            let pressed = windows
+            let pressed = env
+                .windows
                 .get(marker.0)
-                .and_then(|window| windows.find_parent(window.id()));
+                .and_then(|window| env.windows.find_parent(window.id()));
             let released_inside = released_window_id
                 .is_some_and(|wid| pressed.is_some_and(|(window, _, _)| window.id() == wid));
             if dropped != Some(marker.0) {
                 if released_inside {
-                    if focused.contains(marker.0) {
+                    if env.focused.contains(marker.0) {
                         commands.reshuffle_around(marker.0);
                     }
                 } else {
                     let has_pending_question = pressed.is_some_and(|(window, _, parent)| {
-                        focus_questions
+                        env.focus_questions
                             .iter()
                             .any(|q| q.window_id == window.id() || q.app == parent)
-                            || front_switch_questions.iter().any(|q| q.app == parent)
+                            || env.front_switch_questions.iter().any(|q| q.app == parent)
                     });
                     let duration = if has_pending_question {
                         Duration::from_secs(DEFERRED_FOCUS_SUPPRESS_SEC)

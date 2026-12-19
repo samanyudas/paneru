@@ -19,6 +19,7 @@ use bevy::ecs::schedule::{IntoScheduleConfigs as _, SystemCondition as _};
 use bevy::ecs::system::{
     Commands, In, IntoSystem as _, Local, NonSend, NonSendMut, Query, Res, ResMut, SystemParam,
 };
+use bevy::ecs::world::Mut;
 use bevy::math::{IRect, IVec2};
 use bevy::time::Time;
 use bevy::time::common_conditions::on_timer;
@@ -742,10 +743,152 @@ fn refuse_slice_access(window_id: WinID, access: &mut ResMut<SliceAccess>, slice
 /// that is still starting may not have drawn yet. A failed photo, or another
 /// blank one for a panel that shows none, closes its panel, and a refused one
 /// closes them all.
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential state-machine or test logic kept cohesive in one function"
-)]
+fn handle_refused_photo(
+    window_id: WinID,
+    generation: u32,
+    slices: &mut Slices,
+    access: &mut ResMut<SliceAccess>,
+    config: &Config,
+    screen: &mut dyn SliceScreen,
+) -> bool {
+    if config.shared_edge_slices()
+        && **access != SliceAccess::Refused
+        && slices.is_current_epoch(generation)
+    {
+        refuse_slice_access(window_id, access, slices);
+        return false;
+    }
+    // Retire a matching pre-reload ask without latching Refused.
+    if slices
+        .renewing
+        .get(&window_id)
+        .is_some_and(|renewal| renewal.generation == generation)
+    {
+        slices.renewing.remove(&window_id);
+    }
+    let Slices {
+        showing,
+        kept,
+        generation: latest,
+        queued,
+        ..
+    } = slices;
+    let Some((_, slice, photo)) = showing.iter_mut().find(|(id, _, photo)| {
+        *id == window_id
+            && matches!(
+                photo,
+                SlicePhoto::Asked { generation: asked, .. } if *asked == generation
+            )
+    }) else {
+        return false;
+    };
+    if **access == SliceAccess::On {
+        let last = if let SlicePhoto::Asked { last, .. } = *photo {
+            last
+        } else {
+            None
+        };
+        let fallback = last.or_else(|| {
+            let kept = kept_photo(kept, window_id, slice.size)?;
+            screen.paint(window_id, kept);
+            Some(kept.digest)
+        });
+        *photo = ask_queued(queued, latest, window_id, slice, fallback);
+        false
+    } else if let SlicePhoto::Asked {
+        last: Some(digest), ..
+    } = *photo
+    {
+        *photo = SlicePhoto::Shown { digest };
+        false
+    } else {
+        *photo = SlicePhoto::Ended;
+        true
+    }
+}
+
+fn resolve_asked_photo(
+    window_id: WinID,
+    generation: u32,
+    result: &Result<Photo, PhotoError>,
+    slices: &mut Slices,
+    sliding: &Query<(&Window, &Slide)>,
+    screen: &mut dyn SliceScreen,
+) -> bool {
+    let Slices {
+        showing,
+        kept,
+        renewing,
+        generation: latest,
+        ..
+    } = slices;
+    let asked = showing
+        .iter_mut()
+        .find(|(id, _, _)| *id == window_id)
+        .and_then(|(_, slice, photo)| match *photo {
+            SlicePhoto::Asked {
+                generation: asked,
+                last,
+                ..
+            } if asked == generation => Some((*slice, photo, last)),
+            _ => None,
+        });
+    let Some((slice, photo, last)) = asked else {
+        debug!("edge slice photo dropped as stale: window {window_id} generation {generation}");
+        return false;
+    };
+    if result
+        .as_ref()
+        .is_err_and(|error| *error != PhotoError::Blank)
+    {
+        kept.remove(&window_id);
+        renewing.remove(&window_id);
+    }
+    let mut ended = false;
+    *photo = match (result, last) {
+        (Ok(taken), _) => {
+            if Some(taken.digest) == last {
+                debug!("edge slice unchanged: window {window_id}");
+            } else {
+                screen.paint(window_id, taken);
+                debug!("edge slice repainted: window {window_id}");
+            }
+            kept.insert(window_id, (slice, taken.clone()));
+            renewing.remove(&window_id);
+            SlicePhoto::Shown {
+                digest: taken.digest,
+            }
+        }
+        (Err(PhotoError::Blank), Some(digest)) => {
+            debug!("edge slice photo blank: window {window_id} keeps the photo it shows");
+            SlicePhoto::Shown { digest }
+        }
+        (Err(PhotoError::Blank), None)
+            if let Some(kept) = kept_photo(kept, window_id, slice.size) =>
+        {
+            screen.paint(window_id, kept);
+            debug!("edge slice photo blank: window {window_id} shows its kept photo");
+            SlicePhoto::Shown {
+                digest: kept.digest,
+            }
+        }
+        (Err(PhotoError::Blank), None)
+            if sliding.iter().any(|(window, slide)| {
+                window.id() == window_id && matches!(slide, Slide::Leaving { .. })
+            }) =>
+        {
+            debug!("edge slice photo blank: window {window_id} still shows, asking again");
+            ask(screen, latest, window_id, &slice, None, Lookup::Reuse)
+        }
+        (Err(error), _) => {
+            debug!("edge slice photo failed: window {window_id}: {error:?}, closing its panel");
+            ended = true;
+            SlicePhoto::Ended
+        }
+    };
+    ended
+}
+
 fn receive_photos(
     mut messages: MessageReader<Event>,
     mut slices: ResMut<Slices>,
@@ -774,59 +917,14 @@ fn receive_photos(
             slices.in_flight = None;
         }
         if matches!(result, Err(PhotoError::Refused)) {
-            if config.shared_edge_slices()
-                && *access != SliceAccess::Refused
-                && slices.is_current_epoch(*generation)
-            {
-                refuse_slice_access(*window_id, &mut access, &mut slices);
-            } else {
-                // Retire a matching pre-reload ask without latching Refused.
-                if slices
-                    .renewing
-                    .get(window_id)
-                    .is_some_and(|renewal| renewal.generation == *generation)
-                {
-                    slices.renewing.remove(window_id);
-                }
-                let Slices {
-                    showing,
-                    kept,
-                    generation: latest,
-                    queued,
-                    ..
-                } = &mut *slices;
-                if let Some((_, slice, photo)) = showing.iter_mut().find(|(id, _, photo)| {
-                    id == window_id
-                        && matches!(
-                            photo,
-                            SlicePhoto::Asked { generation: asked, .. } if asked == generation
-                        )
-                }) {
-                    if *access == SliceAccess::On {
-                        let last = if let SlicePhoto::Asked { last, .. } = *photo {
-                            last
-                        } else {
-                            None
-                        };
-                        let fallback = last.or_else(|| {
-                            let kept = kept_photo(kept, *window_id, slice.size)?;
-                            screen.0.paint(*window_id, kept);
-                            Some(kept.digest)
-                        });
-                        *photo = ask_queued(queued, latest, *window_id, slice, fallback);
-                    } else {
-                        *photo = if let SlicePhoto::Asked {
-                            last: Some(digest), ..
-                        } = *photo
-                        {
-                            SlicePhoto::Shown { digest }
-                        } else {
-                            ended = true;
-                            SlicePhoto::Ended
-                        };
-                    }
-                }
-            }
+            ended |= handle_refused_photo(
+                *window_id,
+                *generation,
+                &mut slices,
+                &mut access,
+                &config,
+                screen.0.as_mut(),
+            );
             continue;
         }
         if *access != SliceAccess::On {
@@ -841,83 +939,14 @@ fn receive_photos(
         ) {
             continue;
         }
-        let Slices {
-            showing,
-            kept,
-            renewing,
-            generation: latest,
-            ..
-        } = &mut *slices;
-        let asked = showing
-            .iter_mut()
-            .find(|(id, _, _)| id == window_id)
-            .and_then(|(_, slice, photo)| match *photo {
-                SlicePhoto::Asked {
-                    generation: asked,
-                    last,
-                    ..
-                } if asked == *generation => Some((*slice, photo, last)),
-                _ => None,
-            });
-        let Some((slice, photo, last)) = asked else {
-            debug!("edge slice photo dropped as stale: window {window_id} generation {generation}");
-            continue;
-        };
-        if result
-            .as_ref()
-            .is_err_and(|error| *error != PhotoError::Blank)
-        {
-            kept.remove(window_id);
-            renewing.remove(window_id);
-        }
-        *photo = match (result, last) {
-            (Ok(taken), _) => {
-                if Some(taken.digest) == last {
-                    debug!("edge slice unchanged: window {window_id}");
-                } else {
-                    screen.0.paint(*window_id, taken);
-                    debug!("edge slice repainted: window {window_id}");
-                }
-                kept.insert(*window_id, (slice, taken.clone()));
-                renewing.remove(window_id);
-                SlicePhoto::Shown {
-                    digest: taken.digest,
-                }
-            }
-            (Err(PhotoError::Blank), Some(digest)) => {
-                debug!("edge slice photo blank: window {window_id} keeps the photo it shows");
-                SlicePhoto::Shown { digest }
-            }
-            (Err(PhotoError::Blank), None)
-                if let Some(kept) = kept_photo(kept, *window_id, slice.size) =>
-            {
-                screen.0.paint(*window_id, kept);
-                debug!("edge slice photo blank: window {window_id} shows its kept photo");
-                SlicePhoto::Shown {
-                    digest: kept.digest,
-                }
-            }
-            (Err(PhotoError::Blank), None)
-                if sliding.iter().any(|(window, slide)| {
-                    window.id() == *window_id && matches!(slide, Slide::Leaving { .. })
-                }) =>
-            {
-                debug!("edge slice photo blank: window {window_id} still shows, asking again");
-                ask(
-                    screen.0.as_mut(),
-                    latest,
-                    *window_id,
-                    &slice,
-                    None,
-                    Lookup::Reuse,
-                )
-            }
-            (Err(error), _) => {
-                debug!("edge slice photo failed: window {window_id}: {error:?}, closing its panel");
-                ended = true;
-                SlicePhoto::Ended
-            }
-        };
+        ended |= resolve_asked_photo(
+            *window_id,
+            *generation,
+            result,
+            &mut slices,
+            &sliding,
+            screen.0.as_mut(),
+        );
     }
     if ended && *access == SliceAccess::On {
         screen.0.place(&slices.placed(), &slices.remembered());
@@ -1319,23 +1348,210 @@ fn slide_photos(
 /// beside a nearer window that waits, so no wallpaper shows between them, or
 /// further than a window of its own column that waits, so a stack leaves as
 /// one column (#503).
-#[expect(
-    clippy::too_many_lines,
-    clippy::too_many_arguments,
-    reason = "cohesive sequential logic; Bevy ECS system parameters"
-)]
-fn slide_photos_out(
-    mut sliding: Sliding,
-    displays: Query<(&Display, Option<&DockPosition>)>,
-    slices: Res<Slices>,
-    holds: Res<SlideHolds>,
-    access: Res<SliceAccess>,
-    time: Res<Time>,
-    config: Res<Config>,
-    mut commands: Commands,
+#[derive(SystemParam)]
+struct SlideOutEnv<'w, 's> {
+    displays: Query<'w, 's, (&'static Display, Option<&'static DockPosition>)>,
+    slices: Res<'w, Slices>,
+    holds: Res<'w, SlideHolds>,
+    access: Res<'w, SliceAccess>,
+    time: Res<'w, Time>,
+    config: Res<'w, Config>,
+}
+
+struct LeavingStep {
+    at: IVec2,
+    to: IVec2,
+    slice: Hold,
+    wait: PhotoWait,
+}
+
+/// Steps a `Slide::Leaving` window for one frame. Returns `true` when the
+/// window still contributes a live `Slide` entry to `moved_out`, and `false`
+/// on both instant-tuck fallback paths (where `Slide` removal was queued).
+fn step_leaving_photo(
+    (entity, id, t): (Entity, WinID, f32),
+    step: LeavingStep,
+    (slide, position, presented, ease): (
+        &mut Mut<'_, Slide>,
+        &mut Mut<'_, Position>,
+        IVec2,
+        &mut Mut<'_, SlideEase>,
+    ),
+    moved_out: &[Out],
+    env: &SlideOutEnv,
+    entity_commands: &mut bevy::ecs::system::EntityCommands,
+) -> bool {
+    let LeavingStep {
+        at,
+        to,
+        slice,
+        wait,
+    } = step;
+    let now = env.time.elapsed();
+    let photo = env.slices.photo(id);
+    if photo.is_some_and(|photo| photo.shown().is_some()) {
+        position.0 = presented;
+        if ease.0.is_finished() {
+            ease.0.restart();
+        }
+        **slide = Slide::Tucking {
+            at,
+            to,
+            hold: slice,
+            slice: slice.slice,
+            until: now + LANDING_TIMEOUT,
+        };
+        debug!("edge slice photo covers: window {id} tucks under it");
+        return true;
+    }
+    let on_its_way = photo.is_some_and(|photo| !matches!(photo, SlicePhoto::Ended));
+    let no_photos = !env.config.shared_edge_slices();
+    let waits = no_photos
+        || *env.access == SliceAccess::On
+            && match wait {
+                PhotoWait::Unasked => true,
+                PhotoWait::Asked => on_its_way,
+                PhotoWait::Until(until) => now < until && on_its_way,
+            };
+    let own_display = env.displays.get(slice.slice.display);
+    let (true, Ok((own_display, own_dock))) = (waits, own_display) else {
+        let waited = match wait {
+            PhotoWait::Until(until) => Some((now + PHOTO_WAIT).saturating_sub(until)),
+            PhotoWait::Unasked | PhotoWait::Asked => None,
+        };
+        debug!(
+            "edge slice photo not shown: window {id} tucks at once after {waited:?}, photo {photo:?}, access {:?}",
+            *env.access
+        );
+        position.0 = presented;
+        entity_commands
+            .try_insert(slice.slice)
+            .try_remove::<Slide>();
+        return false;
+    };
+    let own = own_display.bounds();
+    let own_footprint = DisplayFootprint::of(own_display, own_dock);
+    let others = env
+        .displays
+        .iter()
+        .filter(|(other, _)| {
+            other.id() != own_display.id() && other.physical_bounds() != own_footprint.bounds
+        })
+        .map(|(other, dock)| DisplayFootprint::of(other, dock))
+        .collect::<Vec<_>>();
+    let out = Out::of(slide);
+    let view = ViewStepContext {
+        own,
+        own_footprint,
+        others: &others,
+    };
+    let (at, moved, stopped) = step_in_view(&slice, (at, to), t, &view, |next| {
+        let next = out.map_or(next, |out| out.beside(moved_out, next, true));
+        env.holds.limit(entity, at, next)
+    });
+    if no_photos && stopped {
+        debug!("edge slice: window {id} reached the edge with no photo and tucks");
+        position.0 = presented;
+        entity_commands
+            .try_insert(slice.slice)
+            .try_remove::<Slide>();
+        return false;
+    }
+    if position.0 != at {
+        position.0 = at;
+    }
+    entity_commands.try_insert(moved);
+    **slide = Slide::Leaving {
+        at,
+        to,
+        slice,
+        wait: match wait {
+            PhotoWait::Unasked => PhotoWait::Asked,
+            PhotoWait::Asked => PhotoWait::Until(now + PHOTO_WAIT),
+            until @ PhotoWait::Until(_) => until,
+        },
+    };
+    debug!(
+        "edge slice photo awaited: window {id} shows at ({}, {})",
+        at.x, at.y
+    );
+    true
+}
+
+struct TuckingStep {
+    at: IVec2,
+    to: IVec2,
+    hold: Hold,
+    slice: EdgeSlice,
+    until: Duration,
+}
+
+fn step_tucking_photo(
+    (entity, id, t): (Entity, WinID, f32),
+    step: TuckingStep,
+    (slide, position, presented, ease): (
+        &mut Mut<'_, Slide>,
+        &mut Mut<'_, Position>,
+        IVec2,
+        &mut Mut<'_, SlideEase>,
+    ),
+    moved_out: &[Out],
+    env: &SlideOutEnv,
+    entity_commands: &mut bevy::ecs::system::EntityCommands,
 ) {
+    let TuckingStep {
+        at,
+        to,
+        hold,
+        slice,
+        until,
+    } = step;
+    if position.0 != presented {
+        position.0 = presented;
+    }
+    let (stepped, arrived) = ease_step(at, to, t);
+    let next = Out::of(slide).map_or(stepped, |out| out.beside(moved_out, stepped, false));
+    let next = env.holds.limit(entity, at, next);
+    let arrived = arrived && next == to;
+    if stepped != at && next == at && !arrived {
+        ease.0.restart();
+    }
+    let moved = env
+        .displays
+        .get(slice.display)
+        .ok()
+        .and_then(|(own, _)| hold.photo(next, own.bounds()))
+        .filter(|moved| !arrived && *moved != slice);
+    if let Some(moved) = moved {
+        entity_commands.try_insert(moved);
+        **slide = Slide::Tucking {
+            at: next,
+            to,
+            hold,
+            slice,
+            until,
+        };
+        debug!(
+            "edge slice photo sliding out: window {id} at ({}, {})",
+            next.x, next.y
+        );
+    } else {
+        // The photo rests as the slice, so a window held beside it goes on from there.
+        **slide = Slide::Tucking {
+            at: to,
+            to,
+            hold,
+            slice,
+            until,
+        };
+        entity_commands.try_insert(slice).try_remove::<Slide>();
+        debug!("edge slice photo tucked: window {id}");
+    }
+}
+
+fn slide_photos_out(mut sliding: Sliding, env: SlideOutEnv, mut commands: Commands) {
     let mut moved_out = Vec::<Out>::new();
-    for (entity, waits) in Out::nearest_first(&sliding, &slices, time.elapsed()) {
+    for (entity, waits) in Out::nearest_first(&sliding, &env.slices, env.time.elapsed()) {
         let Ok((entity, window, mut slide, mut position, presented, _, mut ease)) =
             sliding.get_mut(entity)
         else {
@@ -1347,102 +1563,26 @@ fn slide_photos_out(
         let Ok(mut entity_commands) = commands.get_entity(entity) else {
             continue;
         };
-        match *slide {
+        let contributes_to_moved_out = match *slide {
             Slide::Leaving {
                 at,
                 to,
                 slice,
                 wait,
-            } => {
-                let now = time.elapsed();
-                let photo = slices.photo(id);
-                if photo.is_some_and(|photo| photo.shown().is_some()) {
-                    position.0 = presented.0;
-                    if ease.0.is_finished() {
-                        ease.0.restart();
-                    }
-                    *slide = Slide::Tucking {
-                        at,
-                        to,
-                        hold: slice,
-                        slice: slice.slice,
-                        until: now + LANDING_TIMEOUT,
-                    };
-                    debug!("edge slice photo covers: window {id} tucks under it");
-                    moved_out.extend(Out::of(&slide));
-                    continue;
-                }
-                // After its first step, a slice with no photo on its way does
-                // not show, so it never gets one.
-                let on_its_way = photo.is_some_and(|photo| !matches!(photo, SlicePhoto::Ended));
-                let no_photos = !config.shared_edge_slices();
-                let waits = no_photos
-                    || *access == SliceAccess::On
-                        && match wait {
-                            PhotoWait::Unasked => true,
-                            PhotoWait::Asked => on_its_way,
-                            PhotoWait::Until(until) => now < until && on_its_way,
-                        };
-                let own_display = displays.get(slice.slice.display);
-                let (true, Ok((own_display, own_dock))) = (waits, own_display) else {
-                    let waited = match wait {
-                        PhotoWait::Until(until) => Some((now + PHOTO_WAIT).saturating_sub(until)),
-                        PhotoWait::Unasked | PhotoWait::Asked => None,
-                    };
-                    debug!(
-                        "edge slice photo not shown: window {id} tucks at once after {waited:?}, photo {photo:?}, access {:?}",
-                        *access
-                    );
-                    position.0 = presented.0;
-                    entity_commands
-                        .try_insert(slice.slice)
-                        .try_remove::<Slide>();
-                    continue;
-                };
-                let own = own_display.bounds();
-                let own_footprint = DisplayFootprint::of(own_display, own_dock);
-                let others = displays
-                    .iter()
-                    .filter(|(other, _)| {
-                        other.id() != own_display.id()
-                            && other.physical_bounds() != own_footprint.bounds
-                    })
-                    .map(|(other, dock)| DisplayFootprint::of(other, dock))
-                    .collect::<Vec<_>>();
-                let out = Out::of(&slide);
-                let (at, moved, stopped) =
-                    step_in_view(&slice, at, to, t, own, own_footprint, &others, |next| {
-                        let next = out.map_or(next, |out| out.beside(&moved_out, next, true));
-                        holds.limit(entity, at, next)
-                    });
-                if no_photos && stopped {
-                    debug!("edge slice: window {id} reached the edge with no photo and tucks");
-                    position.0 = presented.0;
-                    entity_commands
-                        .try_insert(slice.slice)
-                        .try_remove::<Slide>();
-                    continue;
-                }
-                if position.0 != at {
-                    position.0 = at;
-                }
-                entity_commands.try_insert(moved);
-                *slide = Slide::Leaving {
+            } => step_leaving_photo(
+                (entity, id, t),
+                LeavingStep {
                     at,
                     to,
                     slice,
-                    wait: match wait {
-                        PhotoWait::Unasked => PhotoWait::Asked,
-                        PhotoWait::Asked => PhotoWait::Until(now + PHOTO_WAIT),
-                        until @ PhotoWait::Until(_) => until,
-                    },
-                };
-                debug!(
-                    "edge slice photo awaited: window {id} shows at ({}, {})",
-                    at.x, at.y
-                );
-            }
-            Slide::Tucking { .. } if waits => {}
+                    wait,
+                },
+                (&mut slide, &mut position, presented.0, &mut ease),
+                &moved_out,
+                &env,
+                &mut entity_commands,
+            ),
+            Slide::Tucking { .. } if waits => true,
             Slide::Tucking {
                 at,
                 to,
@@ -1450,52 +1590,27 @@ fn slide_photos_out(
                 slice,
                 until,
             } => {
-                if position.0 != presented.0 {
-                    position.0 = presented.0;
-                }
-                let (stepped, arrived) = ease_step(at, to, t);
-                let next =
-                    Out::of(&slide).map_or(stepped, |out| out.beside(&moved_out, stepped, false));
-                let next = holds.limit(entity, at, next);
-                let arrived = arrived && next == to;
-                if stepped != at && next == at && !arrived {
-                    ease.0.restart();
-                }
-                let moved = displays
-                    .get(slice.display)
-                    .ok()
-                    .and_then(|(own, _)| hold.photo(next, own.bounds()))
-                    .filter(|moved| !arrived && *moved != slice);
-                if let Some(moved) = moved {
-                    entity_commands.try_insert(moved);
-                    *slide = Slide::Tucking {
-                        at: next,
+                step_tucking_photo(
+                    (entity, id, t),
+                    TuckingStep {
+                        at,
                         to,
                         hold,
                         slice,
                         until,
-                    };
-                    debug!(
-                        "edge slice photo sliding out: window {id} at ({}, {})",
-                        next.x, next.y
-                    );
-                } else {
-                    // The photo rests as the slice, so a window held beside it
-                    // goes on from there.
-                    *slide = Slide::Tucking {
-                        at: to,
-                        to,
-                        hold,
-                        slice,
-                        until,
-                    };
-                    entity_commands.try_insert(slice).try_remove::<Slide>();
-                    debug!("edge slice photo tucked: window {id}");
-                }
+                    },
+                    (&mut slide, &mut position, presented.0, &mut ease),
+                    &moved_out,
+                    &env,
+                    &mut entity_commands,
+                );
+                true
             }
-            Slide::Moving { .. } | Slide::Landing { .. } => {}
+            Slide::Moving { .. } | Slide::Landing { .. } => true,
+        };
+        if contributes_to_moved_out {
+            moved_out.extend(Out::of(&slide));
         }
-        moved_out.extend(Out::of(&slide));
     }
 }
 
@@ -1595,30 +1710,28 @@ impl Out {
     }
 }
 
-/// One step of the row's ease for a window at `at` heading for `to`, where
-/// it shows `slice`, on the display with bounds `own` and `own_footprint`,
-/// among the neighboring displays `others`. Stays at `at` when the step would
-/// put the window on another display by point area or backing-pixel area.
-/// Returns where the window is, with its slice there, and whether the step
-/// stopped because of that.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
-fn step_in_view(
-    slice: &Hold,
-    at: IVec2,
-    to: IVec2,
-    t: f32,
+struct ViewStepContext<'a> {
     own: IRect,
     own_footprint: DisplayFootprint,
-    others: &[DisplayFootprint],
+    others: &'a [DisplayFootprint],
+}
+
+/// One step of the row's ease for a window at `at` heading for `to`, where
+/// it shows `slice`, on the display described by `view`. Stays at `at` when
+/// the step would put the window on another display by point area or
+/// backing-pixel area. Returns where the window is, with its slice there,
+/// and whether the step stopped because of that.
+fn step_in_view(
+    slice: &Hold,
+    (at, to): (IVec2, IVec2),
+    t: f32,
+    view: &ViewStepContext<'_>,
     held: impl Fn(IVec2) -> IVec2,
 ) -> (IVec2, EdgeSlice, bool) {
     let shows_at = |origin: IVec2| {
         slice
-            .photo(origin, own)
-            .filter(|moved| !lies_mostly_elsewhere(moved.shown(), own_footprint, others))
+            .photo(origin, view.own)
+            .filter(|moved| !lies_mostly_elsewhere(moved.shown(), view.own_footprint, view.others))
     };
     let (next, _) = ease_step(at, to, t);
     let next = held(next);

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
-use paneru_types::types::state::Frame;
+use paneru_types::types::state::{Frame, WindowPresence};
 use paneru_types::types::windowset::{
     ColumnSet, DisplaySet, LayoutOp, RelativeRect, WindowRec, WindowSet, WorkspaceSet,
 };
@@ -24,8 +24,10 @@ fn base_window_set() -> WindowSet {
         }),
         floating: false,
         managed: true,
-        visible: true,
-        focused: id == 1,
+        presence: WindowPresence {
+            visible: true,
+            focused: id == 1,
+        },
     };
     let ws1 = WorkspaceSet {
         number: 1,

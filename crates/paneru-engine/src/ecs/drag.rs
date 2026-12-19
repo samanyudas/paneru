@@ -32,7 +32,7 @@ use bevy::ecs::schedule::common_conditions::{
     not, on_message, resource_changed, resource_exists, resource_exists_and_changed,
 };
 use bevy::ecs::schedule::{IntoScheduleConfigs as _, SystemCondition as _};
-use bevy::ecs::system::{Commands, NonSendMut, Query, Res, ResMut};
+use bevy::ecs::system::{Commands, NonSendMut, Query, Res, ResMut, SystemParam};
 use bevy::math::{BVec2, IRect, IVec2};
 use bevy::time::Time;
 use objc2_core_graphics::CGDirectDisplayID;
@@ -1386,44 +1386,35 @@ fn poll_pressed_window(
     }
 }
 
+#[derive(SystemParam)]
+pub(super) struct DragEventEnv<'w, 's> {
+    state: ResMut<'w, DragState>,
+    time: Res<'w, Time>,
+    window_manager: Res<'w, WindowManager>,
+    windows: WindowInfo<'w, 's>,
+    placements: Placements<'w, 's>,
+    presented: Presented<'w, 's>,
+    moves: DisplayMoves<'w, 's>,
+    config: Res<'w, Config>,
+    native: ResMut<'w, NativeMembership>,
+    undo: ResMut<'w, DropUndo>,
+    dropped: ResMut<'w, tiling::DroppedWindow>,
+    resize: Res<'w, PointerResize>,
+}
+
 /// Feeds mouse and window events to [`step`] and applies the drops it asks
 /// for.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
 pub(super) fn drag_events(
     mut messages: MessageReader<Event>,
-    mut state: ResMut<DragState>,
-    time: Res<Time>,
-    window_manager: Res<WindowManager>,
-    windows: WindowInfo,
-    mut placements: Placements,
-    presented: Presented,
-    mut moves: DisplayMoves,
-    config: Res<Config>,
-    mut native: ResMut<NativeMembership>,
-    mut undo: ResMut<DropUndo>,
-    mut dropped: ResMut<tiling::DroppedWindow>,
-    resize: Res<PointerResize>,
+    mut env: DragEventEnv,
     mut commands: Commands,
 ) {
-    let now = time.elapsed();
+    let now = env.time.elapsed();
     for event in messages.read() {
-        let Some(input) = drag_input(
-            event,
-            &state,
-            &resize,
-            now,
-            &window_manager,
-            &windows,
-            &moves,
-            &presented,
-            &placements,
-        ) else {
+        let Some(input) = drag_input(event, now, &env) else {
             continue;
         };
-        if *state == DragState::Idle && !matches!(input, DragInput::Down { .. }) {
+        if *env.state == DragState::Idle && !matches!(input, DragInput::Down { .. }) {
             continue;
         }
 
@@ -1433,21 +1424,21 @@ pub(super) fn drag_events(
                 let snapshot = snapshot.get_or_init(|| {
                     snapshot_of(
                         dragged,
-                        &moves,
+                        &env.moves,
                         |entity| {
-                            placements
+                            env.placements
                                 .get(entity)
                                 .ok()
                                 .map(|(position, bounds)| (position.0, bounds.0))
                         },
-                        &config,
+                        &env.config,
                     )
                 });
                 hit_test(snapshot, dragged, pointer, |id| {
-                    stack_limit(snapshot, id, &config)
+                    stack_limit(snapshot, id, &env.config)
                 })
             };
-            step(state.clone(), input, now, &hit)
+            step(env.state.clone(), input, now, &hit)
         };
         let accepted_press = matches!(
             input,
@@ -1458,51 +1449,59 @@ pub(super) fn drag_events(
         ) && matches!(next, DragState::Pressed(_));
         let confirmed_drag = next.is_dragging();
         if effects.is_empty() {
-            restore_ended_hold(&state, &next, &moves, &mut placements);
+            restore_ended_hold(&env.state, &next, &env.moves, &mut env.placements);
         }
         // Written only when it differs, so a drag held still does not
         // count as a change and rebuild the feedback.
-        state.set_if_neq(next);
+        env.state.set_if_neq(next);
         if confirmed_drag {
-            undo.clear();
+            env.undo.clear();
         }
         if accepted_press {
-            undo.drag_strip = None;
+            env.undo.drag_strip = None;
         }
-        if let Some(held) = state.held_window()
-            && undo.drag_strip.is_none_or(|(w, ..)| w != held)
+        if let Some(held) = env.state.held_window()
+            && env.undo.drag_strip.is_none_or(|(w, ..)| w != held)
         {
-            undo.drag_strip = moves
+            env.undo.drag_strip = env
+                .moves
                 .strips
                 .iter()
                 .find(|(_, strip, _, _, _)| strip.contains(held))
                 .map(|(strip, _, position, _, _)| (held, strip, position.0));
-        } else if effects.is_empty() && !state.holds_window() {
-            undo.drag_strip = None;
+        } else if effects.is_empty() && !env.state.holds_window() {
+            env.undo.drag_strip = None;
         }
 
         for DragEffect::Drop { window, target } in effects {
             debug!("dropping {window} at {target:?}");
-            let focused = windows.get(window).is_ok_and(|(_, _, _, focused)| focused);
-            let drag_strip = undo.drag_strip.take();
-            undo.pending = undo_for(window, target, now, drag_strip, &moves, &placements);
-            undo.fresh = undo.pending.is_some();
-            if let Ok((_, bounds)) = placements.get(window) {
-                dropped.dropped(window, bounds.0, now + TILED_DROP_WINDOW);
+            let focused = env
+                .windows
+                .get(window)
+                .is_ok_and(|(_, _, _, focused)| focused);
+            let drag_strip = env.undo.drag_strip.take();
+            env.undo.pending =
+                undo_for(window, target, now, drag_strip, &env.moves, &env.placements);
+            env.undo.fresh = env.undo.pending.is_some();
+            if let Ok((_, bounds)) = env.placements.get(window) {
+                env.dropped
+                    .dropped(window, bounds.0, now + TILED_DROP_WINDOW);
             }
-            let carried = carried_off(window, target, &windows, &moves);
+            let carried = carried_off(window, target, &env.windows, &env.moves);
             apply_drop(
-                window,
-                target,
-                focused,
-                carried,
-                &mut moves,
-                &mut placements,
+                DropSpec {
+                    window,
+                    target,
+                    focused,
+                    carried,
+                },
+                &mut env.moves,
+                &mut env.placements,
                 &mut commands,
-                &mut native,
+                &mut env.native,
             );
-            if let Some(pending) = undo.pending.as_mut()
-                && let Ok((_, strip, ..)) = moves.strips.get(pending.strip)
+            if let Some(pending) = env.undo.pending.as_mut()
+                && let Ok((_, strip, ..)) = env.moves.strips.get(pending.strip)
             {
                 pending.after_layout = strip.clone();
             }
@@ -1511,32 +1510,18 @@ pub(super) fn drag_events(
 }
 
 /// The drag input `event` makes, if it makes one.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
-fn drag_input(
-    event: &Event,
-    state: &DragState,
-    resize: &PointerResize,
-    now: Duration,
-    window_manager: &WindowManager,
-    windows: &WindowInfo,
-    moves: &DisplayMoves,
-    presented: &Presented,
-    placements: &Placements,
-) -> Option<DragInput> {
+fn drag_input(event: &Event, now: Duration, env: &DragEventEnv) -> Option<DragInput> {
     let find = |window_id| {
-        windows
+        env.windows
             .iter()
             .find(|(_, window, _, _)| window.id() == window_id)
     };
     // macOS may report either tab of a native tab group as the one that
     // moved, so a move of any tab counts as a move of the pressed one.
-    let pressed_tab = |entity: Entity| match state {
+    let pressed_tab = |entity: Entity| match &*env.state {
         DragState::Pressed(press) | DragState::Released { press, .. }
             if press.window != entity
-                && moves.strips.iter().any(|(_, strip, _, _, _)| {
+                && env.moves.strips.iter().any(|(_, strip, _, _, _)| {
                     strip
                         .tab_group(press.window)
                         .is_some_and(|group| group.contains(&entity))
@@ -1564,17 +1549,22 @@ fn drag_input(
                 // The window the tap saw under the press, because by now the
                 // pressed window may have moved off the point.
                 let on_top = window_id.and_then(find).or_else(|| {
-                    window_manager
+                    env.window_manager
                         .find_window_at_point(point)
                         .ok()
                         .and_then(find)
                 });
-                pressed_window(origin_from(*point), on_top, moves, presented, placements).map(
-                    |window| PressedWindow {
-                        on_resize_edge: resize.resizes(window.entity, now),
-                        ..window
-                    },
+                pressed_window(
+                    origin_from(*point),
+                    on_top,
+                    &env.moves,
+                    &env.presented,
+                    &env.placements,
                 )
+                .map(|window| PressedWindow {
+                    on_resize_edge: env.resize.resizes(window.entity, now),
+                    ..window
+                })
             };
             DragInput::Down {
                 point: origin_from(*point),
@@ -1697,33 +1687,33 @@ fn pressed_window(
     slots.first().copied().map(tiled)
 }
 
+#[derive(SystemParam)]
+pub(super) struct DragWatchdogEnv<'w, 's> {
+    state: ResMut<'w, DragState>,
+    time: Res<'w, Time>,
+    window_manager: Res<'w, WindowManager>,
+    windows: WindowInfo<'w, 's>,
+    placements: Placements<'w, 's>,
+    moves: DisplayMoves<'w, 's>,
+    native: ResMut<'w, NativeMembership>,
+    dropped: ResMut<'w, tiling::DroppedWindow>,
+}
+
 /// Ends a press or drag the tap never saw end: the button reads as up, or
 /// nothing has come for a long time, or the window it holds is gone. A
 /// lost release would otherwise keep [`DragState::holds_window`] true and
 /// stop every later focus from centering its window.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
-pub(super) fn drag_watchdog(
-    mut state: ResMut<DragState>,
-    time: Res<Time>,
-    window_manager: Res<WindowManager>,
-    windows: WindowInfo,
-    mut placements: Placements,
-    mut moves: DisplayMoves,
-    mut native: ResMut<NativeMembership>,
-    mut dropped: ResMut<tiling::DroppedWindow>,
-    mut commands: Commands,
-) {
-    let Some(window) = state.window() else {
+pub(super) fn drag_watchdog(mut env: DragWatchdogEnv, mut commands: Commands) {
+    let Some(window) = env.state.window() else {
         return;
     };
-    let gone = windows
+    let gone = env
+        .windows
         .get(window)
         .ok()
         .is_none_or(|(_, _, unmanaged, _)| unmanaged.is_some())
-        || !moves
+        || !env
+            .moves
             .strips
             .iter()
             .any(|(_, strip, _, _, _)| strip.contains(window));
@@ -1731,31 +1721,37 @@ pub(super) fn drag_watchdog(
         DragInput::WindowGone { window }
     } else {
         DragInput::Tick {
-            button_down: window_manager.left_button_down(),
+            button_down: env.window_manager.left_button_down(),
         }
     };
     // Neither input asks where the pointer is.
     let home = |_, _| DropTarget::Home;
-    let (next, effects) = step(state.clone(), input, time.elapsed(), &home);
+    let (next, effects) = step(env.state.clone(), input, env.time.elapsed(), &home);
     if effects.is_empty() {
-        restore_ended_hold(&state, &next, &moves, &mut placements);
+        restore_ended_hold(&env.state, &next, &env.moves, &mut env.placements);
     }
-    state.set_if_neq(next);
+    env.state.set_if_neq(next);
     for DragEffect::Drop { window, target } in effects {
-        let focused = windows.get(window).is_ok_and(|(_, _, _, focused)| focused);
-        if let Ok((_, bounds)) = placements.get(window) {
-            dropped.dropped(window, bounds.0, time.elapsed() + TILED_DROP_WINDOW);
+        let focused = env
+            .windows
+            .get(window)
+            .is_ok_and(|(_, _, _, focused)| focused);
+        if let Ok((_, bounds)) = env.placements.get(window) {
+            env.dropped
+                .dropped(window, bounds.0, env.time.elapsed() + TILED_DROP_WINDOW);
         }
-        let carried = carried_off(window, target, &windows, &moves);
+        let carried = carried_off(window, target, &env.windows, &env.moves);
         apply_drop(
-            window,
-            target,
-            focused,
-            carried,
-            &mut moves,
-            &mut placements,
+            DropSpec {
+                window,
+                target,
+                focused,
+                carried,
+            },
+            &mut env.moves,
+            &mut env.placements,
             &mut commands,
-            &mut native,
+            &mut env.native,
         );
     }
 }
@@ -2136,62 +2132,84 @@ fn snapshot_drop_undo(
     }
 }
 
+#[derive(SystemParam)]
+pub(super) struct UndoDropEnv<'w, 's> {
+    undo: ResMut<'w, DropUndo>,
+    drag_state: Res<'w, DragState>,
+    time: Res<'w, Time>,
+    tiles: Query<'w, 's, &'static NativeResizeStart>,
+    strips: Query<
+        'w,
+        's,
+        (
+            &'static mut LayoutStrip,
+            &'static mut Position,
+            &'static ChildOf,
+        ),
+        Without<Window>,
+    >,
+    displays: Query<'w, 's, (&'static Display, Option<&'static DockPosition>)>,
+    config: Res<'w, Config>,
+    placements: Placements<'w, 's>,
+    window_state: UndoWindowState<'w, 's>,
+}
+
 /// Undoes a drop when macOS tiles the dropped window instead: the strip and
 /// its sizes go back to how they were before the drop, and the window keeps
 /// focus.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
-pub(super) fn undo_tiled_drop(
-    mut undo: ResMut<DropUndo>,
-    drag_state: Res<DragState>,
-    time: Res<Time>,
-    tiles: Query<&NativeResizeStart>,
-    mut strips: Query<(&mut LayoutStrip, &mut Position, &ChildOf), Without<Window>>,
-    displays: Query<(&Display, Option<&DockPosition>)>,
-    config: Res<Config>,
-    mut placements: Placements,
-    window_state: UndoWindowState,
-    mut commands: Commands,
-) {
-    if drag_state.is_dragging() {
-        undo.clear();
+pub(super) fn undo_tiled_drop(mut env: UndoDropEnv, mut commands: Commands) {
+    if env.drag_state.is_dragging() {
+        env.undo.clear();
         return;
     }
-    if std::mem::take(&mut undo.fresh) {
+    if std::mem::take(&mut env.undo.fresh) {
         return;
     }
-    let Some(pending) = undo.pending.as_mut() else {
+    let Some(pending) = env.undo.pending.as_mut() else {
         return;
     };
-    let strip_changed = strips
+    let strip_changed = env
+        .strips
         .get(pending.strip)
         .ok()
-        .is_none_or(|(current, ..)| !pending.matches_strip(current, &placements, &window_state));
+        .is_none_or(|(current, ..)| {
+            !pending.matches_strip(current, &env.placements, &env.window_state)
+        });
     if strip_changed {
-        undo.clear();
+        env.undo.clear();
         return;
     }
-    let start = tiles.get(pending.window).ok().copied();
+    let start = env.tiles.get(pending.window).ok().copied();
     let restoring = start.is_some_and(|start| {
         start.restores_tile()
-            && (pending.qualified || time.elapsed() <= pending.until || start.snap_candidate())
+            && (pending.qualified || env.time.elapsed() <= pending.until || start.snap_candidate())
     });
     if restoring {
         pending.qualified = true;
     }
-    if drag_state.holds_window() {
+    if env.drag_state.holds_window() {
         return;
     }
     if !pending.qualified {
         let observing_candidate = start.is_some_and(|start| start.observing_snap_candidate());
-        if time.elapsed() > pending.until && !observing_candidate {
-            undo.clear();
+        if env.time.elapsed() > pending.until && !observing_candidate {
+            env.undo.clear();
         }
         return;
     }
-    let Some(Undo {
+    let Some(undone) = env.undo.pending.take() else {
+        return;
+    };
+    restore_undone_drop(undone, start, &mut env, &mut commands);
+}
+
+fn restore_undone_drop(
+    undone: Undo,
+    start: Option<NativeResizeStart>,
+    env: &mut UndoDropEnv,
+    commands: &mut Commands,
+) {
+    let Undo {
         window,
         strip,
         layout,
@@ -2199,11 +2217,8 @@ pub(super) fn undo_tiled_drop(
         layout_position,
         strip_position,
         ..
-    }) = undo.pending.take()
-    else {
-        return;
-    };
-    let Ok((mut current, mut current_strip_pos, parent)) = strips.get_mut(strip) else {
+    } = undone;
+    let Ok((mut current, mut current_strip_pos, parent)) = env.strips.get_mut(strip) else {
         return;
     };
     // A window that came or went meanwhile would be lost or doubled.
@@ -2217,7 +2232,7 @@ pub(super) fn undo_tiled_drop(
     *current = layout;
     let mut home = None;
     for (entity, size) in sizes {
-        if let Ok((mut position, mut bounds)) = placements.get_mut(entity) {
+        if let Ok((mut position, mut bounds)) = env.placements.get_mut(entity) {
             bounds.0 = size;
             position.set_changed();
         }
@@ -2229,11 +2244,11 @@ pub(super) fn undo_tiled_drop(
     // that macOS finishes after the undo still goes back there.
     if let Some(size) = home {
         let restored_strip =
-            displays
+            env.displays
                 .get(parent.parent())
                 .ok()
                 .map_or(strip_position, |(display, dock)| {
-                    let viewport = display.actual_display_bounds(dock, &config);
+                    let viewport = display.actual_display_bounds(dock, &env.config);
                     origin_exposing(layout_position, size, strip_position, viewport)
                 });
         if current_strip_pos.0 != restored_strip {
@@ -2289,23 +2304,70 @@ fn carried_off(
         .is_some_and(|(_, display, _, _)| Some(display.id()) != destination)
 }
 
-/// Moves `window` to `target` in its strip, then sends it to its slot, which
-/// is its old one for [`DropTarget::Home`] and a refusal. `carried` says that
-/// macOS had moved the window off the display the drop puts it on.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
-fn apply_drop(
+struct DropSpec {
     window: Entity,
     target: DropTarget,
     focused: bool,
     carried: bool,
+}
+
+fn apply_cross_display_drop(
+    window: Entity,
+    (display, placement, carried): (CGDirectDisplayID, Placement, bool),
     moves: &mut DisplayMoves,
     placements: &mut Placements,
     commands: &mut Commands,
     native: &mut NativeMembership,
 ) {
+    let size = placements.get(window).ok().map(|(_, bounds)| bounds.0);
+    let transfer = size.and_then(|size| {
+        moves.move_to_display(
+            window,
+            display,
+            placement,
+            size,
+            |entity| {
+                placements.get(entity).ok().map(|(position, bounds)| {
+                    IRect::from_corners(position.0, position.0 + bounds.0)
+                })
+            },
+            commands,
+        )
+    });
+    if let Some(transfer) = transfer {
+        tiling::supersede_native_resize(&transfer.members, commands);
+        restore_drop_members(&transfer.members, placements);
+        native.placed(transfer.members, transfer.maximized, carried);
+    } else if let Some((_, strip, _, _, _)) = moves
+        .strips
+        .iter()
+        .find(|(_, strip, _, _, _)| strip.contains(window))
+    {
+        let members = strip.tab_group(window).unwrap_or_else(|| vec![window]);
+        restore_drop_members(&members, placements);
+        native.placed(members, None, carried);
+    }
+    commands.ensure_visible(window);
+    commands.focus_entity(window, false);
+}
+
+/// Moves `drop.window` to `drop.target` in its strip, then sends it to its
+/// slot, which is its old one for [`DropTarget::Home`] and a refusal.
+/// `drop.carried` says that macOS had moved the window off the display the
+/// drop puts it on.
+fn apply_drop(
+    drop: DropSpec,
+    moves: &mut DisplayMoves,
+    placements: &mut Placements,
+    commands: &mut Commands,
+    native: &mut NativeMembership,
+) {
+    let DropSpec {
+        window,
+        target,
+        focused,
+        carried,
+    } = drop;
     restore_joined_column(window, target, moves, placements, commands);
     let Some((source, _, _, source_display, _)) = moves
         .strips
@@ -2330,36 +2392,14 @@ fn apply_drop(
             .get(source_display)
             .is_ok_and(|(_, source, _, _)| source.id() != display)
     {
-        let size = placements.get(window).ok().map(|(_, bounds)| bounds.0);
-        let transfer = size.and_then(|size| {
-            moves.move_to_display(
-                window,
-                display,
-                placement,
-                size,
-                |entity| {
-                    placements.get(entity).ok().map(|(position, bounds)| {
-                        IRect::from_corners(position.0, position.0 + bounds.0)
-                    })
-                },
-                commands,
-            )
-        });
-        if let Some(transfer) = transfer {
-            tiling::supersede_native_resize(&transfer.members, commands);
-            restore_drop_members(&transfer.members, placements);
-            native.placed(transfer.members, transfer.maximized, carried);
-        } else if let Some((_, strip, _, _, _)) = moves
-            .strips
-            .iter()
-            .find(|(_, strip, _, _, _)| strip.contains(window))
-        {
-            let members = strip.tab_group(window).unwrap_or_else(|| vec![window]);
-            restore_drop_members(&members, placements);
-            native.placed(members, None, carried);
-        }
-        commands.ensure_visible(window);
-        commands.focus_entity(window, false);
+        apply_cross_display_drop(
+            window,
+            (display, placement, carried),
+            moves,
+            placements,
+            commands,
+            native,
+        );
         return;
     }
     let Ok((_, mut strip, _, _, _)) = moves.strips.get_mut(source) else {

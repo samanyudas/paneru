@@ -108,16 +108,118 @@ pub struct WindowSpawnPayload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotMarshallable;
 
+fn convert_window_event(event: &Event) -> Result<LuaEvent, NotMarshallable> {
+    use Event as E;
+    use LuaEvent as L;
+
+    Ok(match event {
+        E::WindowSpawned {
+            window_id,
+            pid,
+            app_name,
+            bundle_id,
+            title,
+            role,
+            subrole,
+            frame,
+            floating,
+            managed,
+        } => L::WindowSpawned(WindowSpawnPayload {
+            window_id: *window_id,
+            pid: *pid,
+            app_name: app_name.clone(),
+            bundle_id: bundle_id.clone(),
+            title: title.clone(),
+            role: role.clone(),
+            subrole: subrole.clone(),
+            frame: *frame,
+            floating: *floating,
+            managed: *managed,
+        }),
+        E::WindowDestroyed { window_id, .. } => L::WindowDestroyed {
+            window_id: *window_id,
+        },
+        E::WindowFocused { window_id } => L::WindowFocused {
+            window_id: *window_id,
+        },
+        E::WindowMoved { window_id } => L::WindowMoved {
+            window_id: *window_id,
+        },
+        E::WindowResized { window_id } => L::WindowResized {
+            window_id: *window_id,
+        },
+        E::WindowMinimized { window_id } => L::WindowMinimized {
+            window_id: *window_id,
+        },
+        E::WindowDeminimized { window_id } => L::WindowDeminimized {
+            window_id: *window_id,
+        },
+        E::WindowTitleChanged { window_id } => L::WindowTitleChanged {
+            window_id: *window_id,
+        },
+        E::MenuOpened { window_id } => L::MenuOpened {
+            window_id: *window_id,
+        },
+        E::MenuClosed { window_id } => L::MenuClosed {
+            window_id: *window_id,
+        },
+        _ => return Err(NotMarshallable),
+    })
+}
+
+fn convert_space_or_display_event(event: &Event) -> Result<LuaEvent, NotMarshallable> {
+    use Event as E;
+    use LuaEvent as L;
+
+    Ok(match event {
+        E::SpaceCreated { space_id } => L::SpaceCreated {
+            space_id: *space_id,
+        },
+        E::SpaceDestroyed { space_id } => L::SpaceDestroyed {
+            space_id: *space_id,
+        },
+        E::SpaceChanged => L::SpaceChanged,
+        E::DisplayAdded { display_id } => L::DisplayAdded {
+            display_id: *display_id,
+        },
+        E::DisplayRemoved { display_id } => L::DisplayRemoved {
+            display_id: *display_id,
+        },
+        E::DisplayMoved { display_id } => L::DisplayMoved {
+            display_id: *display_id,
+        },
+        E::DisplayResized { display_id } => L::DisplayResized {
+            display_id: *display_id,
+        },
+        E::DisplayConfigured { display_id } => L::DisplayConfigured {
+            display_id: *display_id,
+        },
+        E::DisplayChanged => L::DisplayChanged,
+        E::DockDidChangePref { msg } => L::DockDidChangePref {
+            message: msg.clone(),
+        },
+        E::DockDidRestart { msg } => L::DockDidRestart {
+            message: msg.clone(),
+        },
+        E::MenuBarHiddenChanged { msg } => L::MenuBarHiddenChanged {
+            message: msg.clone(),
+        },
+        E::SystemWoke { msg } => L::SystemWoke {
+            message: msg.clone(),
+        },
+        _ => return Err(NotMarshallable),
+    })
+}
+
 impl TryFrom<&Event> for LuaEvent {
     type Error = NotMarshallable;
 
     /// Exhaustive on purpose: a new [`Event`] variant must decide here whether
     /// scripts can see it.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "sequential state-machine or test logic kept cohesive in one function"
-    )]
     fn try_from(event: &Event) -> Result<Self, Self::Error> {
+        use Event as E;
+        use LuaEvent as L;
+
         let mouse = |point: &objc2_core_foundation::CGPoint, modifiers: Modifiers| MousePayload {
             x: point.x,
             y: point.y,
@@ -125,154 +227,86 @@ impl TryFrom<&Event> for LuaEvent {
         };
 
         Ok(match event {
-            Event::Exit => LuaEvent::Exit,
-            Event::ProcessesLoaded => LuaEvent::ProcessesLoaded,
+            E::Exit => L::Exit,
+            E::ProcessesLoaded => L::ProcessesLoaded,
+            E::ApplicationActivated { pid } => L::ApplicationActivated { pid: *pid },
+            E::ApplicationDeactivated { pid } => L::ApplicationDeactivated { pid: *pid },
+            E::ApplicationVisible { pid } => L::ApplicationVisible { pid: *pid },
+            E::ApplicationHidden { pid } => L::ApplicationHidden { pid: *pid },
 
-            Event::ApplicationActivated { pid } => LuaEvent::ApplicationActivated { pid: *pid },
-            Event::ApplicationDeactivated { pid } => LuaEvent::ApplicationDeactivated { pid: *pid },
-            Event::ApplicationVisible { pid } => LuaEvent::ApplicationVisible { pid: *pid },
-            Event::ApplicationHidden { pid } => LuaEvent::ApplicationHidden { pid: *pid },
+            E::WindowSpawned { .. }
+            | E::WindowDestroyed { .. }
+            | E::WindowFocused { .. }
+            | E::WindowMoved { .. }
+            | E::WindowResized { .. }
+            | E::WindowMinimized { .. }
+            | E::WindowDeminimized { .. }
+            | E::WindowTitleChanged { .. }
+            | E::MenuOpened { .. }
+            | E::MenuClosed { .. } => return convert_window_event(event),
 
-            Event::WindowSpawned {
-                window_id,
-                pid,
-                app_name,
-                bundle_id,
-                title,
-                role,
-                subrole,
-                frame,
-                floating,
-                managed,
-            } => LuaEvent::WindowSpawned(WindowSpawnPayload {
-                window_id: *window_id,
-                pid: *pid,
-                app_name: app_name.clone(),
-                bundle_id: bundle_id.clone(),
-                title: title.clone(),
-                role: role.clone(),
-                subrole: subrole.clone(),
-                frame: *frame,
-                floating: *floating,
-                managed: *managed,
-            }),
-            Event::WindowDestroyed { window_id, .. } => LuaEvent::WindowDestroyed {
-                window_id: *window_id,
-            },
-            Event::WindowFocused { window_id } => LuaEvent::WindowFocused {
-                window_id: *window_id,
-            },
-            Event::WindowMoved { window_id } => LuaEvent::WindowMoved {
-                window_id: *window_id,
-            },
-            Event::WindowResized { window_id } => LuaEvent::WindowResized {
-                window_id: *window_id,
-            },
-            Event::WindowMinimized { window_id } => LuaEvent::WindowMinimized {
-                window_id: *window_id,
-            },
-            Event::WindowDeminimized { window_id } => LuaEvent::WindowDeminimized {
-                window_id: *window_id,
-            },
-            Event::WindowTitleChanged { window_id } => LuaEvent::WindowTitleChanged {
-                window_id: *window_id,
-            },
-
-            Event::MouseDown {
+            E::MouseDown {
                 point, modifiers, ..
-            } => LuaEvent::MouseDown(mouse(point, *modifiers)),
-            Event::MouseUp {
+            } => L::MouseDown(mouse(point, *modifiers)),
+            E::MouseUp {
                 point, modifiers, ..
-            } => LuaEvent::MouseUp(mouse(point, *modifiers)),
-            Event::MouseDragged {
+            } => L::MouseUp(mouse(point, *modifiers)),
+            E::MouseDragged {
                 point, modifiers, ..
-            } => LuaEvent::MouseDragged(mouse(point, *modifiers)),
-            Event::MouseMoved {
+            } => L::MouseDragged(mouse(point, *modifiers)),
+            E::MouseMoved {
                 point, modifiers, ..
-            } => LuaEvent::MouseMoved(mouse(point, *modifiers)),
-
-            Event::Swipe { delta, fingers, .. } => LuaEvent::Swipe {
+            } => L::MouseMoved(mouse(point, *modifiers)),
+            E::Swipe { delta, fingers, .. } => L::Swipe {
                 delta: *delta,
                 fingers: *fingers,
             },
-            Event::VerticalSwipe { delta, fingers } => LuaEvent::VerticalSwipe {
+            E::VerticalSwipe { delta, fingers } => L::VerticalSwipe {
                 delta: *delta,
                 fingers: *fingers,
             },
-            Event::VerticalScrollTick { delta } => LuaEvent::VerticalScrollTick { delta: *delta },
-            Event::Scroll { delta } => LuaEvent::Scroll { delta: *delta },
-            Event::TouchpadDown => LuaEvent::TouchpadDown,
-            Event::TouchpadUp => LuaEvent::TouchpadUp,
+            E::VerticalScrollTick { delta } => L::VerticalScrollTick { delta: *delta },
+            E::Scroll { delta } => L::Scroll { delta: *delta },
+            E::TouchpadDown => L::TouchpadDown,
+            E::TouchpadUp => L::TouchpadUp,
 
-            Event::SpaceCreated { space_id } => LuaEvent::SpaceCreated {
-                space_id: *space_id,
-            },
-            Event::SpaceDestroyed { space_id } => LuaEvent::SpaceDestroyed {
-                space_id: *space_id,
-            },
-            Event::SpaceChanged => LuaEvent::SpaceChanged,
+            E::SpaceCreated { .. }
+            | E::SpaceDestroyed { .. }
+            | E::SpaceChanged
+            | E::DisplayAdded { .. }
+            | E::DisplayRemoved { .. }
+            | E::DisplayMoved { .. }
+            | E::DisplayResized { .. }
+            | E::DisplayConfigured { .. }
+            | E::DisplayChanged
+            | E::DockDidChangePref { .. }
+            | E::DockDidRestart { .. }
+            | E::MenuBarHiddenChanged { .. }
+            | E::SystemWoke { .. } => return convert_space_or_display_event(event),
 
-            Event::DisplayAdded { display_id } => LuaEvent::DisplayAdded {
-                display_id: *display_id,
-            },
-            Event::DisplayRemoved { display_id } => LuaEvent::DisplayRemoved {
-                display_id: *display_id,
-            },
-            Event::DisplayMoved { display_id } => LuaEvent::DisplayMoved {
-                display_id: *display_id,
-            },
-            Event::DisplayResized { display_id } => LuaEvent::DisplayResized {
-                display_id: *display_id,
-            },
-            Event::DisplayConfigured { display_id } => LuaEvent::DisplayConfigured {
-                display_id: *display_id,
-            },
-            Event::DisplayChanged => LuaEvent::DisplayChanged,
-
-            Event::MissionControlShowAllWindows => LuaEvent::MissionControlShowAllWindows,
-            Event::MissionControlShowFrontWindows => LuaEvent::MissionControlShowFrontWindows,
-            Event::MissionControlShowDesktop => LuaEvent::MissionControlShowDesktop,
-            Event::MissionControlExit => LuaEvent::MissionControlExit,
-
-            Event::MenuOpened { window_id } => LuaEvent::MenuOpened {
-                window_id: *window_id,
-            },
-            Event::MenuClosed { window_id } => LuaEvent::MenuClosed {
-                window_id: *window_id,
-            },
-
-            Event::DockDidChangePref { msg } => LuaEvent::DockDidChangePref {
-                message: msg.clone(),
-            },
-            Event::DockDidRestart { msg } => LuaEvent::DockDidRestart {
-                message: msg.clone(),
-            },
-            Event::MenuBarHiddenChanged { msg } => LuaEvent::MenuBarHiddenChanged {
-                message: msg.clone(),
-            },
-            Event::SystemWoke { msg } => LuaEvent::SystemWoke {
-                message: msg.clone(),
-            },
-
-            Event::ThemeChanged => LuaEvent::ThemeChanged,
+            E::MissionControlShowAllWindows => L::MissionControlShowAllWindows,
+            E::MissionControlShowFrontWindows => L::MissionControlShowFrontWindows,
+            E::MissionControlShowDesktop => L::MissionControlShowDesktop,
+            E::MissionControlExit => L::MissionControlExit,
+            E::ThemeChanged => L::ThemeChanged,
 
             // Non-marshallable payloads (AppKit handles, sockets, the config) or
             // internal plumbing.
-            Event::ConfigRefresh(_)
-            | Event::ScreenParametersChanged
-            | Event::ApplicationLaunched { .. }
-            | Event::ApplicationTerminated { .. }
-            | Event::ApplicationFrontSwitched { .. }
-            | Event::WindowCreated { .. }
-            | Event::WindowChangedUnnamed { .. }
-            | Event::Command { .. }
-            | Event::StateQuery { .. }
-            | Event::WindowSetQuery { .. }
-            | Event::StateSubscribe { .. }
-            | Event::SlicePhoto { .. }
-            | Event::CoverPhoto { .. }
-            | Event::SlicePress { .. }
-            | Event::ScriptState { .. } => return Err(NotMarshallable),
+            E::ConfigRefresh(_)
+            | E::ScreenParametersChanged
+            | E::ApplicationLaunched { .. }
+            | E::ApplicationTerminated { .. }
+            | E::ApplicationFrontSwitched { .. }
+            | E::WindowCreated { .. }
+            | E::WindowChangedUnnamed { .. }
+            | E::Command { .. }
+            | E::StateQuery { .. }
+            | E::WindowSetQuery { .. }
+            | E::StateSubscribe { .. }
+            | E::SlicePhoto { .. }
+            | E::CoverPhoto { .. }
+            | E::SlicePress { .. }
+            | E::ScriptState { .. } => return Err(NotMarshallable),
         })
     }
 }

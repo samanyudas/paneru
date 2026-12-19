@@ -14,6 +14,7 @@ mod tests {
     mod launch;
     mod perf_budget;
     mod property_invariants;
+    mod scroll_property_invariants;
     mod session_restore;
     mod window_writes;
 }

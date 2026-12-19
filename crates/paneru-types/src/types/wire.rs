@@ -233,8 +233,10 @@ mod tests {
             }),
             floating: false,
             managed: true,
-            visible: true,
-            focused: id == 1,
+            presence: crate::types::state::WindowPresence {
+                visible: true,
+                focused: id == 1,
+            },
         };
         let set = WindowSet::new(
             vec![DisplaySet {

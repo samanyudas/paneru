@@ -338,11 +338,60 @@ impl SavedWindow {
     }
 }
 
+fn extract_saved_column(
+    col: &Column,
+    viewport_width: Option<i32>,
+    windows: &Windows,
+    apps: &Query<&Application>,
+) -> Option<SavedColumn> {
+    let tiled = |entity: Entity| {
+        SavedWindow::from_entity(entity, windows, apps).map(|saved| SavedWindow {
+            width: viewport_width
+                .zip(windows.frame(entity))
+                .map(|(viewport, frame)| ViewportShare::of(frame.width(), viewport)),
+            ..saved
+        })
+    };
+    match col {
+        Column::Single(entity) => tiled(*entity).map(SavedColumn::Single),
+        Column::Stack(items) => {
+            let saved_items = items
+                .iter()
+                .filter_map(|item| match item {
+                    StackItem::Single(entity) => tiled(*entity).map(SavedStackItem::Single),
+                    StackItem::Tabs(tabs) => {
+                        let saved_tabs: Vec<_> = tabs.iter().filter_map(|&e| tiled(e)).collect();
+                        (!saved_tabs.is_empty()).then_some(SavedStackItem::Tabs(saved_tabs))
+                    }
+                })
+                .collect::<Vec<_>>();
+            (!saved_items.is_empty()).then_some(SavedColumn::Stack(saved_items))
+        }
+        Column::Tabs(tabs) => {
+            let saved_tabs: Vec<_> = tabs.iter().filter_map(|&e| tiled(e)).collect();
+            (!saved_tabs.is_empty()).then_some(SavedColumn::Tabs(saved_tabs))
+        }
+        Column::Fullscreen(entity) => {
+            SavedWindow::from_entity(*entity, windows, apps).map(SavedColumn::Fullscreen)
+        }
+        Column::Maximized(maximized) => {
+            let mut saved: Vec<_> = col
+                .window_iter()
+                .filter_map(|e| SavedWindow::from_entity(e, windows, apps))
+                .collect();
+            if let Some(top) = saved.first_mut() {
+                top.maximized = Some(SavedMaximize::of(maximized.before(), windows));
+            }
+            match <[SavedWindow; 1]>::try_from(saved) {
+                Ok([window]) => Some(SavedColumn::Single(window)),
+                Err(tabs) if tabs.is_empty() => None,
+                Err(tabs) => Some(SavedColumn::Tabs(tabs)),
+            }
+        }
+    }
+}
+
 impl PaneruState {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "sequential state-machine or test logic kept cohesive in one function"
-    )]
     #[must_use]
     pub fn extract(
         workspaces: &SessionStrips,
@@ -383,72 +432,10 @@ impl PaneruState {
                         .actual_display_bounds(docks.get(entity).ok(), config)
                         .width()
                 });
-            let tiled = |entity: Entity| {
-                SavedWindow::from_entity(entity, windows, apps).map(|saved| SavedWindow {
-                    width: viewport_width
-                        .zip(windows.frame(entity))
-                        .map(|(viewport, frame)| ViewportShare::of(frame.width(), viewport)),
-                    ..saved
-                })
-            };
-            let mut saved_columns = Vec::new();
-            for col in strip.columns() {
-                let saved_col = match col {
-                    Column::Single(entity) => tiled(*entity).map(SavedColumn::Single),
-                    Column::Stack(items) => {
-                        let saved_items = items
-                            .iter()
-                            .filter_map(|item| match item {
-                                StackItem::Single(entity) => {
-                                    tiled(*entity).map(SavedStackItem::Single)
-                                }
-                                StackItem::Tabs(tabs) => {
-                                    let saved_tabs: Vec<_> =
-                                        tabs.iter().filter_map(|&e| tiled(e)).collect();
-                                    if saved_tabs.is_empty() {
-                                        None
-                                    } else {
-                                        Some(SavedStackItem::Tabs(saved_tabs))
-                                    }
-                                }
-                            })
-                            .collect::<Vec<_>>();
-                        if saved_items.is_empty() {
-                            None
-                        } else {
-                            Some(SavedColumn::Stack(saved_items))
-                        }
-                    }
-                    Column::Tabs(tabs) => {
-                        let saved_tabs: Vec<_> = tabs.iter().filter_map(|&e| tiled(e)).collect();
-                        if saved_tabs.is_empty() {
-                            None
-                        } else {
-                            Some(SavedColumn::Tabs(saved_tabs))
-                        }
-                    }
-                    Column::Fullscreen(entity) => SavedWindow::from_entity(*entity, windows, apps)
-                        .map(SavedColumn::Fullscreen),
-                    Column::Maximized(maximized) => {
-                        let mut saved: Vec<_> = col
-                            .window_iter()
-                            .filter_map(|e| SavedWindow::from_entity(e, windows, apps))
-                            .collect();
-                        if let Some(top) = saved.first_mut() {
-                            top.maximized = Some(SavedMaximize::of(maximized.before(), windows));
-                        }
-                        match <[SavedWindow; 1]>::try_from(saved) {
-                            Ok([window]) => Some(SavedColumn::Single(window)),
-                            Err(tabs) if tabs.is_empty() => None,
-                            Err(tabs) => Some(SavedColumn::Tabs(tabs)),
-                        }
-                    }
-                };
-
-                if let Some(sc) = saved_col {
-                    saved_columns.push(sc);
-                }
-            }
+            let saved_columns = strip
+                .columns()
+                .filter_map(|col| extract_saved_column(col, viewport_width, windows, apps))
+                .collect();
 
             let workspace =
                 workspace_map
@@ -643,16 +630,7 @@ impl QueryStateParams<'_, '_> {
 
     /// Builds the state document from the current world.
     pub fn extract(&self) -> PaneruQueryState {
-        extract_query_state(
-            &self.workspaces,
-            &self.displays,
-            &self.windows,
-            &self.apps,
-            &self.window_manager,
-            &self.config,
-            self.overrides.as_deref(),
-            &self.manual_overrides,
-        )
+        extract_query_state(self)
     }
 
     /// Reads the layout as the tree a script transforms. Unlike
@@ -808,8 +786,10 @@ impl QueryStateParams<'_, '_> {
             }),
             floating: matches!(unmanaged, Some(Unmanaged::Floating)),
             managed: unmanaged.is_none(),
-            visible,
-            focused: focused == Some(entity),
+            presence: crate::types::state::WindowPresence {
+                visible,
+                focused: focused == Some(entity),
+            },
         })
     }
 }
@@ -851,34 +831,74 @@ fn column_kind(column: &Column) -> crate::types::windowset::ColumnKind {
     }
 }
 
-/// Builds the query/subscribe state document from the ECS world.
-#[expect(
-    clippy::too_many_lines,
-    clippy::too_many_arguments,
-    reason = "cohesive sequential logic; Bevy ECS system parameters"
-)]
-fn extract_query_state(
-    workspaces: &Query<(
-        &ChildOf,
-        &LayoutStrip,
-        Has<ActiveWorkspaceMarker>,
-        Has<SelectedVirtualMarker>,
-    )>,
-    displays: &Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
-    windows: &Windows,
-    apps: &Query<&Application>,
-    window_manager: &WindowManager,
-    config: &Config,
-    overrides: Option<&crate::ecs::tile_overrides::TileOverrides>,
-    manual_overrides: &Query<&crate::ecs::ManualPlacementOverride>,
-) -> PaneruQueryState {
-    let focused_entity = windows.focused().map(|(_, entity)| entity);
-    let sliver_width = config.sliver_width();
+fn build_query_window_state(
+    params: &QueryStateParams,
+    strip: &LayoutStrip,
+    positions: &HashMap<Entity, (u32, u32)>,
+    focused_entity: Option<Entity>,
+    entity: Entity,
+) -> Option<PaneruWindowState> {
+    let (window, _, unmanaged) = params.windows.get_managed(entity)?;
+    let app_entity = params.windows.parent_of(entity)?;
+    let app = params.apps.get(app_entity).ok()?;
+    let bundle_id = app.bundle_id().unwrap_or_default().clone();
+    let app_name = app.name().to_string();
+    let title = window.title().unwrap_or_default();
+    let frame = params.windows.frame(entity);
+    // Minimized and hidden windows are never on screen, whatever
+    // their last known frame says.
+    let hidden = matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden));
+    let visibility = frame
+        .and_then(|frame| window_visibility(frame, &params.displays, params.config.sliver_width()))
+        .map(|(display_id, visible)| (display_id, visible && !hidden));
+    let (column, row) = positions
+        .get(&entity)
+        .map_or((None, None), |&(column, row)| (Some(column), Some(row)));
+    let auto_floats = !window.is_resizable()
+        || window.is_above_ordinary_windows()
+        || (bundle_id == "com.apple.finder" && window.is_mounted_disk_image());
+    let manual_override = params.manual_overrides.contains(entity)
+        || params
+            .overrides
+            .as_deref()
+            .is_some_and(|overrides| overrides.contains(window, app));
+    Some(PaneruWindowState {
+        window_id: window.id(),
+        bundle_id,
+        app_name,
+        title,
+        role: window.role().ok(),
+        subrole: window.subrole().ok(),
+        presence: crate::types::state::WindowPresence {
+            focused: focused_entity == Some(entity),
+            visible: visibility.is_some_and(|(_, visible)| visible),
+        },
+        floating: matches!(unmanaged, Some(Unmanaged::Floating)),
+        display_id: visibility.map(|(display_id, _)| display_id),
+        frame: frame.map(|frame| Frame {
+            x: frame.min.x,
+            y: frame.min.y,
+            width: frame.width(),
+            height: frame.height(),
+        }),
+        column,
+        row,
+        tabbed: strip.is_tabbed_display(entity),
+        auto_floats: Some(auto_floats),
+        manual_override: Some(manual_override),
+    })
+}
 
-    let active_display = displays
+/// Builds the query/subscribe state document from the ECS world.
+fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
+    let focused_entity = params.windows.focused().map(|(_, entity)| entity);
+
+    let active_display = params
+        .displays
         .iter()
         .find_map(|(display, entity, active)| active.then_some((display.id(), entity)));
-    let active_workspace_id = workspaces
+    let active_workspace_id = params
+        .workspaces
         .iter()
         .find_map(|(_, strip, active, _)| active.then_some(strip.id()));
 
@@ -889,69 +909,29 @@ fn extract_query_state(
         ..PaneruActiveState::default()
     };
 
-    let has_floating = has_floating_windows(windows);
-    for (child, strip, active_workspace, selected_workspace) in workspaces {
+    let has_floating = has_floating_windows(&params.windows);
+    for (child, strip, active_workspace, selected_workspace) in &params.workspaces {
         let positions = strip_positions(strip);
         let query_space =
             active_workspace || selected_workspace && active_workspace_id != Some(strip.id());
-        let floating =
-            untracked_floating_in_space(window_manager, strip.id(), has_floating && query_space)
-                .into_iter()
-                .filter_map(|window_id| {
-                    let (_, entity) = windows.find(window_id)?;
-                    let (_, _, unmanaged) = windows.get_managed(entity)?;
-                    (matches!(unmanaged, Some(Unmanaged::Floating)) && !strip.contains(entity))
-                        .then_some(entity)
-                });
+        let floating = untracked_floating_in_space(
+            &params.window_manager,
+            strip.id(),
+            has_floating && query_space,
+        )
+        .into_iter()
+        .filter_map(|window_id| {
+            let (_, entity) = params.windows.find(window_id)?;
+            let (_, _, unmanaged) = params.windows.get_managed(entity)?;
+            (matches!(unmanaged, Some(Unmanaged::Floating)) && !strip.contains(entity))
+                .then_some(entity)
+        });
         let row_windows = strip
             .all_windows()
             .into_iter()
             .chain(floating)
             .filter_map(|entity| {
-                let (window, _, unmanaged) = windows.get_managed(entity)?;
-                let app_entity = windows.parent_of(entity)?;
-                let app = apps.get(app_entity).ok()?;
-                let bundle_id = app.bundle_id().unwrap_or_default().clone();
-                let app_name = app.name().to_string();
-                let title = window.title().unwrap_or_default();
-                let frame = windows.frame(entity);
-                // Minimized and hidden windows are never on screen, whatever
-                // their last known frame says.
-                let hidden = matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden));
-                let visibility = frame
-                    .and_then(|frame| window_visibility(frame, displays, sliver_width))
-                    .map(|(display_id, visible)| (display_id, visible && !hidden));
-                let (column, row) = positions
-                    .get(&entity)
-                    .map_or((None, None), |&(column, row)| (Some(column), Some(row)));
-                let auto_floats = !window.is_resizable()
-                    || window.is_above_ordinary_windows()
-                    || (bundle_id == "com.apple.finder" && window.is_mounted_disk_image());
-                let manual_override = manual_overrides.contains(entity)
-                    || overrides.is_some_and(|overrides| overrides.contains(window, app));
-                Some(PaneruWindowState {
-                    window_id: window.id(),
-                    bundle_id,
-                    app_name,
-                    title,
-                    role: window.role().ok(),
-                    subrole: window.subrole().ok(),
-                    focused: focused_entity == Some(entity),
-                    floating: matches!(unmanaged, Some(Unmanaged::Floating)),
-                    display_id: visibility.map(|(display_id, _)| display_id),
-                    frame: frame.map(|frame| Frame {
-                        x: frame.min.x,
-                        y: frame.min.y,
-                        width: frame.width(),
-                        height: frame.height(),
-                    }),
-                    visible: visibility.is_some_and(|(_, visible)| visible),
-                    column,
-                    row,
-                    tabbed: strip.is_tabbed_display(entity),
-                    auto_floats: Some(auto_floats),
-                    manual_override: Some(manual_override),
-                })
+                build_query_window_state(params, strip, &positions, focused_entity, entity)
             })
             .collect::<Vec<_>>();
 
@@ -965,7 +945,9 @@ fn extract_query_state(
             active.virtual_workspace_number = Some(number);
         }
 
-        if active_workspace && let Some(window) = row_windows.iter().find(|window| window.focused) {
+        if active_workspace
+            && let Some(window) = row_windows.iter().find(|window| window.presence.focused)
+        {
             active.focused_window_id = Some(window.window_id);
             active.focused_bundle_id = Some(window.bundle_id.clone());
             active.focused_app_name = Some(window.app_name.clone());
@@ -1023,19 +1005,35 @@ fn now_timestamp() -> u64 {
         .as_secs()
 }
 
-pub fn periodic_state_save(
-    file: Option<Res<StateFile>>,
-    workspaces: SessionStrips,
-    displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
-    docks: Query<&DockPosition>,
-    config: Res<Config>,
-    windows: Windows,
-    apps: Query<&Application>,
-) {
-    let Some(StateFile(path)) = file.as_deref() else {
+#[derive(SystemParam)]
+pub struct SessionSaveEnv<'w, 's> {
+    file: Option<Res<'w, StateFile>>,
+    workspaces: SessionStrips<'w, 's>,
+    displays: Query<'w, 's, (&'static Display, Entity, Has<ActiveDisplayMarker>)>,
+    docks: Query<'w, 's, &'static DockPosition>,
+    config: Res<'w, Config>,
+    windows: Windows<'w, 's>,
+    apps: Query<'w, 's, &'static Application>,
+}
+
+impl SessionSaveEnv<'_, '_> {
+    fn extract(&self) -> PaneruState {
+        PaneruState::extract(
+            &self.workspaces,
+            &self.displays,
+            &self.docks,
+            &self.config,
+            &self.windows,
+            &self.apps,
+        )
+    }
+}
+
+pub fn periodic_state_save(env: SessionSaveEnv) {
+    let Some(StateFile(path)) = env.file.as_deref() else {
         return;
     };
-    let state = PaneruState::extract(&workspaces, &displays, &docks, &config, &windows, &apps);
+    let state = env.extract();
     if let Err(e) = state.save_to_file(path) {
         warn!("Failed to save state: {e}");
     } else {
@@ -1043,20 +1041,10 @@ pub fn periodic_state_save(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
 pub fn cleanup_on_exit(
     mut exit_events: MessageReader<AppExit>,
-    file: Option<Res<StateFile>>,
     initializing: Option<Res<Initializing>>,
-    workspaces: SessionStrips,
-    displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
-    docks: Query<&DockPosition>,
-    config: Res<Config>,
-    windows: Windows,
-    apps: Query<&Application>,
+    env: SessionSaveEnv,
 ) {
     if exit_events.read().next().is_none() {
         return;
@@ -1067,9 +1055,9 @@ pub fn cleanup_on_exit(
         info!("Exiting before startup finished, keeping the saved session");
         return;
     }
-    if let Some(StateFile(path)) = file.as_deref() {
+    if let Some(StateFile(path)) = env.file.as_deref() {
         info!("Exiting, saving state...");
-        let state = PaneruState::extract(&workspaces, &displays, &docks, &config, &windows, &apps);
+        let state = env.extract();
         if let Err(e) = state.save_to_file(path) {
             error!("Failed to save state on exit: {e}");
         }

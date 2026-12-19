@@ -86,7 +86,7 @@ fn a_window_that_waits_for_its_level_check_starts_at_half_the_display() {
         .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 2, opened);
     harness
         .mock_state
-        .update_window(2, |window| window.no_full_screen_button = true);
+        .update_window(2, |window| window.traits.no_full_screen_button = true);
     harness.mock_state.focus_window(2);
     harness.world().trigger(SpawnWindowTrigger(vec![window]));
     harness.advance(Duration::from_millis(500));

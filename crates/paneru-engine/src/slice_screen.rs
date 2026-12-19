@@ -49,6 +49,15 @@ impl CaptureOptions {
     }
 }
 
+/// Window capture geometry and filter-cache policy.
+#[derive(Clone, Copy)]
+pub(crate) struct CaptureTarget {
+    pub window: WinID,
+    pub size: IVec2,
+    pub scale: f64,
+    pub reuse_filter: bool,
+}
+
 /// Caches per-window `SCContentFilter` instances so repeated captures skip
 /// `SCShareableContent` enumeration.
 #[derive(Default)]
@@ -78,23 +87,23 @@ impl WindowFilterCache {
         }
     }
 
-    /// Captures `window` at `size` points and `scale`, reusing a cached filter
-    /// when `reuse_filter` is true and one is ready. `canceled` is checked
-    /// after the asynchronous shareable-content lookup returns.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Bevy ECS system or helper passes explicit queries and resources"
-    )]
+    /// Captures `target.window` at `target.size` points and `target.scale`,
+    /// reusing a cached filter when `target.reuse_filter` is true and one is
+    /// ready. `canceled` is checked after the asynchronous shareable-content
+    /// lookup returns.
     pub(crate) fn capture_window(
         &mut self,
-        window: WinID,
-        size: IVec2,
-        scale: f64,
-        reuse_filter: bool,
+        target: CaptureTarget,
         options: CaptureOptions,
         canceled: impl Fn() -> bool + 'static,
         done: impl Fn(Result<Photo, PhotoError>) + Clone + 'static,
     ) {
+        let CaptureTarget {
+            window,
+            size,
+            scale,
+            reuse_filter,
+        } = target;
         if reuse_filter
             && let Some(filter) = self.filters.get(&window).and_then(|found| found.get())
         {
@@ -332,10 +341,12 @@ impl SliceScreen for SliceScreenOS {
             debug!("edge slice window looked up: window {window} generation {generation}");
         }
         self.filters.capture_window(
-            window,
-            slice.size,
-            scale,
-            lookup == Lookup::Reuse,
+            CaptureTarget {
+                window,
+                size: slice.size,
+                scale,
+                reuse_filter: lookup == Lookup::Reuse,
+            },
             CaptureOptions {
                 check_blank: true,
                 digest: true,

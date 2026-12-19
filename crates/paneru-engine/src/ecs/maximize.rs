@@ -33,7 +33,7 @@ use bevy::ecs::observer::On;
 use bevy::ecs::query::{Has, With};
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::{any_with_component, on_message};
-use bevy::ecs::system::{Commands, Local, Query, Res};
+use bevy::ecs::system::{Commands, Local, Query, Res, SystemParam};
 use bevy::ecs::world::Ref;
 use bevy::math::{IRect, IVec2};
 use bevy::prelude::Event as BevyEvent;
@@ -739,22 +739,23 @@ type Held<'w, 's> = Query<
 /// one has an app that refuses the width, as System Settings does. Its
 /// maximize is undone, so it goes back to its column instead of standing at
 /// the left of an empty one, and [`MaximizeRefused`] keeps it there.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bevy ECS system or helper passes explicit queries and resources"
-)]
+#[derive(SystemParam)]
+struct HoldFramesEnv<'w, 's> {
+    displays: Query<'w, 's, (&'static Display, Option<&'static DockPosition>)>,
+    gesture: Res<'w, PointerResize>,
+    config: Res<'w, Config>,
+    time: Res<'w, Time>,
+    refusals: Local<'s, EntityHashMap<WidthRefusal>>,
+}
+
 fn hold_frames(
     mut windows: Held,
     mut strips: Query<(Entity, &mut LayoutStrip, &ChildOf)>,
-    displays: Query<(&Display, Option<&DockPosition>)>,
-    gesture: Res<PointerResize>,
-    config: Res<Config>,
-    time: Res<Time>,
-    mut refusals: Local<EntityHashMap<WidthRefusal>>,
+    mut env: HoldFramesEnv,
     mut commands: Commands,
 ) {
-    let now = time.elapsed();
-    refusals.retain(|entity, _| windows.contains(*entity));
+    let now = env.time.elapsed();
+    env.refusals.retain(|entity, _| windows.contains(*entity));
     for (entity, mut window, position, bounds, maximized, maximize_refused, hold) in &mut windows {
         // Wait until the toggle frame's layout and animate passes have committed
         // the new target frame; otherwise `UpdateSet::Events` sees the old
@@ -763,13 +764,13 @@ fn hold_frames(
         // A new hold answers a new toggle, so widths refused before count
         // no more.
         if hold.is_changed() {
-            refusals.remove(&entity);
+            env.refusals.remove(&entity);
             continue;
         }
         // The hold ends, and with it any count of the width refused.
         let ends = now >= hold.until;
         if ends {
-            end_hold(entity, &mut refusals, &mut commands);
+            end_hold(entity, &mut env.refusals, &mut commands);
         }
         if window.write_pending() {
             continue;
@@ -787,7 +788,7 @@ fn hold_frames(
             entity_commands.try_remove::<MaximizeRefused>();
         }
         if frame == target {
-            if refusals.remove(&entity).is_some()
+            if env.refusals.remove(&entity).is_some()
                 && let Ok(mut entity_commands) = commands.get_entity(entity)
             {
                 entity_commands.try_remove::<RefusingWidth>();
@@ -797,8 +798,8 @@ fn hold_frames(
         {
             // The user's edge resize is no zoom to undo. The hold ends here,
             // before the frame update, which takes the new size.
-            if gesture.resizes(entity, now) {
-                end_hold(entity, &mut refusals, &mut commands);
+            if env.gesture.resizes(entity, now) {
+                end_hold(entity, &mut env.refusals, &mut commands);
                 continue;
             }
             // Only a window maximized in its strip can refuse the
@@ -808,7 +809,7 @@ fn hold_frames(
                     .iter()
                     .any(|(_, strip, _)| strip.maximized(entity).is_some());
             if !ends && tiled_maximized && frame.width() + REFUSED_SLACK < target.width() {
-                let refusal = refusals.entry(entity).or_insert(WidthRefusal {
+                let refusal = env.refusals.entry(entity).or_insert(WidthRefusal {
                     count: 0,
                     since: now,
                 });
@@ -823,15 +824,15 @@ fn hold_frames(
                         (frame.width(), target.width()),
                         now,
                         &mut strips,
-                        &displays,
-                        &config,
+                        &env.displays,
+                        &env.config,
                         &mut commands,
                     )
                 {
-                    refusals.remove(&entity);
+                    env.refusals.remove(&entity);
                     continue;
                 }
-            } else if refusals.remove(&entity).is_some()
+            } else if env.refusals.remove(&entity).is_some()
                 && let Ok(mut entity_commands) = commands.get_entity(entity)
             {
                 entity_commands.try_remove::<RefusingWidth>();

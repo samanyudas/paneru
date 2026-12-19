@@ -76,7 +76,7 @@ fn test_startup_focus_preserves_a_frontmost_floating_app_when_restoring_a_sessio
     );
     harness
         .mock_state
-        .update_window(settings_window_id, |window| window.fixed_size = true);
+        .update_window(settings_window_id, |window| window.traits.fixed_size = true);
     harness.existed_at_launch([settings_window_id]);
     harness
         .world()
@@ -1173,7 +1173,7 @@ fn assert_late_window_keeps_its_saved_width(mut saved: SavedWindow, waits_for_le
     if waits_for_level_check {
         harness
             .mock_state
-            .update_window(99, |window| window.no_full_screen_button = true);
+            .update_window(99, |window| window.traits.no_full_screen_button = true);
     }
     harness.mock_state.focus_window(99);
     harness.world().trigger(SpawnWindowTrigger(vec![window]));
@@ -1655,7 +1655,7 @@ fn restarted_with(
         .with_config(config)
         .with_windows(1)
         .with_window(1, |window| {
-            window.fixed_size = fixed_size;
+            window.traits.fixed_size = fixed_size;
             window.minimized = minimized;
         });
     let world = harness.app.world_mut();
