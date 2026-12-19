@@ -15,6 +15,12 @@ use crate::errors::{Error, Result};
 use crate::manager::Size;
 use crate::platform::WorkspaceId;
 use crate::types::commands::Side;
+pub(crate) use crate::types::layout_math::{
+    Row, StackMemberWidth, binpack_heights, clamp_column_base_width, effective_stack_limit_count,
+    even_heights, hold_maximum_heights, hold_minimum_heights, overlapping_rows,
+    resolve_single_column_width, resolve_stack_column_width, resolve_stack_effective_width,
+    resolve_tabs_column_width, stacked_rows, viewport_share_of, viewport_share_of_viewport,
+};
 
 mod column;
 mod placement;
@@ -193,13 +199,11 @@ pub const FALLBACK_TOP_BAR_HEIGHT: i32 = 52;
 /// never below one.
 #[must_use]
 pub fn effective_stack_limit(config: &Config, column_height: i32) -> usize {
-    let fit = usize::try_from(column_height / MIN_WINDOW_HEIGHT)
-        .unwrap_or(0)
-        .max(1);
-    match config.stack_limit() {
-        StackLimit::Count(count) => count.get().min(fit),
-        StackLimit::Fit => fit,
-    }
+    let configured = match config.stack_limit() {
+        StackLimit::Count(count) => Some(count.get()),
+        StackLimit::Fit => None,
+    };
+    effective_stack_limit_count(configured, column_height, MIN_WINDOW_HEIGHT)
 }
 
 /// `LayoutStrip` manages a horizontal strip of `Panel`s, where each panel can contain a single window or a stack of windows.
@@ -1135,7 +1139,7 @@ impl LayoutStrip {
             })
             .collect::<Vec<_>>();
 
-        if floors.iter().sum::<i32>() > layout_strip_height {
+        if floors.iter().map(|&h| i64::from(h)).sum::<i64>() > i64::from(layout_strip_height) {
             let top_bars = items
                 .iter()
                 .map(|item| {
@@ -1156,7 +1160,9 @@ impl LayoutStrip {
                     maximum.map_or(floor, |maximum| floor.min(maximum))
                 })
                 .collect::<Vec<_>>();
-            if real_floors.iter().sum::<i32>() > layout_strip_height {
+            if real_floors.iter().map(|&h| i64::from(h)).sum::<i64>()
+                > i64::from(layout_strip_height)
+            {
                 overlapping_rows(layout_strip_height, &floors, &top_bars)
             } else {
                 let mut heights = even_heights(items.len(), layout_strip_height);
@@ -1303,7 +1309,7 @@ impl LayoutStrip {
                 rendered_width = Some(rendered_width.map_or(width, |w| w.max(width)));
 
                 frame.min.y = row.y;
-                frame.max.y = row.y + row.height;
+                frame.max.y = row.y.saturating_add(row.height);
 
                 output.extend(item.window_iter().map(|e| (e, frame)));
             }
@@ -1662,18 +1668,29 @@ impl std::fmt::Display for LayoutStrip {
     }
 }
 
-/// Caps `width` at `viewport_width` when `viewport_width > 0` and the column
-/// has not opted into an oversized width.
-pub(super) fn clamp_column_base_width(
-    width: i32,
-    viewport_width: i32,
-    allow_oversized: bool,
-) -> i32 {
-    if viewport_width > 0 && !allow_oversized {
-        width.min(viewport_width)
-    } else {
-        width
-    }
+pub(super) fn stack_member_widths(
+    items: &[StackItem],
+    sizing: &impl ColumnWidthSource,
+) -> Vec<StackMemberWidth> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let top = item.top()?;
+            let top_width = sizing.window_frame(top)?.width();
+            let top_max = sizing.width_limits(top).max;
+            let min_width = item
+                .window_iter()
+                .filter_map(|entity| sizing.width_limits(entity).min)
+                .max();
+            let allow_oversized = item.window_iter().any(|e| sizing.allow_oversized(e));
+            Some(StackMemberWidth {
+                top_width,
+                top_max,
+                min_width,
+                allow_oversized,
+            })
+        })
+        .collect()
 }
 
 /// The width every window in a column shares: the master's (top item's), so a
@@ -1691,40 +1708,8 @@ pub(super) fn column_width(
     viewport_width: i32,
     sizing: &impl ColumnWidthSource,
 ) -> Option<i32> {
-    let widths = items
-        .iter()
-        .filter_map(StackItem::top)
-        .filter_map(|entity| {
-            let width = sizing.window_frame(entity)?.width();
-            let at_widest = sizing
-                .width_limits(entity)
-                .max
-                .is_some_and(|max| width >= max);
-            Some((entity, width, at_widest))
-        })
-        .collect::<Vec<_>>();
-    let (width_owner, width) = widths
-        .iter()
-        .find(|(_, _, at_widest)| !at_widest)
-        .or_else(|| widths.first())
-        .map(|(entity, width, _)| (*entity, *width))?;
-    let oversized = items
-        .iter()
-        .find(|item| item.top() == Some(width_owner))
-        .is_some_and(|item| item.window_iter().any(|e| sizing.allow_oversized(e)));
-    let base = clamp_column_base_width(width, viewport_width, oversized);
-    Some(
-        items
-            .iter()
-            .filter(|item| {
-                item.top()
-                    .and_then(|entity| sizing.window_frame(entity))
-                    .is_some()
-            })
-            .flat_map(StackItem::window_iter)
-            .filter_map(|entity| sizing.width_limits(entity).min)
-            .fold(base, i32::max),
-    )
+    let members = stack_member_widths(items, sizing);
+    resolve_stack_column_width(&members, viewport_width)
 }
 
 /// Deduplicates `entities`, preserving first-seen order.
@@ -1735,241 +1720,4 @@ pub(super) fn dedup_entities(entities: &[Entity]) -> Vec<Entity> {
         .copied()
         .filter(|entity| seen.insert(*entity))
         .collect()
-}
-
-fn binpack_heights(heights: &[i32], min_height: i32, total_height: i32) -> Option<Vec<i32>> {
-    if heights.is_empty() {
-        return Some(vec![]);
-    }
-    if total_height <= 0 || min_height <= 0 || heights.iter().any(|&h| h <= 0) {
-        return None;
-    }
-    let mut count = heights.len();
-    let mut output = vec![];
-
-    loop {
-        let mut idx = 0;
-
-        let mut remaining = total_height;
-        while idx < count {
-            let remaining_windows = heights.len() - idx;
-
-            if heights[idx] < remaining {
-                if idx + 1 == count {
-                    output.push(remaining);
-                } else {
-                    output.push(heights[idx]);
-                }
-                remaining -= heights[idx];
-            } else if remaining >= min_height * i32::try_from(remaining_windows).ok()? {
-                output.push(remaining);
-                remaining = 0;
-            } else {
-                break;
-            }
-            idx += 1;
-        }
-
-        if idx == count {
-            break;
-        }
-        count -= 1;
-        output.clear();
-    }
-
-    let remaining = i32::try_from(heights.len() - count).ok()?;
-    if remaining > 0 {
-        if count == 0 {
-            return None;
-        }
-        count -= 1;
-        output.truncate(count);
-        let sum = output.iter().sum::<i32>();
-        let slots = remaining + 1;
-        let leftover = total_height - sum;
-        // Distribute remainder pixels (+1 px to the first `rem` slots) so
-        // equalized slots fill `total_height` exactly without overshooting.
-        let avg_height = leftover / slots;
-        if avg_height < min_height {
-            return None;
-        }
-        let mut rem = leftover % slots;
-
-        while count < heights.len() {
-            let extra = i32::from(rem > 0);
-            rem -= extra;
-            output.push(avg_height + extra);
-            count += 1;
-        }
-    }
-
-    Some(output)
-}
-
-/// Where one window of a column sits: its distance from the column's top and
-/// its height.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Row {
-    pub y: i32,
-    pub height: i32,
-}
-
-/// Rows for windows that fit, each starting where the one above ends.
-pub(super) fn stacked_rows(heights: &[i32]) -> Vec<Row> {
-    let mut y = 0;
-    heights
-        .iter()
-        .map(|height| {
-            let row = Row { y, height: *height };
-            y += height;
-            row
-        })
-        .collect()
-}
-
-/// `total` split into `count` heights, the last taking the rounding.
-pub(super) fn even_heights(count: usize, total: i32) -> Vec<i32> {
-    let Some(rest) = count.checked_sub(1) else {
-        return vec![];
-    };
-    let share = total / i32::try_from(count).unwrap_or(i32::MAX);
-    let mut heights = vec![share; rest];
-    heights.push(total - share * i32::try_from(rest).unwrap_or(0));
-    heights
-}
-
-/// Rows for a stack whose `floors` (each window's minimum height, at least
-/// `MIN_WINDOW_HEIGHT`) exceed `column_height`.
-///
-/// Each lower window overlaps the window above it, but only below that
-/// window's top bar, given by `top_bars`. The last window ends at the column
-/// bottom, and the space it leaves above is shared evenly between the upper
-/// windows' visible strips. A window starts no lower than lets it fit above the
-/// column bottom at its floor. A window extends past the bottom only when the
-/// top bars above it and its own floor exceed the column.
-///
-/// Every window reaches down to the column bottom, so the focused window,
-/// raised in front of the stack, shows as much of itself as the column holds.
-/// The rows do not depend on focus: focus changes only the window order.
-pub(crate) fn overlapping_rows(column_height: i32, floors: &[i32], top_bars: &[i32]) -> Vec<Row> {
-    let Some(last) = floors.len().checked_sub(1) else {
-        return vec![];
-    };
-    let upper_bars = top_bars[..last].iter().sum::<i32>();
-    let leftover = (column_height - floors[last] - upper_bars).max(0);
-    let upper_count = i32::try_from(last).unwrap_or(i32::MAX).max(1);
-    let (share, remainder) = (leftover / upper_count, leftover % upper_count);
-    let mut latest = floors
-        .iter()
-        .map(|floor| column_height - floor)
-        .collect::<Vec<_>>();
-    for index in (0..last).rev() {
-        latest[index] = latest[index].min(latest[index + 1] - top_bars[index]);
-    }
-
-    let mut rows = Vec::with_capacity(floors.len());
-    // Where the even share would put the next window, and where the top bar of
-    // the window above lets it start at the earliest.
-    let (mut target, mut earliest) = (0, 0);
-    for (index, floor) in floors.iter().enumerate() {
-        let y = earliest.max(target.min(latest[index]));
-        rows.push(Row {
-            y,
-            height: (*floor).max(column_height - y),
-        });
-        let extra = share + i32::from(i32::try_from(index).unwrap_or(i32::MAX) < remainder);
-        target += top_bars[index] + extra;
-        earliest = y + top_bars[index];
-    }
-    rows
-}
-
-/// Raises every stacked height below its window's minimum to that minimum,
-/// and takes the extra from the tallest of the other windows first, none going
-/// below its own minimum or `floor`. Windows that give end up level, so a
-/// window with a smaller minimum keeps an even share. Minimums that cannot all
-/// fit are left for [`overlapping_rows`], which the layout uses instead.
-pub(crate) fn hold_minimum_heights(heights: &mut [i32], minimums: &[i32], floor: i32, total: i32) {
-    for (height, minimum) in heights.iter_mut().zip(minimums) {
-        *height = (*height).max(*minimum);
-    }
-    let floor = |index: usize| minimums[index].max(floor);
-    let mut excess = heights.iter().sum::<i32>() - total;
-    // Water-fill from the tallest windows down in O(k^2) steps (bit-identical to subtracting
-    // 1 px at a time from the tallest eligible window, tie-breaking by lowest index).
-    while excess > 0 {
-        let mut max_h = i32::MIN;
-        let mut second_h = i32::MIN;
-        let mut count_max = 0_i32;
-        let mut min_slack_at_max = i32::MAX;
-        for (index, &h) in heights.iter().enumerate() {
-            let f = floor(index);
-            if h <= f {
-                continue;
-            }
-            if h > max_h {
-                second_h = max_h;
-                max_h = h;
-                count_max = 1;
-                min_slack_at_max = h - f;
-            } else if h == max_h {
-                count_max += 1;
-                min_slack_at_max = min_slack_at_max.min(h - f);
-            } else if h > second_h {
-                second_h = h;
-            }
-        }
-        if count_max == 0 {
-            return;
-        }
-        let step_cap = if second_h == i32::MIN {
-            min_slack_at_max
-        } else {
-            min_slack_at_max.min(max_h - second_h)
-        };
-        let full_layers = (excess / count_max).min(step_cap);
-        if full_layers > 0 {
-            for (index, h) in heights.iter_mut().enumerate() {
-                if *h == max_h && *h > floor(index) {
-                    *h -= full_layers;
-                }
-            }
-            excess -= full_layers * count_max;
-        } else {
-            // Remaining excess < count_max: subtract 1 from the first `excess` tallest windows.
-            for (index, h) in heights.iter_mut().enumerate() {
-                if excess == 0 {
-                    break;
-                }
-                if *h == max_h && *h > floor(index) {
-                    *h -= 1;
-                    excess -= 1;
-                }
-            }
-        }
-    }
-}
-
-/// Caps each height at its window's maximum and gives the spare height evenly
-/// to the windows without one, the last taking the rounding. With no such
-/// window, the spare height stays empty below the last window.
-pub(super) fn hold_maximum_heights(heights: &mut [i32], maximums: &[Option<i32>]) {
-    let mut spare = 0;
-    for (height, maximum) in heights.iter_mut().zip(maximums) {
-        if let Some(maximum) = maximum
-            && *height > *maximum
-        {
-            spare += *height - maximum;
-            *height = *maximum;
-        }
-    }
-    let takers = (0..heights.len())
-        .filter(|index| maximums[*index].is_none())
-        .collect::<Vec<_>>();
-    if spare == 0 || takers.is_empty() {
-        return;
-    }
-    for (index, share) in takers.iter().zip(even_heights(takers.len(), spare)) {
-        heights[*index] += share;
-    }
 }

@@ -2593,3 +2593,42 @@ fn prop_constrained_stack_height_invariants() {
         assert_constrained_heights_seed(seed, total_height, &effective_mins, &maximums, &top_bars);
     }
 }
+
+#[test]
+fn relative_positions_widens_extreme_floor_sums_without_overflow() {
+    let mut world = World::new();
+    let w1 = world.spawn_empty().id();
+    let w2 = world.spawn_empty().id();
+    let mut strip = LayoutStrip::new(1, 0);
+    strip.append(w1);
+    strip.append(w2);
+    strip
+        .stack(w2, crate::commands::Side::West)
+        .expect("stack two windows");
+
+    let viewport = Size::new(1200, 800);
+    let frames = std::collections::HashMap::from([
+        (w1, IRect::new(0, 0, 600, 400)),
+        (w2, IRect::new(0, 400, 600, 800)),
+    ]);
+    let minimums = std::collections::HashMap::from([(w1, 200), (w2, i32::MAX)]);
+
+    let positions = strip.relative_positions_with_minimums(
+        viewport,
+        &|e| frames.get(&e).copied(),
+        &|e| minimums.get(&e).copied(),
+        &|_| None,
+        &|_| FALLBACK_TOP_BAR_HEIGHT,
+        &|_| WidthLimits::default(),
+        &|_| false,
+    );
+    assert_eq!(positions.len(), 2);
+    assert_eq!(positions[0].1.min.y, 0);
+    assert!(positions[1].1.min.y >= FALLBACK_TOP_BAR_HEIGHT);
+    assert!(positions[0].1.max.y >= positions[0].1.min.y);
+    assert_eq!(
+        positions[1].1.max.y,
+        i32::MAX,
+        "second row with y > 0 and i32::MAX minimum must saturate its bottom at i32::MAX"
+    );
+}

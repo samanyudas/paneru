@@ -4,11 +4,13 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 use super::ClosureWidthSource;
-use super::{ColumnWidthSource, LayoutStrip, clamp_column_base_width, column_width};
+use super::{
+    ColumnWidthSource, LayoutStrip, resolve_single_column_width, resolve_stack_effective_width,
+    resolve_tabs_column_width, stack_member_widths, viewport_share_of, viewport_share_of_viewport,
+};
 use crate::ecs::WidthAnchor;
 #[cfg(test)]
 use crate::ecs::WidthLimits;
-use crate::util::round_px;
 
 /// Represents an item within a stack, which can either be a single window or a group of tabs.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,12 +88,12 @@ pub struct ViewportShare(pub(super) f64);
 impl ViewportShare {
     #[must_use]
     pub fn of(length: i32, viewport: i32) -> Self {
-        Self(f64::from(length) / f64::from(viewport.max(1)))
+        Self(viewport_share_of(length, viewport))
     }
 
     #[must_use]
     pub fn of_viewport(self, viewport: i32) -> i32 {
-        round_px(self.0 * f64::from(viewport))
+        viewport_share_of_viewport(self.0, viewport)
     }
 }
 
@@ -313,44 +315,34 @@ impl Column {
             Column::Single(entity) | Column::Fullscreen(entity) => {
                 let width = sizing.window_frame(*entity)?.width();
                 let limits = sizing.width_limits(*entity);
-                let cap = if matches!(self, Column::Fullscreen(_)) {
-                    0
-                } else {
-                    viewport_width
-                };
-                let base = clamp_column_base_width(width, cap, sizing.allow_oversized(*entity));
-                let col_w = base.max(limits.min.unwrap_or(0));
-                Some(limits.max.map_or(col_w, |max| max.min(col_w)))
+                Some(resolve_single_column_width(
+                    width,
+                    limits.min,
+                    limits.max,
+                    viewport_width,
+                    sizing.allow_oversized(*entity),
+                    matches!(self, Column::Fullscreen(_)),
+                ))
             }
             Column::Tabs(tabs) => {
                 let top = *tabs.first()?;
                 let width = sizing.window_frame(top)?.width();
                 let oversized = tabs.iter().any(|entity| sizing.allow_oversized(*entity));
-                let base = clamp_column_base_width(width, viewport_width, oversized);
-                let col_w = tabs
+                let mins = tabs
                     .iter()
-                    .filter_map(|entity| sizing.width_limits(*entity).min)
-                    .fold(base, i32::max);
-                Some(
-                    sizing
-                        .width_limits(top)
-                        .max
-                        .map_or(col_w, |max| max.min(col_w)),
-                )
+                    .map(|entity| sizing.width_limits(*entity).min)
+                    .collect::<Vec<_>>();
+                Some(resolve_tabs_column_width(
+                    width,
+                    sizing.width_limits(top).max,
+                    &mins,
+                    oversized,
+                    viewport_width,
+                ))
             }
             Column::Stack(items) => {
-                let col_w = column_width(items, viewport_width, sizing)?;
-                items
-                    .iter()
-                    .filter_map(StackItem::top)
-                    .filter(|entity| sizing.window_frame(*entity).is_some())
-                    .map(|entity| {
-                        sizing
-                            .width_limits(entity)
-                            .max
-                            .map_or(col_w, |max| max.min(col_w))
-                    })
-                    .max()
+                let members = stack_member_widths(items, sizing);
+                resolve_stack_effective_width(&members, viewport_width)
             }
         }
     }

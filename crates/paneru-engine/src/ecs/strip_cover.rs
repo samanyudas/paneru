@@ -1286,7 +1286,7 @@ type CoveredStrips<'w, 's> = Query<
 >;
 
 #[derive(SystemParam)]
-struct CoverMoveEnv<'w, 's> {
+pub(super) struct CoverMoveEnv<'w, 's> {
     shown_strips: ShownStrips<'w, 's>,
     windows: CoverWindows<'w, 's>,
     floating: Query<'w, 's, (&'static Window, &'static Unmanaged)>,

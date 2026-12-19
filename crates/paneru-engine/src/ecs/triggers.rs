@@ -422,7 +422,8 @@ fn record_focus_confirmation(
                 confirmed.0 = confirmed.0.wrapping_add(1);
             }
             if let Some(mut messages) = world
-                .get_resource_mut::<bevy::ecs::message::Messages<super::focus::PageFocusConfirmed>>()
+                .get_resource_mut::<bevy::ecs::message::Messages<super::focus::PageFocusConfirmed>>(
+                )
             {
                 messages.write(super::focus::PageFocusConfirmed(entity));
                 if let Some(sibling) = confirmed_tab_sibling {
