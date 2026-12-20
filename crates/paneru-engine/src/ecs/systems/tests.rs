@@ -187,6 +187,157 @@ mod animation_step_tests {
         assert_secs(animation_step(0.025, true), 0.025);
         assert_secs(animation_step(0.5, true), 1.0 / 30.0);
     }
+
+    #[test]
+    fn paced_animation_step_holds_sub_interval_echoes_and_steps_new_motions_immediately() {
+        use super::super::animation::AnimationStep;
+        use std::time::Duration;
+
+        let mut step = AnimationStep::paced(Duration::from_millis(8));
+        // Starting from idle always steps immediately with <= 16ms first-frame slice.
+        step.advance(0.5, false);
+        assert!(step.is_ready());
+        assert_secs(step.secs(), 0.016);
+        assert_eq!(step.remaining_until_next_ms(), Some(8));
+
+        // Sub-interval AX echo (2 ms later) holds already-running motions,
+        // reports remaining 6 ms wait, but still lets newly-added motions start immediately.
+        step.advance(0.002, true);
+        assert!(!step.is_ready());
+        assert_eq!(step.step_for_motion(false), None);
+        assert_secs(step.step_for_motion(true).unwrap(), 0.016);
+        assert_eq!(step.remaining_until_next_ms(), Some(6));
+
+        // Another 2 ms later (4 ms accumulated): still held, 4 ms remaining.
+        step.advance(0.002, true);
+        assert!(!step.is_ready());
+        assert_eq!(step.remaining_until_next_ms(), Some(4));
+
+        // Reaching 8 ms total advances with the full accumulated 8 ms delta and resets remainder.
+        step.advance(0.004, true);
+        assert!(step.is_ready());
+        assert_secs(step.step_for_motion(false).unwrap(), 0.008);
+        assert_eq!(step.remaining_until_next_ms(), Some(8));
+    }
+
+    #[test]
+    fn sub_interval_passes_hold_slide_and_position_eases() {
+        use std::time::Duration;
+
+        use bevy::ecs::schedule::Schedule;
+        use bevy::math::{IRect, IVec2};
+        use bevy::prelude::*;
+        use bevy::time::Time;
+
+        use super::super::animation::{
+            AnimationStep, animate_entities, animate_resize_entities, ease_step,
+        };
+        use crate::config::{Config, MainOptions};
+        use crate::ecs::ease::{PositionEase, SizeEase, SlideEase};
+        use crate::ecs::shared_edge::{EdgeSlice, Hold, Slide, step_slides};
+        use crate::ecs::{Bounds, Position, PresentedOrigin, RepositionMarker, ResizeMarker};
+        use crate::manager::{Margins, MockWindowApi, Window};
+
+        let config: Config = (
+            MainOptions {
+                animation_speed: Some(14.0),
+                ..MainOptions::default()
+            },
+            vec![],
+        )
+            .into();
+
+        let mut world = World::new();
+        world.insert_resource(config);
+        world.insert_resource(Time::<()>::default());
+        let mut step = AnimationStep::paced(Duration::from_millis(8));
+        step.advance(0.016, false);
+        world.insert_resource(step);
+
+        let display_entity = world.spawn_empty().id();
+        let own = IRect::new(0, 0, 1200, 800);
+        let slice = EdgeSlice::new(IRect::new(1100, 0, 1700, 800), own, display_entity)
+            .expect("edge slice overlaps display");
+        let hold = Hold::of(slice, Margins::default());
+
+        let mut mock_window = MockWindowApi::new();
+        mock_window.expect_id().return_const(1);
+        let slide_entity = world
+            .spawn((
+                Window::new(Box::new(mock_window)),
+                Slide::Moving {
+                    at: IVec2::new(1100, 0),
+                    from: hold,
+                },
+                PresentedOrigin(IVec2::new(100, 0)),
+                SlideEase::default(),
+            ))
+            .id();
+
+        let move_entity = world
+            .spawn((
+                Position(IVec2::new(0, 0)),
+                RepositionMarker(IVec2::new(1000, 0)),
+                PositionEase::default(),
+                Bounds(IVec2::new(400, 800)),
+                ResizeMarker(IVec2::new(800, 800)),
+                SizeEase::default(),
+            ))
+            .id();
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems((step_slides, animate_entities, animate_resize_entities));
+
+        // Ready pass advances all three eases.
+        world
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(16));
+        schedule.run(&mut world);
+
+        let first_slide_t = world.get::<SlideEase>(slide_entity).unwrap().0.t();
+        let first_pos_t = world.get::<PositionEase>(move_entity).unwrap().0.t();
+        let first_size_t = world.get::<SizeEase>(move_entity).unwrap().0.t();
+        assert!(first_slide_t > 0.0, "ready pass must step SlideEase");
+        assert!(first_pos_t > 0.0, "ready pass must step PositionEase");
+        assert!(first_size_t > 0.0, "ready pass must step SizeEase");
+
+        let (photo_after_first, _) =
+            ease_step(IVec2::new(1100, 0), IVec2::new(100, 0), first_slide_t);
+        let pos_after_first = world.get::<Position>(move_entity).unwrap().0;
+        let bounds_after_first = world.get::<Bounds>(move_entity).unwrap().0;
+
+        // Three consecutive sub-interval (2 ms) passes must hold every ease at t = 0
+        // so downstream systems (slide_photos, pacing) do not re-apply the prior step.
+        for _ in 0..3 {
+            world
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_millis(2));
+            world.resource_mut::<AnimationStep>().advance(0.002, true);
+            assert!(!world.resource::<AnimationStep>().is_ready());
+            schedule.run(&mut world);
+
+            let slide_t = world.get::<SlideEase>(slide_entity).unwrap().0.t();
+            let pos_t = world.get::<PositionEase>(move_entity).unwrap().0.t();
+            let size_t = world.get::<SizeEase>(move_entity).unwrap().0.t();
+            assert_eq!(slide_t, 0.0, "skipped pass must hold SlideEase");
+            assert_eq!(pos_t, 0.0, "skipped pass must hold PositionEase");
+            assert_eq!(size_t, 0.0, "skipped pass must hold SizeEase");
+
+            let (photo_now, _) = ease_step(photo_after_first, IVec2::new(100, 0), slide_t);
+            assert_eq!(
+                photo_now, photo_after_first,
+                "photo must not advance on sub-interval passes"
+            );
+            assert_eq!(
+                world.get::<Position>(move_entity).unwrap().0,
+                pos_after_first
+            );
+            assert_eq!(
+                world.get::<Bounds>(move_entity).unwrap().0,
+                bounds_after_first
+            );
+        }
+    }
 }
 
 mod flash_tests {
@@ -344,6 +495,32 @@ mod pump_timeout_tests {
         // Short active timeouts stay untouched.
         let active = cocoa_wait_timeout_secs(16, Some(now), now);
         assert!((active - 0.016).abs() < 1e-9);
+    }
+
+    #[test]
+    fn active_wait_timeout_honors_undrained_backlog_during_active_animation() {
+        use std::time::Duration;
+
+        use super::super::active_wait_timeout_ms;
+        use super::super::animation::AnimationStep;
+
+        let mut step = AnimationStep::paced(Duration::from_millis(8));
+        step.advance(0.016, false);
+        step.advance(0.002, true);
+        assert_eq!(step.remaining_until_next_ms(), Some(6));
+
+        // Drained pass during an active animation waits for the next paced frame.
+        assert_eq!(
+            active_wait_timeout_ms(true, Some(&step), LOOP_TIMEOUT_STEP, false),
+            6
+        );
+        // Undrained backlog during an active animation keeps the 1 ms fast path.
+        assert_eq!(
+            active_wait_timeout_ms(true, Some(&step), LOOP_TIMEOUT_STEP, true),
+            LOOP_TIMEOUT_STEP
+        );
+        // Idle passes always use the backoff fallback.
+        assert_eq!(active_wait_timeout_ms(false, Some(&step), 40, false), 40);
     }
 
     #[test]

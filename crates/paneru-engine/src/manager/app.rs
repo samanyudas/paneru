@@ -1,14 +1,15 @@
 use accessibility_sys::{AXObserverRef, AXUIElementRef, kAXRoleAttribute};
 use bevy::ecs::component::Component;
 use core::ptr::NonNull;
-use crossbeam_channel::Sender;
 use derive_more::{DerefMut, with_trait::Deref};
 use mockall::automock;
 use objc2_app_kit::NSRunningApplication;
 use objc2_core_foundation::{CFRetained, CFString, kCFRunLoopCommonModes};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, RwLock};
 use std::thread;
 use std::time::Duration;
 use stdext::sync::rw_lock::RwLockExt;
@@ -187,7 +188,7 @@ impl ApplicationOS {
         connection: Option<ConnID>,
         process: &dyn ProcessApi,
         events: &EventSender,
-        resolver: Sender<PendingNotification>,
+        resolver: WindowResolverSender,
     ) -> Result<Self> {
         let refer = ax_ffi::create_application(process.pid())?;
         // Without this, a synchronous AX call to an app that stops servicing
@@ -418,6 +419,96 @@ pub struct PendingNotification {
     element: CFRetained<AXUIWrapper>,
 }
 
+struct NotificationQueueState<T> {
+    items: VecDeque<T>,
+    closed: bool,
+}
+
+struct NotificationQueue<T> {
+    state: Mutex<NotificationQueueState<T>>,
+    wake: Condvar,
+    senders: AtomicUsize,
+}
+
+impl<T> NotificationQueue<T> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(NotificationQueueState {
+                items: VecDeque::new(),
+                closed: false,
+            }),
+            wake: Condvar::new(),
+            senders: AtomicUsize::new(1),
+        })
+    }
+
+    fn send(&self, item: T) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.closed {
+            state.items.push_back(item);
+            self.wake.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        self.wake.notify_all();
+    }
+
+    fn recv(&self) -> Option<T> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(item) = state.items.pop_front() {
+                return Some(item);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Cloneable sender into [`WindowResolver`]'s `Mutex + Condvar` queue.
+///
+/// Using a plain `Condvar` instead of `crossbeam_channel` avoids crossbeam's
+/// `Backoff::snooze` / `thread::yield_now` (`swtch_pri`) spin-yielding on every
+/// wake during rapid Accessibility notification bursts.
+pub struct WindowResolverSender {
+    queue: Arc<NotificationQueue<PendingNotification>>,
+}
+
+impl WindowResolverSender {
+    fn new(queue: Arc<NotificationQueue<PendingNotification>>) -> Self {
+        Self { queue }
+    }
+
+    pub(crate) fn send(&self, item: PendingNotification) {
+        self.queue.send(item);
+    }
+}
+
+impl Clone for WindowResolverSender {
+    fn clone(&self) -> Self {
+        self.queue.senders.fetch_add(1, Ordering::Relaxed);
+        Self {
+            queue: self.queue.clone(),
+        }
+    }
+}
+
+impl Drop for WindowResolverSender {
+    fn drop(&mut self) {
+        if self.queue.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.queue.close();
+        }
+    }
+}
+
 /// Names the window behind each pending notification, off the run loop and in
 /// arrival order.
 ///
@@ -430,16 +521,17 @@ pub struct PendingNotification {
 /// order would leave paneru chasing the wrong window.
 #[derive(Clone)]
 pub(crate) struct WindowResolver {
-    sender: Sender<PendingNotification>,
+    sender: WindowResolverSender,
 }
 
 impl WindowResolver {
     pub(crate) fn new(events: EventSender) -> Self {
-        let (tx, rx) = crossbeam_channel::unbounded::<PendingNotification>();
-        thread::Builder::new()
+        let queue = NotificationQueue::<PendingNotification>::new();
+        let worker_queue = queue.clone();
+        if let Err(err) = thread::Builder::new()
             .name("ax-window-resolver".into())
             .spawn(move || {
-                for pending in rx {
+                while let Some(pending) = worker_queue.recv() {
                     match ax_window_id(pending.element.as_ptr()) {
                         Ok(window_id) => {
                             _ = events.send(pending.kind.into_event(window_id));
@@ -461,21 +553,23 @@ impl WindowResolver {
                     }
                 }
             })
-            .unwrap_or_else(|err| {
-                error!("spawning AX window resolver thread failed: {err}");
-                std::thread::spawn(|| {})
-            });
-        Self { sender: tx }
+        {
+            error!("spawning AX window resolver thread failed: {err}");
+            queue.close();
+        }
+        Self {
+            sender: WindowResolverSender::new(queue),
+        }
     }
 
-    pub(crate) fn sender(&self) -> Sender<PendingNotification> {
+    pub(crate) fn sender(&self) -> WindowResolverSender {
         self.sender.clone()
     }
 }
 
 struct ObserverContext {
     events: EventSender,
-    resolver: Sender<PendingNotification>,
+    resolver: WindowResolverSender,
     which: ObserverType,
 }
 
@@ -510,7 +604,7 @@ impl ObserverContext {
             return;
         };
 
-        _ = self.resolver.send(PendingNotification { kind, element });
+        self.resolver.send(PendingNotification { kind, element });
     }
 
     fn notify_window(&self, notification: &str, window_id: WinID, element: AXUIElementRef) {
@@ -543,7 +637,7 @@ impl ObserverContext {
 struct AxObserverHandler {
     observer: CFRetained<AXUIWrapper>,
     events: EventSender,
-    resolver: Sender<PendingNotification>,
+    resolver: WindowResolverSender,
     contexts: Arc<RwLock<Vec<Pin<Box<ObserverContext>>>>>,
 }
 
@@ -577,7 +671,7 @@ fn register_notification_batch<'a>(
 }
 
 impl AxObserverHandler {
-    fn new(pid: Pid, events: EventSender, resolver: Sender<PendingNotification>) -> Result<Self> {
+    fn new(pid: Pid, events: EventSender, resolver: WindowResolverSender) -> Result<Self> {
         let observer = ax_ffi::observer_create(pid, Self::callback)
             .map_err(|_| {
                 Error::PermissionDenied(format!("{}: error creating observer.", function_name!()))
@@ -748,15 +842,25 @@ mod tests {
     };
     use stdext::sync::rw_lock::RwLockExt as _;
 
-    use super::ObserverType;
+    use super::{NotificationQueue, NotificationQueueState, ObserverType, WindowResolverSender};
     use crate::{events::EventSender, manager::app::AxObserverHandler, util::AXUIWrapper};
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex};
 
     #[test]
     fn same_observer_type_reuses_stable_context_pointer() {
         let fake_ptr = NonNull::<AXUIWrapper>::dangling().as_ptr();
         let observer = AXUIWrapper::from_retained(fake_ptr).unwrap();
         let (events, _receiver) = EventSender::new();
-        let (resolver, _rx) = crossbeam_channel::unbounded();
+        let resolver = WindowResolverSender::new(Arc::new(NotificationQueue {
+            state: Mutex::new(NotificationQueueState {
+                items: VecDeque::new(),
+                closed: false,
+            }),
+            wake: Condvar::new(),
+            senders: AtomicUsize::new(1),
+        }));
         let handler = ManuallyDrop::new(AxObserverHandler {
             observer,
             events,
@@ -834,5 +938,21 @@ mod notification_batch_tests {
         assert_eq!(calls, 1);
         assert_eq!(added, 0);
         assert_eq!(retry, [] as [&str; 0]);
+    }
+
+    #[test]
+    fn notification_queue_preserves_fifo_drains_before_close_and_drops_after_close() {
+        let queue = super::NotificationQueue::<u32>::new();
+        queue.send(1);
+        queue.send(2);
+        queue.send(3);
+        queue.close();
+        // Items sent after close are dropped instead of retained.
+        queue.send(4);
+
+        assert_eq!(queue.recv(), Some(1));
+        assert_eq!(queue.recv(), Some(2));
+        assert_eq!(queue.recv(), Some(3));
+        assert_eq!(queue.recv(), None);
     }
 }

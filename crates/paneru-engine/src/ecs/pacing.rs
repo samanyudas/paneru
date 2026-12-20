@@ -52,8 +52,9 @@ use crate::manager::window_writer::LANDING_TIMEOUT;
 use crate::manager::{Application, Window};
 use crate::platform::{ProcessSerialNumber, WinID};
 
-/// How long the sampler rests between reads, a quarter of a frame.
-const READ_INTERVAL: Duration = Duration::from_millis(4);
+/// How long the sampler rests between reads (125 Hz, matching the 120 Hz active
+/// animation pacer so we avoid redundant 250 Hz `WindowServer` queries).
+const READ_INTERVAL: Duration = Duration::from_millis(8);
 /// How long the sampler waits for windows to watch before its thread exits.
 const SAMPLER_IDLE: Duration = Duration::from_secs(1);
 
@@ -1374,5 +1375,29 @@ mod tests {
             Duration::from_millis(80),
         );
         assert!(tracked.on_time);
+    }
+
+    #[test]
+    fn tracked_free_preserves_unheld_progress_on_held_sub_interval_passes() {
+        let mut tracked = Tracked {
+            held: Some(Held {
+                at: 50,
+                free: 180,
+                target: 500,
+            }),
+            ..Tracked::default()
+        };
+        // With `ease.hold()` (`t == 0.0`) on a skipped sub-interval pass,
+        // `step(held.at) == at` holds and the un-held progress is preserved.
+        assert_eq!(tracked.free(50, 500, 0.0), 180);
+
+        // By contrast, a stale non-zero `t` from the prior frame fails
+        // `step(held.at) == at` and drops `held.free` back to `at`.
+        tracked.held = Some(Held {
+            at: 50,
+            free: 180,
+            target: 500,
+        });
+        assert_eq!(tracked.free(50, 500, 0.2), 50);
     }
 }

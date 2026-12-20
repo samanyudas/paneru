@@ -46,7 +46,9 @@ use crate::manager::{Display, Window, WindowManager};
 use crate::platform::WinID;
 use crate::types::commands::Side;
 
-/// How often a shown slice is photographed again.
+/// How often shown slices are scheduled for refresh and permission checks.
+/// Live [`SliceScreenOS`](crate::slice_screen::SliceScreenOS) captures may
+/// serve a cached photo within its background TTL while keeping this cadence.
 pub const REFRESH: Duration = Duration::from_secs(6);
 
 /// Minimum spacing between starting consecutive queued refresh photos so
@@ -123,7 +125,8 @@ pub fn register(app: &mut App) {
         );
 }
 
-/// Identifies a photo's pixels: two photos with the same digest look the same.
+/// Identifies a captured photo instance so reusing the same cached or kept
+/// photo skips a repaint while every fresh live capture repaints the panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Digest(pub u64);
 
@@ -208,6 +211,24 @@ pub trait SliceScreen {
         ticket: Ticket,
         lookup: Lookup,
     );
+    /// Starts a background refresh photo of `window` from the periodic refresh
+    /// queue. Defaults to [`Self::photograph`] and returns `None` when an
+    /// asynchronous capture was started. The OS implementation may return
+    /// `Some(photo)` synchronously when a recently captured photo of the same
+    /// window geometry is still fresh, avoiding redundant `ScreenCaptureKit` /
+    /// `tccd` traffic and avoiding waking the main event loop with a synthetic
+    /// `Event::SlicePhoto`.
+    fn photograph_refresh(
+        &mut self,
+        window: WinID,
+        slice: &EdgeSlice,
+        generation: u32,
+        ticket: Ticket,
+        lookup: Lookup,
+    ) -> Option<Photo> {
+        self.photograph(window, slice, generation, ticket, lookup);
+        None
+    }
     /// Shows `photo` in the panel of `window`.
     fn paint(&mut self, window: WinID, photo: &Photo);
     /// Whether anyone can see the panel of `window` now.
@@ -493,41 +514,24 @@ fn start_queued_photos(
                 continue;
             }
         }
-        if !slices.is_current_epoch(next.generation) {
-            slices.generation = slices.generation.wrapping_add(1);
-            let fresh = slices.generation;
-            match next.kind {
-                QueuedKind::Slice => {
-                    if let Some((_, _, SlicePhoto::Asked { generation, .. })) =
-                        slices.showing.iter_mut().find(|(id, _, photo)| {
-                            *id == next.window
-                                && matches!(
-                                    photo,
-                                    SlicePhoto::Asked { generation, .. }
-                                        if *generation == next.generation
-                                )
-                        })
-                    {
-                        *generation = fresh;
-                    }
-                }
-                QueuedKind::Renewal => {
-                    if let Some(renewal) = slices.renewing.get_mut(&next.window)
-                        && renewal.generation == next.generation
-                    {
-                        renewal.generation = fresh;
-                    }
-                }
-            }
-            next.generation = fresh;
-        }
-        screen.0.photograph(
+        refresh_queued_epoch(&mut slices, &mut next);
+        if let Some(cached) = screen.0.photograph_refresh(
             next.window,
             &next.slice,
             next.generation,
             next.ticket,
             Lookup::Reuse,
-        );
+        ) {
+            apply_cached_refresh_photo(
+                next.window,
+                next.generation,
+                next.kind,
+                cached,
+                &mut slices,
+                screen.0.as_mut(),
+            );
+            continue;
+        }
         debug!(
             "edge slice queued photo started: window {} generation {}",
             next.window, next.generation
@@ -535,6 +539,106 @@ fn start_queued_photos(
         slices.in_flight = Some((next.generation, None));
         slices.last_queued_start = Some(now);
         return;
+    }
+}
+
+/// Re-stamps a queued photo whose generation predates the current config epoch
+/// so its answer is not dropped as stale.
+fn refresh_queued_epoch(slices: &mut Slices, next: &mut Queued) {
+    if slices.is_current_epoch(next.generation) {
+        return;
+    }
+    slices.generation = slices.generation.wrapping_add(1);
+    let fresh = slices.generation;
+    match next.kind {
+        QueuedKind::Slice => {
+            if let Some((_, _, SlicePhoto::Asked { generation, .. })) =
+                slices.showing.iter_mut().find(|(id, _, photo)| {
+                    *id == next.window
+                        && matches!(
+                            photo,
+                            SlicePhoto::Asked { generation, .. }
+                                if *generation == next.generation
+                        )
+                })
+            {
+                *generation = fresh;
+            }
+        }
+        QueuedKind::Renewal => {
+            if let Some(renewal) = slices.renewing.get_mut(&next.window)
+                && renewal.generation == next.generation
+            {
+                renewal.generation = fresh;
+            }
+        }
+    }
+    next.generation = fresh;
+}
+
+/// Records a successful photo for a showing slice: repaints the panel if its
+/// digest changed, updates `kept`, clears any pending renewal, and returns the
+/// new [`SlicePhoto::Shown`] state.
+fn commit_shown_photo(
+    window_id: WinID,
+    slice: EdgeSlice,
+    taken: &Photo,
+    last: Option<Digest>,
+    kept: &mut BTreeMap<WinID, (EdgeSlice, Photo)>,
+    renewing: &mut BTreeMap<WinID, Renewal>,
+    screen: &mut dyn SliceScreen,
+) -> SlicePhoto {
+    if Some(taken.digest) == last {
+        debug!("edge slice unchanged: window {window_id}");
+    } else {
+        screen.paint(window_id, taken);
+        debug!("edge slice repainted: window {window_id}");
+    }
+    kept.insert(window_id, (slice, taken.clone()));
+    renewing.remove(&window_id);
+    SlicePhoto::Shown {
+        digest: taken.digest,
+    }
+}
+
+/// Settles a queued background refresh whose photo was returned synchronously
+/// from cache, without pushing a synthetic `Event::SlicePhoto` through the
+/// main event loop (which would wake the run loop and reset idle backoff).
+fn apply_cached_refresh_photo(
+    window_id: WinID,
+    generation: u32,
+    kind: QueuedKind,
+    photo: Photo,
+    slices: &mut Slices,
+    screen: &mut dyn SliceScreen,
+) {
+    match kind {
+        QueuedKind::Renewal => {
+            receive_renewal(window_id, generation, &Ok(photo), slices, screen);
+        }
+        QueuedKind::Slice => {
+            let Slices {
+                showing,
+                kept,
+                renewing,
+                ..
+            } = slices;
+            let asked = showing
+                .iter_mut()
+                .find(|(id, _, _)| *id == window_id)
+                .and_then(|(_, slice, current)| match *current {
+                    SlicePhoto::Asked {
+                        generation: asked,
+                        last,
+                        ..
+                    } if asked == generation => Some((*slice, current, last)),
+                    _ => None,
+                });
+            let Some((slice, current, last)) = asked else {
+                return;
+            };
+            *current = commit_shown_photo(window_id, slice, &photo, last, kept, renewing, screen);
+        }
     }
 }
 
@@ -846,19 +950,7 @@ fn resolve_asked_photo(
     }
     let mut ended = false;
     *photo = match (result, last) {
-        (Ok(taken), _) => {
-            if Some(taken.digest) == last {
-                debug!("edge slice unchanged: window {window_id}");
-            } else {
-                screen.paint(window_id, taken);
-                debug!("edge slice repainted: window {window_id}");
-            }
-            kept.insert(window_id, (slice, taken.clone()));
-            renewing.remove(&window_id);
-            SlicePhoto::Shown {
-                digest: taken.digest,
-            }
-        }
+        (Ok(taken), _) => commit_shown_photo(window_id, slice, taken, last, kept, renewing, screen),
         (Err(PhotoError::Blank), Some(digest)) => {
             debug!("edge slice photo blank: window {window_id} keeps the photo it shows");
             SlicePhoto::Shown { digest }

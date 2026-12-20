@@ -20,7 +20,7 @@ use objc2_core_graphics::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1154,8 +1154,50 @@ fn top_bar_extent(title_bar: Option<i32>, mut toolbars: Vec<Range<i32>>) -> Opti
 const CPS_USER_GENERATED: u32 = 0x200;
 // const CPS_NO_WINDOWS: u32 = 0x400;
 
+/// Delay between deactivating the old window and activating the new window
+/// when switching focus between two windows of the same process without raising.
+/// Some applications get confused if both `SkyLight` events arrive back-to-back.
+const SAME_APP_FOCUS_DELAY: Duration = Duration::from_millis(20);
+
+/// `SkyLight` focus calls abstracted behind a sink so delayed same-app focus
+/// dispatch can be tested without talking to the live window server.
+trait FocusSink: Send + Sync + 'static {
+    fn post_event_record(&self, psn: ProcessSerialNumber, event_bytes: &[u8; 0xf8]);
+    fn set_front_process(&self, psn: ProcessSerialNumber, window_id: WinID, mode: u32);
+}
+
+struct SkyLightFocusSink;
+
+impl FocusSink for SkyLightFocusSink {
+    fn post_event_record(&self, psn: ProcessSerialNumber, event_bytes: &[u8; 0xf8]) {
+        // SAFETY: `&psn` is a valid `ProcessSerialNumber` reference and `event_bytes` is a live
+        // `0xf8`-byte SkyLight event record buffer with its length header at offset `0x04`.
+        unsafe {
+            SLPSPostEventRecordTo(&psn, event_bytes.as_ptr().cast());
+        }
+    }
+
+    fn set_front_process(&self, psn: ProcessSerialNumber, window_id: WinID, mode: u32) {
+        // SAFETY: `&psn` is a valid `ProcessSerialNumber` reference.
+        unsafe {
+            _SLPSSetFrontProcessWithOptions(&psn, window_id, mode);
+        }
+    }
+}
+
+/// Builds the `0xf8`-byte `SkyLight` event record used to deactivate (`action = 0x02`)
+/// or activate (`action = 0x01`) a window during a same-app focus switch.
+fn same_app_focus_event(window_id: WinID, action: u8) -> [u8; 0xf8] {
+    let mut event_bytes = [0u8; 0xf8];
+    event_bytes[0x04] = 0xf8;
+    event_bytes[0x08] = 0x0d;
+    event_bytes[0x8a] = action;
+    event_bytes[0x3c..0x40].copy_from_slice(&window_id.to_ne_bytes());
+    event_bytes
+}
+
 /// Makes `window_id` the key window of the process `psn` by sending synthesized events.
-fn make_key_window(psn: &ProcessSerialNumber, window_id: WinID) {
+fn make_key_window_with(sink: &impl FocusSink, psn: ProcessSerialNumber, window_id: WinID) {
     // Reason: On macOS 14 (Sonoma), CGSEncodeEventRecord serializes the raw event
     // buffer via NSKeyedArchiver, misinterpreting 0xFF fill as an ObjC class pointer,
     // causing SIGABRT. See https://github.com/karinushka/paneru/issues/123
@@ -1170,24 +1212,198 @@ fn make_key_window(psn: &ProcessSerialNumber, window_id: WinID) {
     event_bytes[0x20..0x30].fill(0xff);
 
     event_bytes[0x08] = 0x01;
-    // SAFETY: `psn` is a valid `ProcessSerialNumber` reference and `event_bytes` is a live
-    // `0xf8`-byte SkyLight event record buffer with its length header at offset `0x04`.
-    unsafe { SLPSPostEventRecordTo(psn, event_bytes.as_ptr().cast()) };
+    sink.post_event_record(psn, &event_bytes);
 
     event_bytes[0x08] = 0x02;
-    // SAFETY: `psn` is a valid `ProcessSerialNumber` reference and `event_bytes` is a live
-    // `0xf8`-byte SkyLight event record buffer with its length header at offset `0x04`.
-    unsafe { SLPSPostEventRecordTo(psn, event_bytes.as_ptr().cast()) };
+    sink.post_event_record(psn, &event_bytes);
+}
+
+fn deliver_front_and_key(sink: &impl FocusSink, psn: ProcessSerialNumber, window_id: WinID) {
+    sink.set_front_process(psn, window_id, CPS_USER_GENERATED);
+    make_key_window_with(sink, psn, window_id);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DelayedSameAppFocus {
+    psn: ProcessSerialNumber,
+    window_id: WinID,
+    deliver_at: Instant,
+}
+
+struct FocusDispatchState {
+    pending: Option<DelayedSameAppFocus>,
+    worker: Option<thread::JoinHandle<()>>,
+    shutdown: bool,
+}
+
+struct FocusDispatcherInner<S: FocusSink> {
+    /// Holds both the pending delayed activation and serializes `SkyLight` focus
+    /// writes so a worker waking at its deadline can never interleave after a
+    /// newer synchronous focus request.
+    state: Mutex<FocusDispatchState>,
+    wake: Condvar,
+    sink: S,
+    delay: Duration,
+}
+
+/// Dispatches `SkyLight` focus transitions without blocking the engine main
+/// thread across the 20 ms same-app deactivate/activate gap.
+///
+/// At most one lazily-spawned worker thread sleeps via `Condvar::wait_timeout`
+/// for the latest pending same-app activation. Any newer focus switch replaces
+/// or clears `pending` under the same mutex, cancelling the stale activation
+/// so it can never steal focus back.
+struct FocusDispatcher<S: FocusSink> {
+    inner: Arc<FocusDispatcherInner<S>>,
+}
+
+static FOCUS_DISPATCHER: LazyLock<FocusDispatcher<SkyLightFocusSink>> =
+    LazyLock::new(|| FocusDispatcher::new(SkyLightFocusSink, SAME_APP_FOCUS_DELAY));
+
+fn lock_focus_state(mutex: &Mutex<FocusDispatchState>) -> MutexGuard<'_, FocusDispatchState> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl<S: FocusSink> FocusDispatcher<S> {
+    fn new(sink: S, delay: Duration) -> Self {
+        Self {
+            inner: Arc::new(FocusDispatcherInner {
+                state: Mutex::new(FocusDispatchState {
+                    pending: None,
+                    worker: None,
+                    shutdown: false,
+                }),
+                wake: Condvar::new(),
+                sink,
+                delay,
+            }),
+        }
+    }
+
+    /// Cancels any pending delayed same-app activation.
+    fn cancel_pending(&self) {
+        let mut state = lock_focus_state(&self.inner.state);
+        let had_pending = state.pending.take().is_some();
+        drop(state);
+        if had_pending {
+            self.inner.wake.notify_one();
+        }
+    }
+
+    /// Cancels any pending delayed same-app activation and focuses `window_id`
+    /// synchronously.
+    fn focus_immediate(&self, psn: ProcessSerialNumber, window_id: WinID) {
+        let mut state = lock_focus_state(&self.inner.state);
+        let had_pending = state.pending.take().is_some();
+        deliver_front_and_key(&self.inner.sink, psn, window_id);
+        drop(state);
+        if had_pending {
+            self.inner.wake.notify_one();
+        }
+    }
+
+    /// Focuses `window_id` without raising it. When `focused_psn == psn`, posts
+    /// the deactivate event immediately and schedules the activate + front/key
+    /// sequence after `delay` on the background worker so the main thread
+    /// returns immediately.
+    fn focus_without_raise(
+        &self,
+        psn: ProcessSerialNumber,
+        window_id: WinID,
+        currently_focused_id: WinID,
+        focused_psn: ProcessSerialNumber,
+    ) {
+        if focused_psn != psn {
+            self.focus_immediate(psn, window_id);
+            return;
+        }
+
+        let mut state = lock_focus_state(&self.inner.state);
+
+        let deactivate = same_app_focus_event(currently_focused_id, 0x02);
+        self.inner.sink.post_event_record(focused_psn, &deactivate);
+
+        let delayed = DelayedSameAppFocus {
+            psn,
+            window_id,
+            deliver_at: Instant::now() + self.inner.delay,
+        };
+        if state.worker.is_none() {
+            match self.spawn_worker() {
+                Ok(handle) => state.worker = Some(handle),
+                Err(err) => {
+                    warn!(
+                        ?err,
+                        "failed to spawn focus worker; completing same-app focus immediately"
+                    );
+                    state.pending = None;
+                    let activate = same_app_focus_event(window_id, 0x01);
+                    self.inner.sink.post_event_record(psn, &activate);
+                    deliver_front_and_key(&self.inner.sink, psn, window_id);
+                    return;
+                }
+            }
+        }
+        state.pending = Some(delayed);
+        drop(state);
+        self.inner.wake.notify_one();
+    }
+
+    fn spawn_worker(&self) -> std::io::Result<thread::JoinHandle<()>> {
+        let inner = Arc::clone(&self.inner);
+        thread::Builder::new()
+            .name("paneru-focus".into())
+            .spawn(move || Self::worker_loop(&inner))
+    }
+
+    fn worker_loop(inner: &FocusDispatcherInner<S>) {
+        let mut state = lock_focus_state(&inner.state);
+        loop {
+            if state.shutdown {
+                return;
+            }
+            let Some(pending) = state.pending else {
+                state = inner
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            let remaining = pending.deliver_at.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                state = inner
+                    .wake
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+                continue;
+            }
+            state.pending = None;
+            let activate = same_app_focus_event(pending.window_id, 0x01);
+            inner.sink.post_event_record(pending.psn, &activate);
+            deliver_front_and_key(&inner.sink, pending.psn, pending.window_id);
+        }
+    }
+}
+
+impl<S: FocusSink> Drop for FocusDispatcher<S> {
+    fn drop(&mut self) {
+        let mut state = lock_focus_state(&self.inner.state);
+        state.shutdown = true;
+        state.pending = None;
+        let worker = state.worker.take();
+        drop(state);
+        self.inner.wake.notify_one();
+        if let Some(handle) = worker {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Brings the process `psn` to the front with `window_id` as its key window,
 /// without raising the window.
 pub(super) fn focus_window(psn: ProcessSerialNumber, window_id: WinID) {
-    // SAFETY: `&psn` is a valid `ProcessSerialNumber` reference.
-    unsafe {
-        _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED);
-    }
-    make_key_window(&psn, window_id);
+    FOCUS_DISPATCHER.focus_immediate(psn, window_id);
 }
 
 /// Brings the process `psn` to the front with its desktop window `window_id`
@@ -1198,6 +1414,7 @@ pub(super) fn focus_window(psn: ProcessSerialNumber, window_id: WinID) {
 /// display. Fronting this process first, which has no window, makes the
 /// request a real switch.
 pub(super) fn focus_desktop_window(psn: ProcessSerialNumber, window_id: WinID) -> Result<()> {
+    FOCUS_DISPATCHER.cancel_pending();
     let mut front = ProcessSerialNumber::default();
     // SAFETY: `&mut front` is a valid initialized `ProcessSerialNumber` out-pointer.
     if unsafe { _SLPSGetFrontProcess(&mut front) }
@@ -1600,37 +1817,7 @@ impl WindowApi for WindowOS {
     ) {
         let window_id = self.id();
         debug!("{window_id}");
-        if focused_psn == psn {
-            let mut event_bytes = [0u8; 0xf8];
-            event_bytes[0x04] = 0xf8;
-            event_bytes[0x08] = 0x0d;
-
-            event_bytes[0x8a] = 0x02;
-            event_bytes[0x3c..0x40].copy_from_slice(&currently_focused.id().to_ne_bytes());
-            // SAFETY: `&focused_psn` is a valid `ProcessSerialNumber` reference and `event_bytes`
-            // is a live `0xf8`-byte SkyLight event record buffer.
-            unsafe {
-                SLPSPostEventRecordTo(&focused_psn, event_bytes.as_ptr().cast());
-            }
-
-            // Artificially delay the activation. This is necessary because some
-            // applications appear to be confused if both of the events appear instantaneously.
-            thread::sleep(Duration::from_millis(20));
-
-            event_bytes[0x8a] = 0x01;
-            event_bytes[0x3c..0x40].copy_from_slice(&window_id.to_ne_bytes());
-            // SAFETY: `&psn` is a valid `ProcessSerialNumber` reference and `event_bytes` is a
-            // live `0xf8`-byte SkyLight event record buffer.
-            unsafe {
-                SLPSPostEventRecordTo(&psn, event_bytes.as_ptr().cast());
-            }
-        }
-
-        // SAFETY: `&psn` is a valid `ProcessSerialNumber` reference.
-        unsafe {
-            _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED);
-        }
-        make_key_window(&psn, window_id);
+        FOCUS_DISPATCHER.focus_without_raise(psn, window_id, currently_focused.id(), focused_psn);
     }
 
     /// Focuses the window and raises it to the front. The app answers the
@@ -1640,11 +1827,7 @@ impl WindowApi for WindowOS {
     #[instrument(level = Level::DEBUG)]
     fn focus_with_raise(&self, psn: ProcessSerialNumber) {
         let window_id = self.id();
-        // SAFETY: `&psn` is a valid `ProcessSerialNumber` reference.
-        unsafe {
-            _SLPSSetFrontProcessWithOptions(&psn, window_id, CPS_USER_GENERATED);
-        }
-        make_key_window(&psn, window_id);
+        FOCUS_DISPATCHER.focus_immediate(psn, window_id);
         self.writes.raise(self.pid().ok(), self.ax_window());
     }
 
@@ -2624,5 +2807,272 @@ mod tests {
         ));
         assert!(!is_disk_image_description(Some("Disk Image"), Some("USB")));
         assert!(!is_disk_image_description(None, Some("Virtual Interface")));
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum FocusCall {
+        PostEvent {
+            psn: ProcessSerialNumber,
+            bytes: Box<[u8; 0xf8]>,
+        },
+        SetFrontProcess {
+            psn: ProcessSerialNumber,
+            window_id: WinID,
+            mode: u32,
+        },
+    }
+
+    impl FocusCall {
+        fn post_event(psn: ProcessSerialNumber, bytes: [u8; 0xf8]) -> Self {
+            Self::PostEvent {
+                psn,
+                bytes: Box::new(bytes),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct RecordedFocusCall {
+        call: FocusCall,
+        at: Instant,
+        thread_id: thread::ThreadId,
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingFocusSink {
+        log: Arc<(Mutex<Vec<RecordedFocusCall>>, Condvar)>,
+    }
+
+    impl RecordingFocusSink {
+        fn record(&self, call: FocusCall) {
+            let mut entries = self.log.0.lock().unwrap();
+            entries.push(RecordedFocusCall {
+                call,
+                at: Instant::now(),
+                thread_id: thread::current().id(),
+            });
+            drop(entries);
+            self.log.1.notify_all();
+        }
+
+        fn snapshot(&self) -> Vec<RecordedFocusCall> {
+            self.log.0.lock().unwrap().clone()
+        }
+
+        fn wait_for_len(&self, min_len: usize, timeout: Duration) -> Vec<RecordedFocusCall> {
+            let deadline = Instant::now() + timeout;
+            let mut entries = self.log.0.lock().unwrap();
+            while entries.len() < min_len {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                entries = self.log.1.wait_timeout(entries, left).unwrap().0;
+            }
+            entries.clone()
+        }
+
+        fn wait_no_new_events(
+            &self,
+            expected_len: usize,
+            duration: Duration,
+        ) -> Vec<RecordedFocusCall> {
+            let deadline = Instant::now() + duration;
+            let mut entries = self.log.0.lock().unwrap();
+            while entries.len() == expected_len {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                entries = self.log.1.wait_timeout(entries, left).unwrap().0;
+            }
+            entries.clone()
+        }
+    }
+
+    impl FocusSink for RecordingFocusSink {
+        fn post_event_record(&self, psn: ProcessSerialNumber, event_bytes: &[u8; 0xf8]) {
+            self.record(FocusCall::post_event(psn, *event_bytes));
+        }
+
+        fn set_front_process(&self, psn: ProcessSerialNumber, window_id: WinID, mode: u32) {
+            self.record(FocusCall::SetFrontProcess {
+                psn,
+                window_id,
+                mode,
+            });
+        }
+    }
+
+    fn expected_front_and_key_calls(psn: ProcessSerialNumber, window_id: WinID) -> Vec<FocusCall> {
+        let mut calls = vec![FocusCall::SetFrontProcess {
+            psn,
+            window_id,
+            mode: CPS_USER_GENERATED,
+        }];
+        if macos_major_version() != 14 {
+            let mut key_bytes = [0u8; 0xf8];
+            key_bytes[0x04] = 0xf8;
+            key_bytes[0x3a] = 0x10;
+            key_bytes[0x3c..0x40].copy_from_slice(&window_id.to_ne_bytes());
+            key_bytes[0x20..0x30].fill(0xff);
+            key_bytes[0x08] = 0x01;
+            calls.push(FocusCall::post_event(psn, key_bytes));
+            key_bytes[0x08] = 0x02;
+            calls.push(FocusCall::post_event(psn, key_bytes));
+        }
+        calls
+    }
+
+    #[test]
+    fn focus_without_raise_returns_immediately_and_delivers_same_app_sequence_in_order() {
+        let sink = RecordingFocusSink::default();
+        let delay = Duration::from_millis(120);
+        let dispatcher = FocusDispatcher::new(sink.clone(), delay);
+        let psn = ProcessSerialNumber { high: 0, low: 42 };
+        let caller_thread = thread::current().id();
+
+        let started = Instant::now();
+        dispatcher.focus_without_raise(psn, 200, 100, psn);
+        let call_duration = started.elapsed();
+
+        assert!(
+            call_duration < delay / 2,
+            "focus_without_raise blocked the caller for {call_duration:?} (delay {delay:?})"
+        );
+
+        let immediate = sink.snapshot();
+        assert_eq!(immediate.len(), 1);
+        assert_eq!(
+            immediate[0].call,
+            FocusCall::post_event(psn, same_app_focus_event(100, 0x02))
+        );
+        assert_eq!(immediate[0].thread_id, caller_thread);
+
+        let mut expected = vec![
+            FocusCall::post_event(psn, same_app_focus_event(100, 0x02)),
+            FocusCall::post_event(psn, same_app_focus_event(200, 0x01)),
+        ];
+        expected.extend(expected_front_and_key_calls(psn, 200));
+
+        let recorded = sink.wait_for_len(expected.len(), Duration::from_secs(1));
+        assert_eq!(recorded.len(), expected.len());
+        let actual_calls: Vec<FocusCall> =
+            recorded.iter().map(|entry| entry.call.clone()).collect();
+        assert_eq!(actual_calls, expected);
+
+        let gap = recorded[1].at.saturating_duration_since(recorded[0].at);
+        assert!(
+            gap >= Duration::from_millis(90),
+            "expected ~120 ms delay between deactivate and activate, got {gap:?}"
+        );
+        assert_ne!(
+            recorded[1].thread_id, caller_thread,
+            "delayed activation must run on the background worker thread"
+        );
+    }
+
+    #[test]
+    fn rapid_same_app_focus_switch_cancels_stale_delayed_activation() {
+        let sink = RecordingFocusSink::default();
+        let delay = Duration::from_millis(35);
+        let dispatcher = FocusDispatcher::new(sink.clone(), delay);
+        let psn = ProcessSerialNumber { high: 0, low: 7 };
+
+        dispatcher.focus_without_raise(psn, 20, 10, psn);
+        dispatcher.focus_without_raise(psn, 30, 20, psn);
+        dispatcher.focus_without_raise(psn, 40, 30, psn);
+
+        let mut expected = vec![
+            FocusCall::post_event(psn, same_app_focus_event(10, 0x02)),
+            FocusCall::post_event(psn, same_app_focus_event(20, 0x02)),
+            FocusCall::post_event(psn, same_app_focus_event(30, 0x02)),
+            FocusCall::post_event(psn, same_app_focus_event(40, 0x01)),
+        ];
+        expected.extend(expected_front_and_key_calls(psn, 40));
+
+        let recorded = sink.wait_for_len(expected.len(), Duration::from_secs(1));
+        assert_eq!(recorded.len(), expected.len());
+        let settled = sink.wait_no_new_events(expected.len(), Duration::from_millis(70));
+        let actual_calls: Vec<FocusCall> = settled.iter().map(|entry| entry.call.clone()).collect();
+        assert_eq!(actual_calls, expected);
+    }
+
+    #[test]
+    fn immediate_focus_cancels_pending_same_app_delayed_activation() {
+        let sink = RecordingFocusSink::default();
+        let delay = Duration::from_millis(35);
+        let dispatcher = FocusDispatcher::new(sink.clone(), delay);
+        let psn_a = ProcessSerialNumber { high: 0, low: 11 };
+        let psn_b = ProcessSerialNumber { high: 0, low: 22 };
+
+        dispatcher.focus_without_raise(psn_a, 20, 10, psn_a);
+        dispatcher.focus_immediate(psn_b, 99);
+
+        let mut expected = vec![FocusCall::post_event(psn_a, same_app_focus_event(10, 0x02))];
+        expected.extend(expected_front_and_key_calls(psn_b, 99));
+
+        let settled = sink.wait_no_new_events(expected.len(), Duration::from_millis(75));
+        let actual_calls: Vec<FocusCall> = settled.iter().map(|entry| entry.call.clone()).collect();
+        assert_eq!(actual_calls, expected);
+    }
+
+    #[test]
+    fn cross_app_focus_without_raise_cancels_pending_and_runs_synchronously() {
+        let sink = RecordingFocusSink::default();
+        let delay = Duration::from_millis(35);
+        let dispatcher = FocusDispatcher::new(sink.clone(), delay);
+        let psn_a = ProcessSerialNumber { high: 0, low: 11 };
+        let psn_b = ProcessSerialNumber { high: 0, low: 22 };
+
+        dispatcher.focus_without_raise(psn_a, 20, 10, psn_a);
+        dispatcher.focus_without_raise(psn_b, 99, 20, psn_a);
+
+        let mut expected = vec![FocusCall::post_event(psn_a, same_app_focus_event(10, 0x02))];
+        expected.extend(expected_front_and_key_calls(psn_b, 99));
+
+        let immediate: Vec<FocusCall> = sink
+            .snapshot()
+            .into_iter()
+            .map(|entry| entry.call)
+            .collect();
+        assert_eq!(immediate, expected);
+
+        let settled = sink.wait_no_new_events(expected.len(), Duration::from_millis(75));
+        let actual_calls: Vec<FocusCall> = settled.iter().map(|entry| entry.call.clone()).collect();
+        assert_eq!(actual_calls, expected);
+    }
+
+    #[test]
+    fn rapid_focus_spam_reuses_single_worker_thread() {
+        let sink = RecordingFocusSink::default();
+        let delay = Duration::from_millis(20);
+        let dispatcher = FocusDispatcher::new(sink.clone(), delay);
+        let psn = ProcessSerialNumber { high: 0, low: 5 };
+        let caller_thread = thread::current().id();
+        let delayed_count = 1 + expected_front_and_key_calls(psn, 0).len();
+
+        for wid in 1..=10 {
+            dispatcher.focus_without_raise(psn, wid + 1, wid, psn);
+        }
+        let round_one = sink.wait_for_len(10 + delayed_count, Duration::from_secs(1));
+        assert_eq!(round_one.len(), 10 + delayed_count);
+
+        for wid in 11..=20 {
+            dispatcher.focus_without_raise(psn, wid + 1, wid, psn);
+        }
+        let round_two = sink.wait_for_len(20 + 2 * delayed_count, Duration::from_secs(1));
+        assert_eq!(round_two.len(), 20 + 2 * delayed_count);
+
+        let worker_threads: std::collections::HashSet<thread::ThreadId> = round_two
+            .iter()
+            .filter(|entry| entry.thread_id != caller_thread)
+            .map(|entry| entry.thread_id)
+            .collect();
+        assert_eq!(
+            worker_threads.len(),
+            1,
+            "expected all delayed focus deliveries to reuse a single worker thread"
+        );
     }
 }
