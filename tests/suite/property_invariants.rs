@@ -4918,6 +4918,33 @@ fn prop_cover_morph_lifecycle_unveil_and_stale_generation_invariants() {
     );
 }
 
+/// Regression for miri#736 (nightly seed 175): shifting a shrinking morph's
+/// edges in opposite rounding directions (e.g. `min.x` -243.2 -> -243, `max.x`
+/// 525.4 -> 525 at share 0.95) must not let `unveil_ready_pictures` unveil a
+/// 768 pt picture while Core Animation still presents 768.6 pt.
+#[test]
+fn cover_morph_defers_unveil_when_shifted_edge_rounding_underestimates_width() {
+    let actions = [
+        CoverMorphAction::Resize(ResizeDirection::Grow),
+        CoverMorphAction::Advance {
+            dt_ms: 80,
+            morph_share_pct: Some(95),
+        },
+        CoverMorphAction::Resize(ResizeDirection::Grow),
+        CoverMorphAction::Resize(ResizeDirection::Shrink),
+        CoverMorphAction::DeliverPhoto(CoverPhotoDelivery::LatestOk),
+        CoverMorphAction::Focus(Direction::East),
+    ];
+    let mut stats = CoverMorphStats::default();
+    if let Some(reason) = run_cover_morph_actions(&actions, Some(&mut stats)) {
+        panic!("CoverMorph shifted-edge unveil regression failed: {reason}");
+    }
+    assert!(
+        stats.unveils > 0,
+        "regression sequence must exercise an unveil once the presented frame fits"
+    );
+}
+
 #[derive(Clone, Debug)]
 enum RefusedMaxDisturbance {
     Step(u64),

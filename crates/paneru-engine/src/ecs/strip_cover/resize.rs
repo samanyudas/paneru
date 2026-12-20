@@ -92,6 +92,16 @@ impl Reframe {
             ),
         }
     }
+
+    /// The continuous size Core Animation presents `share` of the way along
+    /// (`bounds.size` interpolates independently of origin).
+    fn size_at(&self, share: f64) -> (f64, f64) {
+        let mix = |from: i32, to: i32| f64::from(from) + (f64::from(to) - f64::from(from)) * share;
+        (
+            mix(self.from.width(), self.to.width()),
+            mix(self.from.height(), self.to.height()),
+        )
+    }
 }
 
 /// How long a maximize's cover waits at most for the window to take its new
@@ -1668,8 +1678,8 @@ fn unveil_ready_pictures(morphs: &mut Query<&mut CoverMorph>, screen: &mut dyn s
             else {
                 continue;
             };
-            let shown = frame.at(share);
-            if shown.width() > fits.x || shown.height() > fits.y {
+            let (shown_w, shown_h) = frame.size_at(share);
+            if shown_w > f64::from(fits.x) || shown_h > f64::from(fits.y) {
                 morph.pending_unveil.push((entity, id, fits, photo));
                 continue;
             }
@@ -1695,9 +1705,37 @@ fn unveil_ready_pictures(morphs: &mut Query<&mut CoverMorph>, screen: &mut dyn s
 
 #[cfg(test)]
 mod tests {
+    use bevy::ecs::entity::Entity;
     use bevy::math::IRect;
 
-    use super::{CommittedTarget, matches_committed};
+    use super::{CommittedTarget, Reframe, matches_committed};
+
+    #[test]
+    fn reframe_size_at_tracks_continuous_bounds_size_when_edges_round_inward() {
+        let frame = Reframe {
+            entity: Entity::PLACEHOLDER,
+            id: 0,
+            from: IRect::new(0, 20, 780, 768),
+            to: IRect::new(-256, 20, 512, 768),
+        };
+        // Independent edge rounding (`min.x` -243.2 -> -243, `max.x` 525.4 -> 525)
+        // underestimates width as 768, while Core Animation presents 768.6.
+        assert_eq!(frame.at(0.95).width(), 768);
+        let (w, h) = frame.size_at(0.95);
+        assert!((w - 768.6).abs() < 1e-9, "expected 768.6, got {w}");
+        assert!((h - 748.0).abs() < 1e-9, "expected 748.0, got {h}");
+
+        let tall = Reframe {
+            entity: Entity::PLACEHOLDER,
+            id: 1,
+            from: IRect::new(0, 0, 500, 780),
+            to: IRect::new(0, -256, 500, 512),
+        };
+        assert_eq!(tall.at(0.95).height(), 768);
+        let (tw, th) = tall.size_at(0.95);
+        assert!((tw - 500.0).abs() < 1e-9, "expected 500.0, got {tw}");
+        assert!((th - 768.6).abs() < 1e-9, "expected 768.6, got {th}");
+    }
 
     #[test]
     fn sliver_matches_clamped_edge_and_rejects_far_offscreen_frames() {
