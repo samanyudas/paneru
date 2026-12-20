@@ -187,6 +187,38 @@ mod animation_step_tests {
         assert_secs(animation_step(0.025, true), 0.025);
         assert_secs(animation_step(0.5, true), 1.0 / 30.0);
     }
+
+    #[test]
+    fn paced_animation_step_holds_sub_interval_echoes_and_steps_new_motions_immediately() {
+        use super::super::animation::AnimationStep;
+        use std::time::Duration;
+
+        let mut step = AnimationStep::paced(Duration::from_millis(8));
+        // Starting from idle always steps immediately with <= 16ms first-frame slice.
+        step.advance(0.5, false);
+        assert!(step.is_ready());
+        assert_secs(step.secs(), 0.016);
+        assert_eq!(step.remaining_until_next_ms(), Some(8));
+
+        // Sub-interval AX echo (2 ms later) holds already-running motions,
+        // reports remaining 6 ms wait, but still lets newly-added motions start immediately.
+        step.advance(0.002, true);
+        assert!(!step.is_ready());
+        assert_eq!(step.step_for_motion(false), None);
+        assert_secs(step.step_for_motion(true).unwrap(), 0.016);
+        assert_eq!(step.remaining_until_next_ms(), Some(6));
+
+        // Another 2 ms later (4 ms accumulated): still held, 4 ms remaining.
+        step.advance(0.002, true);
+        assert!(!step.is_ready());
+        assert_eq!(step.remaining_until_next_ms(), Some(4));
+
+        // Reaching 8 ms total advances with the full accumulated 8 ms delta and resets remainder.
+        step.advance(0.004, true);
+        assert!(step.is_ready());
+        assert_secs(step.step_for_motion(false).unwrap(), 0.008);
+        assert_eq!(step.remaining_until_next_ms(), Some(8));
+    }
 }
 
 mod flash_tests {

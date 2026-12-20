@@ -1596,6 +1596,9 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
         .add_plugins((register_triggers, register_systems, register_commands));
 
     run_frame_schedules_inline(&mut app);
+    app.insert_resource(systems::AnimationStep::paced(Duration::from_millis(
+        u64::from(systems::ACTIVE_ANIMATION_INTERVAL_MS),
+    )));
     app.set_runner(autorelease_runner);
 
     let (config, mtm, menu_events) = install_platform_resources(&mut app, sender, receiver)?;

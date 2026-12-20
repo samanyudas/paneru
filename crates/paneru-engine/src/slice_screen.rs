@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 use std::ptr::NonNull;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use bevy::math::IVec2;
 use block2::RcBlock;
@@ -13,7 +14,9 @@ use objc2::{AnyThread as _, MainThreadMarker};
 use objc2_app_kit::{NSColor, NSPanel, NSWindowOcclusionState};
 use objc2_core_foundation::{CFData, CFRetained, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGDataProvider, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGPreflightScreenCaptureAccess,
+    CGBitmapContextCreate, CGBlendMode, CGColorSpace, CGColorSpaceModel, CGContext, CGDataProvider,
+    CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGInterpolationQuality,
+    CGPreflightScreenCaptureAccess,
 };
 use objc2_foundation::NSError;
 use objc2_quartz_core::CATransaction;
@@ -29,6 +32,238 @@ use crate::events::{Event, EventSender};
 use crate::platform::WinID;
 use crate::platform::cocoa_ui::{OverlayLevel, cocoa_frame, make_layer_panel, scale_at};
 use crate::platform::slice_tap::{SlicePanel, set_slice_panels};
+
+/// How long a positive `CGPreflightScreenCaptureAccess()` result stays cached.
+/// If permission is revoked mid-session, macOS either restarts the process or
+/// returns `SCStreamErrorCode::UserDeclined` on capture, which invalidates the
+/// cache immediately via [`invalidate_capture_caches`].
+const PREFLIGHT_GRANTED_TTL: Duration = Duration::from_secs(30);
+
+/// How long a negative `CGPreflightScreenCaptureAccess()` result stays cached
+/// across both `SliceScreenOS` and `CoverScreenOS` so denied polling does not
+/// double-hit `tccd` while still detecting a newly granted permission quickly.
+const PREFLIGHT_DENIED_TTL: Duration = Duration::from_secs(5);
+
+/// How long a shared `SCShareableContent` snapshot is reused across window and
+/// desktop capture lookups before re-enumerating with `ScreenCaptureKit`.
+const SHAREABLE_CONTENT_TTL: Duration = Duration::from_secs(5);
+
+/// Minimum age before a periodic background edge-slice refresh (`photograph_refresh`)
+/// asks `ScreenCaptureKit` for a fresh capture of the same `(window, size, scale)`.
+/// Interactive captures (`photograph`, used on focus/swipe/resize transitions)
+/// always capture live immediately; 30 s keeps idle `tccd` / GPU traffic low
+/// while preserving `slice_photos::REFRESH = 6 s` scheduling and tests.
+const BACKGROUND_REFRESH_TTL: Duration = Duration::from_secs(30);
+
+/// Maximum width of the downsampled interior grid used for blank detection and
+/// change-detection digests (`128 * 96 * 4 = 48 KiB` instead of ~58 MiB on 5K).
+const SAMPLE_GRID_MAX_WIDTH: usize = 128;
+
+/// Maximum height of the downsampled interior grid used for blank detection
+/// and change-detection digests.
+const SAMPLE_GRID_MAX_HEIGHT: usize = 96;
+
+/// Caches `CGPreflightScreenCaptureAccess()` results across both edge slices
+/// and strip covers to avoid repeated `tccd` XPC checks.
+struct PreflightCache {
+    cached: Option<(bool, Instant)>,
+}
+
+impl PreflightCache {
+    const fn new() -> Self {
+        Self { cached: None }
+    }
+
+    fn check(&mut self, now: Instant, probe: impl FnOnce() -> bool) -> bool {
+        if let Some((allowed, checked_at)) = self.cached {
+            let ttl = if allowed {
+                PREFLIGHT_GRANTED_TTL
+            } else {
+                PREFLIGHT_DENIED_TTL
+            };
+            if now.saturating_duration_since(checked_at) < ttl {
+                return allowed;
+            }
+        }
+        let allowed = probe();
+        self.cached = Some((allowed, now));
+        allowed
+    }
+
+    fn invalidate(&mut self) {
+        self.cached = None;
+    }
+}
+
+static PREFLIGHT_CACHE: Mutex<PreflightCache> = Mutex::new(PreflightCache::new());
+
+/// Checks whether macOS allows screen capture, sharing a TTL-bounded cache
+/// between `SliceScreenOS` and `CoverScreenOS`.
+pub(crate) fn preflight_screen_capture_access() -> bool {
+    let mut cache = PREFLIGHT_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.check(Instant::now(), || CGPreflightScreenCaptureAccess())
+}
+
+/// An immutable `SCShareableContent` snapshot shared across `SliceScreenOS`
+/// and `CoverScreenOS` lookups.
+#[derive(Clone)]
+pub(crate) struct ShareableSnapshot(Retained<SCShareableContent>);
+
+impl ShareableSnapshot {
+    pub(crate) fn content(&self) -> &SCShareableContent {
+        &self.0
+    }
+}
+
+// SAFETY: `SCShareableContent` is an immutable snapshot returned by
+// ScreenCaptureKit's completion handler and safe to share across queues.
+unsafe impl Send for ShareableSnapshot {}
+// SAFETY: `SCShareableContent` is immutable after creation.
+unsafe impl Sync for ShareableSnapshot {}
+
+type ShareableWaiter<T, E> = Box<dyn FnOnce(Result<T, E>) + Send + 'static>;
+
+/// Result of querying [`ShareableCache::request`]: either a cached snapshot
+/// hit (returning the waiter to invoke outside the lock), a coalesced wait on
+/// an already-in-flight fetch, or the duty to start a single OS fetch.
+enum ShareableLookup<T, E> {
+    Hit(T, ShareableWaiter<T, E>),
+    Coalesced,
+    StartFetch,
+}
+
+/// TTL-bounded cache with in-flight request coalescing so concurrent or
+/// back-to-back window/desktop lookups trigger only one `SCShareableContent`
+/// call (and one `tccd` authorization check).
+struct ShareableCache<T, E> {
+    snapshot: Option<(T, Instant)>,
+    in_flight: bool,
+    waiters: Vec<ShareableWaiter<T, E>>,
+}
+
+impl<T: Clone, E> ShareableCache<T, E> {
+    const fn new() -> Self {
+        Self {
+            snapshot: None,
+            in_flight: false,
+            waiters: Vec::new(),
+        }
+    }
+
+    fn request(
+        &mut self,
+        now: Instant,
+        ttl: Duration,
+        satisfies: impl FnOnce(&T) -> bool,
+        waiter: ShareableWaiter<T, E>,
+    ) -> ShareableLookup<T, E> {
+        if let Some((snap, taken_at)) = &self.snapshot
+            && now.saturating_duration_since(*taken_at) < ttl
+            && satisfies(snap)
+        {
+            return ShareableLookup::Hit(snap.clone(), waiter);
+        }
+        self.waiters.push(waiter);
+        if self.in_flight {
+            ShareableLookup::Coalesced
+        } else {
+            self.in_flight = true;
+            ShareableLookup::StartFetch
+        }
+    }
+
+    fn complete(&mut self, now: Instant, result: &Result<T, E>) -> Vec<ShareableWaiter<T, E>> {
+        self.in_flight = false;
+        match result {
+            Ok(snap) => self.snapshot = Some((snap.clone(), now)),
+            Err(_) => self.snapshot = None,
+        }
+        std::mem::take(&mut self.waiters)
+    }
+
+    fn invalidate(&mut self) {
+        self.snapshot = None;
+    }
+}
+
+static SHAREABLE_CONTENT: Mutex<ShareableCache<ShareableSnapshot, PhotoError>> =
+    Mutex::new(ShareableCache::new());
+
+/// Drops cached preflight and `SCShareableContent` state (for example on a
+/// `UserDeclined` refusal so a subsequent config reload queries macOS fresh).
+pub(crate) fn invalidate_capture_caches() {
+    PREFLIGHT_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .invalidate();
+    invalidate_shareable_content();
+}
+
+/// Drops the cached `SCShareableContent` snapshot so the next lookup observes
+/// newly created engine panels.
+pub(crate) fn invalidate_shareable_content() {
+    SHAREABLE_CONTENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .invalidate();
+}
+
+/// Provides a shared `SCShareableContent` snapshot satisfying `satisfies`,
+/// reusing a recent snapshot or coalescing onto an in-flight enumeration when
+/// possible. Always fetches with `excludeDesktopWindows = false` so both window
+/// and desktop cover captures share the same snapshot.
+pub(crate) fn with_shareable_content(
+    satisfies: impl FnOnce(&SCShareableContent) -> bool,
+    done: impl FnOnce(Result<ShareableSnapshot, PhotoError>) + Send + 'static,
+) {
+    let lookup = {
+        let mut cache = SHAREABLE_CONTENT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.request(
+            Instant::now(),
+            SHAREABLE_CONTENT_TTL,
+            |snap| satisfies(snap.content()),
+            Box::new(done),
+        )
+    };
+    match lookup {
+        ShareableLookup::Hit(snap, waiter) => waiter(Ok(snap)),
+        ShareableLookup::Coalesced => {}
+        ShareableLookup::StartFetch => {
+            let found = RcBlock::new(
+                move |content: *mut SCShareableContent, error: *mut NSError| {
+                    let result = if let Some(content) = NonNull::new(content) {
+                        // SAFETY: ScreenCaptureKit lends a valid non-null
+                        // `SCShareableContent` object for the duration of the callback.
+                        let retained = unsafe { Retained::retain(content.as_ptr()) };
+                        retained.map(ShareableSnapshot).ok_or(PhotoError::Failed)
+                    } else {
+                        Err(photo_error(error))
+                    };
+                    let waiters = {
+                        let mut cache = SHAREABLE_CONTENT
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        cache.complete(Instant::now(), &result)
+                    };
+                    for waiter in waiters {
+                        waiter(result.clone());
+                    }
+                },
+            );
+            // SAFETY: `found` is an `RcBlock` whose Objective-C copy keeps its captured
+            // state alive until ScreenCaptureKit invokes the completion handler.
+            unsafe {
+                SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
+                    false, false, &found,
+                );
+            }
+        }
+    }
+}
 
 /// Options controlling post-processing on a `ScreenCaptureKit` capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,8 +330,8 @@ impl WindowFilterCache {
         &mut self,
         target: CaptureTarget,
         options: CaptureOptions,
-        canceled: impl Fn() -> bool + 'static,
-        done: impl Fn(Result<Photo, PhotoError>) + Clone + 'static,
+        canceled: impl Fn() -> bool + Send + 'static,
+        done: impl Fn(Result<Photo, PhotoError>) + Clone + Send + 'static,
     ) {
         let CaptureTarget {
             window,
@@ -112,19 +347,31 @@ impl WindowFilterCache {
         }
         let filter = Arc::new(OnceLock::new());
         self.filters.insert(window, filter.clone());
-        let found = RcBlock::new(
-            move |content: *mut SCShareableContent, error: *mut NSError| {
-                // SAFETY: ScreenCaptureKit passes a valid content object or null.
-                let Some(content) = (unsafe { content.as_ref() }) else {
-                    done(Err(photo_error(error)));
-                    return;
-                };
-                // SAFETY: `content` is a valid `SCShareableContent` from the callback.
+        let target_id = window.cast_unsigned();
+        with_shareable_content(
+            move |content| {
+                // SAFETY: `content` is a valid `SCShareableContent` snapshot.
                 let windows = unsafe { content.windows() };
+                windows.iter().any(|candidate| {
+                    // SAFETY: `candidate` is a valid `SCWindow` from `content.windows()`.
+                    let id = unsafe { candidate.windowID() };
+                    id == target_id
+                })
+            },
+            move |result| {
+                let snapshot = match result {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        done(Err(error));
+                        return;
+                    }
+                };
+                // SAFETY: `snapshot.content()` is a valid `SCShareableContent`.
+                let windows = unsafe { snapshot.content().windows() };
                 let target = windows.iter().find(|candidate| {
                     // SAFETY: `candidate` is a valid `SCWindow` from `content.windows()`.
                     let id = unsafe { candidate.windowID() };
-                    id == window.cast_unsigned()
+                    id == target_id
                 });
                 let Some(target) = target else {
                     done(Err(PhotoError::WindowGone));
@@ -146,13 +393,69 @@ impl WindowFilterCache {
                 capture(&filter.0, size, scale, options, done.clone());
             },
         );
-        // SAFETY: `found` is an `RcBlock` whose Objective-C copy keeps its captured
-        // state alive until ScreenCaptureKit invokes the completion handler.
-        unsafe {
-            SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-                true, false, &found,
-            );
+    }
+}
+
+struct RecentPhotoEntry<P> {
+    size: IVec2,
+    scale_bits: u64,
+    photo: P,
+    taken_at: Instant,
+}
+
+/// Caches the most recent successful `SliceScreenOS` photo per window so
+/// periodic background refreshes (`photograph_refresh`) skip redundant
+/// `ScreenCaptureKit` / `tccd` captures while the photo is still fresh and the
+/// window geometry has not changed.
+struct RecentPhotoCache<P> {
+    entries: HashMap<WinID, RecentPhotoEntry<P>>,
+}
+
+impl<P: Clone> RecentPhotoCache<P> {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
         }
+    }
+
+    fn record(&mut self, window: WinID, size: IVec2, scale: f64, photo: P, now: Instant) {
+        self.entries.insert(
+            window,
+            RecentPhotoEntry {
+                size,
+                scale_bits: scale.to_bits(),
+                photo,
+                taken_at: now,
+            },
+        );
+    }
+
+    fn get_fresh(
+        &self,
+        window: WinID,
+        size: IVec2,
+        scale: f64,
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<P> {
+        let entry = self.entries.get(&window)?;
+        if entry.size == size
+            && entry.scale_bits == scale.to_bits()
+            && now.saturating_duration_since(entry.taken_at) < ttl
+        {
+            Some(entry.photo.clone())
+        } else {
+            None
+        }
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&WinID) -> bool) {
+        let mut keep = keep;
+        self.entries.retain(|id, _| keep(id));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
     }
 }
 
@@ -165,6 +468,7 @@ pub struct SliceScreenOS {
     /// The painted panels in the order they were last brought to the front.
     fronted: Vec<WinID>,
     filters: WindowFilterCache,
+    recent: Arc<Mutex<RecentPhotoCache<Photo>>>,
 }
 
 /// A filter that `ScreenCaptureKit`'s queue makes and the main thread reuses.
@@ -213,12 +517,14 @@ impl SliceScreenOS {
             stack: Vec::new(),
             fronted: Vec::new(),
             filters: WindowFilterCache::default(),
+            recent: Arc::new(Mutex::new(RecentPhotoCache::new())),
         }
     }
 
     /// Brings the painted panels to the front in stack order, so each shows
     /// above the ones before it, unless they are in that order already.
-    fn restack(&mut self) {
+    /// Returns `true` when panel z-order changed.
+    fn restack(&mut self) -> bool {
         let painted = self
             .stack
             .iter()
@@ -226,7 +532,7 @@ impl SliceScreenOS {
             .filter(|id| self.panels.get(id).is_some_and(|panel| panel.painted))
             .collect::<Vec<_>>();
         if painted == self.fronted {
-            return;
+            return false;
         }
         for id in &painted {
             if let Some(panel) = self.panels.get(id) {
@@ -235,6 +541,7 @@ impl SliceScreenOS {
         }
         debug!("edge slice panels stacked: {painted:?}");
         self.fronted = painted;
+        true
     }
 
     /// Tells the event tap and the window lookups where the painted panels
@@ -263,13 +570,19 @@ impl SliceScreenOS {
 
 impl SliceScreen for SliceScreenOS {
     fn may_photograph(&self) -> bool {
-        CGPreflightScreenCaptureAccess()
+        preflight_screen_capture_access()
     }
 
     fn place(&mut self, slices: &[(WinID, EdgeSlice)], remembered: &[WinID]) {
-        self.filters.retain(|id| {
-            remembered.contains(id) || slices.iter().any(|(showing, _)| showing == id)
-        });
+        let keep_window =
+            |id: &WinID| remembered.contains(id) || slices.iter().any(|(showing, _)| showing == id);
+        self.filters.retain(keep_window);
+        self.recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(keep_window);
+        let mut layout_changed = false;
+        let before_panels = self.panels.len();
         self.panels.retain(|id, panel| {
             let keep = slices.iter().any(|(showing, _)| showing == id);
             if !keep {
@@ -278,21 +591,31 @@ impl SliceScreen for SliceScreenOS {
             }
             keep
         });
+        if self.panels.len() != before_panels {
+            layout_changed = true;
+        }
         self.fronted.retain(|id| self.panels.contains_key(id));
         for (id, slice) in slices {
-            let frame = cocoa_frame(self.mtm, slice.on_screen);
             let panel = match self.panels.get_mut(id) {
+                Some(panel) if panel.slice == *slice => {
+                    continue;
+                }
                 Some(panel) if panel.slice.on_screen == slice.on_screen => {
                     panel.slice = *slice;
                     panel.crop();
+                    layout_changed = true;
                     continue;
                 }
                 Some(panel) => {
+                    let frame = cocoa_frame(self.mtm, slice.on_screen);
                     panel.window.setFrame_display(frame, panel.painted);
                     panel.slice = *slice;
+                    layout_changed = true;
                     panel
                 }
                 None => {
+                    invalidate_shareable_content();
+                    let frame = cocoa_frame(self.mtm, slice.on_screen);
                     let window = make_layer_panel(
                         self.mtm,
                         frame,
@@ -301,6 +624,7 @@ impl SliceScreen for SliceScreenOS {
                         &NSColor::clearColor(),
                         false,
                     );
+                    layout_changed = true;
                     self.panels.entry(*id).or_insert(Panel {
                         window,
                         slice: *slice,
@@ -315,12 +639,18 @@ impl SliceScreen for SliceScreenOS {
                 on.min.x, on.min.y, on.max.x, on.max.y
             );
         }
-        self.stack = slices.iter().map(|(id, _)| *id).collect();
-        self.restack();
-        // A layer-backed panel shows a new frame only once Core Animation
-        // commits, which otherwise waits for the run loop in the next frame.
-        CATransaction::flush();
-        self.publish_panels();
+        let next_stack: Vec<WinID> = slices.iter().map(|(id, _)| *id).collect();
+        if next_stack != self.stack {
+            self.stack = next_stack;
+            layout_changed = true;
+        }
+        let restacked = self.restack();
+        if layout_changed || restacked {
+            // A layer-backed panel shows a new frame only once Core Animation
+            // commits, which otherwise waits for the run loop in the next frame.
+            CATransaction::flush();
+            self.publish_panels();
+        }
     }
 
     fn photograph(
@@ -337,13 +667,15 @@ impl SliceScreen for SliceScreenOS {
             generation,
         };
         let scale = scale_at(self.mtm, slice.on_screen);
+        let size = slice.size;
+        let recent = self.recent.clone();
         if lookup != Lookup::Reuse || !self.filters.is_cached(window) {
             debug!("edge slice window looked up: window {window} generation {generation}");
         }
         self.filters.capture_window(
             CaptureTarget {
                 window,
-                size: slice.size,
+                size,
                 scale,
                 reuse_filter: lookup == Lookup::Reuse,
             },
@@ -359,8 +691,55 @@ impl SliceScreen for SliceScreenOS {
                 }
                 called_off
             },
-            move |result| reply.send(result),
+            move |result| {
+                match &result {
+                    Ok(photo) => {
+                        recent
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .record(window, size, scale, photo.clone(), Instant::now());
+                    }
+                    Err(PhotoError::Refused) => {
+                        recent
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clear();
+                    }
+                    Err(_) => {}
+                }
+                reply.send(result);
+            },
         );
+    }
+
+    fn photograph_refresh(
+        &mut self,
+        window: WinID,
+        slice: &EdgeSlice,
+        generation: u32,
+        ticket: Ticket,
+        lookup: Lookup,
+    ) -> Option<Photo> {
+        let scale = scale_at(self.mtm, slice.on_screen);
+        let cached = self
+            .recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_fresh(
+                window,
+                slice.size,
+                scale,
+                Instant::now(),
+                BACKGROUND_REFRESH_TTL,
+            );
+        if let Some(photo) = cached {
+            debug!(
+                "edge slice background refresh served from cache: window {window} generation {generation}"
+            );
+            return Some(photo);
+        }
+        self.photograph(window, slice, generation, ticket, lookup);
+        None
     }
 
     fn paint(&mut self, window: WinID, photo: &Photo) {
@@ -418,6 +797,7 @@ pub(crate) fn photo_error(error: *mut NSError) -> PhotoError {
     let error = unsafe { error.as_ref() };
     debug!("photo failed: {error:?}");
     if error.is_some_and(|error| error.code() == SCStreamErrorCode::UserDeclined.0) {
+        invalidate_capture_caches();
         PhotoError::Refused
     } else {
         PhotoError::Failed
@@ -457,7 +837,10 @@ pub(crate) fn capture(
 /// Runs the requested CPU post-processing on a captured `CGImage`.
 ///
 /// Skips `CGDataProviderCopyData` entirely when no post-processing option needs
-/// raw pixels (for example, desktop wallpaper covers).
+/// raw pixels (for example, desktop wallpaper covers). For window captures,
+/// samples a compact interior grid (`<= 128 x 96`, `<= 48 KiB`) and a `1 x 16`
+/// right-edge strip directly via nearest-neighbor `CGContext::draw_image`
+/// instead of reading back and hashing full 5K framebuffers (~58 MiB).
 fn process_captured_image(
     image: CFRetained<CGImage>,
     options: CaptureOptions,
@@ -469,30 +852,245 @@ fn process_captured_image(
             edge_color: None,
         });
     }
-    let data = pixels(&image);
-    // SAFETY: the bytes stay put while `data` lives, and nothing writes
-    // to an image ScreenCaptureKit handed over.
-    let pixels = data
-        .as_deref()
-        .map_or(&[][..], |data| unsafe { data.as_bytes_unchecked() });
-    if options.check_blank && blank(&image, pixels) {
-        debug!("photo is blank");
-        return Err(PhotoError::Blank);
-    }
-    let digest = if options.digest {
-        digest(&image, pixels)
+    let (is_blank, digest) = if options.check_blank || options.digest {
+        if let Some(grid) = sample_interior_grid(&image) {
+            let is_blank = options.check_blank && can_be_blank(&image) && grid_is_blank(&grid);
+            if is_blank {
+                debug!("photo is blank");
+                return Err(PhotoError::Blank);
+            }
+            let digest = if options.digest {
+                digest_bytes(
+                    CGImage::width(Some(&image)),
+                    CGImage::height(Some(&image)),
+                    &grid,
+                )
+            } else {
+                Digest(0)
+            };
+            (false, digest)
+        } else {
+            let data = pixels(&image);
+            // SAFETY: the bytes stay put while `data` lives, and nothing writes
+            // to an image ScreenCaptureKit handed over.
+            let raw = data
+                .as_deref()
+                .map_or(&[][..], |data| unsafe { data.as_bytes_unchecked() });
+            if options.check_blank && blank(&image, raw) {
+                debug!("photo is blank");
+                return Err(PhotoError::Blank);
+            }
+            let digest = if options.digest {
+                digest_strided(&image, raw)
+            } else {
+                Digest(0)
+            };
+            (false, digest)
+        }
     } else {
-        Digest(0)
+        (false, Digest(0))
     };
+    let _ = is_blank;
     let edge_color = options
         .sample_edge_color
-        .then(|| sample_right_edge_color(&image, pixels))
+        .then(|| sample_right_edge_color_fast(&image))
         .flatten();
     Ok(Photo {
         digest,
         image,
         edge_color,
     })
+}
+
+/// RGB color space suitable for creating an 8-bit `CGBitmapContext` matching
+/// `image` without color-space conversion.
+fn bitmap_rgb_space(image: &CGImage) -> Option<CFRetained<CGColorSpace>> {
+    CGImage::color_space(Some(image))
+        .filter(|space| {
+            CGColorSpace::model(Some(space)) == CGColorSpaceModel::RGB
+                && CGColorSpace::number_of_components(Some(space)) == 3
+        })
+        .or_else(CGColorSpace::new_device_rgb)
+}
+
+/// Whether `image` has a premultiplied 32-bit pixel layout that can represent
+/// a transparent off-screen window frame.
+fn can_be_blank(image: &CGImage) -> bool {
+    let alpha = CGImage::alpha_info(Some(image));
+    (alpha == CGImageAlphaInfo::PremultipliedFirst || alpha == CGImageAlphaInfo::PremultipliedLast)
+        && CGImage::bits_per_pixel(Some(image)) == 32
+        && CGImage::bytes_per_row(Some(image)) >= CGImage::width(Some(image)) * 4
+}
+
+/// Nearest-neighbor samples the interior of `image` (insetting 4 px on each
+/// side when large enough to skip 1-pixel borders of off-screen apps) into a
+/// compact BGRA8888 buffer (`<= 128 x 96`, `<= 48 KiB`), avoiding a full-frame
+/// `CGDataProviderCopyData` GPU->CPU readback.
+fn sample_interior_grid(image: &CGImage) -> Option<Vec<u8>> {
+    let width = CGImage::width(Some(image));
+    let height = CGImage::height(Some(image));
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let border_inset = |len: usize| {
+        if len > 8 { 4 } else { usize::from(len > 2) }
+    };
+    let inset_left = border_inset(width);
+    let inset_top = border_inset(height);
+    let inner_w = width - 2 * inset_left;
+    let inner_h = height - 2 * inset_top;
+    let grid_w = inner_w.min(SAMPLE_GRID_MAX_WIDTH);
+    let grid_h = inner_h.min(SAMPLE_GRID_MAX_HEIGHT);
+
+    let to_f64 = |n: usize| u32::try_from(n).ok().map(f64::from);
+    let scale_x = to_f64(grid_w)? / to_f64(inner_w)?;
+    let scale_y = to_f64(grid_h)? / to_f64(inner_h)?;
+    let dest = CGRect::new(
+        CGPoint::new(
+            -to_f64(inset_left)? * scale_x,
+            -to_f64(inset_top)? * scale_y,
+        ),
+        CGSize::new(to_f64(width)? * scale_x, to_f64(height)? * scale_y),
+    );
+
+    let space = bitmap_rgb_space(image)?;
+    let bytes_per_row = grid_w.checked_mul(4)?;
+    let mut buf = vec![0_u8; bytes_per_row.checked_mul(grid_h)?];
+    let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+    // SAFETY: `buf` is valid and exclusively owned for the lifetime of `context`,
+    // which is dropped before `buf` is read or returned.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            buf.as_mut_ptr().cast(),
+            grid_w,
+            grid_h,
+            8,
+            bytes_per_row,
+            Some(&space),
+            info,
+        )
+    }?;
+    CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::None);
+    CGContext::set_blend_mode(Some(&context), CGBlendMode::Copy);
+    CGContext::draw_image(Some(&context), dest, Some(image));
+    drop(context);
+    Some(buf)
+}
+
+/// Whether at least 99% of pixels in a packed 32-bit sample grid are fully
+/// transparent (`[0, 0, 0, 0]`).
+fn grid_is_blank(pixels: &[u8]) -> bool {
+    let (chunks, _) = pixels.as_chunks::<4>();
+    let mut clear = 0_usize;
+    for &px in chunks {
+        if px == [0; 4] {
+            clear += 1;
+        }
+    }
+    !chunks.is_empty() && clear * 100 >= chunks.len() * 99
+}
+
+/// Samples the right-edge surface color of `image` using a tiny `1 x 16`
+/// (64-byte) native BGRA `CGBitmapContext` over a 1-pixel-wide cropped column
+/// instead of copying the full framebuffer.
+fn sample_right_edge_color_fast(image: &CGImage) -> Option<[f64; 4]> {
+    const SAMPLES: usize = 16;
+    let format = PixelFormat::of(image)?;
+    if format.width == 0 || format.height == 0 || format.row < format.width * 4 {
+        return None;
+    }
+    let x = format
+        .width
+        .saturating_sub((format.width / 20).clamp(12, 48));
+    let top = format.height / 5;
+    let span = (format.height * 3 / 5).max(1);
+
+    if let (Some(xf), Some(top_f), Some(span_f), Some(space)) = (
+        u32::try_from(x).ok().map(f64::from),
+        u32::try_from(top).ok().map(f64::from),
+        u32::try_from(span).ok().map(f64::from),
+        bitmap_rgb_space(image),
+    ) && let Some(column) = CGImage::with_image_in_rect(
+        Some(image),
+        CGRect::new(CGPoint::new(xf, top_f), CGSize::new(1.0, span_f)),
+    ) {
+        let mut buf = [0_u8; SAMPLES * 4];
+        let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+        // SAFETY: `buf` is a valid 64-byte stack buffer exclusively owned for
+        // the lifetime of `context`, which is dropped before `buf` is read.
+        if let Some(context) = unsafe {
+            CGBitmapContextCreate(
+                buf.as_mut_ptr().cast(),
+                1,
+                SAMPLES,
+                8,
+                4,
+                Some(&space),
+                info,
+            )
+        } {
+            CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::None);
+            CGContext::set_blend_mode(Some(&context), CGBlendMode::Copy);
+            let dest = CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(1.0, f64::from(u32::try_from(SAMPLES).unwrap_or(16))),
+            );
+            CGContext::draw_image(Some(&context), dest, Some(&column));
+            drop(context);
+            return edge_color_bgra_column(&buf);
+        }
+    }
+    let data = pixels(image);
+    // SAFETY: the bytes stay put while `data` lives, and nothing writes
+    // to an image ScreenCaptureKit handed over.
+    let raw = data
+        .as_deref()
+        .map_or(&[][..], |data| unsafe { data.as_bytes_unchecked() });
+    edge_color(format, raw)
+}
+
+/// Averages opaque (`alpha >= 200`) premultiplied BGRA pixels from a 1-column
+/// edge sample buffer.
+fn edge_color_bgra_column(pixels: &[u8]) -> Option<[f64; 4]> {
+    const OPAQUE: u8 = 200;
+    let (chunks, _) = pixels.as_chunks::<4>();
+    let (mut sum, mut count) = ([0.0_f64; 3], 0_u32);
+    for &px in chunks {
+        let alpha = px[3];
+        if alpha < OPAQUE {
+            continue;
+        }
+        let scale = f64::from(alpha);
+        for (total, channel) in sum.iter_mut().zip([px[2], px[1], px[0]]) {
+            *total += (f64::from(channel) / scale).min(1.0);
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let [r, g, b] = sum.map(|total| total / f64::from(count));
+    Some([r, g, b, 1.0])
+}
+
+/// Strided fallback digest when `sample_interior_grid` is unavailable (e.g.
+/// non-RGB bitmap formats). Samples at most a `128 x 96` grid from `pixels`.
+fn digest_strided(image: &CGImage, pixels: &[u8]) -> Digest {
+    let width = CGImage::width(Some(image));
+    let height = CGImage::height(Some(image));
+    let row = CGImage::bytes_per_row(Some(image));
+    if width == 0 || height == 0 || row < width * 4 {
+        return digest_bytes(width, height, pixels);
+    }
+    let step_x = (width / SAMPLE_GRID_MAX_WIDTH).max(1);
+    let step_y = (height / SAMPLE_GRID_MAX_HEIGHT).max(1);
+    let mut sampled = Vec::with_capacity(width.div_ceil(step_x) * height.div_ceil(step_y) * 4);
+    for line in pixels.chunks_exact(row).take(height).step_by(step_y) {
+        for x in (0..width).step_by(step_x) {
+            sampled.extend_from_slice(&line[x * 4..x * 4 + 4]);
+        }
+    }
+    digest_bytes(width, height, &sampled)
 }
 
 /// Photographs the whole window, `size` in points, at `scale` pixels per
@@ -617,6 +1215,7 @@ impl PixelFormat {
 /// average of 16 points from 20% to 80% of its height, on a column inside
 /// the edge that skips a window's border and rounded corners. `None` when
 /// no point there is opaque, or the pixels are in another format.
+#[cfg(test)]
 pub(crate) fn sample_right_edge_color(image: &CGImage, pixels: &[u8]) -> Option<[f64; 4]> {
     edge_color(PixelFormat::of(image)?, pixels)
 }
@@ -727,14 +1326,6 @@ fn digest_bytes(width: usize, height: usize, pixels: &[u8]) -> Digest {
     Digest(folded_mul(acc ^ (pixels.len() as u64), P5))
 }
 
-fn digest(image: &CGImage, pixels: &[u8]) -> Digest {
-    digest_bytes(
-        CGImage::width(Some(image)),
-        CGImage::height(Some(image)),
-        pixels,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
@@ -743,12 +1334,18 @@ mod tests {
         CGImageAlphaInfo, CGImageByteOrderInfo,
     };
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
     use bevy::math::IVec2;
     use objc2_screen_capture_kit::SCStreamConfiguration;
 
     use super::{
-        CaptureOptions, PixelFormat, blank, configuration, digest_bytes, edge_color, pixels,
-        process_captured_image, sample_right_edge_color,
+        BACKGROUND_REFRESH_TTL, CaptureOptions, PREFLIGHT_DENIED_TTL, PREFLIGHT_GRANTED_TTL,
+        PixelFormat, PreflightCache, RecentPhotoCache, SHAREABLE_CONTENT_TTL, ShareableCache,
+        ShareableLookup, blank, configuration, digest_bytes, edge_color, pixels,
+        process_captured_image, sample_right_edge_color, sample_right_edge_color_fast,
     };
     use crate::ecs::slice_photos::{Digest, PhotoError};
 
@@ -1062,5 +1659,390 @@ mod tests {
                 "single-bit flip at byte {index} must change digest"
             );
         }
+    }
+
+    #[test]
+    fn fast_edge_color_matches_full_pixel_sampling_across_formats() {
+        let rgba_img = edge_photo(CGImageAlphaInfo::PremultipliedLast.0, [0.2, 0.4, 0.6, 1.0]);
+        assert_color(
+            sample_right_edge_color_fast(&rgba_img),
+            [0.2, 0.4, 0.6, 1.0],
+        );
+
+        let bgra_img = edge_photo(
+            CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
+            [0.8, 0.3, 0.1, 1.0],
+        );
+        assert_color(
+            sample_right_edge_color_fast(&bgra_img),
+            [0.8, 0.3, 0.1, 1.0],
+        );
+
+        let clear_img = edge_photo(CGImageAlphaInfo::PremultipliedLast.0, [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(sample_right_edge_color_fast(&clear_img), None);
+
+        let translucent_img =
+            edge_photo(CGImageAlphaInfo::PremultipliedLast.0, [1.0, 1.0, 1.0, 0.5]);
+        assert_eq!(sample_right_edge_color_fast(&translucent_img), None);
+    }
+
+    /// Creates a 5K Retina (5120x2820, ~57.75 MiB) BGRA `CGImage` with an
+    /// optional opaque rectangle drawn inside it.
+    fn retina_5k_photo(rect: Option<CGRect>, rgba: [f64; 4]) -> CFRetained<CGImage> {
+        let space = CGColorSpace::new_device_rgb();
+        let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+        // SAFETY: a null buffer asks Core Graphics to allocate a clear 5K buffer.
+        let context = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                5120,
+                2820,
+                8,
+                5120 * 4,
+                space.as_deref(),
+                info,
+            )
+        }
+        .expect("a 5K bitmap context");
+        if let Some(rect) = rect {
+            let [r, g, b, a] = rgba;
+            CGContext::set_rgb_fill_color(Some(&context), r, g, b, a);
+            CGContext::fill_rect(Some(&context), rect);
+        }
+        CGBitmapContextCreateImage(Some(&context)).expect("a 5K image")
+    }
+
+    #[test]
+    fn process_captured_image_5k_retina_detects_blank_changes_and_cuts_cpu_work() {
+        // Off-screen app showing only a 2px border at 5K is still rejected as blank.
+        let border_only = retina_5k_photo(
+            Some(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(2.0, 2820.0),
+            )),
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        assert!(matches!(
+            process_captured_image(
+                border_only,
+                CaptureOptions {
+                    check_blank: true,
+                    digest: true,
+                    sample_edge_color: false,
+                },
+            ),
+            Err(PhotoError::Blank)
+        ));
+
+        let full_window = retina_5k_photo(
+            Some(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(5120.0, 2820.0),
+            )),
+            [0.25, 0.5, 0.75, 1.0],
+        );
+        let changed_window = retina_5k_photo(
+            Some(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(5120.0, 2820.0),
+            )),
+            [0.35, 0.5, 0.75, 1.0],
+        );
+
+        let slice_opts = CaptureOptions {
+            check_blank: true,
+            digest: true,
+            sample_edge_color: false,
+        };
+        let cover_opts = CaptureOptions {
+            check_blank: true,
+            digest: false,
+            sample_edge_color: true,
+        };
+
+        // Measure legacy full-framebuffer CGDataProviderCopyData + full digest_bytes.
+        let legacy_start = Instant::now();
+        let legacy_data = pixels(&full_window).expect("5K pixel data");
+        // SAFETY: test image is immutable while `legacy_data` lives.
+        let legacy_bytes = unsafe { legacy_data.as_bytes_unchecked() };
+        let legacy_digest = digest_bytes(5120, 2820, legacy_bytes);
+        let legacy_elapsed = legacy_start.elapsed();
+        assert_ne!(legacy_digest, Digest(0));
+        drop(legacy_data);
+
+        // Measure new compact-grid process_captured_image path for edge slices and covers.
+        let fast_start = Instant::now();
+        let photo_a =
+            process_captured_image(full_window.clone(), slice_opts).expect("5K slice capture");
+        let fast_elapsed = fast_start.elapsed();
+
+        let photo_a2 =
+            process_captured_image(full_window.clone(), slice_opts).expect("5K slice capture 2");
+        let photo_b =
+            process_captured_image(changed_window, slice_opts).expect("5K changed capture");
+        assert_eq!(photo_a.digest, photo_a2.digest);
+        assert_ne!(photo_a.digest, photo_b.digest);
+
+        let cover_start = Instant::now();
+        let cover = process_captured_image(full_window, cover_opts).expect("5K cover capture");
+        let cover_elapsed = cover_start.elapsed();
+        assert_color(cover.edge_color, [0.25, 0.5, 0.75, 1.0]);
+
+        let speedup = legacy_elapsed.as_secs_f64() / fast_elapsed.as_secs_f64().max(1e-9);
+        eprintln!(
+            "5K capture post-processing: legacy_full={legacy_elapsed:?}, fast_slice={fast_elapsed:?} ({speedup:.1}x faster), fast_cover={cover_elapsed:?}"
+        );
+        // Compact grid must stay comfortably faster than full-5K readback + hash.
+        assert!(
+            fast_elapsed < legacy_elapsed,
+            "fast_slice ({fast_elapsed:?}) should beat legacy full-5K readback+digest ({legacy_elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn preflight_cache_deduplicates_tccd_probes_across_ttls_and_invalidates_on_refusal() {
+        let mut cache = PreflightCache::new();
+        let probes = AtomicUsize::new(0);
+        let t0 = Instant::now();
+
+        // Repeated checks while granted (simulating SliceScreenOS + CoverScreenOS polling)
+        // invoke the OS preflight probe only once within PREFLIGHT_GRANTED_TTL.
+        for sec in [0_u64, 2, 4, 6, 12, 20, 29] {
+            let allowed = cache.check(t0 + Duration::from_secs(sec), || {
+                probes.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+            assert!(allowed);
+        }
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+
+        // Once PREFLIGHT_GRANTED_TTL elapses, the cache re-probes once.
+        let allowed = cache.check(t0 + PREFLIGHT_GRANTED_TTL, || {
+            probes.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        assert!(!allowed);
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+
+        // Denied results share a shorter PREFLIGHT_DENIED_TTL so both screens do not
+        // double-poll while still noticing a newly granted permission promptly.
+        let denied_still = cache.check(
+            t0 + PREFLIGHT_GRANTED_TTL
+                + PREFLIGHT_DENIED_TTL.saturating_sub(Duration::from_secs(1)),
+            || {
+                probes.fetch_add(1, Ordering::Relaxed);
+                true
+            },
+        );
+        assert!(!denied_still);
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+
+        let granted_now = cache.check(t0 + PREFLIGHT_GRANTED_TTL + PREFLIGHT_DENIED_TTL, || {
+            probes.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        assert!(granted_now);
+        assert_eq!(probes.load(Ordering::Relaxed), 3);
+
+        // Refusal invalidates immediately so a post-reload check queries macOS fresh.
+        cache.invalidate();
+        let after_invalidation =
+            cache.check(t0 + PREFLIGHT_GRANTED_TTL + PREFLIGHT_DENIED_TTL, || {
+                probes.fetch_add(1, Ordering::Relaxed);
+                false
+            });
+        assert!(!after_invalidation);
+        assert_eq!(probes.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn shareable_cache_reuses_snapshots_coalesces_misses_and_clears_on_error() {
+        type DeliveryLog = Arc<Mutex<Vec<Result<Vec<u32>, PhotoError>>>>;
+
+        let mut cache = ShareableCache::<Vec<u32>, PhotoError>::new();
+        let t0 = Instant::now();
+        let delivered: DeliveryLog = Arc::new(Mutex::new(Vec::new()));
+
+        let push_waiter = |delivered: &DeliveryLog| {
+            let delivered = delivered.clone();
+            Box::new(move |res| delivered.lock().expect("lock").push(res))
+        };
+
+        // Three concurrent misses (e.g. two windows + desktop cover) coalesce into ONE OS fetch.
+        assert!(matches!(
+            cache.request(
+                t0,
+                SHAREABLE_CONTENT_TTL,
+                |snap| snap.contains(&1),
+                push_waiter(&delivered),
+            ),
+            ShareableLookup::StartFetch
+        ));
+        assert!(matches!(
+            cache.request(
+                t0,
+                SHAREABLE_CONTENT_TTL,
+                |snap| snap.contains(&2),
+                push_waiter(&delivered),
+            ),
+            ShareableLookup::Coalesced
+        ));
+        assert!(matches!(
+            cache.request(
+                t0,
+                SHAREABLE_CONTENT_TTL,
+                |snap| snap.contains(&1) && snap.contains(&2),
+                push_waiter(&delivered),
+            ),
+            ShareableLookup::Coalesced
+        ));
+
+        let waiters = cache.complete(t0, &Ok(vec![1, 2]));
+        assert_eq!(waiters.len(), 3);
+        for waiter in waiters {
+            waiter(Ok(vec![1, 2]));
+        }
+        assert_eq!(delivered.lock().expect("lock").len(), 3);
+
+        // Within TTL and predicate satisfied -> immediate cache hit (zero OS fetches).
+        let hit = cache.request(
+            t0 + SHAREABLE_CONTENT_TTL.saturating_sub(Duration::from_secs(1)),
+            SHAREABLE_CONTENT_TTL,
+            |snap| snap.contains(&2),
+            push_waiter(&delivered),
+        );
+        assert!(matches!(hit, ShareableLookup::Hit(ref snap, _) if snap == &[1, 2]));
+
+        // Within TTL but missing a newly spawned window -> bypasses cache and starts a fetch.
+        assert!(matches!(
+            cache.request(
+                t0 + Duration::from_secs(1),
+                SHAREABLE_CONTENT_TTL,
+                |snap| snap.contains(&3),
+                push_waiter(&delivered),
+            ),
+            ShareableLookup::StartFetch
+        ));
+
+        // Refusal clears cached snapshot so errors are never cached.
+        let err_waiters = cache.complete(t0 + Duration::from_secs(1), &Err(PhotoError::Refused));
+        assert_eq!(err_waiters.len(), 1);
+        for waiter in err_waiters {
+            waiter(Err(PhotoError::Refused));
+        }
+        assert!(matches!(
+            cache.request(
+                t0 + Duration::from_secs(1),
+                SHAREABLE_CONTENT_TTL,
+                |snap| snap.contains(&1),
+                push_waiter(&delivered),
+            ),
+            ShareableLookup::StartFetch
+        ));
+        let waiters = cache.complete(t0 + Duration::from_secs(1), &Ok(vec![1, 2, 3]));
+        for waiter in waiters {
+            waiter(Ok(vec![1, 2, 3]));
+        }
+
+        // After TTL expiry -> refreshes.
+        assert!(matches!(
+            cache.request(
+                t0 + Duration::from_secs(1) + SHAREABLE_CONTENT_TTL,
+                SHAREABLE_CONTENT_TTL,
+                |snap| snap.contains(&3),
+                push_waiter(&delivered),
+            ),
+            ShareableLookup::StartFetch
+        ));
+        let _ = cache.complete(
+            t0 + Duration::from_secs(1) + SHAREABLE_CONTENT_TTL,
+            &Ok(vec![1, 2, 3]),
+        );
+
+        // Explicit invalidation (e.g. new engine panel created) forces fresh lookup.
+        cache.invalidate();
+        assert!(matches!(
+            cache.request(
+                t0 + Duration::from_secs(1) + SHAREABLE_CONTENT_TTL,
+                SHAREABLE_CONTENT_TTL,
+                |snap| snap.contains(&3),
+                push_waiter(&delivered),
+            ),
+            ShareableLookup::StartFetch
+        ));
+    }
+
+    #[test]
+    fn recent_photo_cache_throttles_background_refreshes_until_ttl_or_geometry_change() {
+        let mut cache = RecentPhotoCache::<u64>::new();
+        let t0 = Instant::now();
+        let size = IVec2::new(1280, 900);
+
+        // Fresh photo recorded at t0 serves all 6s background refreshes until BACKGROUND_REFRESH_TTL.
+        cache.record(42, size, 2.0, 100, t0);
+        for sec in [6_u64, 12, 18, 24] {
+            assert_eq!(
+                cache.get_fresh(
+                    42,
+                    size,
+                    2.0,
+                    t0 + Duration::from_secs(sec),
+                    BACKGROUND_REFRESH_TTL,
+                ),
+                Some(100),
+                "background refresh at +{sec}s should hit recent photo cache"
+            );
+        }
+
+        // Size change or scale change misses immediately so resized windows capture live.
+        assert_eq!(
+            cache.get_fresh(
+                42,
+                IVec2::new(1440, 900),
+                2.0,
+                t0 + Duration::from_secs(6),
+                BACKGROUND_REFRESH_TTL,
+            ),
+            None
+        );
+        assert_eq!(
+            cache.get_fresh(
+                42,
+                size,
+                1.0,
+                t0 + Duration::from_secs(6),
+                BACKGROUND_REFRESH_TTL,
+            ),
+            None
+        );
+
+        // Expiry at BACKGROUND_REFRESH_TTL triggers a fresh capture.
+        assert_eq!(
+            cache.get_fresh(
+                42,
+                size,
+                2.0,
+                t0 + BACKGROUND_REFRESH_TTL,
+                BACKGROUND_REFRESH_TTL,
+            ),
+            None
+        );
+
+        // Window removal / refusal cleanup drops cached entries.
+        cache.record(43, size, 2.0, 200, t0);
+        cache.retain(|id| *id == 43);
+        assert_eq!(
+            cache.get_fresh(42, size, 2.0, t0, BACKGROUND_REFRESH_TTL),
+            None
+        );
+        assert_eq!(
+            cache.get_fresh(43, size, 2.0, t0, BACKGROUND_REFRESH_TTL),
+            Some(200)
+        );
+        cache.clear();
+        assert_eq!(
+            cache.get_fresh(43, size, 2.0, t0, BACKGROUND_REFRESH_TTL),
+            None
+        );
     }
 }

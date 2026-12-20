@@ -12,8 +12,16 @@ use crate::ecs::ease::{self, PositionEase, SizeEase};
 use crate::ecs::params::FrameActivity;
 use crate::ecs::{Bounds, Position, RepositionMarker, ResizeMarker, ResizeMotion};
 use crate::manager::Origin;
+use std::time::Duration;
 
 const ANIMATE_SNAP_THRESHOLD: f32 = 5.0;
+
+/// Minimum interval between consecutive animation steps in production (125 Hz,
+/// matching 120 Hz `ProMotion` displays). Prevents sub-millisecond AX
+/// `WindowMoved` echoes and IPC queries from driving `animate_entities` and
+/// `commit_window_frame` into a 500-1,000 Hz feedback loop while keeping
+/// newly-started motions at 0 ms latency.
+pub const ACTIVE_ANIMATION_INTERVAL_MS: u32 = 8;
 
 /// Upper bound on a pass's animation time while motion is already running:
 /// a 30fps tick, matching the scroll integrator's `MAX_STEP_SECS`, so a
@@ -27,14 +35,99 @@ const MAX_ANIMATION_STEP_SECS: f64 = 1.0 / 30.0;
 /// `pump_events` in `First`, so that sleep shows up only in the waking pass's
 /// `delta`, never in the pass that follows. Capping an idle-wakeup pass to one
 /// active frame keeps a slide's first step from jumping.
-#[derive(Clone, Copy, Debug, Default, Resource)]
+#[derive(Clone, Copy, Debug, Resource)]
 pub struct AnimationStep {
     secs: f64,
+    min_interval_secs: f64,
+    accumulated_secs: f64,
+    ready: bool,
+}
+
+impl Default for AnimationStep {
+    fn default() -> Self {
+        Self {
+            secs: 0.0,
+            min_interval_secs: 0.0,
+            accumulated_secs: 0.0,
+            ready: true,
+        }
+    }
 }
 
 impl AnimationStep {
+    /// Creates an animation clock that paces already-running motions to at
+    /// most one step per `min_interval` while still letting newly-added
+    /// motions step immediately on the waking pass.
+    pub(crate) fn paced(min_interval: Duration) -> Self {
+        Self {
+            secs: 0.0,
+            min_interval_secs: min_interval.as_secs_f64(),
+            accumulated_secs: 0.0,
+            ready: true,
+        }
+    }
+
     pub fn secs(self) -> f64 {
         self.secs
+    }
+
+    /// Whether already-running motions should advance on this pass.
+    pub fn is_ready(self) -> bool {
+        self.ready
+    }
+
+    /// Step duration for a newly-added motion on this pass: uses `self.secs`
+    /// when a regular frame tick is ready, or one nominal frame slice when an
+    /// input event starts a new motion between paced ticks.
+    pub fn step_for_motion(self, newly_added: bool) -> Option<f64> {
+        if self.ready {
+            Some(self.secs)
+        } else if newly_added {
+            Some(f64::from(LOOP_MAX_TIMEOUT_FRAME_ACTIVE_MS) / 1000.0)
+        } else {
+            None
+        }
+    }
+
+    /// Remaining milliseconds until the next paced animation frame is due,
+    /// or `None` when unpaced (unit tests).
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "bounded non-negative millisecond interval clamped to LOOP_MAX_TIMEOUT_FRAME_ACTIVE_MS"
+    )]
+    pub(super) fn remaining_until_next_ms(self) -> Option<u32> {
+        if self.min_interval_secs <= 0.0 {
+            return None;
+        }
+        let remaining_ms =
+            ((self.min_interval_secs - self.accumulated_secs).max(0.0) * 1000.0).ceil() as u32;
+        Some(remaining_ms.clamp(1, LOOP_MAX_TIMEOUT_FRAME_ACTIVE_MS))
+    }
+
+    /// Advances the pacer by `delta` seconds.
+    pub(super) fn advance(&mut self, delta: f64, moving: bool) {
+        if !moving {
+            self.accumulated_secs = 0.0;
+            self.secs = animation_step(delta, false);
+            self.ready = true;
+            return;
+        }
+        if self.min_interval_secs <= 0.0 {
+            self.accumulated_secs = 0.0;
+            self.secs = animation_step(delta, true);
+            self.ready = true;
+            return;
+        }
+        self.accumulated_secs += delta.max(0.0);
+        if self.accumulated_secs >= self.min_interval_secs {
+            self.secs = animation_step(self.accumulated_secs, true);
+            self.accumulated_secs = 0.0;
+            self.ready = true;
+        } else {
+            self.secs = 0.0;
+            self.ready = false;
+        }
     }
 }
 
@@ -57,7 +150,7 @@ pub fn step_animation_clock(
     time: Res<Time>,
     mut step: ResMut<AnimationStep>,
 ) {
-    step.secs = animation_step(time.delta_secs_f64(), activity.mid_frame());
+    step.advance(time.delta_secs_f64(), activity.mid_frame());
 }
 
 /// One step of an ease from `current` toward `target` by the fraction `t`
@@ -126,6 +219,9 @@ pub(in crate::ecs) fn animate_entities(
 ) {
     let now = time.elapsed_secs_f64();
     for (mut position, entity, marker, mut ease, resizing) in animate {
+        let Some(step_secs) = step.step_for_motion(marker.is_added()) else {
+            continue;
+        };
         let (curve, duration) = motion_curve(resizing, &config);
         let RepositionMarker(origin) = *marker;
         let t = ease.0.step_on(
@@ -133,7 +229,7 @@ pub(in crate::ecs) fn animate_entities(
             position.0,
             origin,
             marker.is_added(),
-            (now, step.secs()),
+            (now, step_secs),
             duration,
         );
         let (new_pos, _) = ease_step(position.0, origin, t);
@@ -175,6 +271,9 @@ pub(in crate::ecs) fn animate_resize_entities(
 ) {
     let now = time.elapsed_secs_f64();
     for (mut bounds, entity, marker, mut ease, resizing) in animate {
+        let Some(step_secs) = step.step_for_motion(marker.is_added()) else {
+            continue;
+        };
         let (curve, duration) = motion_curve(resizing, &config);
         let ResizeMarker(size) = *marker;
         let t = ease.0.step_on(
@@ -182,7 +281,7 @@ pub(in crate::ecs) fn animate_resize_entities(
             bounds.0,
             size,
             marker.is_added(),
-            (now, step.secs()),
+            (now, step_secs),
             duration,
         );
         let (new_size, _) = ease_step(bounds.0, size, t);

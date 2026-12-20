@@ -4,21 +4,17 @@
 use std::collections::HashMap;
 
 use bevy::math::{IRect, IVec2};
-use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread as _, MainThreadMarker};
 use objc2_app_kit::{NSColor, NSPanel};
 use objc2_core_foundation::{CFRetained, CFType, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{
-    CGColor, CGColorSpace, CGColorSpaceModel, CGDirectDisplayID, CGImage,
-    CGPreflightScreenCaptureAccess,
-};
-use objc2_foundation::{NSArray, NSError, NSNumber, NSString};
+use objc2_core_graphics::{CGColor, CGColorSpace, CGColorSpaceModel, CGDirectDisplayID, CGImage};
+use objc2_foundation::{NSArray, NSNumber, NSString};
 use objc2_quartz_core::{
     CAKeyframeAnimation, CALayer, CAMediaTiming as _, CATransaction, kCAAnimationDiscrete,
 };
-use objc2_screen_capture_kit::{SCContentFilter, SCShareableContent, SCWindow};
+use objc2_screen_capture_kit::{SCContentFilter, SCWindow};
 use tracing::debug;
 
 use crate::ecs::slice_photos::{Photo, PhotoError};
@@ -27,7 +23,10 @@ use crate::events::{Event, EventSender};
 use crate::platform::WinID;
 use crate::platform::cocoa_ui::{OverlayLevel, cocoa_frame, make_layer_panel, scale_at};
 use crate::platform::slice_tap::{SlicePanel, set_cover_panel_ids};
-use crate::slice_screen::{CaptureOptions, CaptureTarget, WindowFilterCache, capture};
+use crate::slice_screen::{
+    CaptureOptions, CaptureTarget, WindowFilterCache, capture, preflight_screen_capture_access,
+    with_shareable_content,
+};
 use crate::types::commands::Side;
 
 /// The key of the slide animation on a cover's strip layer. A new slide
@@ -788,7 +787,7 @@ impl CoverScreenOS {
 
 impl CoverScreen for CoverScreenOS {
     fn may_photograph(&self) -> bool {
-        CGPreflightScreenCaptureAccess()
+        preflight_screen_capture_access()
     }
 
     fn photograph_window(
@@ -826,16 +825,40 @@ impl CoverScreen for CoverScreenOS {
         let reply = self.reply(CoverSubject::Desktop(display), generation);
         let bounds = Self::display_bounds(display);
         let scale = scale_at(self.mtm, bounds);
-        let excluding = excluding.to_vec();
+        let excluding_owned = excluding.to_vec();
         let own = std::process::id();
-        let found = RcBlock::new(
-            move |content: *mut SCShareableContent, error: *mut NSError| {
-                // SAFETY: ScreenCaptureKit passes a valid content object or null.
-                let Some(content) = (unsafe { content.as_ref() }) else {
-                    reply.send(Err(crate::slice_screen::photo_error(error)));
-                    return;
+        with_shareable_content(
+            |content| {
+                // SAFETY: `content` is a valid `SCShareableContent` snapshot.
+                let displays = unsafe { content.displays() };
+                let has_display = displays.iter().any(|candidate| {
+                    // SAFETY: `candidate` is a valid `SCDisplay` from `content.displays()`.
+                    let id = unsafe { candidate.displayID() };
+                    id == display
+                });
+                if !has_display {
+                    return false;
+                }
+                // SAFETY: `content` is a valid `SCShareableContent` snapshot.
+                let windows = unsafe { content.windows() };
+                excluding.iter().all(|wanted| {
+                    windows.iter().any(|candidate| {
+                        // SAFETY: `candidate` is a valid `SCWindow` from `content.windows()`.
+                        let id = unsafe { candidate.windowID() };
+                        id == wanted.cast_unsigned()
+                    })
+                })
+            },
+            move |result| {
+                let snapshot = match result {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        reply.send(Err(error));
+                        return;
+                    }
                 };
-                // SAFETY: `content` is a valid `SCShareableContent` from the callback.
+                let content = snapshot.content();
+                // SAFETY: `content` is a valid `SCShareableContent` snapshot.
                 let displays = unsafe { content.displays() };
                 let Some(screen) = displays.iter().find(|candidate| {
                     // SAFETY: `candidate` is a valid `SCDisplay` from `content.displays()`.
@@ -847,14 +870,15 @@ impl CoverScreen for CoverScreenOS {
                 };
                 // The strip's windows and the engine's own panels stay out.
                 let mut matched = Vec::new();
-                // SAFETY: `content` is a valid `SCShareableContent` from the callback.
+                // SAFETY: `content` is a valid `SCShareableContent` snapshot.
                 let left_out = unsafe { content.windows() }
                     .iter()
                     .filter(|window| {
                         // SAFETY: `window` is a valid `SCWindow` from `content.windows()`.
                         let id = unsafe { window.windowID() };
-                        if let Some(&wanted) =
-                            excluding.iter().find(|left| left.cast_unsigned() == id)
+                        if let Some(&wanted) = excluding_owned
+                            .iter()
+                            .find(|left| left.cast_unsigned() == id)
                         {
                             matched.push(wanted);
                             true
@@ -894,13 +918,6 @@ impl CoverScreen for CoverScreenOS {
                 );
             },
         );
-        // SAFETY: `found` is an `RcBlock` whose Objective-C copy keeps its captured
-        // state alive until ScreenCaptureKit invokes the completion handler.
-        unsafe {
-            SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-                false, false, &found,
-            );
-        }
     }
 
     fn show(&mut self, scene: &CoverScene) {

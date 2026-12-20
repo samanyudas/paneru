@@ -25,7 +25,7 @@ mod native_tabs;
 #[cfg(test)]
 mod tests;
 
-pub use animation::{AnimationStep, ease_step, step_animation_clock};
+pub use animation::{ACTIVE_ANIMATION_INTERVAL_MS, AnimationStep, ease_step, step_animation_clock};
 pub(super) use animation::{
     animate_entities, animate_resize_entities, finish_repositions, finish_resize_motions,
     finish_resizes,
@@ -905,9 +905,40 @@ pub struct PumpTimers<'s> {
     last_tap_check: Local<'s, Option<Instant>>,
 }
 
+fn active_wait_timeout_ms(
+    frame_active: bool,
+    animation_step: Option<&AnimationStep>,
+    fallback_ms: u32,
+) -> u32 {
+    if frame_active
+        && let Some(rem_ms) = animation_step.and_then(|step| step.remaining_until_next_ms())
+    {
+        rem_ms
+    } else {
+        fallback_ms
+    }
+}
+
+fn update_pump_timeout(timeout: &mut u32, drained: bool, frame_active: bool, low_power: bool) {
+    if drained {
+        let timeout_limit = if frame_active {
+            LOOP_MAX_TIMEOUT_FRAME_ACTIVE_MS
+        } else if low_power {
+            LOOP_MAX_TIMEOUT_LOWPOWER_MS
+        } else {
+            LOOP_MAX_TIMEOUT_MS
+        };
+        *timeout = next_pump_timeout(*timeout, timeout_limit);
+    } else {
+        // Still backed up: come straight back rather than sleeping on it.
+        *timeout = LOOP_TIMEOUT_STEP;
+    }
+}
+
 pub fn pump_events(
     mut out: PumpOutputs,
     low_power_mode: Option<Res<LowPowerMode>>,
+    animation_step: Option<Res<AnimationStep>>,
     incoming_events: Option<NonSend<Receiver<Event>>>,
     platform: Option<NonSendMut<Pin<Box<PlatformCallbacks>>>>,
     activity: FrameActivity,
@@ -927,12 +958,13 @@ pub fn pump_events(
         return;
     }
 
-    // Deliberately not paced to a frame period: waiting a full period put a
-    // floor under how soon a pump could start, so an event landing right after
-    // one returned had to wait out the rest of it. That latency is worse than
-    // the redundant work skipping the wait costs.
-    platform.pump_cocoa_event_loop(cocoa_wait_timeout_secs(
+    let wait_timeout_ms = active_wait_timeout_ms(
+        activity.mid_frame(),
+        animation_step.as_deref(),
         *timers.timeout,
+    );
+    platform.pump_cocoa_event_loop(cocoa_wait_timeout_secs(
+        wait_timeout_ms,
         *timers.last_trust_check,
         Instant::now(),
     ));
@@ -993,21 +1025,12 @@ pub fn pump_events(
     out.pointer_motion.write_batch(motion_samples);
     out.pumped.0 = true;
 
-    if drained {
-        let frame_active = activity.mid_frame();
-        let low_power = low_power_mode.is_some_and(|low_power| low_power.0);
-        let timeout_limit = if frame_active {
-            LOOP_MAX_TIMEOUT_FRAME_ACTIVE_MS
-        } else if low_power {
-            LOOP_MAX_TIMEOUT_LOWPOWER_MS
-        } else {
-            LOOP_MAX_TIMEOUT_MS
-        };
-        *timers.timeout = next_pump_timeout(*timers.timeout, timeout_limit);
-    } else {
-        // Still backed up: come straight back rather than sleeping on it.
-        *timers.timeout = LOOP_TIMEOUT_STEP;
-    }
+    update_pump_timeout(
+        &mut timers.timeout,
+        drained,
+        activity.mid_frame(),
+        low_power_mode.is_some_and(|low_power| low_power.0),
+    );
 
     if platform.accessibility_api_disabled()
         || woke

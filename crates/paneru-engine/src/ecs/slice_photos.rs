@@ -208,6 +208,24 @@ pub trait SliceScreen {
         ticket: Ticket,
         lookup: Lookup,
     );
+    /// Starts a background refresh photo of `window` from the periodic refresh
+    /// queue. Defaults to [`Self::photograph`] and returns `None` when an
+    /// asynchronous capture was started. The OS implementation may return
+    /// `Some(photo)` synchronously when a recently captured photo of the same
+    /// window geometry is still fresh, avoiding redundant `ScreenCaptureKit` /
+    /// `tccd` traffic and avoiding waking the main event loop with a synthetic
+    /// `Event::SlicePhoto`.
+    fn photograph_refresh(
+        &mut self,
+        window: WinID,
+        slice: &EdgeSlice,
+        generation: u32,
+        ticket: Ticket,
+        lookup: Lookup,
+    ) -> Option<Photo> {
+        self.photograph(window, slice, generation, ticket, lookup);
+        None
+    }
     /// Shows `photo` in the panel of `window`.
     fn paint(&mut self, window: WinID, photo: &Photo);
     /// Whether anyone can see the panel of `window` now.
@@ -493,41 +511,24 @@ fn start_queued_photos(
                 continue;
             }
         }
-        if !slices.is_current_epoch(next.generation) {
-            slices.generation = slices.generation.wrapping_add(1);
-            let fresh = slices.generation;
-            match next.kind {
-                QueuedKind::Slice => {
-                    if let Some((_, _, SlicePhoto::Asked { generation, .. })) =
-                        slices.showing.iter_mut().find(|(id, _, photo)| {
-                            *id == next.window
-                                && matches!(
-                                    photo,
-                                    SlicePhoto::Asked { generation, .. }
-                                        if *generation == next.generation
-                                )
-                        })
-                    {
-                        *generation = fresh;
-                    }
-                }
-                QueuedKind::Renewal => {
-                    if let Some(renewal) = slices.renewing.get_mut(&next.window)
-                        && renewal.generation == next.generation
-                    {
-                        renewal.generation = fresh;
-                    }
-                }
-            }
-            next.generation = fresh;
-        }
-        screen.0.photograph(
+        refresh_queued_epoch(&mut slices, &mut next);
+        if let Some(cached) = screen.0.photograph_refresh(
             next.window,
             &next.slice,
             next.generation,
             next.ticket,
             Lookup::Reuse,
-        );
+        ) {
+            apply_cached_refresh_photo(
+                next.window,
+                next.generation,
+                next.kind,
+                cached,
+                &mut slices,
+                screen.0.as_mut(),
+            );
+            continue;
+        }
         debug!(
             "edge slice queued photo started: window {} generation {}",
             next.window, next.generation
@@ -535,6 +536,88 @@ fn start_queued_photos(
         slices.in_flight = Some((next.generation, None));
         slices.last_queued_start = Some(now);
         return;
+    }
+}
+
+/// Re-stamps a queued photo whose generation predates the current config epoch
+/// so its answer is not dropped as stale.
+fn refresh_queued_epoch(slices: &mut Slices, next: &mut Queued) {
+    if slices.is_current_epoch(next.generation) {
+        return;
+    }
+    slices.generation = slices.generation.wrapping_add(1);
+    let fresh = slices.generation;
+    match next.kind {
+        QueuedKind::Slice => {
+            if let Some((_, _, SlicePhoto::Asked { generation, .. })) =
+                slices.showing.iter_mut().find(|(id, _, photo)| {
+                    *id == next.window
+                        && matches!(
+                            photo,
+                            SlicePhoto::Asked { generation, .. }
+                                if *generation == next.generation
+                        )
+                })
+            {
+                *generation = fresh;
+            }
+        }
+        QueuedKind::Renewal => {
+            if let Some(renewal) = slices.renewing.get_mut(&next.window)
+                && renewal.generation == next.generation
+            {
+                renewal.generation = fresh;
+            }
+        }
+    }
+    next.generation = fresh;
+}
+
+/// Settles a queued background refresh whose photo was returned synchronously
+/// from cache, without pushing a synthetic `Event::SlicePhoto` through the
+/// main event loop (which would wake the run loop and reset idle backoff).
+fn apply_cached_refresh_photo(
+    window_id: WinID,
+    generation: u32,
+    kind: QueuedKind,
+    photo: Photo,
+    slices: &mut Slices,
+    screen: &mut dyn SliceScreen,
+) {
+    match kind {
+        QueuedKind::Renewal => {
+            receive_renewal(window_id, generation, &Ok(photo), slices, screen);
+        }
+        QueuedKind::Slice => {
+            let Slices {
+                showing,
+                kept,
+                renewing,
+                ..
+            } = slices;
+            let asked = showing
+                .iter_mut()
+                .find(|(id, _, _)| *id == window_id)
+                .and_then(|(_, slice, current)| match *current {
+                    SlicePhoto::Asked {
+                        generation: asked,
+                        last,
+                        ..
+                    } if asked == generation => Some((*slice, current, last)),
+                    _ => None,
+                });
+            let Some((slice, current, last)) = asked else {
+                return;
+            };
+            if Some(photo.digest) != last {
+                screen.paint(window_id, &photo);
+            }
+            kept.insert(window_id, (slice, photo.clone()));
+            renewing.remove(&window_id);
+            *current = SlicePhoto::Shown {
+                digest: photo.digest,
+            };
+        }
     }
 }
 

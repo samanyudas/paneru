@@ -52,8 +52,9 @@ use crate::manager::window_writer::LANDING_TIMEOUT;
 use crate::manager::{Application, Window};
 use crate::platform::{ProcessSerialNumber, WinID};
 
-/// How long the sampler rests between reads, a quarter of a frame.
-const READ_INTERVAL: Duration = Duration::from_millis(4);
+/// How long the sampler rests between reads (125 Hz, matching the 120 Hz active
+/// animation pacer so we avoid redundant 250 Hz `WindowServer` queries).
+const READ_INTERVAL: Duration = Duration::from_millis(8);
 /// How long the sampler waits for windows to watch before its thread exits.
 const SAMPLER_IDLE: Duration = Duration::from_secs(1);
 
