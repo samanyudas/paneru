@@ -3,10 +3,13 @@ use std::time::Duration;
 
 use bevy::MinimalPlugins;
 use bevy::app::App as BevyApp;
-use bevy::app::{First, Last, PostUpdate, PreUpdate, Startup};
+use bevy::app::{
+    First, Last, MainScheduleOrder, PostUpdate, PreUpdate, RunFixedMainLoop, SpawnScene, Startup,
+};
 use bevy::ecs::change_detection::DetectChanges;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::RemovedComponents;
+use bevy::ecs::message::{MessageRegistry, ShouldUpdateMessages};
 use bevy::ecs::query::{Added, Changed, Or, With};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::SystemCondition;
@@ -1442,17 +1445,33 @@ fn autorelease_runner(mut app: BevyApp) -> bevy::app::AppExit {
     }
 }
 
-/// Run every schedule inline rather than fanning systems out across the task
-/// pool: the task-pool handoff measured ~45% of main-thread time against
-/// ~16% actually spent on accessibility calls, dropping to ~10% once
-/// inlined. The expensive systems here all take `&mut Window` and are
-/// already mutually exclusive, so the fan-out bought little; genuine
-/// parallelism (`par_iter_mut`) still goes through `ComputeTaskPool`
-/// directly. `First`/`Last` are included even though unused because an
-/// empty schedule still costs a task-pool scope per frame.
+/// Run every active frame schedule inline rather than fanning systems out across
+/// the task pool: the task-pool handoff measured ~45% of main-thread time against
+/// ~16% actually spent on accessibility calls, dropping to ~10% once inlined.
+/// The expensive systems here all take `&mut Window` and are already mutually
+/// exclusive, so the fan-out bought little; genuine parallelism (`par_iter_mut`)
+/// still goes through `ComputeTaskPool` directly.
+///
+/// Also drops `RunFixedMainLoop` and `SpawnScene` from `MainScheduleOrder`:
+/// Paneru registers no fixed-timestep or scene systems, and leaving
+/// `RunFixedMainLoop` enabled caused Bevy's 64 Hz `run_fixed_main_schedule` to
+/// catch up 32+ empty multi-threaded fixed ticks on every 500 ms idle wakeup.
+/// Because `TimePlugin` sets `MessageRegistry.should_update` to `Waiting` and
+/// expects `FixedPostUpdate`'s `signal_message_update_system` to flip it back
+/// to `Ready`, we switch `should_update` to `Always` so `message_update_system`
+/// in `First` still rotates double-buffered message queues every frame.
 ///
 /// The tests run their apps through this too, so they match production.
 pub(crate) fn run_frame_schedules_inline(app: &mut BevyApp) {
+    if let Some(mut order) = app.world_mut().get_resource_mut::<MainScheduleOrder>() {
+        order
+            .labels
+            .retain(|label| *label != RunFixedMainLoop.intern() && *label != SpawnScene.intern());
+    }
+    app.world_mut().init_resource::<MessageRegistry>();
+    app.world_mut()
+        .resource_mut::<MessageRegistry>()
+        .should_update = ShouldUpdateMessages::Always;
     for label in [
         First.intern(),
         PreUpdate.intern(),
@@ -2074,5 +2093,56 @@ floating = false
         assert!(is_floating(world, 201) && !in_strip(world, 201));
         assert!(is_floating(world, 202) && !in_strip(world, 202));
         assert!(is_floating(world, 204) && !in_strip(world, 204));
+    }
+
+    #[test]
+    fn frame_schedules_omit_unused_fixed_and_scene_loops() {
+        use bevy::app::{FixedUpdate, MainScheduleOrder, RunFixedMainLoop, SpawnScene};
+        use bevy::ecs::schedule::ScheduleLabel as _;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut harness = TestHarness::new().with_windows(1);
+        harness.advance(Duration::from_millis(50));
+        let order = harness.world().resource::<MainScheduleOrder>();
+        assert!(!order.labels.contains(&RunFixedMainLoop.intern()));
+        assert!(!order.labels.contains(&SpawnScene.intern()));
+
+        let fixed_runs = Arc::new(AtomicUsize::new(0));
+        let fixed_runs_counter = fixed_runs.clone();
+        harness.app.add_systems(FixedUpdate, move || {
+            fixed_runs_counter.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let elapsed_before = harness.world().resource::<Time>().elapsed();
+        harness.advance(Duration::from_secs(1));
+        let elapsed_after = harness.world().resource::<Time>().elapsed();
+
+        assert_eq!(
+            fixed_runs.load(Ordering::Relaxed),
+            0,
+            "idle and active ticks must not spin empty 64 Hz FixedMain loops"
+        );
+        assert!(
+            elapsed_after.saturating_sub(elapsed_before) >= Duration::from_secs(1),
+            "virtual time must still advance without RunFixedMainLoop"
+        );
+
+        // Verify double-buffered message queues still rotate every frame even
+        // though `FixedPostUpdate`'s `signal_message_update_system` never runs.
+        for i in 0..50 {
+            harness
+                .world()
+                .write_message(crate::events::Event::WindowTitleChanged { window_id: i });
+            harness.app.update();
+        }
+        let retained = harness
+            .world()
+            .resource::<bevy::ecs::message::Messages<crate::events::Event>>()
+            .len();
+        assert!(
+            retained <= 2,
+            "Messages<Event> must rotate every frame instead of leaking (retained {retained})"
+        );
     }
 }

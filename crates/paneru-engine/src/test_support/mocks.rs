@@ -2273,14 +2273,17 @@ impl MockState {
 
         let s = self.clone();
         wm.expect_probe_accessibility().returning(move |pid| {
-            let s = s.clone();
-            bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
-                !s.inner
-                    .force_read()
-                    .apps
-                    .get(&pid)
-                    .is_some_and(|a| a.ax.busy && !a.ax.answers_probes)
-            })
+            let answers = !s
+                .inner
+                .force_read()
+                .apps
+                .get(&pid)
+                .is_some_and(|a| a.ax.busy && !a.ax.answers_probes);
+            let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move { answers });
+            while !task.is_finished() {
+                std::thread::yield_now();
+            }
+            task
         });
 
         let s = self.clone();
