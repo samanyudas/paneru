@@ -419,15 +419,58 @@ pub struct PendingNotification {
     element: CFRetained<AXUIWrapper>,
 }
 
-struct NotificationQueueState {
-    items: VecDeque<PendingNotification>,
+struct NotificationQueueState<T> {
+    items: VecDeque<T>,
     closed: bool,
 }
 
-struct NotificationQueue {
-    state: Mutex<NotificationQueueState>,
+struct NotificationQueue<T> {
+    state: Mutex<NotificationQueueState<T>>,
     wake: Condvar,
     senders: AtomicUsize,
+}
+
+impl<T> NotificationQueue<T> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(NotificationQueueState {
+                items: VecDeque::new(),
+                closed: false,
+            }),
+            wake: Condvar::new(),
+            senders: AtomicUsize::new(1),
+        })
+    }
+
+    fn send(&self, item: T) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.closed {
+            state.items.push_back(item);
+            self.wake.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        self.wake.notify_all();
+    }
+
+    fn recv(&self) -> Option<T> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(item) = state.items.pop_front() {
+                return Some(item);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
 
 /// Cloneable sender into [`WindowResolver`]'s `Mutex + Condvar` queue.
@@ -436,24 +479,16 @@ struct NotificationQueue {
 /// `Backoff::snooze` / `thread::yield_now` (`swtch_pri`) spin-yielding on every
 /// wake during rapid Accessibility notification bursts.
 pub struct WindowResolverSender {
-    queue: Arc<NotificationQueue>,
+    queue: Arc<NotificationQueue<PendingNotification>>,
 }
 
 impl WindowResolverSender {
-    fn new(queue: Arc<NotificationQueue>) -> Self {
+    fn new(queue: Arc<NotificationQueue<PendingNotification>>) -> Self {
         Self { queue }
     }
 
     pub(crate) fn send(&self, item: PendingNotification) {
-        let mut state = self
-            .queue
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !state.closed {
-            state.items.push_back(item);
-            self.queue.wake.notify_one();
-        }
+        self.queue.send(item);
     }
 }
 
@@ -469,30 +504,8 @@ impl Clone for WindowResolverSender {
 impl Drop for WindowResolverSender {
     fn drop(&mut self) {
         if self.queue.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let mut state = self
-                .queue
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            state.closed = true;
-            self.queue.wake.notify_all();
+            self.queue.close();
         }
-    }
-}
-
-fn recv_notification(queue: &NotificationQueue) -> Option<PendingNotification> {
-    let mut state = queue.state.lock().unwrap_or_else(PoisonError::into_inner);
-    loop {
-        if let Some(item) = state.items.pop_front() {
-            return Some(item);
-        }
-        if state.closed {
-            return None;
-        }
-        state = queue
-            .wake
-            .wait(state)
-            .unwrap_or_else(PoisonError::into_inner);
     }
 }
 
@@ -513,19 +526,12 @@ pub(crate) struct WindowResolver {
 
 impl WindowResolver {
     pub(crate) fn new(events: EventSender) -> Self {
-        let queue = Arc::new(NotificationQueue {
-            state: Mutex::new(NotificationQueueState {
-                items: VecDeque::new(),
-                closed: false,
-            }),
-            wake: Condvar::new(),
-            senders: AtomicUsize::new(1),
-        });
+        let queue = NotificationQueue::<PendingNotification>::new();
         let worker_queue = queue.clone();
-        thread::Builder::new()
+        if let Err(err) = thread::Builder::new()
             .name("ax-window-resolver".into())
             .spawn(move || {
-                while let Some(pending) = recv_notification(&worker_queue) {
+                while let Some(pending) = worker_queue.recv() {
                     match ax_window_id(pending.element.as_ptr()) {
                         Ok(window_id) => {
                             _ = events.send(pending.kind.into_event(window_id));
@@ -547,10 +553,10 @@ impl WindowResolver {
                     }
                 }
             })
-            .unwrap_or_else(|err| {
-                error!("spawning AX window resolver thread failed: {err}");
-                std::thread::spawn(|| {})
-            });
+        {
+            error!("spawning AX window resolver thread failed: {err}");
+            queue.close();
+        }
         Self {
             sender: WindowResolverSender::new(queue),
         }
@@ -932,5 +938,21 @@ mod notification_batch_tests {
         assert_eq!(calls, 1);
         assert_eq!(added, 0);
         assert_eq!(retry, [] as [&str; 0]);
+    }
+
+    #[test]
+    fn notification_queue_preserves_fifo_drains_before_close_and_drops_after_close() {
+        let queue = super::NotificationQueue::<u32>::new();
+        queue.send(1);
+        queue.send(2);
+        queue.send(3);
+        queue.close();
+        // Items sent after close are dropped instead of retained.
+        queue.send(4);
+
+        assert_eq!(queue.recv(), Some(1));
+        assert_eq!(queue.recv(), Some(2));
+        assert_eq!(queue.recv(), Some(3));
+        assert_eq!(queue.recv(), None);
     }
 }

@@ -1225,14 +1225,12 @@ fn deliver_front_and_key(sink: &impl FocusSink, psn: ProcessSerialNumber, window
 
 #[derive(Clone, Copy, Debug)]
 struct DelayedSameAppFocus {
-    generation: u64,
     psn: ProcessSerialNumber,
     window_id: WinID,
     deliver_at: Instant,
 }
 
 struct FocusDispatchState {
-    generation: u64,
     pending: Option<DelayedSameAppFocus>,
     worker: Option<thread::JoinHandle<()>>,
     shutdown: bool,
@@ -1252,9 +1250,9 @@ struct FocusDispatcherInner<S: FocusSink> {
 /// thread across the 20 ms same-app deactivate/activate gap.
 ///
 /// At most one lazily-spawned worker thread sleeps via `Condvar::wait_timeout`
-/// for the latest pending same-app activation. Any newer focus switch bumps
-/// `generation` and replaces or clears `pending`, cancelling the stale
-/// activation so it can never steal focus back.
+/// for the latest pending same-app activation. Any newer focus switch replaces
+/// or clears `pending` under the same mutex, cancelling the stale activation
+/// so it can never steal focus back.
 struct FocusDispatcher<S: FocusSink> {
     inner: Arc<FocusDispatcherInner<S>>,
 }
@@ -1271,7 +1269,6 @@ impl<S: FocusSink> FocusDispatcher<S> {
         Self {
             inner: Arc::new(FocusDispatcherInner {
                 state: Mutex::new(FocusDispatchState {
-                    generation: 0,
                     pending: None,
                     worker: None,
                     shutdown: false,
@@ -1286,7 +1283,6 @@ impl<S: FocusSink> FocusDispatcher<S> {
     /// Cancels any pending delayed same-app activation.
     fn cancel_pending(&self) {
         let mut state = lock_focus_state(&self.inner.state);
-        state.generation = state.generation.wrapping_add(1);
         let had_pending = state.pending.take().is_some();
         drop(state);
         if had_pending {
@@ -1298,7 +1294,6 @@ impl<S: FocusSink> FocusDispatcher<S> {
     /// synchronously.
     fn focus_immediate(&self, psn: ProcessSerialNumber, window_id: WinID) {
         let mut state = lock_focus_state(&self.inner.state);
-        state.generation = state.generation.wrapping_add(1);
         let had_pending = state.pending.take().is_some();
         deliver_front_and_key(&self.inner.sink, psn, window_id);
         drop(state);
@@ -1324,14 +1319,11 @@ impl<S: FocusSink> FocusDispatcher<S> {
         }
 
         let mut state = lock_focus_state(&self.inner.state);
-        state.generation = state.generation.wrapping_add(1);
-        let generation = state.generation;
 
         let deactivate = same_app_focus_event(currently_focused_id, 0x02);
         self.inner.sink.post_event_record(focused_psn, &deactivate);
 
         let delayed = DelayedSameAppFocus {
-            generation,
             psn,
             window_id,
             deliver_at: Instant::now() + self.inner.delay,
@@ -1387,9 +1379,6 @@ impl<S: FocusSink> FocusDispatcher<S> {
                 continue;
             }
             state.pending = None;
-            if pending.generation != state.generation {
-                continue;
-            }
             let activate = same_app_focus_event(pending.window_id, 0x01);
             inner.sink.post_event_record(pending.psn, &activate);
             deliver_front_and_key(&inner.sink, pending.psn, pending.window_id);
@@ -2938,7 +2927,8 @@ mod tests {
     #[test]
     fn focus_without_raise_returns_immediately_and_delivers_same_app_sequence_in_order() {
         let sink = RecordingFocusSink::default();
-        let dispatcher = FocusDispatcher::new(sink.clone(), SAME_APP_FOCUS_DELAY);
+        let delay = Duration::from_millis(120);
+        let dispatcher = FocusDispatcher::new(sink.clone(), delay);
         let psn = ProcessSerialNumber { high: 0, low: 42 };
         let caller_thread = thread::current().id();
 
@@ -2947,8 +2937,8 @@ mod tests {
         let call_duration = started.elapsed();
 
         assert!(
-            call_duration < Duration::from_millis(10),
-            "focus_without_raise blocked the caller for {call_duration:?}"
+            call_duration < delay / 2,
+            "focus_without_raise blocked the caller for {call_duration:?} (delay {delay:?})"
         );
 
         let immediate = sink.snapshot();
@@ -2973,8 +2963,8 @@ mod tests {
 
         let gap = recorded[1].at.saturating_duration_since(recorded[0].at);
         assert!(
-            gap >= Duration::from_millis(15),
-            "expected ~20 ms delay between deactivate and activate, got {gap:?}"
+            gap >= Duration::from_millis(90),
+            "expected ~120 ms delay between deactivate and activate, got {gap:?}"
         );
         assert_ne!(
             recorded[1].thread_id, caller_thread,

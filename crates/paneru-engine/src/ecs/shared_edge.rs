@@ -463,6 +463,8 @@ pub fn step_slides(
                     let now = time.elapsed_secs_f64();
                     ease.0
                         .step(at, to, slide.is_added(), (now, step_secs), duration);
+                } else {
+                    ease.0.hold();
                 }
             }
             None => ease.0 = Ease::default(),

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -55,13 +56,23 @@ const SHAREABLE_CONTENT_TTL: Duration = Duration::from_secs(5);
 /// while preserving `slice_photos::REFRESH = 6 s` scheduling and tests.
 const BACKGROUND_REFRESH_TTL: Duration = Duration::from_secs(30);
 
-/// Maximum width of the downsampled interior grid used for blank detection and
-/// change-detection digests (`128 * 96 * 4 = 48 KiB` instead of ~58 MiB on 5K).
+/// Maximum width of the downsampled interior grid used for blank detection
+/// (`128 * 96 * 4 = 48 KiB` instead of ~58 MiB on 5K).
 const SAMPLE_GRID_MAX_WIDTH: usize = 128;
 
-/// Maximum height of the downsampled interior grid used for blank detection
-/// and change-detection digests.
+/// Maximum height of the downsampled interior grid used for blank detection.
 const SAMPLE_GRID_MAX_HEIGHT: usize = 96;
+
+static NEXT_PHOTO_DIGEST: AtomicU64 = AtomicU64::new(1);
+
+fn next_photo_digest() -> Digest {
+    let id = NEXT_PHOTO_DIGEST.fetch_add(1, Ordering::Relaxed);
+    if id == 0 {
+        Digest(NEXT_PHOTO_DIGEST.fetch_add(1, Ordering::Relaxed))
+    } else {
+        Digest(id)
+    }
+}
 
 /// Caches `CGPreflightScreenCaptureAccess()` results across both edge slices
 /// and strip covers to avoid repeated `tccd` XPC checks.
@@ -125,66 +136,108 @@ unsafe impl Sync for ShareableSnapshot {}
 
 type ShareableWaiter<T, E> = Box<dyn FnOnce(Result<T, E>) + Send + 'static>;
 
-/// Result of querying [`ShareableCache::request`]: either a cached snapshot
-/// hit (returning the waiter to invoke outside the lock), a coalesced wait on
-/// an already-in-flight fetch, or the duty to start a single OS fetch.
-enum ShareableLookup<T, E> {
-    Hit(T, ShareableWaiter<T, E>),
-    Coalesced,
-    StartFetch,
+/// Wraps a coalesced waiter so that if the shared in-flight snapshot does not
+/// satisfy its predicate (for example, a window created after that enumeration
+/// started), it runs one fresh direct fetch before delivering the result.
+fn coalesced_waiter<T, E>(
+    satisfies: impl FnOnce(&T) -> bool + Send + 'static,
+    done: impl FnOnce(Result<T, E>) + Send + 'static,
+    refetch: impl FnOnce(Box<dyn FnOnce(Result<T, E>) + Send + 'static>) + Send + 'static,
+) -> ShareableWaiter<T, E>
+where
+    T: 'static,
+    E: 'static,
+{
+    Box::new(move |result| {
+        if let Ok(ref snap) = result
+            && !satisfies(snap)
+        {
+            refetch(Box::new(done));
+        } else {
+            done(result);
+        }
+    })
 }
 
-/// TTL-bounded cache with in-flight request coalescing so concurrent or
-/// back-to-back window/desktop lookups trigger only one `SCShareableContent`
-/// call (and one `tccd` authorization check).
+/// TTL-bounded cache with epoch invalidation and in-flight request coalescing
+/// so concurrent or back-to-back window lookups trigger only one
+/// `SCShareableContent` call (and one `tccd` authorization check).
 struct ShareableCache<T, E> {
     snapshot: Option<(T, Instant)>,
-    in_flight: bool,
-    waiters: Vec<ShareableWaiter<T, E>>,
+    epoch: u64,
+    in_flight_epoch: Option<u64>,
+    waiters: Vec<(u64, ShareableWaiter<T, E>)>,
 }
 
 impl<T: Clone, E> ShareableCache<T, E> {
     const fn new() -> Self {
         Self {
             snapshot: None,
-            in_flight: false,
+            epoch: 0,
+            in_flight_epoch: None,
             waiters: Vec::new(),
         }
     }
 
-    fn request(
-        &mut self,
+    fn try_hit(
+        &self,
         now: Instant,
         ttl: Duration,
         satisfies: impl FnOnce(&T) -> bool,
-        waiter: ShareableWaiter<T, E>,
-    ) -> ShareableLookup<T, E> {
-        if let Some((snap, taken_at)) = &self.snapshot
-            && now.saturating_duration_since(*taken_at) < ttl
-            && satisfies(snap)
-        {
-            return ShareableLookup::Hit(snap.clone(), waiter);
-        }
-        self.waiters.push(waiter);
-        if self.in_flight {
-            ShareableLookup::Coalesced
+    ) -> Option<T> {
+        let (snap, taken_at) = self.snapshot.as_ref()?;
+        (now.saturating_duration_since(*taken_at) < ttl && satisfies(snap)).then(|| snap.clone())
+    }
+
+    fn has_in_flight_current(&self) -> bool {
+        self.in_flight_epoch == Some(self.epoch)
+    }
+
+    /// Registers `waiter` on the current epoch, returning `Some(epoch)` when
+    /// the caller must start a new OS fetch or `None` when it coalesced onto
+    /// an in-flight fetch of the same epoch.
+    fn enqueue(&mut self, waiter: ShareableWaiter<T, E>) -> Option<u64> {
+        let epoch = self.epoch;
+        self.waiters.push((epoch, waiter));
+        if self.in_flight_epoch == Some(epoch) {
+            None
         } else {
-            self.in_flight = true;
-            ShareableLookup::StartFetch
+            self.in_flight_epoch = Some(epoch);
+            Some(epoch)
         }
     }
 
-    fn complete(&mut self, now: Instant, result: &Result<T, E>) -> Vec<ShareableWaiter<T, E>> {
-        self.in_flight = false;
-        match result {
-            Ok(snap) => self.snapshot = Some((snap.clone(), now)),
-            Err(_) => self.snapshot = None,
+    fn complete(
+        &mut self,
+        fetch_epoch: u64,
+        now: Instant,
+        result: &Result<T, E>,
+    ) -> Vec<ShareableWaiter<T, E>> {
+        if self.in_flight_epoch == Some(fetch_epoch) {
+            self.in_flight_epoch = None;
         }
-        std::mem::take(&mut self.waiters)
+        if fetch_epoch == self.epoch {
+            match result {
+                Ok(snap) => self.snapshot = Some((snap.clone(), now)),
+                Err(_) => self.snapshot = None,
+            }
+        }
+        let mut ready = Vec::new();
+        let mut remaining = Vec::new();
+        for (epoch, waiter) in std::mem::take(&mut self.waiters) {
+            if epoch == fetch_epoch {
+                ready.push(waiter);
+            } else {
+                remaining.push((epoch, waiter));
+            }
+        }
+        self.waiters = remaining;
+        ready
     }
 
     fn invalidate(&mut self) {
         self.snapshot = None;
+        self.epoch = self.epoch.wrapping_add(1);
     }
 }
 
@@ -201,8 +254,9 @@ pub(crate) fn invalidate_capture_caches() {
     invalidate_shareable_content();
 }
 
-/// Drops the cached `SCShareableContent` snapshot so the next lookup observes
-/// newly created engine panels.
+/// Drops the cached `SCShareableContent` snapshot and advances the epoch so an
+/// in-flight enumeration from before a newly created engine panel cannot
+/// populate the cache or capture later lookups.
 pub(crate) fn invalidate_shareable_content() {
     SHAREABLE_CONTENT
         .lock()
@@ -210,58 +264,85 @@ pub(crate) fn invalidate_shareable_content() {
         .invalidate();
 }
 
-/// Provides a shared `SCShareableContent` snapshot satisfying `satisfies`,
-/// reusing a recent snapshot or coalescing onto an in-flight enumeration when
-/// possible. Always fetches with `excludeDesktopWindows = false` so both window
-/// and desktop cover captures share the same snapshot.
-pub(crate) fn with_shareable_content(
-    satisfies: impl FnOnce(&SCShareableContent) -> bool,
+/// Enumerates a fresh `SCShareableContent` snapshot directly from
+/// `ScreenCaptureKit`, bypassing [`SHAREABLE_CONTENT`]. Used by desktop cover
+/// captures (so newly created engine panels are always excluded) and for
+/// single-shot retries when a coalesced snapshot misses a newly created window.
+pub(crate) fn fetch_shareable_content(
     done: impl FnOnce(Result<ShareableSnapshot, PhotoError>) + Send + 'static,
 ) {
-    let lookup = {
+    let done = Mutex::new(Some(done));
+    let found = RcBlock::new(
+        move |content: *mut SCShareableContent, error: *mut NSError| {
+            let result = if let Some(content) = NonNull::new(content) {
+                // SAFETY: ScreenCaptureKit lends a valid non-null
+                // `SCShareableContent` object for the duration of the callback.
+                let retained = unsafe { Retained::retain(content.as_ptr()) };
+                retained.map(ShareableSnapshot).ok_or(PhotoError::Failed)
+            } else {
+                Err(photo_error(error))
+            };
+            if let Some(done) = done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                done(result);
+            }
+        },
+    );
+    // SAFETY: `found` is an `RcBlock` whose Objective-C copy keeps its captured
+    // state alive until ScreenCaptureKit invokes the completion handler.
+    unsafe {
+        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
+            false, false, &found,
+        );
+    }
+}
+
+/// Provides a shared `SCShareableContent` snapshot satisfying `satisfies`,
+/// reusing a recent snapshot or coalescing onto an in-flight enumeration of the
+/// current epoch when possible. If a coalesced snapshot fails `satisfies`, the
+/// waiter retries once via [`fetch_shareable_content`].
+pub(crate) fn with_shareable_content(
+    satisfies: impl Fn(&SCShareableContent) -> bool + Send + 'static,
+    done: impl FnOnce(Result<ShareableSnapshot, PhotoError>) + Send + 'static,
+) {
+    let start_epoch = {
         let mut cache = SHAREABLE_CONTENT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.request(
-            Instant::now(),
-            SHAREABLE_CONTENT_TTL,
-            |snap| satisfies(snap.content()),
-            Box::new(done),
-        )
-    };
-    match lookup {
-        ShareableLookup::Hit(snap, waiter) => waiter(Ok(snap)),
-        ShareableLookup::Coalesced => {}
-        ShareableLookup::StartFetch => {
-            let found = RcBlock::new(
-                move |content: *mut SCShareableContent, error: *mut NSError| {
-                    let result = if let Some(content) = NonNull::new(content) {
-                        // SAFETY: ScreenCaptureKit lends a valid non-null
-                        // `SCShareableContent` object for the duration of the callback.
-                        let retained = unsafe { Retained::retain(content.as_ptr()) };
-                        retained.map(ShareableSnapshot).ok_or(PhotoError::Failed)
-                    } else {
-                        Err(photo_error(error))
-                    };
-                    let waiters = {
-                        let mut cache = SHAREABLE_CONTENT
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        cache.complete(Instant::now(), &result)
-                    };
-                    for waiter in waiters {
-                        waiter(result.clone());
-                    }
-                },
-            );
-            // SAFETY: `found` is an `RcBlock` whose Objective-C copy keeps its captured
-            // state alive until ScreenCaptureKit invokes the completion handler.
-            unsafe {
-                SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-                    false, false, &found,
-                );
-            }
+        if let Some(snap) = cache.try_hit(Instant::now(), SHAREABLE_CONTENT_TTL, |snap| {
+            satisfies(snap.content())
+        }) {
+            drop(cache);
+            done(Ok(snap));
+            return;
         }
+        let waiter: ShareableWaiter<ShareableSnapshot, PhotoError> =
+            if cache.has_in_flight_current() {
+                coalesced_waiter(
+                    move |snap: &ShareableSnapshot| satisfies(snap.content()),
+                    done,
+                    fetch_shareable_content,
+                )
+            } else {
+                Box::new(done)
+            };
+        cache.enqueue(waiter)
+    };
+    if let Some(fetch_epoch) = start_epoch {
+        fetch_shareable_content(move |result| {
+            let waiters = {
+                let mut cache = SHAREABLE_CONTENT
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.complete(fetch_epoch, Instant::now(), &result)
+            };
+            for waiter in waiters {
+                waiter(result.clone());
+            }
+        });
     }
 }
 
@@ -270,18 +351,11 @@ pub(crate) fn with_shareable_content(
 pub(crate) struct CaptureOptions {
     /// Reject nearly transparent frames (off-screen windows that stopped drawing).
     pub check_blank: bool,
-    /// Compute pixel digest (used by edge slices to detect unchanged frames).
+    /// Stamp a fresh non-zero capture digest so live captures always repaint
+    /// the panel while cached/kept photo clones retain their original digest.
     pub digest: bool,
     /// Sample opaque right-edge surface color (used by strip cover resize fill).
     pub sample_edge_color: bool,
-}
-
-impl CaptureOptions {
-    /// Whether any requested post-processing step needs CPU pixel access via
-    /// `CGDataProviderCopyData`.
-    pub(crate) const fn needs_pixels(self) -> bool {
-        self.check_blank || self.digest || self.sample_edge_color
-    }
 }
 
 /// Window capture geometry and filter-cache policy.
@@ -836,39 +910,21 @@ pub(crate) fn capture(
 
 /// Runs the requested CPU post-processing on a captured `CGImage`.
 ///
-/// Skips `CGDataProviderCopyData` entirely when no post-processing option needs
-/// raw pixels (for example, desktop wallpaper covers). For window captures,
-/// samples a compact interior grid (`<= 128 x 96`, `<= 48 KiB`) and a `1 x 16`
-/// right-edge strip directly via nearest-neighbor `CGContext::draw_image`
-/// instead of reading back and hashing full 5K framebuffers (~58 MiB).
+/// Skips pixel reads entirely when neither `check_blank` nor
+/// `sample_edge_color` is set (for example, desktop wallpaper covers). For
+/// window captures, samples a compact interior grid (`<= 128 x 96`, `<= 48 KiB`)
+/// for blank detection and a `1 x 16` right-edge strip directly via
+/// nearest-neighbor `CGContext::draw_image` instead of reading back full 5K
+/// framebuffers (~58 MiB). Every live capture with `options.digest` receives a
+/// fresh non-zero [`Digest`] so even sub-grid visual edits always repaint the
+/// panel.
 fn process_captured_image(
     image: CFRetained<CGImage>,
     options: CaptureOptions,
 ) -> Result<Photo, PhotoError> {
-    if !options.needs_pixels() {
-        return Ok(Photo {
-            digest: Digest(0),
-            image,
-            edge_color: None,
-        });
-    }
-    let (is_blank, digest) = if options.check_blank || options.digest {
-        if let Some(grid) = sample_interior_grid(&image) {
-            let is_blank = options.check_blank && can_be_blank(&image) && grid_is_blank(&grid);
-            if is_blank {
-                debug!("photo is blank");
-                return Err(PhotoError::Blank);
-            }
-            let digest = if options.digest {
-                digest_bytes(
-                    CGImage::width(Some(&image)),
-                    CGImage::height(Some(&image)),
-                    &grid,
-                )
-            } else {
-                Digest(0)
-            };
-            (false, digest)
+    if options.check_blank {
+        let is_blank = if let Some(grid) = sample_interior_grid(&image) {
+            can_be_blank(&image) && grid_is_blank(&grid)
         } else {
             let data = pixels(&image);
             // SAFETY: the bytes stay put while `data` lives, and nothing writes
@@ -876,21 +932,18 @@ fn process_captured_image(
             let raw = data
                 .as_deref()
                 .map_or(&[][..], |data| unsafe { data.as_bytes_unchecked() });
-            if options.check_blank && blank(&image, raw) {
-                debug!("photo is blank");
-                return Err(PhotoError::Blank);
-            }
-            let digest = if options.digest {
-                digest_strided(&image, raw)
-            } else {
-                Digest(0)
-            };
-            (false, digest)
+            blank(&image, raw)
+        };
+        if is_blank {
+            debug!("photo is blank");
+            return Err(PhotoError::Blank);
         }
+    }
+    let digest = if options.digest {
+        next_photo_digest()
     } else {
-        (false, Digest(0))
+        Digest(0)
     };
-    let _ = is_blank;
     let edge_color = options
         .sample_edge_color
         .then(|| sample_right_edge_color_fast(&image))
@@ -1073,26 +1126,6 @@ fn edge_color_bgra_column(pixels: &[u8]) -> Option<[f64; 4]> {
     Some([r, g, b, 1.0])
 }
 
-/// Strided fallback digest when `sample_interior_grid` is unavailable (e.g.
-/// non-RGB bitmap formats). Samples at most a `128 x 96` grid from `pixels`.
-fn digest_strided(image: &CGImage, pixels: &[u8]) -> Digest {
-    let width = CGImage::width(Some(image));
-    let height = CGImage::height(Some(image));
-    let row = CGImage::bytes_per_row(Some(image));
-    if width == 0 || height == 0 || row < width * 4 {
-        return digest_bytes(width, height, pixels);
-    }
-    let step_x = (width / SAMPLE_GRID_MAX_WIDTH).max(1);
-    let step_y = (height / SAMPLE_GRID_MAX_HEIGHT).max(1);
-    let mut sampled = Vec::with_capacity(width.div_ceil(step_x) * height.div_ceil(step_y) * 4);
-    for line in pixels.chunks_exact(row).take(height).step_by(step_y) {
-        for x in (0..width).step_by(step_x) {
-            sampled.extend_from_slice(&line[x * 4..x * 4 + 4]);
-        }
-    }
-    digest_bytes(width, height, &sampled)
-}
-
 /// Photographs the whole window, `size` in points, at `scale` pixels per
 /// point, with no cursor and no shadow. It sets no source rectangle: one
 /// makes `ScreenCaptureKit` leave out the part of the window off screen, so a
@@ -1262,70 +1295,6 @@ fn edge_color(format: PixelFormat, pixels: &[u8]) -> Option<[f64; 4]> {
     Some([r, g, b, 1.0])
 }
 
-#[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "explicit low/high 64-bit split of a 128-bit product"
-)]
-const fn folded_mul(a: u64, b: u64) -> u64 {
-    let prod = (a as u128).wrapping_mul(b as u128);
-    (prod as u64) ^ ((prod >> 64) as u64)
-}
-
-/// Fast non-cryptographic 64-bit fingerprint over image dimensions and every
-/// pixel byte, using 8 independent folded-multiply lanes to saturate memory
-/// bandwidth on Retina framebuffers without `SipHash` overhead.
-fn digest_bytes(width: usize, height: usize, pixels: &[u8]) -> Digest {
-    const P1: u64 = 0x9E37_79B1_85EB_CA87;
-    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
-    const P3: u64 = 0x1656_67B1_9E37_79F9;
-    const P4: u64 = 0x85EB_CA77_C2B2_AE63;
-    const P5: u64 = 0x27D4_EB2F_1656_67C5;
-
-    let mut s0 = folded_mul(width as u64, P1) ^ P5;
-    let mut s1 = folded_mul(height as u64, P2) ^ P1;
-    let mut s2 = folded_mul(pixels.len() as u64, P3) ^ P2;
-    let mut s3 = P4;
-    let mut s4 = P5;
-    let mut s5 = P1 ^ P3;
-    let mut s6 = P2 ^ P4;
-    let mut s7 = P3 ^ P5;
-
-    let (chunks, rem) = pixels.as_chunks::<64>();
-    for chunk in chunks {
-        let (words, _) = chunk.as_chunks::<8>();
-        s0 = folded_mul(s0 ^ u64::from_le_bytes(words[0]), P1);
-        s1 = folded_mul(s1 ^ u64::from_le_bytes(words[1]), P2);
-        s2 = folded_mul(s2 ^ u64::from_le_bytes(words[2]), P3);
-        s3 = folded_mul(s3 ^ u64::from_le_bytes(words[3]), P4);
-        s4 = folded_mul(s4 ^ u64::from_le_bytes(words[4]), P5);
-        s5 = folded_mul(s5 ^ u64::from_le_bytes(words[5]), P1);
-        s6 = folded_mul(s6 ^ u64::from_le_bytes(words[6]), P2);
-        s7 = folded_mul(s7 ^ u64::from_le_bytes(words[7]), P3);
-    }
-
-    let mut acc = folded_mul(s0 ^ P2, P1)
-        ^ folded_mul(s1 ^ P3, P2)
-        ^ folded_mul(s2 ^ P4, P3)
-        ^ folded_mul(s3 ^ P5, P4)
-        ^ folded_mul(s4 ^ P1, P5)
-        ^ folded_mul(s5 ^ P2, P3)
-        ^ folded_mul(s6 ^ P3, P4)
-        ^ folded_mul(s7 ^ P4, P1);
-
-    let (words, tail) = rem.as_chunks::<8>();
-    for &word in words {
-        acc = folded_mul(acc ^ u64::from_le_bytes(word), P1);
-    }
-    if !tail.is_empty() {
-        let mut last = [0_u8; 8];
-        last[..tail.len()].copy_from_slice(tail);
-        acc = folded_mul(acc ^ u64::from_le_bytes(last), P2);
-        acc = folded_mul(acc ^ (tail.len() as u64), P3);
-    }
-    Digest(folded_mul(acc ^ (pixels.len() as u64), P5))
-}
-
 #[cfg(test)]
 mod tests {
     use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
@@ -1344,8 +1313,8 @@ mod tests {
     use super::{
         BACKGROUND_REFRESH_TTL, CaptureOptions, PREFLIGHT_DENIED_TTL, PREFLIGHT_GRANTED_TTL,
         PixelFormat, PreflightCache, RecentPhotoCache, SHAREABLE_CONTENT_TTL, ShareableCache,
-        ShareableLookup, blank, configuration, digest_bytes, edge_color, pixels,
-        process_captured_image, sample_right_edge_color, sample_right_edge_color_fast,
+        blank, coalesced_waiter, configuration, edge_color, pixels, process_captured_image,
+        sample_right_edge_color, sample_right_edge_color_fast,
     };
     use crate::ecs::slice_photos::{Digest, PhotoError};
 
@@ -1542,40 +1511,6 @@ mod tests {
     }
 
     #[test]
-    fn capture_options_skip_pixel_readback_only_when_all_post_processing_is_off() {
-        let desktop = CaptureOptions {
-            check_blank: false,
-            digest: false,
-            sample_edge_color: false,
-        };
-        assert!(!desktop.needs_pixels());
-        assert!(
-            CaptureOptions {
-                check_blank: true,
-                digest: false,
-                sample_edge_color: false,
-            }
-            .needs_pixels()
-        );
-        assert!(
-            CaptureOptions {
-                check_blank: false,
-                digest: true,
-                sample_edge_color: false,
-            }
-            .needs_pixels()
-        );
-        assert!(
-            CaptureOptions {
-                check_blank: false,
-                digest: false,
-                sample_edge_color: true,
-            }
-            .needs_pixels()
-        );
-    }
-
-    #[test]
     fn process_captured_image_respects_check_blank_and_digest_options() {
         let blank_image = photo(1.0, 48.0);
         assert!(matches!(
@@ -1618,47 +1553,13 @@ mod tests {
                 sample_edge_color: false,
             },
         )
-        .expect("second identical capture succeeds");
-        let different = process_captured_image(
-            photo(24.0, 16.0),
-            CaptureOptions {
-                check_blank: true,
-                digest: true,
-                sample_edge_color: false,
-            },
-        )
-        .expect("changed capture succeeds");
-        assert_eq!(drawn.digest, drawn_again.digest);
-        assert_ne!(drawn.digest, different.digest);
-    }
-
-    #[test]
-    fn digest_bytes_detects_dimension_length_and_every_single_byte_change() {
+        .expect("second live capture succeeds");
+        assert_ne!(drawn.digest, Digest(0));
+        assert_ne!(drawn_again.digest, Digest(0));
         assert_ne!(
-            digest_bytes(64, 48, &[0; 16]),
-            digest_bytes(48, 64, &[0; 16])
+            drawn.digest, drawn_again.digest,
+            "every live capture stamps a fresh digest so small edits always repaint"
         );
-        assert_ne!(
-            digest_bytes(64, 48, &[1, 2, 3]),
-            digest_bytes(64, 48, &[1, 2, 3, 0])
-        );
-        assert_ne!(digest_bytes(64, 48, &[]), digest_bytes(64, 48, &[0]));
-
-        // Cover 2 full 64-byte blocks (all 8 lanes) + 8-byte remainder + 7-byte tail.
-        let base: Vec<u8> = (0_u8..143)
-            .map(|i| i.wrapping_mul(37).wrapping_add(11))
-            .collect();
-        let expected = digest_bytes(143, 1, &base);
-        assert_eq!(digest_bytes(143, 1, &base), expected);
-        for index in 0..base.len() {
-            let mut mutated = base.clone();
-            mutated[index] ^= 1;
-            assert_ne!(
-                digest_bytes(143, 1, &mutated),
-                expected,
-                "single-bit flip at byte {index} must change digest"
-            );
-        }
     }
 
     #[test]
@@ -1741,13 +1642,35 @@ mod tests {
             )),
             [0.25, 0.5, 0.75, 1.0],
         );
-        let changed_window = retina_5k_photo(
-            Some(CGRect::new(
-                CGPoint::new(0.0, 0.0),
-                CGSize::new(5120.0, 2820.0),
-            )),
-            [0.35, 0.5, 0.75, 1.0],
+
+        // Draw a tiny 4x4 badge change between 128x96 grid coordinates.
+        let space = CGColorSpace::new_device_rgb();
+        let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+        // SAFETY: a null buffer asks Core Graphics to allocate a 5K buffer.
+        let badge_ctx = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                5120,
+                2820,
+                8,
+                5120 * 4,
+                space.as_deref(),
+                info,
+            )
+        }
+        .expect("a 5K bitmap context");
+        CGContext::set_rgb_fill_color(Some(&badge_ctx), 0.25, 0.5, 0.75, 1.0);
+        CGContext::fill_rect(
+            Some(&badge_ctx),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(5120.0, 2820.0)),
         );
+        CGContext::set_rgb_fill_color(Some(&badge_ctx), 1.0, 0.2, 0.2, 1.0);
+        CGContext::fill_rect(
+            Some(&badge_ctx),
+            CGRect::new(CGPoint::new(21.0, 15.0), CGSize::new(4.0, 4.0)),
+        );
+        let small_change_window =
+            CGBitmapContextCreateImage(Some(&badge_ctx)).expect("a 5K image with small badge");
 
         let slice_opts = CaptureOptions {
             check_blank: true,
@@ -1760,42 +1683,26 @@ mod tests {
             sample_edge_color: true,
         };
 
-        // Measure legacy full-framebuffer CGDataProviderCopyData + full digest_bytes.
-        let legacy_start = Instant::now();
-        let legacy_data = pixels(&full_window).expect("5K pixel data");
-        // SAFETY: test image is immutable while `legacy_data` lives.
-        let legacy_bytes = unsafe { legacy_data.as_bytes_unchecked() };
-        let legacy_digest = digest_bytes(5120, 2820, legacy_bytes);
-        let legacy_elapsed = legacy_start.elapsed();
-        assert_ne!(legacy_digest, Digest(0));
-        drop(legacy_data);
-
-        // Measure new compact-grid process_captured_image path for edge slices and covers.
+        // Measure compact-grid process_captured_image path for edge slices and covers.
         let fast_start = Instant::now();
         let photo_a =
             process_captured_image(full_window.clone(), slice_opts).expect("5K slice capture");
         let fast_elapsed = fast_start.elapsed();
 
-        let photo_a2 =
-            process_captured_image(full_window.clone(), slice_opts).expect("5K slice capture 2");
-        let photo_b =
-            process_captured_image(changed_window, slice_opts).expect("5K changed capture");
-        assert_eq!(photo_a.digest, photo_a2.digest);
-        assert_ne!(photo_a.digest, photo_b.digest);
+        let photo_small_edit =
+            process_captured_image(small_change_window, slice_opts).expect("5K small-edit capture");
+        assert_ne!(
+            photo_a.digest, photo_small_edit.digest,
+            "a tiny 4x4 change between grid points must still trigger repaint"
+        );
 
         let cover_start = Instant::now();
         let cover = process_captured_image(full_window, cover_opts).expect("5K cover capture");
         let cover_elapsed = cover_start.elapsed();
         assert_color(cover.edge_color, [0.25, 0.5, 0.75, 1.0]);
 
-        let speedup = legacy_elapsed.as_secs_f64() / fast_elapsed.as_secs_f64().max(1e-9);
         eprintln!(
-            "5K capture post-processing: legacy_full={legacy_elapsed:?}, fast_slice={fast_elapsed:?} ({speedup:.1}x faster), fast_cover={cover_elapsed:?}"
-        );
-        // Compact grid must stay comfortably faster than full-5K readback + hash.
-        assert!(
-            fast_elapsed < legacy_elapsed,
-            "fast_slice ({fast_elapsed:?}) should beat legacy full-5K readback+digest ({legacy_elapsed:?})"
+            "5K capture post-processing: fast_slice={fast_elapsed:?}, fast_cover={cover_elapsed:?}"
         );
     }
 
@@ -1868,36 +1775,15 @@ mod tests {
             Box::new(move |res| delivered.lock().expect("lock").push(res))
         };
 
-        // Three concurrent misses (e.g. two windows + desktop cover) coalesce into ONE OS fetch.
-        assert!(matches!(
-            cache.request(
-                t0,
-                SHAREABLE_CONTENT_TTL,
-                |snap| snap.contains(&1),
-                push_waiter(&delivered),
-            ),
-            ShareableLookup::StartFetch
-        ));
-        assert!(matches!(
-            cache.request(
-                t0,
-                SHAREABLE_CONTENT_TTL,
-                |snap| snap.contains(&2),
-                push_waiter(&delivered),
-            ),
-            ShareableLookup::Coalesced
-        ));
-        assert!(matches!(
-            cache.request(
-                t0,
-                SHAREABLE_CONTENT_TTL,
-                |snap| snap.contains(&1) && snap.contains(&2),
-                push_waiter(&delivered),
-            ),
-            ShareableLookup::Coalesced
-        ));
+        // Three concurrent misses coalesce into ONE OS fetch on epoch 0.
+        let epoch0 = cache
+            .enqueue(push_waiter(&delivered))
+            .expect("first miss starts fetch");
+        assert!(cache.has_in_flight_current());
+        assert_eq!(cache.enqueue(push_waiter(&delivered)), None);
+        assert_eq!(cache.enqueue(push_waiter(&delivered)), None);
 
-        let waiters = cache.complete(t0, &Ok(vec![1, 2]));
+        let waiters = cache.complete(epoch0, t0, &Ok(vec![1, 2]));
         assert_eq!(waiters.len(), 3);
         for waiter in waiters {
             waiter(Ok(vec![1, 2]));
@@ -1905,71 +1791,135 @@ mod tests {
         assert_eq!(delivered.lock().expect("lock").len(), 3);
 
         // Within TTL and predicate satisfied -> immediate cache hit (zero OS fetches).
-        let hit = cache.request(
-            t0 + SHAREABLE_CONTENT_TTL.saturating_sub(Duration::from_secs(1)),
-            SHAREABLE_CONTENT_TTL,
-            |snap| snap.contains(&2),
-            push_waiter(&delivered),
+        assert_eq!(
+            cache.try_hit(
+                t0 + SHAREABLE_CONTENT_TTL.saturating_sub(Duration::from_secs(1)),
+                SHAREABLE_CONTENT_TTL,
+                |snap| snap.contains(&2),
+            ),
+            Some(vec![1, 2])
         );
-        assert!(matches!(hit, ShareableLookup::Hit(ref snap, _) if snap == &[1, 2]));
 
         // Within TTL but missing a newly spawned window -> bypasses cache and starts a fetch.
-        assert!(matches!(
-            cache.request(
-                t0 + Duration::from_secs(1),
-                SHAREABLE_CONTENT_TTL,
-                |snap| snap.contains(&3),
-                push_waiter(&delivered),
-            ),
-            ShareableLookup::StartFetch
-        ));
+        assert_eq!(
+            cache.try_hit(t0 + Duration::from_secs(1), SHAREABLE_CONTENT_TTL, |snap| {
+                snap.contains(&3)
+            },),
+            None
+        );
+        let epoch_err = cache
+            .enqueue(push_waiter(&delivered))
+            .expect("miss starts fetch");
 
         // Refusal clears cached snapshot so errors are never cached.
-        let err_waiters = cache.complete(t0 + Duration::from_secs(1), &Err(PhotoError::Refused));
+        let err_waiters = cache.complete(
+            epoch_err,
+            t0 + Duration::from_secs(1),
+            &Err(PhotoError::Refused),
+        );
         assert_eq!(err_waiters.len(), 1);
         for waiter in err_waiters {
             waiter(Err(PhotoError::Refused));
         }
-        assert!(matches!(
-            cache.request(
-                t0 + Duration::from_secs(1),
-                SHAREABLE_CONTENT_TTL,
-                |snap| snap.contains(&1),
-                push_waiter(&delivered),
-            ),
-            ShareableLookup::StartFetch
-        ));
-        let waiters = cache.complete(t0 + Duration::from_secs(1), &Ok(vec![1, 2, 3]));
+        assert_eq!(
+            cache.try_hit(t0 + Duration::from_secs(1), SHAREABLE_CONTENT_TTL, |snap| {
+                snap.contains(&1)
+            },),
+            None
+        );
+        let epoch_ok = cache
+            .enqueue(push_waiter(&delivered))
+            .expect("post-error miss starts fetch");
+        let waiters = cache.complete(epoch_ok, t0 + Duration::from_secs(1), &Ok(vec![1, 2, 3]));
         for waiter in waiters {
             waiter(Ok(vec![1, 2, 3]));
         }
 
-        // After TTL expiry -> refreshes.
-        assert!(matches!(
-            cache.request(
+        // After TTL expiry -> misses.
+        assert_eq!(
+            cache.try_hit(
                 t0 + Duration::from_secs(1) + SHAREABLE_CONTENT_TTL,
                 SHAREABLE_CONTENT_TTL,
                 |snap| snap.contains(&3),
-                push_waiter(&delivered),
             ),
-            ShareableLookup::StartFetch
-        ));
-        let _ = cache.complete(
-            t0 + Duration::from_secs(1) + SHAREABLE_CONTENT_TTL,
-            &Ok(vec![1, 2, 3]),
+            None
+        );
+    }
+
+    #[test]
+    fn shareable_cache_invalidation_prevents_stale_in_flight_caching_and_coalesced_miss_refetches()
+    {
+        type DeliveryLog = Arc<Mutex<Vec<Result<Vec<u32>, PhotoError>>>>;
+
+        let mut cache = ShareableCache::<Vec<u32>, PhotoError>::new();
+        let t0 = Instant::now();
+        let delivered_old: DeliveryLog = Arc::new(Mutex::new(Vec::new()));
+        let delivered_new: DeliveryLog = Arc::new(Mutex::new(Vec::new()));
+
+        let push = |log: &DeliveryLog| {
+            let log = log.clone();
+            Box::new(move |res| log.lock().expect("lock").push(res))
+        };
+
+        // Fetch 0 starts before a panel is created.
+        let epoch0 = cache
+            .enqueue(push(&delivered_old))
+            .expect("starts fetch on epoch 0");
+
+        // Panel creation invalidates while fetch 0 is still in flight.
+        cache.invalidate();
+        assert!(!cache.has_in_flight_current());
+
+        // A later request does NOT join invalidated fetch 0; it starts epoch 1.
+        let epoch1 = cache
+            .enqueue(push(&delivered_new))
+            .expect("starts fresh fetch on epoch 1");
+        assert_ne!(epoch0, epoch1);
+
+        // Fetch 0 finishes first with pre-panel snapshot: resolves epoch 0 waiter
+        // only, does NOT cache the stale snapshot, and keeps epoch 1 in flight.
+        let old_waiters = cache.complete(epoch0, t0, &Ok(vec![1]));
+        assert_eq!(old_waiters.len(), 1);
+        for waiter in old_waiters {
+            waiter(Ok(vec![1]));
+        }
+        assert_eq!(*delivered_old.lock().expect("lock"), vec![Ok(vec![1])]);
+        assert!(delivered_new.lock().expect("lock").is_empty());
+        assert_eq!(
+            cache.try_hit(t0, SHAREABLE_CONTENT_TTL, |snap| snap.contains(&1)),
+            None,
+            "invalidated in-flight fetch must never populate the cache"
+        );
+        assert!(cache.has_in_flight_current());
+
+        // Fetch 1 finishes and populates the cache.
+        let new_waiters = cache.complete(epoch1, t0, &Ok(vec![1, 2]));
+        assert_eq!(new_waiters.len(), 1);
+        for waiter in new_waiters {
+            waiter(Ok(vec![1, 2]));
+        }
+        assert_eq!(*delivered_new.lock().expect("lock"), vec![Ok(vec![1, 2])]);
+        assert_eq!(
+            cache.try_hit(t0, SHAREABLE_CONTENT_TTL, |snap| snap.contains(&2)),
+            Some(vec![1, 2])
         );
 
-        // Explicit invalidation (e.g. new engine panel created) forces fresh lookup.
-        cache.invalidate();
-        assert!(matches!(
-            cache.request(
-                t0 + Duration::from_secs(1) + SHAREABLE_CONTENT_TTL,
-                SHAREABLE_CONTENT_TTL,
-                |snap| snap.contains(&3),
-                push_waiter(&delivered),
-            ),
-            ShareableLookup::StartFetch
-        ));
+        // Coalesced waiter whose predicate fails on the shared snapshot refetches once.
+        let retried = Arc::new(AtomicUsize::new(0));
+        let final_out: DeliveryLog = Arc::new(Mutex::new(Vec::new()));
+        let retried_flag = retried.clone();
+        let out_clone = final_out.clone();
+        let waiter = coalesced_waiter(
+            |snap: &Vec<u32>| snap.contains(&99),
+            move |res| out_clone.lock().expect("lock").push(res),
+            move |retry_done| {
+                retried_flag.fetch_add(1, Ordering::Relaxed);
+                retry_done(Ok(vec![1, 2, 99]));
+            },
+        );
+        waiter(Ok(vec![1, 2]));
+        assert_eq!(retried.load(Ordering::Relaxed), 1);
+        assert_eq!(*final_out.lock().expect("lock"), vec![Ok(vec![1, 2, 99])]);
     }
 
     #[test]

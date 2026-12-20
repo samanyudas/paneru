@@ -220,6 +220,7 @@ pub(in crate::ecs) fn animate_entities(
     let now = time.elapsed_secs_f64();
     for (mut position, entity, marker, mut ease, resizing) in animate {
         let Some(step_secs) = step.step_for_motion(marker.is_added()) else {
+            ease.0.hold();
             continue;
         };
         let (curve, duration) = motion_curve(resizing, &config);
@@ -272,6 +273,7 @@ pub(in crate::ecs) fn animate_resize_entities(
     let now = time.elapsed_secs_f64();
     for (mut bounds, entity, marker, mut ease, resizing) in animate {
         let Some(step_secs) = step.step_for_motion(marker.is_added()) else {
+            ease.0.hold();
             continue;
         };
         let (curve, duration) = motion_curve(resizing, &config);

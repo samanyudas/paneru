@@ -46,7 +46,9 @@ use crate::manager::{Display, Window, WindowManager};
 use crate::platform::WinID;
 use crate::types::commands::Side;
 
-/// How often a shown slice is photographed again.
+/// How often shown slices are scheduled for refresh and permission checks.
+/// Live [`SliceScreenOS`](crate::slice_screen::SliceScreenOS) captures may
+/// serve a cached photo within its background TTL while keeping this cadence.
 pub const REFRESH: Duration = Duration::from_secs(6);
 
 /// Minimum spacing between starting consecutive queued refresh photos so
@@ -123,7 +125,8 @@ pub fn register(app: &mut App) {
         );
 }
 
-/// Identifies a photo's pixels: two photos with the same digest look the same.
+/// Identifies a captured photo instance so reusing the same cached or kept
+/// photo skips a repaint while every fresh live capture repaints the panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Digest(pub u64);
 
@@ -573,6 +576,31 @@ fn refresh_queued_epoch(slices: &mut Slices, next: &mut Queued) {
     next.generation = fresh;
 }
 
+/// Records a successful photo for a showing slice: repaints the panel if its
+/// digest changed, updates `kept`, clears any pending renewal, and returns the
+/// new [`SlicePhoto::Shown`] state.
+fn commit_shown_photo(
+    window_id: WinID,
+    slice: EdgeSlice,
+    taken: &Photo,
+    last: Option<Digest>,
+    kept: &mut BTreeMap<WinID, (EdgeSlice, Photo)>,
+    renewing: &mut BTreeMap<WinID, Renewal>,
+    screen: &mut dyn SliceScreen,
+) -> SlicePhoto {
+    if Some(taken.digest) == last {
+        debug!("edge slice unchanged: window {window_id}");
+    } else {
+        screen.paint(window_id, taken);
+        debug!("edge slice repainted: window {window_id}");
+    }
+    kept.insert(window_id, (slice, taken.clone()));
+    renewing.remove(&window_id);
+    SlicePhoto::Shown {
+        digest: taken.digest,
+    }
+}
+
 /// Settles a queued background refresh whose photo was returned synchronously
 /// from cache, without pushing a synthetic `Event::SlicePhoto` through the
 /// main event loop (which would wake the run loop and reset idle backoff).
@@ -609,14 +637,7 @@ fn apply_cached_refresh_photo(
             let Some((slice, current, last)) = asked else {
                 return;
             };
-            if Some(photo.digest) != last {
-                screen.paint(window_id, &photo);
-            }
-            kept.insert(window_id, (slice, photo.clone()));
-            renewing.remove(&window_id);
-            *current = SlicePhoto::Shown {
-                digest: photo.digest,
-            };
+            *current = commit_shown_photo(window_id, slice, &photo, last, kept, renewing, screen);
         }
     }
 }
@@ -929,19 +950,7 @@ fn resolve_asked_photo(
     }
     let mut ended = false;
     *photo = match (result, last) {
-        (Ok(taken), _) => {
-            if Some(taken.digest) == last {
-                debug!("edge slice unchanged: window {window_id}");
-            } else {
-                screen.paint(window_id, taken);
-                debug!("edge slice repainted: window {window_id}");
-            }
-            kept.insert(window_id, (slice, taken.clone()));
-            renewing.remove(&window_id);
-            SlicePhoto::Shown {
-                digest: taken.digest,
-            }
-        }
+        (Ok(taken), _) => commit_shown_photo(window_id, slice, taken, last, kept, renewing, screen),
         (Err(PhotoError::Blank), Some(digest)) => {
             debug!("edge slice photo blank: window {window_id} keeps the photo it shows");
             SlicePhoto::Shown { digest }

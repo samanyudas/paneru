@@ -1376,4 +1376,28 @@ mod tests {
         );
         assert!(tracked.on_time);
     }
+
+    #[test]
+    fn tracked_free_preserves_unheld_progress_on_held_sub_interval_passes() {
+        let mut tracked = Tracked {
+            held: Some(Held {
+                at: 50,
+                free: 180,
+                target: 500,
+            }),
+            ..Tracked::default()
+        };
+        // With `ease.hold()` (`t == 0.0`) on a skipped sub-interval pass,
+        // `step(held.at) == at` holds and the un-held progress is preserved.
+        assert_eq!(tracked.free(50, 500, 0.0), 180);
+
+        // By contrast, a stale non-zero `t` from the prior frame fails
+        // `step(held.at) == at` and drops `held.free` back to `at`.
+        tracked.held = Some(Held {
+            at: 50,
+            free: 180,
+            target: 500,
+        });
+        assert_eq!(tracked.free(50, 500, 0.2), 50);
+    }
 }

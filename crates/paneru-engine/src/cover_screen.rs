@@ -24,8 +24,8 @@ use crate::platform::WinID;
 use crate::platform::cocoa_ui::{OverlayLevel, cocoa_frame, make_layer_panel, scale_at};
 use crate::platform::slice_tap::{SlicePanel, set_cover_panel_ids};
 use crate::slice_screen::{
-    CaptureOptions, CaptureTarget, WindowFilterCache, capture, preflight_screen_capture_access,
-    with_shareable_content,
+    CaptureOptions, CaptureTarget, WindowFilterCache, capture, fetch_shareable_content,
+    preflight_screen_capture_access,
 };
 use crate::types::commands::Side;
 
@@ -827,97 +827,76 @@ impl CoverScreen for CoverScreenOS {
         let scale = scale_at(self.mtm, bounds);
         let excluding_owned = excluding.to_vec();
         let own = std::process::id();
-        with_shareable_content(
-            |content| {
-                // SAFETY: `content` is a valid `SCShareableContent` snapshot.
-                let displays = unsafe { content.displays() };
-                let has_display = displays.iter().any(|candidate| {
-                    // SAFETY: `candidate` is a valid `SCDisplay` from `content.displays()`.
-                    let id = unsafe { candidate.displayID() };
-                    id == display
-                });
-                if !has_display {
-                    return false;
-                }
-                // SAFETY: `content` is a valid `SCShareableContent` snapshot.
-                let windows = unsafe { content.windows() };
-                excluding.iter().all(|wanted| {
-                    windows.iter().any(|candidate| {
-                        // SAFETY: `candidate` is a valid `SCWindow` from `content.windows()`.
-                        let id = unsafe { candidate.windowID() };
-                        id == wanted.cast_unsigned()
-                    })
-                })
-            },
-            move |result| {
-                let snapshot = match result {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        reply.send(Err(error));
-                        return;
-                    }
-                };
-                let content = snapshot.content();
-                // SAFETY: `content` is a valid `SCShareableContent` snapshot.
-                let displays = unsafe { content.displays() };
-                let Some(screen) = displays.iter().find(|candidate| {
-                    // SAFETY: `candidate` is a valid `SCDisplay` from `content.displays()`.
-                    let id = unsafe { candidate.displayID() };
-                    id == display
-                }) else {
-                    reply.send(Err(PhotoError::Failed));
+        // Desktop captures run infrequently (~20 s) and must exclude every
+        // engine panel (slices, covers, overlays), so always enumerate fresh.
+        fetch_shareable_content(move |result| {
+            let snapshot = match result {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    reply.send(Err(error));
                     return;
-                };
-                // The strip's windows and the engine's own panels stay out.
-                let mut matched = Vec::new();
-                // SAFETY: `content` is a valid `SCShareableContent` snapshot.
-                let left_out = unsafe { content.windows() }
-                    .iter()
-                    .filter(|window| {
+                }
+            };
+            let content = snapshot.content();
+            // SAFETY: `content` is a valid `SCShareableContent` snapshot.
+            let displays = unsafe { content.displays() };
+            let Some(screen) = displays.iter().find(|candidate| {
+                // SAFETY: `candidate` is a valid `SCDisplay` from `content.displays()`.
+                let id = unsafe { candidate.displayID() };
+                id == display
+            }) else {
+                reply.send(Err(PhotoError::Failed));
+                return;
+            };
+            // The strip's windows and the engine's own panels stay out.
+            let mut matched = Vec::new();
+            // SAFETY: `content` is a valid `SCShareableContent` snapshot.
+            let left_out = unsafe { content.windows() }
+                .iter()
+                .filter(|window| {
+                    // SAFETY: `window` is a valid `SCWindow` from `content.windows()`.
+                    let id = unsafe { window.windowID() };
+                    if let Some(&wanted) = excluding_owned
+                        .iter()
+                        .find(|left| left.cast_unsigned() == id)
+                    {
+                        matched.push(wanted);
+                        true
+                    } else {
                         // SAFETY: `window` is a valid `SCWindow` from `content.windows()`.
-                        let id = unsafe { window.windowID() };
-                        if let Some(&wanted) = excluding_owned
-                            .iter()
-                            .find(|left| left.cast_unsigned() == id)
-                        {
-                            matched.push(wanted);
-                            true
-                        } else {
-                            // SAFETY: `window` is a valid `SCWindow` from `content.windows()`.
-                            unsafe { window.owningApplication() }.is_some_and(|app| {
-                                // SAFETY: `app` is a valid `SCRunningApplication` from
-                                // `window.owningApplication()`.
-                                u32::try_from(unsafe { app.processID() }) == Ok(own)
-                            })
-                        }
-                    })
-                    .collect::<Vec<Retained<SCWindow>>>();
-                let left_out = NSArray::from_retained_slice(&left_out);
-                // SAFETY: `screen` is a valid `SCDisplay` and `left_out` is a valid
-                // `NSArray<SCWindow>` from `content`.
-                let filter = unsafe {
-                    SCContentFilter::initWithDisplay_excludingWindows(
-                        SCContentFilter::alloc(),
-                        &screen,
-                        &left_out,
-                    )
-                };
-                let reply = reply.clone();
-                capture(
-                    &filter,
-                    bounds.size(),
-                    scale,
-                    CaptureOptions {
-                        check_blank: false,
-                        digest: false,
-                        sample_edge_color: false,
-                    },
-                    move |result| {
-                        reply.send_excluded(result, Some(matched.clone()));
-                    },
-                );
-            },
-        );
+                        unsafe { window.owningApplication() }.is_some_and(|app| {
+                            // SAFETY: `app` is a valid `SCRunningApplication` from
+                            // `window.owningApplication()`.
+                            u32::try_from(unsafe { app.processID() }) == Ok(own)
+                        })
+                    }
+                })
+                .collect::<Vec<Retained<SCWindow>>>();
+            let left_out = NSArray::from_retained_slice(&left_out);
+            // SAFETY: `screen` is a valid `SCDisplay` and `left_out` is a valid
+            // `NSArray<SCWindow>` from `content`.
+            let filter = unsafe {
+                SCContentFilter::initWithDisplay_excludingWindows(
+                    SCContentFilter::alloc(),
+                    &screen,
+                    &left_out,
+                )
+            };
+            let reply = reply.clone();
+            capture(
+                &filter,
+                bounds.size(),
+                scale,
+                CaptureOptions {
+                    check_blank: false,
+                    digest: false,
+                    sample_edge_color: false,
+                },
+                move |result| {
+                    reply.send_excluded(result, Some(matched.clone()));
+                },
+            );
+        });
     }
 
     fn show(&mut self, scene: &CoverScene) {

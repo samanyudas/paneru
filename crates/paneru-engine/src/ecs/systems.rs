@@ -901,6 +901,7 @@ pub struct PumpOutputs<'w> {
 #[derive(SystemParam)]
 pub struct PumpTimers<'s> {
     timeout: Local<'s, u32>,
+    backlog: Local<'s, bool>,
     last_trust_check: Local<'s, Option<Instant>>,
     last_tap_check: Local<'s, Option<Instant>>,
 }
@@ -909,11 +910,16 @@ fn active_wait_timeout_ms(
     frame_active: bool,
     animation_step: Option<&AnimationStep>,
     fallback_ms: u32,
+    backlog: bool,
 ) -> u32 {
     if frame_active
         && let Some(rem_ms) = animation_step.and_then(|step| step.remaining_until_next_ms())
     {
-        rem_ms
+        if backlog {
+            fallback_ms.min(rem_ms)
+        } else {
+            rem_ms
+        }
     } else {
         fallback_ms
     }
@@ -962,6 +968,7 @@ pub fn pump_events(
         activity.mid_frame(),
         animation_step.as_deref(),
         *timers.timeout,
+        *timers.backlog,
     );
     platform.pump_cocoa_event_loop(cocoa_wait_timeout_secs(
         wait_timeout_ms,
@@ -1025,6 +1032,7 @@ pub fn pump_events(
     out.pointer_motion.write_batch(motion_samples);
     out.pumped.0 = true;
 
+    *timers.backlog = !drained;
     update_pump_timeout(
         &mut timers.timeout,
         drained,
