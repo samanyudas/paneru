@@ -9,6 +9,7 @@ use bevy::app::{
 use bevy::ecs::change_detection::DetectChanges;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::RemovedComponents;
+use bevy::ecs::message::{MessageRegistry, ShouldUpdateMessages};
 use bevy::ecs::query::{Added, Changed, Or, With};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::SystemCondition;
@@ -1455,6 +1456,10 @@ fn autorelease_runner(mut app: BevyApp) -> bevy::app::AppExit {
 /// Paneru registers no fixed-timestep or scene systems, and leaving
 /// `RunFixedMainLoop` enabled caused Bevy's 64 Hz `run_fixed_main_schedule` to
 /// catch up 32+ empty multi-threaded fixed ticks on every 500 ms idle wakeup.
+/// Because `TimePlugin` sets `MessageRegistry.should_update` to `Waiting` and
+/// expects `FixedPostUpdate`'s `signal_message_update_system` to flip it back
+/// to `Ready`, we switch `should_update` to `Always` so `message_update_system`
+/// in `First` still rotates double-buffered message queues every frame.
 ///
 /// The tests run their apps through this too, so they match production.
 pub(crate) fn run_frame_schedules_inline(app: &mut BevyApp) {
@@ -1463,6 +1468,10 @@ pub(crate) fn run_frame_schedules_inline(app: &mut BevyApp) {
             .labels
             .retain(|label| *label != RunFixedMainLoop.intern() && *label != SpawnScene.intern());
     }
+    app.world_mut().init_resource::<MessageRegistry>();
+    app.world_mut()
+        .resource_mut::<MessageRegistry>()
+        .should_update = ShouldUpdateMessages::Always;
     for label in [
         First.intern(),
         PreUpdate.intern(),
@@ -2117,6 +2126,23 @@ floating = false
         assert!(
             elapsed_after.saturating_sub(elapsed_before) >= Duration::from_secs(1),
             "virtual time must still advance without RunFixedMainLoop"
+        );
+
+        // Verify double-buffered message queues still rotate every frame even
+        // though `FixedPostUpdate`'s `signal_message_update_system` never runs.
+        for i in 0..50 {
+            harness
+                .world()
+                .write_message(crate::events::Event::WindowTitleChanged { window_id: i });
+            harness.app.update();
+        }
+        let retained = harness
+            .world()
+            .resource::<bevy::ecs::message::Messages<crate::events::Event>>()
+            .len();
+        assert!(
+            retained <= 2,
+            "Messages<Event> must rotate every frame instead of leaking (retained {retained})"
         );
     }
 }
