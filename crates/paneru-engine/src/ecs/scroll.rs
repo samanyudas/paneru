@@ -1179,23 +1179,15 @@ fn resting_offset(
     (bounds, viewport): (IRect, IRect),
     config: &Config,
 ) -> Option<i32> {
-    if !config.auto_center()
-        && let Some(fitted) = fitted_offsets(strip, windows, viewport)
-    {
+    let center = config.auto_center() && lands_on_window(config, scroll.input);
+    if !center && let Some(fitted) = fitted_offsets(strip, windows, viewport) {
         return Some(round_px(scroll.anchor.clamp(fitted.0, fitted.1)));
     }
     let resting =
         clamp_viewport_offset(round_px(scroll.position), strip, windows, &viewport, config)?;
     Some(
-        landing(
-            resting,
-            None,
-            strip,
-            windows,
-            (bounds, viewport),
-            config.auto_center(),
-        )
-        .map_or(resting, |(_, offset)| offset),
+        landing(resting, None, strip, windows, (bounds, viewport), center)
+            .map_or(resting, |(_, offset)| offset),
     )
 }
 
@@ -1338,31 +1330,17 @@ fn centered_settle_range(
     bounds: IRect,
     viewport: IRect,
 ) -> Option<std::ops::RangeInclusive<i32>> {
-    let mut columns = strip
-        .columns()
-        .filter_map(|column| live_column_anchor(column, windows));
-    let (_, first_slot, first_width) = columns.next()?;
-    let (_, last_slot, last_width) =
-        columns
-            .next_back()
-            .unwrap_or((Entity::PLACEHOLDER, first_slot, first_width));
+    let mut columns = strip.columns().filter_map(|column| {
+        live_column_anchor(column, windows).map(|(_, slot, width)| (slot, width))
+    });
+    let first_col = columns.next()?;
+    let (last_slot, last_width) = columns.next_back().unwrap_or(first_col);
+    let (first_slot, first_width) = first_col;
     let first = centered_offset(first_slot, first_width, bounds, viewport);
     let last = centered_offset(last_slot, last_width, bounds, viewport);
     Some(last.min(first)..=last.max(first))
 }
 
-/// The column a strip resting at offset `resting` lands on, and the offset
-/// that shows it fully. The column nearest the viewport center wins; a
-/// partly hidden one ends with its edge on the viewport edge, and a fully
-/// visible one leaves the strip where it rests. This is the projection
-/// `ensure_visible_in_strip` makes for keyboard focus. Continuous swipe lets
-/// the fingers pull an end column as far as the far edge, against
-/// resistance, so the offset is then held to the range that leaves no empty
-/// space beside the overflowing strip.
-///
-/// A window-landing `step` instead lands one column on from the column the
-/// swipe began on, whatever the column widths, or springs back to where the
-/// swipe began.
 fn live_column_anchor(column: &Column, windows: &Windows) -> Option<(Entity, i32, i32)> {
     column.window_iter().find_map(|entity| {
         let slot = windows.layout_position(entity)?.x;
@@ -1389,6 +1367,21 @@ fn live_landing_focus(
         })
 }
 
+enum LandingRest {
+    Edges(std::ops::RangeInclusive<i32>),
+    Centered,
+}
+
+/// The column a strip resting at offset `resting` lands on, and the offset
+/// that shows it. With `auto_center` off, the column nearest the viewport
+/// center wins; a partly hidden one ends with its edge on the viewport edge,
+/// and a fully visible one leaves the strip where it rests (clamped so no
+/// empty space shows beside an overflowing strip). With `auto_center` on, the
+/// landed column is centered on `bounds` and clamped into `viewport`.
+///
+/// A window-landing `step` instead lands one column on from the column the
+/// swipe began on, whatever the column widths, or springs back to where the
+/// swipe began.
 fn landing(
     resting: i32,
     step: Option<Step>,
@@ -1397,10 +1390,10 @@ fn landing(
     (bounds, viewport): (IRect, IRect),
     auto_center: bool,
 ) -> Option<(Column, i32)> {
-    let edges = if auto_center {
-        None
+    let rest = if auto_center {
+        LandingRest::Centered
     } else {
-        Some(settle_range(strip, windows, viewport)?)
+        LandingRest::Edges(settle_range(strip, windows, viewport)?)
     };
     let center = if auto_center {
         bounds.center().x
@@ -1443,9 +1436,9 @@ fn landing(
             };
             if index == start {
                 let (column, slot, width) = &columns[start];
-                let offset = match &edges {
-                    Some(edges) => step.from.clamp(*edges.start(), *edges.end()),
-                    None => centered_offset(*slot, *width, bounds, viewport),
+                let offset = match &rest {
+                    LandingRest::Edges(edges) => step.from.clamp(*edges.start(), *edges.end()),
+                    LandingRest::Centered => centered_offset(*slot, *width, bounds, viewport),
                 };
                 return Some(((*column).clone(), offset));
             }
@@ -1453,8 +1446,8 @@ fn landing(
         }
     };
     let (column, slot, width) = &columns[index];
-    let offset = match &edges {
-        Some(edges) => {
+    let offset = match &rest {
+        LandingRest::Edges(edges) => {
             // A step lands where showing the next column from the start leaves it,
             // wherever the fingers let go.
             let resting = step.map_or(resting, |step| step.from);
@@ -1463,7 +1456,7 @@ fn landing(
                 (resting + slot).clamp(viewport.min.x.min(far_edge), viewport.min.x.max(far_edge));
             (shown - slot).clamp(*edges.start(), *edges.end())
         }
-        None => centered_offset(*slot, *width, bounds, viewport),
+        LandingRest::Centered => centered_offset(*slot, *width, bounds, viewport),
     };
     Some(((*column).clone(), offset))
 }
@@ -1581,34 +1574,23 @@ fn resolve_settle_target(
             None,
         )
     };
-    let (column, target) = if window_landing {
+    let (column, target) = clamp_viewport_offset(
+        round_px(natural),
+        strip,
+        &env.windows,
+        &viewport,
+        &env.config,
+    )
+    .and_then(|resting| {
         landing(
-            round_px(natural),
+            resting,
             step,
             strip,
             &env.windows,
             (bounds, viewport),
             env.config.auto_center(),
         )
-    } else {
-        clamp_viewport_offset(
-            round_px(natural),
-            strip,
-            &env.windows,
-            &viewport,
-            &env.config,
-        )
-        .and_then(|resting| {
-            landing(
-                resting,
-                step,
-                strip,
-                &env.windows,
-                (bounds, viewport),
-                env.config.auto_center(),
-            )
-        })
-    }?;
+    })?;
     let target = f64::from(target);
     scroll.settle = Some(target);
     // The fingers' own speed chose the landing. A strip stretched

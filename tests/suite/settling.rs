@@ -1740,9 +1740,44 @@ fn window_landing_with_auto_center_clamps_to_asymmetric_viewport() {
     assert_eq!(window_x(harness.world(), 0), 200);
 
     drag(&mut harness, 0.03, 3);
-    harness.advance(SETTLE);
-
+    for _ in 0..150 {
+        harness.advance(ONE_FRAME);
+        if !is_scrolling(harness.world()) {
+            break;
+        }
+    }
     assert!(!is_scrolling(harness.world()), "the settle has finished");
-    assert_focused!(harness.world(), 1);
+    // Assert immediately when Scrolling clears, before post-focus reshuffle
+    // could mask an off-center landing.
     assert_eq!(window_x(harness.world(), 1), 200);
+    for _ in 0..20 {
+        harness.advance(ONE_FRAME);
+        assert_eq!(
+            window_x(harness.world(), 1),
+            200,
+            "focusing after landing must not shift the strip"
+        );
+    }
+    assert_focused!(harness.world(), 1);
+}
+
+/// With `auto_center = true` and Reduce Motion (`animation_speed` unset), a
+/// window-landing swipe settles immediately to the centered destination column.
+#[test]
+fn window_landing_with_auto_center_settles_instantly_without_animation() {
+    let centered_x = (TEST_DISPLAY_WIDTH - 700) / 2;
+    let config = Config::try_from(
+        "[options]\nauto_center = true\n[swipe.gesture]\nfingers_count = 3\nwindow_landing = true\nhaptics = false\n",
+    )
+    .unwrap();
+    let mut harness = harness_with_config(&[700, 700, 700], config);
+    harness.mock_state.set_cursor_position(IVec2::new(1000, 5));
+    assert_eq!(window_x(harness.world(), 0), centered_x);
+
+    drag(&mut harness, 0.03, 3);
+    harness.advance(Duration::from_millis(120));
+
+    assert!(!is_scrolling(harness.world()), "the settle is instant");
+    assert_focused!(harness.world(), 1);
+    assert_eq!(window_x(harness.world(), 1), centered_x);
 }
