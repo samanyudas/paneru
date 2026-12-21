@@ -143,6 +143,9 @@ pub struct MockWindowData {
     pub frame_read_failures: u8,
     pub title: String,
     pub minimized: bool,
+    /// How many more `AXMinimized` reads fail, like a busy app. A failed
+    /// read makes `is_minimized` return `false` whatever the window's state.
+    pub minimized_read_failures: u8,
     pub workspace_id: WorkspaceId,
     pub visible: bool,
     pub role: String,
@@ -231,6 +234,7 @@ impl Default for MockWindowData {
             frame_read_failures: 0,
             title: String::new(),
             minimized: false,
+            minimized_read_failures: 0,
             workspace_id: 0,
             visible: true,
             role: "AXWindow".to_string(),
@@ -348,6 +352,10 @@ struct MockStateInner {
     /// Windows the app keeps out of its accessibility window list while the
     /// window server still reports them on screen: a background native tab.
     background_tabs: HashSet<WinID>,
+    /// Windows whose app accepts `AXMinimized = false` but restores the window
+    /// only when the test calls [`MockState::os_minimize_window`], like the
+    /// Dock's restore animation.
+    held_deminimize: HashSet<WinID>,
     /// How many times any window was raised.
     raise_count: usize,
     /// Windows focused and waiting for their app to activate.
@@ -670,6 +678,7 @@ impl MockState {
             unanswered_role_reads: HashMap::new(),
             dock_frame: None,
             background_tabs: HashSet::new(),
+            held_deminimize: HashSet::new(),
             raise_count: 0,
             pending_activations: Vec::new(),
             activated: Vec::new(),
@@ -721,6 +730,12 @@ impl MockState {
         } else {
             inner.background_tabs.remove(&window_id);
         }
+    }
+
+    /// Makes `window_id`'s app accept `AXMinimized = false` but restore the
+    /// window only on `os_minimize_window(window_id, false)`.
+    pub fn hold_deminimize(&self, window_id: WinID) {
+        self.inner.force_write().held_deminimize.insert(window_id);
     }
 
     pub fn window_visible(&self, window_id: WinID, visible: bool) {
@@ -1823,16 +1838,21 @@ impl MockState {
 
         let s = self.clone();
         mw.expect_is_minimized().returning(move || {
-            s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .is_some_and(|w| w.minimized)
+            s.inner.force_write().windows.get_mut(&id).is_some_and(|w| {
+                if w.minimized_read_failures > 0 {
+                    w.minimized_read_failures -= 1;
+                    return false;
+                }
+                w.minimized
+            })
         });
 
         let s = self.clone();
         mw.expect_unminimize().returning(move || {
-            s.os_minimize_window(id, false);
+            let held = s.inner.force_read().held_deminimize.contains(&id);
+            if !held {
+                s.os_minimize_window(id, false);
+            }
             Ok(())
         });
 
