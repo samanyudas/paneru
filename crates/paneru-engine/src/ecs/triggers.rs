@@ -939,8 +939,14 @@ fn restore_hidden_windows(
         };
         // A window that spawned while its app was hidden was never sorted into
         // floating or minimized, so it is sorted now. (#380)
-        let floating = WindowProperties::new(app, window, &env.config).floating()
-            && !env.overrides.contains(window, app);
+        if let Some(choice) = env.overrides.get(window, app) {
+            entity_commands.try_insert(choice);
+        }
+        let floating = env.overrides.resolves_floating(
+            window,
+            app,
+            WindowProperties::new(app, window, &env.config).floating(),
+        );
         if window.is_minimized() {
             entity_commands.try_insert(Unmanaged::Minimized);
             if floating {

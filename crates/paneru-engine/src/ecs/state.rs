@@ -862,7 +862,7 @@ fn build_query_window_state(
         || params
             .overrides
             .as_deref()
-            .is_some_and(|overrides| overrides.contains(window, app));
+            .is_some_and(|overrides| overrides.has_override(window, app));
     Some(PaneruWindowState {
         window_id: window.id(),
         bundle_id,

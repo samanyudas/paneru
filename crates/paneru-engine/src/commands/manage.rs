@@ -71,7 +71,12 @@ fn float_window_by_id(
     }
     let rule_floating =
         app.is_some_and(|app| WindowProperties::new(app, window, &env.config).floating());
-    env.overrides.forget(window.id());
+    if !rule_floating && let Some(app) = app {
+        env.overrides
+            .remember(window, app, crate::ecs::ManualPlacementOverride::Float);
+    } else {
+        env.overrides.forget(window.id());
+    }
     let inactive_strip = env
         .workspaces
         .iter()
@@ -182,12 +187,17 @@ fn toggle_focused_window_managed(env: &mut ManageWindowEnv, commands: &mut Comma
             && matches!(unmanaged, Some(Unmanaged::Floating))
             && rule_floating
         {
-            env.overrides.remember(window, app);
+            env.overrides
+                .remember(window, app, crate::ecs::ManualPlacementOverride::Tile);
             Some(crate::ecs::ManualPlacementOverride::Tile)
         } else {
             env.overrides.forget(window.id());
             None
         }
+    } else if !rule_floating && let Some(app) = app {
+        env.overrides
+            .remember(window, app, crate::ecs::ManualPlacementOverride::Float);
+        Some(crate::ecs::ManualPlacementOverride::Float)
     } else {
         env.overrides.forget(window.id());
         (!rule_floating).then_some(crate::ecs::ManualPlacementOverride::Float)

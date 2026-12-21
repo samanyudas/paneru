@@ -1865,6 +1865,209 @@ fn a_window_tiled_from_floating_gets_its_padding() {
     assert_eq!(set, (Some(4), Some(4)));
 }
 
+/// Floating a window with the toggle lasts across an engine restart while the
+/// window stays open, even if the saved session still places it in a strip.
+#[test]
+fn a_window_floated_by_the_user_stays_floating_after_a_restart() {
+    let mut harness = restarted_with_window_one(None, false, TileOverrides::default());
+    assert!(!floats(&mut harness, 1));
+    let overrides = toggle_window_one(&mut harness, 1);
+    assert!(floats(&mut harness, 1), "the toggle floats the window");
+
+    let mut restarted = restarted_with_window_one(None, false, overrides);
+    assert!(
+        floats(&mut restarted, 1),
+        "manually floated window must stay floating across an engine restart"
+    );
+    assert!(!floats(&mut restarted, 0));
+    let world = restarted.world();
+    let entity = find_window_entity(1, world);
+    let mut strips = world.query::<&LayoutStrip>();
+    assert!(
+        !strips.iter(world).any(|strip| strip.contains(entity)),
+        "manually floated window must not be restored into a strip"
+    );
+    let state = {
+        let mut system_state: bevy::ecs::system::SystemState<crate::ecs::state::QueryStateParams> =
+            bevy::ecs::system::SystemState::new(restarted.world());
+        system_state
+            .get(restarted.world())
+            .expect("QueryStateParams available")
+            .extract()
+    };
+    let win1 = state
+        .virtual_workspaces
+        .iter()
+        .flat_map(|vw| &vw.windows)
+        .find(|w| w.window_id == 1)
+        .expect("window 1 present in query state");
+    assert!(win1.floating);
+    assert_eq!(win1.manual_override, Some(true));
+}
+
+/// Floating a window via `FloatId` (as Find a Window does) also lasts across
+/// an engine restart.
+#[test]
+fn a_window_floated_by_id_stays_floating_after_a_restart() {
+    let mut harness = restarted_with_window_one(None, false, TileOverrides::default());
+    assert!(!floats(&mut harness, 1));
+    harness.run(vec![Event::Command {
+        command: Command::Window(Operation::FloatId(1)),
+    }]);
+    harness.advance(Duration::from_millis(500));
+    assert!(floats(&mut harness, 1));
+    let overrides = harness
+        .world()
+        .remove_resource::<TileOverrides>()
+        .expect("overrides");
+
+    let mut restarted = restarted_with_window_one(None, false, overrides);
+    assert!(floats(&mut restarted, 1));
+    let world = restarted.world();
+    let entity = find_window_entity(1, world);
+    let mut strips = world.query::<&LayoutStrip>();
+    assert!(!strips.iter(world).any(|strip| strip.contains(entity)));
+}
+
+/// Tiling a manually floated window again ends its float override, so it
+/// comes back tiled on the next restart.
+#[test]
+fn tiling_a_manually_floated_window_ends_its_float_override() {
+    let mut harness = restarted_with_window_one(None, false, TileOverrides::default());
+    let overrides = toggle_window_one(&mut harness, 1);
+    assert!(floats(&mut harness, 1));
+
+    let mut restarted = restarted_with_window_one(None, false, overrides);
+    assert!(floats(&mut restarted, 1));
+    let overrides = toggle_window_one(&mut restarted, 1);
+    assert!(!floats(&mut restarted, 1), "second toggle tiles it again");
+
+    let mut restarted_again = restarted_with_window_one(None, false, overrides);
+    assert!(!floats(&mut restarted_again, 1));
+}
+
+/// Closing a manually floated window or quitting its app ends the float
+/// override so a later window with the same id does not inherit it.
+#[test]
+fn closing_or_quitting_ends_a_float_override() {
+    let mut harness = restarted_with_window_one(None, false, TileOverrides::default());
+    toggle(&mut harness, 1);
+    assert!(floats(&mut harness, 1));
+    assert!(
+        !harness.world().resource::<TileOverrides>().is_empty(),
+        "manual float must record an override before close"
+    );
+    harness.mock_state.os_close_window(1);
+    harness.advance(Duration::from_secs(1));
+    let overrides = harness
+        .world()
+        .remove_resource::<TileOverrides>()
+        .expect("overrides");
+    assert!(overrides.is_empty());
+
+    let mut restarted = restarted_with_window_one(None, false, overrides);
+    assert!(!floats(&mut restarted, 1));
+
+    toggle(&mut restarted, 1);
+    assert!(floats(&mut restarted, 1));
+    assert!(
+        !restarted.world().resource::<TileOverrides>().is_empty(),
+        "manual float must record an override before app quit"
+    );
+    restarted.run(vec![Event::ApplicationTerminated {
+        psn: ProcessSerialNumber {
+            high: 0,
+            low: TEST_PROCESS_ID.cast_unsigned(),
+        },
+    }]);
+    let overrides = restarted
+        .world()
+        .remove_resource::<TileOverrides>()
+        .expect("overrides");
+    assert!(overrides.is_empty());
+}
+
+/// A manually floated window that is minimized when the engine restarts stays
+/// minimized until deminimized, and then returns to floating rather than tiling.
+#[test]
+fn a_manually_floated_window_minimized_at_restart_floats_when_restored() {
+    let mut harness = restarted_with_window_one(None, false, TileOverrides::default());
+    let overrides = toggle_window_one(&mut harness, 1);
+    assert!(floats(&mut harness, 1));
+
+    let mut restarted = restarted_with(None, false, true, overrides);
+    let world = restarted.world();
+    let entity = find_window_entity(1, world);
+    assert!(matches!(
+        world.entity(entity).get::<Unmanaged>(),
+        Some(Unmanaged::Minimized)
+    ));
+    restarted.mock_state.os_minimize_window(1, false);
+    restarted.advance(Duration::from_millis(500));
+
+    assert!(floats(&mut restarted, 1));
+    let world = restarted.world();
+    let entity = find_window_entity(1, world);
+    let mut strips = world.query::<&LayoutStrip>();
+    assert!(!strips.iter(world).any(|strip| strip.contains(entity)));
+}
+
+/// A manually floated window receives no tiling padding across an engine
+/// restart, and still resists a live config reload with `floating = false`.
+#[test]
+fn a_manually_floated_window_keeps_no_padding_and_survives_config_reload_after_restart() {
+    let mut harness = restarted_with_window_one(None, false, TileOverrides::default());
+    let overrides = toggle_window_one(&mut harness, 1);
+    assert!(floats(&mut harness, 1));
+
+    let mut padded = WindowParams::new(".*", None);
+    padded.horizontal_padding = Some(4);
+    padded.vertical_padding = Some(4);
+    let config: Config = (MainOptions::default(), vec![padded]).into();
+    let mut restarted = TestHarness::new().with_config(config).with_windows(2);
+    restarted.app.world_mut().insert_resource(overrides);
+    for _ in 0..5 {
+        restarted.app.update();
+    }
+    assert!(floats(&mut restarted, 1));
+    let mut set = (None, None);
+    restarted
+        .mock_state
+        .update_window(1, |window| set = window.padding_set);
+    assert_eq!(
+        set,
+        (None, None),
+        "floating window must not get tiling padding"
+    );
+
+    let path = std::env::temp_dir().join(format!(
+        "paneru-float-override-reload-{}.toml",
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        r#"
+[windows.keep_tiled]
+title = "^Window 1$"
+bundle_id = "test"
+floating = false
+"#,
+    )
+    .expect("writing temp config");
+    let reload_result = restarted
+        .app
+        .world_mut()
+        .resource_mut::<Config>()
+        .reload_config(&path);
+    let _ = std::fs::remove_file(&path);
+    reload_result.expect("reloading temp config");
+    restarted.advance(Duration::from_millis(200));
+    assert!(
+        floats(&mut restarted, 1),
+        "persisted manual float override must survive config reload after restart"
+    );
+}
+
 /// Gives the harness a session file holding `saved`, runs `exit`, then the
 /// exit save, and returns what the file holds afterwards.
 fn session_after_exit(
