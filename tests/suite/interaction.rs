@@ -4757,3 +4757,100 @@ fn test_parked_strip_with_previous_position_skips_reshuffle_until_unparked() {
         "once PreviousStripPosition is cleared, focusing window 0 must scroll the strip back to 0"
     );
 }
+
+#[test]
+fn focus_id_unminimizes_restores_and_focuses_tiled_window() {
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.settle();
+    harness.run(vec![
+        focus_step(Operation::FocusId(1)),
+        focus_step(Operation::FocusId(0)),
+        focus_step(Operation::FocusId(2)),
+    ]);
+    assert_focused!(harness.world(), 2);
+
+    // Minimize window 0; FocusPrevious must skip it.
+    harness.mock_state.os_minimize_window(0, true);
+    harness.settle();
+    harness.run(vec![focus_step(Operation::FocusPrevious)]);
+    assert_focused!(harness.world(), 1);
+
+    // Explicit FocusId(0) unminimizes window 0, returns it to column 0, and focuses it.
+    harness.run(vec![focus_step(Operation::FocusId(0))]);
+    harness.settle();
+    assert_focused!(harness.world(), 0);
+    let strip_entity = active_strip_entity(harness.world());
+    let strip_ids: Vec<i32> = harness
+        .world()
+        .get::<LayoutStrip>(strip_entity)
+        .unwrap()
+        .all_windows()
+        .into_iter()
+        .map(|entity| harness.world().get::<Window>(entity).unwrap().id())
+        .collect();
+    assert_eq!(
+        strip_ids,
+        vec![0, 1, 2],
+        "unminimized tiled window should return to its original strip column"
+    );
+}
+
+#[test]
+fn focus_id_unminimizes_and_focuses_floating_window() {
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.settle();
+    harness.run(vec![
+        focus_step(Operation::FocusId(1)),
+        Event::Command {
+            command: Command::Window(Operation::Manage),
+        },
+    ]);
+    harness.mock_state.os_minimize_window(1, true);
+    harness.settle();
+    assert_focused!(harness.world(), 0);
+
+    harness.run(vec![focus_step(Operation::FocusId(1))]);
+    harness.settle();
+    assert_focused!(harness.world(), 1);
+    let win1 = find_window_entity(1, harness.world());
+    assert!(
+        matches!(
+            harness.world().get::<Unmanaged>(win1),
+            Some(Unmanaged::Floating)
+        ),
+        "minimized floating window should remain floating when focused by id"
+    );
+}
+
+#[test]
+fn focus_id_on_minimized_window_is_superseded_by_later_focus_command() {
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.settle();
+    harness.run(vec![focus_step(Operation::FocusId(1))]);
+    assert_focused!(harness.world(), 1);
+
+    // Put window 0 into Unmanaged::Minimized and set FocusOnDeminimize directly,
+    // then issue a newer FocusId(2) before WindowDeminimized arrives.
+    harness.mock_state.os_minimize_window(0, true);
+    harness.settle();
+    let win0 = find_window_entity(0, harness.world());
+    harness.world().entity_mut(win0).insert((
+        crate::ecs::FocusOnDeminimize,
+        crate::ecs::Timeout::for_component::<crate::ecs::FocusOnDeminimize>(Duration::from_secs(2)),
+    ));
+
+    harness.run(vec![focus_step(Operation::FocusId(2))]);
+    assert_focused!(harness.world(), 2);
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::FocusOnDeminimize>(win0)
+            .is_none(),
+        "a newer focus command must clear any pending FocusOnDeminimize intent"
+    );
+
+    // Late WindowDeminimized restores window 0 to the strip without stealing focus.
+    harness.mock_state.os_minimize_window(0, false);
+    harness.settle();
+    assert_focused!(harness.world(), 2);
+}

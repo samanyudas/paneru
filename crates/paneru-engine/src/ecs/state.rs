@@ -619,6 +619,7 @@ pub struct QueryStateParams<'w, 's> {
     config: Res<'w, Config>,
     overrides: Option<Res<'w, crate::ecs::tile_overrides::TileOverrides>>,
     manual_overrides: Query<'w, 's, &'static crate::ecs::ManualPlacementOverride>,
+    previous_strips: Query<'w, 's, &'static crate::ecs::PreviousManagedStrip>,
 }
 
 impl QueryStateParams<'_, '_> {
@@ -874,6 +875,7 @@ fn build_query_window_state(
             visible: visibility.is_some_and(|(_, visible)| visible),
         },
         floating: matches!(unmanaged, Some(Unmanaged::Floating)),
+        minimized: matches!(unmanaged, Some(Unmanaged::Minimized)),
         display_id: visibility.map(|(display_id, _)| display_id),
         frame: frame.map(|frame| Frame {
             x: frame.min.x,
@@ -910,6 +912,7 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
     };
 
     let has_floating = has_floating_windows(&params.windows);
+    let minimized_by_strip = collect_minimized_by_strip(params);
     for (child, strip, active_workspace, selected_workspace) in &params.workspaces {
         let positions = strip_positions(strip);
         let query_space =
@@ -926,10 +929,17 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
             (matches!(unmanaged, Some(Unmanaged::Floating)) && !strip.contains(entity))
                 .then_some(entity)
         });
+        let minimized = minimized_by_strip
+            .get(&(strip.id(), strip.virtual_index))
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .copied()
+            .filter(|entity| !strip.contains(*entity));
         let row_windows = strip
             .all_windows()
             .into_iter()
             .chain(floating)
+            .chain(minimized)
             .filter_map(|entity| {
                 build_query_window_state(params, strip, &positions, focused_entity, entity)
             })
@@ -970,6 +980,21 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
         }
     }
 
+    fill_missing_virtual_workspaces(&mut virtual_workspaces, workspace_max_numbers);
+    virtual_workspaces.sort_by_key(|workspace| (workspace.native_workspace_id, workspace.number));
+
+    PaneruQueryState {
+        version: 1,
+        timestamp: now_timestamp(),
+        active,
+        virtual_workspaces,
+    }
+}
+
+fn fill_missing_virtual_workspaces(
+    virtual_workspaces: &mut Vec<PaneruVirtualWorkspaceState>,
+    workspace_max_numbers: HashMap<WorkspaceId, u32>,
+) {
     let present_numbers = virtual_workspaces
         .iter()
         .map(|workspace| (workspace.native_workspace_id, workspace.number))
@@ -987,15 +1012,68 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
             }
         }
     }
+}
 
-    virtual_workspaces.sort_by_key(|workspace| (workspace.native_workspace_id, workspace.number));
+type StripKey = (WorkspaceId, u32);
+type MinimizedEntry = (usize, WinID, Entity);
 
-    PaneruQueryState {
-        version: 1,
-        timestamp: now_timestamp(),
-        active,
-        virtual_workspaces,
+/// Groups non-hidden minimized windows by the workspace strip they belong to:
+/// their `PreviousManagedStrip` when that strip still exists, otherwise the
+/// active workspace (or the first workspace if none is active).
+fn collect_minimized_by_strip(params: &QueryStateParams) -> HashMap<StripKey, Vec<Entity>> {
+    let mut strip_keys: HashSet<StripKey> = HashSet::new();
+    let mut active_key = None;
+    let mut first_key = None;
+    for (_, strip, active, _) in &params.workspaces {
+        let key = (strip.id(), strip.virtual_index);
+        strip_keys.insert(key);
+        if active {
+            active_key = Some(key);
+        }
+        first_key = match first_key {
+            Some(existing) if existing <= key => Some(existing),
+            _ => Some(key),
+        };
     }
+    let Some(fallback_key) = active_key.or(first_key) else {
+        return HashMap::new();
+    };
+
+    let mut grouped: HashMap<StripKey, Vec<MinimizedEntry>> = HashMap::new();
+    for (window, entity) in params.windows.iter() {
+        let Some((_, _, Some(Unmanaged::Minimized))) = params.windows.get_managed(entity) else {
+            continue;
+        };
+        let is_app_hidden = params
+            .windows
+            .parent_of(entity)
+            .and_then(|app| params.apps.get(app).ok())
+            .is_some_and(|app| app.is_hidden());
+        if is_app_hidden {
+            continue;
+        }
+        let previous = params.previous_strips.get(entity).ok();
+        let target_key = previous
+            .map(|prev| (prev.workspace_id, prev.virtual_index))
+            .filter(|key| strip_keys.contains(key))
+            .unwrap_or(fallback_key);
+        let sort_index = previous.map_or(usize::MAX, |prev| prev.index);
+        grouped
+            .entry(target_key)
+            .or_default()
+            .push((sort_index, window.id(), entity));
+    }
+
+    grouped
+        .into_iter()
+        .map(|(key, mut entries)| {
+            entries.sort_by_key(|&(index, window_id, _)| (index, window_id));
+            (
+                key,
+                entries.into_iter().map(|(_, _, entity)| entity).collect(),
+            )
+        })
+        .collect()
 }
 
 fn now_timestamp() -> u64 {

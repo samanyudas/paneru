@@ -1831,6 +1831,12 @@ impl MockState {
         });
 
         let s = self.clone();
+        mw.expect_unminimize().returning(move || {
+            s.os_minimize_window(id, false);
+            Ok(())
+        });
+
+        let s = self.clone();
         mw.expect_identifier().returning(move || {
             Ok(s.inner
                 .force_read()

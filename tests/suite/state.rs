@@ -1377,3 +1377,58 @@ fn test_query_state_reports_live_manual_placement_override() {
         "live ManualPlacementOverride::Float component must surface as manual_override=true in query state"
     );
 }
+
+#[test]
+fn test_query_state_includes_minimized_tiled_and_floating_windows() {
+    use crate::tests::TestHarness;
+
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.settle();
+
+    // Float window 2, then minimize both tiled window 0 and floating window 2.
+    harness.run(vec![
+        Event::WindowFocused { window_id: 2 },
+        Event::Command {
+            command: crate::commands::Command::Window(crate::commands::Operation::Manage),
+        },
+    ]);
+    harness.mock_state.os_minimize_window(0, true);
+    harness.mock_state.os_minimize_window(2, true);
+    harness.settle();
+
+    let state = extract_query_state(harness.world()).expect("query state extraction");
+    let windows = &state.virtual_workspaces[0].windows;
+
+    let win0 = windows
+        .iter()
+        .find(|w| w.window_id == 0)
+        .expect("minimized tiled window should appear in query state");
+    assert!(win0.minimized);
+    assert!(!win0.floating);
+    assert!(!win0.presence.visible);
+    assert!(!win0.presence.focused);
+    assert_eq!(win0.column, None);
+    assert_eq!(win0.row, None);
+
+    let win1 = windows
+        .iter()
+        .find(|w| w.window_id == 1)
+        .expect("remaining tiled window should still appear");
+    assert!(!win1.minimized);
+    assert_eq!(win1.column, Some(0));
+
+    let win2 = windows
+        .iter()
+        .find(|w| w.window_id == 2)
+        .expect("minimized floating window should appear in query state");
+    assert!(win2.minimized);
+    assert!(!win2.floating);
+    assert!(!win2.presence.visible);
+    assert_eq!(win2.column, None);
+
+    let on_screen_ids: Vec<i32> = state.on_screen().iter().map(|w| w.window_id).collect();
+    assert!(
+        !on_screen_ids.contains(&0) && !on_screen_ids.contains(&2),
+        "minimized windows must never appear in on_screen(), got {on_screen_ids:?}"
+    );
+}

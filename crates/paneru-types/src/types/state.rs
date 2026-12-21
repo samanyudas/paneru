@@ -140,6 +140,10 @@ pub struct WindowState {
     #[serde(flatten)]
     pub presence: WindowPresence,
     pub floating: bool,
+    /// Whether the window is minimized to the Dock. Missing from a daemon that
+    /// predates it.
+    #[serde(default)]
+    pub minimized: bool,
     /// Display the window is (mostly) on, when it overlaps one at all.
     pub display_id: Option<u32>,
     /// Frame in global display coordinates, when known.
@@ -324,6 +328,7 @@ mod tests {
                     visible: true,
                 },
                 floating: false,
+                minimized: false,
                 display_id: Some(1),
                 frame: Some(Frame {
                     x: 0,
@@ -391,6 +396,7 @@ mod tests {
             assert_eq!(window.title, "window");
             assert_eq!(window.role, None);
             assert_eq!(window.subrole, None);
+            assert!(!window.minimized);
             assert!(!window.tabbed);
             assert_eq!(window.auto_floats, None);
             assert_eq!(window.manual_override, None);
@@ -411,6 +417,7 @@ mod tests {
                 visible,
             },
             floating: false,
+            minimized: false,
             display_id: Some(1),
             frame: Some(Frame {
                 x,

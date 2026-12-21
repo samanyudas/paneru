@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use bevy::app::{PostUpdate, PreUpdate};
 use bevy::ecs::entity::{Entity, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
@@ -38,9 +40,9 @@ use crate::ecs::layout::{Column, LayoutStrip, StackItem, strip_signature};
 use crate::ecs::params::{ActiveDisplay, ActiveDisplayMut, Windows};
 use crate::ecs::scroll::{PageFocusRequest, PageGestureState, PageInFlight};
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, FocusedMarker, ManualStripOffset,
-    NativeFullscreenMarker, Position, RaiseWindow, RepositionMarker, SelectedVirtualMarker,
-    SpawnCommandsExt, Timeout, Unmanaged,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, FloatsWhenRestored, FocusOnDeminimize,
+    FocusedMarker, ManualStripOffset, NativeFullscreenMarker, Position, RaiseWindow,
+    RepositionMarker, SelectedVirtualMarker, SpawnCommandsExt, Timeout, Unmanaged,
 };
 use crate::events::Event;
 use crate::manager::{Application, Display, Window, WindowManager};
@@ -322,11 +324,20 @@ fn focus_into_view(entity: Entity, focused: Option<Entity>, commands: &mut Comma
     commands.reshuffle_around(entity);
 }
 
+const FOCUS_ON_DEMINIMIZE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FocusKind {
+    Tiled,
+    Floating,
+    Minimized,
+}
+
 #[derive(Clone, Copy)]
 struct FocusCandidate {
     id: i32,
     entity: Entity,
-    tiled: bool,
+    kind: FocusKind,
 }
 
 fn is_focus_window_command(event: &Event) -> bool {
@@ -355,15 +366,16 @@ fn collect_focus_candidates(
                 .parent_of(entity)
                 .and_then(|app| apps.get(app).ok())
                 .is_some_and(|app| app.is_hidden());
-            let tiled = match windows.get_managed(entity)?.2 {
-                None if workspaces.iter().any(|strip| strip.contains(entity)) => true,
-                Some(Unmanaged::Floating) if !is_hidden => false,
+            let kind = match windows.get_managed(entity)?.2 {
+                None if workspaces.iter().any(|strip| strip.contains(entity)) => FocusKind::Tiled,
+                Some(Unmanaged::Floating) if !is_hidden => FocusKind::Floating,
+                Some(Unmanaged::Minimized) if !is_hidden => FocusKind::Minimized,
                 _ => return None,
             };
             Some(FocusCandidate {
                 id: window.id(),
                 entity,
-                tiled,
+                kind,
             })
         })
         .collect()
@@ -385,12 +397,23 @@ fn resolve_focus_batch(
     history: &mut FocusHistory,
 ) -> Option<FocusBatchOutcome> {
     let find_id = |id| candidates.iter().copied().find(|c| c.id == id);
-    let find_entity = |entity| candidates.iter().copied().find(|c| c.entity == entity);
-    let mut current = focused.and_then(find_entity);
+    let find_active_id = |id| {
+        candidates
+            .iter()
+            .copied()
+            .find(|c| c.id == id && c.kind != FocusKind::Minimized)
+    };
+    let find_active_entity = |entity| {
+        candidates
+            .iter()
+            .copied()
+            .find(|c| c.entity == entity && c.kind != FocusKind::Minimized)
+    };
+    let mut current = focused.and_then(find_active_entity);
     let mut previous = candidates
         .iter()
         .copied()
-        .filter(|c| Some(c.entity) != focused)
+        .filter(|c| c.kind != FocusKind::Minimized && Some(c.entity) != focused)
         .filter_map(|c| Some((history.window_recency(c.entity)?, c)))
         .max_by_key(|(recency, _)| *recency)
         .map(|(_, c)| c);
@@ -402,7 +425,7 @@ fn resolve_focus_batch(
     for event in events {
         let (next, is_step) = match event {
             Event::WindowFocused { window_id } => {
-                if let Some(next) = find_id(*window_id)
+                if let Some(next) = find_active_id(*window_id)
                     && windows
                         .parent_of(next.entity)
                         .and_then(|app| apps.get(app).ok())
@@ -430,9 +453,9 @@ fn resolve_focus_batch(
                     .step(
                         *step == Operation::FocusBack,
                         current.map(|c| c.entity),
-                        |entity| find_entity(entity).is_some(),
+                        |entity| find_active_entity(entity).is_some(),
                     )
-                    .and_then(find_entity);
+                    .and_then(find_active_entity);
                 if next.is_some() {
                     cursor_before_steps.get_or_insert(saved_cursor);
                 }
@@ -444,7 +467,7 @@ fn resolve_focus_batch(
             _ => continue,
         };
         let Some(next) = next else { continue };
-        if current.map(|c| c.entity) != Some(next.entity) {
+        if next.kind != FocusKind::Minimized && current.map(|c| c.entity) != Some(next.entity) {
             previous = current;
             current = Some(next);
         }
@@ -460,13 +483,21 @@ fn resolve_focus_batch(
     })
 }
 
+#[derive(SystemParam)]
+struct FocusWindowEnv<'w, 's> {
+    windows: Windows<'w, 's>,
+    apps: Query<'w, 's, &'static Application>,
+    workspaces: Query<'w, 's, &'static LayoutStrip>,
+    pending_deminimize: Query<'w, 's, Entity, With<FocusOnDeminimize>>,
+    floats_when_restored: Query<'w, 's, (), With<FloatsWhenRestored>>,
+}
+
 /// Direct focus, previous-window focus, and Back/Forward steps share the same
-/// eligibility and reveal path.
+/// eligibility and reveal path. Explicit `FocusId` can also target a minimized
+/// window, unminimizing it and focusing once macOS reports deminimization.
 fn command_focus_window(
     mut messages: MessageReader<Event>,
-    windows: Windows,
-    apps: Query<&Application>,
-    workspaces: Query<&LayoutStrip>,
+    env: FocusWindowEnv,
     mut history: ResMut<FocusHistory>,
     mut commands: Commands,
 ) {
@@ -475,15 +506,20 @@ fn command_focus_window(
         return;
     }
 
-    let candidates = collect_focus_candidates(&windows, &apps, &workspaces);
-    let focused = windows.focused().map(|(_, entity)| entity);
-    let Some(outcome) =
-        resolve_focus_batch(&events, &candidates, focused, &windows, &apps, &mut history)
-    else {
+    let candidates = collect_focus_candidates(&env.windows, &env.apps, &env.workspaces);
+    let focused = env.windows.focused().map(|(_, entity)| entity);
+    let Some(outcome) = resolve_focus_batch(
+        &events,
+        &candidates,
+        focused,
+        &env.windows,
+        &env.apps,
+        &mut history,
+    ) else {
         return;
     };
 
-    let FocusCandidate { entity, tiled, .. } = outcome.target;
+    let FocusCandidate { entity, kind, .. } = outcome.target;
     if outcome.stepped_target == Some(entity) {
         history
             .visits_mut()
@@ -494,8 +530,60 @@ fn command_focus_window(
         }
         history.visits_mut().clear_stepping();
     }
+
+    // Any new focus command supersedes an earlier pending deminimize intent.
+    for other in &env.pending_deminimize {
+        if other != entity
+            && let Ok(mut entity_commands) = commands.get_entity(other)
+        {
+            entity_commands.try_remove::<(FocusOnDeminimize, Timeout)>();
+        }
+    }
+
+    if kind == FocusKind::Minimized {
+        let Some(window) = env.windows.get(entity) else {
+            return;
+        };
+        if window.is_minimized() {
+            if let Err(err) = window.unminimize() {
+                debug!("failed to unminimize window {}: {err}", window.id());
+                return;
+            }
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_insert((
+                    FocusOnDeminimize,
+                    Timeout::for_component::<FocusOnDeminimize>(FOCUS_ON_DEMINIMIZE_TIMEOUT),
+                ));
+            }
+            return;
+        }
+
+        // macOS already unminimized this window (missed notification): restore
+        // and focus immediately instead of waiting for a notification that will
+        // not arrive.
+        let floats = env.floats_when_restored.contains(entity);
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<(FocusOnDeminimize, Timeout)>();
+            if floats {
+                entity_commands
+                    .try_remove::<FloatsWhenRestored>()
+                    .try_insert(Unmanaged::Floating);
+            } else {
+                entity_commands.try_remove::<Unmanaged>();
+            }
+        }
+        commands.queue(move |world: &mut bevy::ecs::world::World| {
+            crate::ecs::display_rules::apply_deferred(world, entity);
+        });
+        focus_with_verification(entity, focused, None, FocusSource::Command, &mut commands);
+        if !floats {
+            commands.reshuffle_around(entity);
+        }
+        return;
+    }
+
     focus_with_verification(entity, focused, None, FocusSource::Command, &mut commands);
-    if tiled {
+    if kind == FocusKind::Tiled {
         commands.reshuffle_around(entity);
     }
 }

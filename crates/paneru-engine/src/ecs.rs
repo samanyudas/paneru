@@ -48,7 +48,7 @@ use crate::platform::{Modifiers, PlatformCallbacks, WinID, WorkspaceId};
 
 pub mod display;
 mod display_homes;
-mod display_rules;
+pub(crate) mod display_rules;
 pub mod drag;
 pub mod ease;
 pub mod focus;
@@ -778,6 +778,12 @@ pub enum Unmanaged {
 /// again instead of tiling it.
 #[derive(Component, Debug)]
 pub struct FloatsWhenRestored;
+
+/// Marks a minimized window that an explicit `FocusId` command asked to
+/// unminimize, so `WindowDeminimized` focuses and reveals it once macOS
+/// restores it. Always paired with a bounded [`Timeout`].
+#[derive(Component, Debug)]
+pub struct FocusOnDeminimize;
 
 /// Marks a window that its app opened while hidden, after the engine
 /// started. It gets the new-window width when it first joins a strip, once
