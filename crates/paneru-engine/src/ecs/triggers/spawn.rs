@@ -218,9 +218,12 @@ pub(in crate::ecs) fn apply_window_defaults(
         let initializing = initializing.is_some();
 
         // Do not add padding to floating windows.
-        if properties.floating() && !overrides.contains(window, app) {
+        if overrides.resolves_floating(window, app, properties.floating()) {
             // Skip grid_ratios during init: we don't know this window's display.
-            if !initializing && let Some((rx, ry, rw, rh)) = properties.grid_ratios() {
+            if !initializing
+                && properties.floating()
+                && let Some((rx, ry, rw, rh)) = properties.grid_ratios()
+            {
                 let bounds = active_display.actual_bounds(&config);
                 let x = bounds.min.x + round_px(f64::from(bounds.width()) * rx);
                 let y = bounds.min.y + round_px(f64::from(bounds.height()) * ry);
@@ -902,10 +905,19 @@ pub(in crate::ecs) fn apply_window_positions(
 
         let properties = WindowProperties::new(app, window, &ctx.config);
 
-        // A floating rule wins over a saved tiled placement, so a rule added
-        // after the session was saved still applies, unless the user tiled
-        // this window against the rule.
-        if properties.floating() && !env.overrides.contains(window, app) {
+        let manual_override = env.overrides.get(window, app);
+        if let Some(choice) = manual_override
+            && let Ok(mut entity_commands) = ctx.commands.get_entity(entity)
+        {
+            entity_commands.try_insert(choice);
+        }
+
+        // A floating rule or persisted manual float override wins over a saved
+        // tiled placement, unless the user tiled this window against the rule.
+        if env
+            .overrides
+            .resolves_floating(window, app, properties.floating())
+        {
             place_floating_new_window(
                 entity,
                 window,

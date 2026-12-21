@@ -882,11 +882,14 @@ fn current_window_identities(
         .managed_iter()
         .filter_map(|(window, entity, child)| {
             let app = apps.get(child.parent()).ok()?;
-            // Windows that match a floating rule are never restored into a
-            // strip, unless the user tiled the window against the rule.
-            if WindowProperties::new(app, window, config).floating()
-                && !overrides.contains(window, app)
-            {
+            // Windows that float by rule or manual override are never restored
+            // into a strip, unless the user tiled the window against a floating
+            // rule.
+            if overrides.resolves_floating(
+                window,
+                app,
+                WindowProperties::new(app, window, config).floating(),
+            ) {
                 return None;
             }
             Some(CurrentWindowIdentity {

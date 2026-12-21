@@ -162,7 +162,7 @@ fn apply_window_rules(params: &mut WindowRuleParams, scope: RuleScope, commands:
             }
             continue;
         }
-        if manual_override.is_none() && !params.overrides.contains(window, app) {
+        if manual_override.is_none() && !params.overrides.has_override(window, app) {
             let desired_floating = properties.floating();
             if matches!(unmanaged, Some(Unmanaged::Minimized)) {
                 if let Ok(mut entity_commands) = commands.get_entity(entity) {

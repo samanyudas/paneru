@@ -398,10 +398,11 @@ fn should_float_after_fullscreen(
     match manual {
         Some(crate::ecs::ManualPlacementOverride::Float) => true,
         Some(crate::ecs::ManualPlacementOverride::Tile) => false,
-        None => {
-            !overrides.contains(win, app)
-                && crate::ecs::WindowProperties::new(app, win, config).floating()
-        }
+        None => overrides.resolves_floating(
+            win,
+            app,
+            crate::ecs::WindowProperties::new(app, win, config).floating(),
+        ),
     }
 }
 
