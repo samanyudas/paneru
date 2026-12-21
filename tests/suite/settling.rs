@@ -1537,3 +1537,212 @@ fn window_landing_starts_from_the_column_it_landed_on() {
     assert_eq!(window_x(harness.world(), 0), 0);
     assert_eq!(pulses(&mut harness), 2);
 }
+
+fn auto_center_window_landing_harness(widths: &[i32], continuous: bool) -> TestHarness {
+    let config = Config::try_from(
+        format!(
+            "[options]\nanimation_speed = 14\nauto_center = true\n[swipe]\ncontinuous = {continuous}\n[swipe.gesture]\nfingers_count = 3\nwindow_landing = true\nhaptics = true\n"
+        )
+        .as_str(),
+    )
+    .unwrap();
+    let mut harness = harness_with_config(widths, config);
+    harness.app.init_resource::<Pulses>();
+    harness.app.add_systems(PostUpdate, record_pulses);
+    harness.mock_state.set_cursor_position(IVec2::new(1000, 5));
+    harness
+}
+
+/// With `auto_center = true`, a window-landing swipe still steps strictly one
+/// column at a time and centers the destination column instead of gliding
+/// continuously with inertia.
+#[test]
+fn window_landing_with_auto_center_steps_one_column_and_centers() {
+    let centered_x = (TEST_DISPLAY_WIDTH - 700) / 2;
+    for (delta, frames) in [(0.03, 3), (0.15, 3)] {
+        let mut harness = auto_center_window_landing_harness(&[700, 700, 700, 700], true);
+        assert_eq!(window_x(harness.world(), 0), centered_x);
+
+        drag(&mut harness, delta, frames);
+        harness.advance(SETTLE);
+
+        assert!(!is_scrolling(harness.world()), "the settle has finished");
+        assert_focused!(harness.world(), 1);
+        assert_eq!(
+            window_x(harness.world(), 1),
+            centered_x,
+            "destination column is centered for flick {delta}"
+        );
+        assert_eq!(pulses(&mut harness), 1, "one pulse for flick {delta}");
+
+        drag(&mut harness, -delta, frames);
+        harness.advance(SETTLE);
+
+        assert!(!is_scrolling(harness.world()), "the settle has finished");
+        assert_focused!(harness.world(), 0);
+        assert_eq!(
+            window_x(harness.world(), 0),
+            centered_x,
+            "returning column is centered for flick -{delta}"
+        );
+        assert_eq!(pulses(&mut harness), 2, "second pulse for return -{delta}");
+    }
+}
+
+/// With `auto_center = true`, a short drag below the step threshold springs
+/// back to the centered starting column (never clamped to the left viewport
+/// edge) and emits no haptic pulse.
+#[test]
+fn window_landing_with_auto_center_short_drag_springs_back_centered() {
+    let centered_x = (TEST_DISPLAY_WIDTH - 700) / 2;
+    let mut harness = auto_center_window_landing_harness(&[700, 700, 700, 700], true);
+    assert_eq!(window_x(harness.world(), 0), centered_x);
+
+    drag(&mut harness, 0.002, 10);
+    let dragged = window_x(harness.world(), 0);
+    assert!(
+        dragged < centered_x,
+        "the strip follows the fingers, got x {dragged}"
+    );
+    harness.advance(SETTLE);
+
+    assert!(!is_scrolling(harness.world()), "the settle has finished");
+    assert_focused!(harness.world(), 0);
+    assert_eq!(window_x(harness.world(), 0), centered_x);
+    assert_eq!(pulses(&mut harness), 0);
+}
+
+/// With `auto_center = true`, a long drag resists past the next column's
+/// centered position and eases smoothly back there on release.
+#[test]
+fn window_landing_with_auto_center_resists_past_next_centered_column() {
+    let centered_x = (TEST_DISPLAY_WIDTH - 700) / 2;
+    let mut harness = auto_center_window_landing_harness(&[700, 700, 700, 700], true);
+    send(&mut harness, Event::TouchpadDown);
+    move_fingers(&mut harness, 0.05, 40);
+    let stretched = window_x(harness.world(), 1);
+    assert!(
+        stretched < centered_x && stretched > centered_x - TEST_DISPLAY_WIDTH / 4,
+        "stretched only a little past centered column 1 ({centered_x}), got x {stretched}"
+    );
+    send(&mut harness, Event::TouchpadUp);
+    let mut shown = stretched;
+    for _ in 0..50 {
+        harness.advance(ONE_FRAME);
+        let x = window_x(harness.world(), 1);
+        assert!(
+            (shown..=centered_x).contains(&x),
+            "eases from {shown} toward {centered_x}, got x {x}"
+        );
+        shown = x;
+    }
+    harness.advance(SETTLE);
+    assert!(!is_scrolling(harness.world()), "the settle has finished");
+    assert_focused!(harness.world(), 1);
+    assert_eq!(window_x(harness.world(), 1), centered_x);
+}
+
+/// With `auto_center = true`, two narrow windows whose combined width fits the
+/// display still step between centered positions (both with `continuous = true`
+/// and `continuous = false`), and pushing past the end springs back without a
+/// click.
+#[test]
+fn window_landing_with_auto_center_steps_between_fitting_columns() {
+    let centered_x = (TEST_DISPLAY_WIDTH - 400) / 2;
+    for continuous in [true, false] {
+        let mut harness = auto_center_window_landing_harness(&[400, 400], continuous);
+        assert_eq!(window_x(harness.world(), 0), centered_x);
+
+        drag(&mut harness, 0.008, 40);
+        assert_eq!(
+            pulses(&mut harness),
+            1,
+            "detent fires while dragging (continuous={continuous})"
+        );
+        harness.advance(SETTLE);
+        assert!(!is_scrolling(harness.world()), "the settle has finished");
+        assert_focused!(harness.world(), 1);
+        assert_eq!(window_x(harness.world(), 1), centered_x);
+
+        // Pushing past the last column resists and springs back with no click.
+        drag(&mut harness, 0.008, 40);
+        harness.advance(SETTLE);
+        assert_focused!(harness.world(), 1);
+        assert_eq!(window_x(harness.world(), 1), centered_x);
+        assert_eq!(pulses(&mut harness), 1);
+
+        drag(&mut harness, -0.008, 40);
+        harness.advance(SETTLE);
+        assert_focused!(harness.world(), 0);
+        assert_eq!(window_x(harness.world(), 0), centered_x);
+        assert_eq!(pulses(&mut harness), 2);
+    }
+}
+
+/// With `auto_center = true`, a single-column strip resists around its centered
+/// position and springs back without a pulse.
+#[test]
+fn window_landing_with_auto_center_single_column_springs_back_centered() {
+    let centered_x = (TEST_DISPLAY_WIDTH - 400) / 2;
+    let mut harness = auto_center_window_landing_harness(&[400], true);
+    assert_eq!(window_x(harness.world(), 0), centered_x);
+
+    send(&mut harness, Event::TouchpadDown);
+    move_fingers(&mut harness, 0.02, 20);
+    let stretched = window_x(harness.world(), 0);
+    assert!(
+        stretched < centered_x && stretched > centered_x - TEST_DISPLAY_WIDTH / 4,
+        "resists past centered single column ({centered_x}), got x {stretched}"
+    );
+    send(&mut harness, Event::TouchpadUp);
+    harness.advance(SETTLE);
+
+    assert!(!is_scrolling(harness.world()), "the settle has finished");
+    assert_focused!(harness.world(), 0);
+    assert_eq!(window_x(harness.world(), 0), centered_x);
+    assert_eq!(pulses(&mut harness), 0);
+}
+
+/// With `auto_center = true`, a second quick window-landing swipe catching the
+/// first settle steps on from column 1 to column 2 centered.
+#[test]
+fn window_landing_with_auto_center_second_quick_swipe_steps_again() {
+    let centered_x = (TEST_DISPLAY_WIDTH - 700) / 2;
+    let mut harness = auto_center_window_landing_harness(&[700, 700, 700, 700], true);
+    drag(&mut harness, 0.03, 3);
+    harness.advance(ONE_FRAME * 4);
+    assert!(
+        is_scrolling(harness.world()),
+        "the first settle is still running"
+    );
+    drag(&mut harness, 0.03, 3);
+    harness.advance(SETTLE);
+
+    assert!(!is_scrolling(harness.world()), "the settle has finished");
+    assert_focused!(harness.world(), 2);
+    assert_eq!(window_x(harness.world(), 2), centered_x);
+    assert_eq!(pulses(&mut harness), 2);
+}
+
+/// With `auto_center = true` and asymmetric horizontal padding (or a side
+/// Dock), a window-landing swipe clamps the centered column into the viewport
+/// identically to `compute_reshuffled_origin`, so focusing after landing never
+/// jumps.
+#[test]
+fn window_landing_with_auto_center_clamps_to_asymmetric_viewport() {
+    let config = Config::try_from(
+        "[options]\nanimation_speed = 14\nauto_center = true\n[padding]\nleft = 200\n[swipe.gesture]\nfingers_count = 3\nwindow_landing = true\nhaptics = false\n",
+    )
+    .unwrap();
+    let mut harness = harness_with_config(&[700, 700, 700], config);
+    harness.mock_state.set_cursor_position(IVec2::new(1000, 5));
+    // bounds.center().x (512) - 350 = 162, clamped into viewport [200, 1024 - 700].
+    assert_eq!(window_x(harness.world(), 0), 200);
+
+    drag(&mut harness, 0.03, 3);
+    harness.advance(SETTLE);
+
+    assert!(!is_scrolling(harness.world()), "the settle has finished");
+    assert_focused!(harness.world(), 1);
+    assert_eq!(window_x(harness.world(), 1), 200);
+}

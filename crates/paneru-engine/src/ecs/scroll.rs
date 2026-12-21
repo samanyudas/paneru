@@ -1004,7 +1004,7 @@ pub(super) fn swiping_timeout(
             // `settle_strip` owns the strip from here, active or not, and
             // focus goes to the column it lands on, not to whatever slid
             // under the pointer.
-            if settles(&config, fullscreen) || awaits_cover(entity, &scroll, &moves) {
+            if settles(&config, scroll.input, fullscreen) || awaits_cover(entity, &scroll, &moves) {
                 continue;
             }
 
@@ -1058,11 +1058,12 @@ fn land_unshown_strips(
             {
                 continue;
             }
+            let bounds = display.bounds();
             let viewport = display.actual_display_bounds(dock, &config);
             if let Some(target) = scroll
                 .settle
                 .map(round_px)
-                .or_else(|| resting_offset(&scroll, strip, &windows, viewport, &config))
+                .or_else(|| resting_offset(&scroll, strip, &windows, (bounds, viewport), &config))
             {
                 position.x = target;
             }
@@ -1117,8 +1118,8 @@ fn apply_snap_force(
         return;
     }
 
-    for (entity, strip, child, _, position, mut scroll) in strips {
-        if awaits_cover(entity, &scroll, &moves) {
+    for (entity, strip, child, fullscreen, position, mut scroll) in strips {
+        if awaits_cover(entity, &scroll, &moves) || settles(&config, scroll.input, fullscreen) {
             continue;
         }
         let Some((_, viewport)) = viewports(child, &displays, &config) else {
@@ -1160,29 +1161,42 @@ fn apply_snap_force(
     }
 }
 
-/// Whether a swipe ends by settling on a column. `auto_center` keeps
-/// upstream's centering snap instead, and a strip in a native fullscreen Space
-/// has nothing to settle.
-fn settles(config: &Config, fullscreen: bool) -> bool {
-    !config.auto_center() && !fullscreen
+/// Whether `input` ends by settling on a column. With `auto_center` off,
+/// every non-fullscreen swipe or wheel scroll settles. With `auto_center` on,
+/// continuous swipes keep upstream's centering snap, while window-landing
+/// swipes still step and settle one column at a time.
+fn settles(config: &Config, input: ScrollInput, fullscreen: bool) -> bool {
+    !fullscreen && (!config.auto_center() || lands_on_window(config, input))
 }
 
 /// Where a strip comes to rest without momentum: back to where the swipe
-/// began when the strip fits its viewport, else on the column [`landing`]
-/// gives for its offset held to the strip ends.
+/// began when the strip fits its viewport (with `auto_center` off), else on
+/// the column [`landing`] gives for its offset held to the strip ends.
 fn resting_offset(
     scroll: &Scrolling,
     strip: &LayoutStrip,
     windows: &Windows,
-    viewport: IRect,
+    (bounds, viewport): (IRect, IRect),
     config: &Config,
 ) -> Option<i32> {
-    if let Some(fitted) = fitted_offsets(strip, windows, viewport) {
+    if !config.auto_center()
+        && let Some(fitted) = fitted_offsets(strip, windows, viewport)
+    {
         return Some(round_px(scroll.anchor.clamp(fitted.0, fitted.1)));
     }
     let resting =
         clamp_viewport_offset(round_px(scroll.position), strip, windows, &viewport, config)?;
-    Some(landing(resting, None, strip, windows, viewport).map_or(resting, |(_, offset)| offset))
+    Some(
+        landing(
+            resting,
+            None,
+            strip,
+            windows,
+            (bounds, viewport),
+            config.auto_center(),
+        )
+        .map_or(resting, |(_, offset)| offset),
+    )
 }
 
 /// The range of strip offsets that show the whole strip, when it fits the
@@ -1306,6 +1320,37 @@ fn settle_range(
     Some((viewport.max.x - content.end).min(start)..=start)
 }
 
+/// The strip offset that centers a column at `slot` of width `width` on
+/// `bounds`, clamped into `viewport`, matching `compute_reshuffled_origin`
+/// when `auto_center` is on.
+fn centered_offset(slot: i32, width: i32, bounds: IRect, viewport: IRect) -> i32 {
+    let far_edge = viewport.max.x - width;
+    let desired = bounds.center().x - width / 2;
+    let shown = desired.clamp(viewport.min.x.min(far_edge), viewport.min.x.max(far_edge));
+    shown - slot
+}
+
+/// The offsets a centered settle can leave a strip at, from its last column
+/// centered to its first column centered.
+fn centered_settle_range(
+    strip: &LayoutStrip,
+    windows: &Windows,
+    bounds: IRect,
+    viewport: IRect,
+) -> Option<std::ops::RangeInclusive<i32>> {
+    let mut columns = strip
+        .columns()
+        .filter_map(|column| live_column_anchor(column, windows));
+    let (_, first_slot, first_width) = columns.next()?;
+    let (_, last_slot, last_width) =
+        columns
+            .next_back()
+            .unwrap_or((Entity::PLACEHOLDER, first_slot, first_width));
+    let first = centered_offset(first_slot, first_width, bounds, viewport);
+    let last = centered_offset(last_slot, last_width, bounds, viewport);
+    Some(last.min(first)..=last.max(first))
+}
+
 /// The column a strip resting at offset `resting` lands on, and the offset
 /// that shows it fully. The column nearest the viewport center wins; a
 /// partly hidden one ends with its edge on the viewport edge, and a fully
@@ -1349,10 +1394,19 @@ fn landing(
     step: Option<Step>,
     strip: &LayoutStrip,
     windows: &Windows,
-    viewport: IRect,
+    (bounds, viewport): (IRect, IRect),
+    auto_center: bool,
 ) -> Option<(Column, i32)> {
-    let edges = settle_range(strip, windows, viewport)?;
-    let center = viewport.center().x;
+    let edges = if auto_center {
+        None
+    } else {
+        Some(settle_range(strip, windows, viewport)?)
+    };
+    let center = if auto_center {
+        bounds.center().x
+    } else {
+        viewport.center().x
+    };
     let columns: Vec<_> = strip
         .columns()
         .filter_map(|column| {
@@ -1388,21 +1442,29 @@ fn landing(
                 None => start,
             };
             if index == start {
-                return Some((
-                    columns[start].0.clone(),
-                    step.from.clamp(*edges.start(), *edges.end()),
-                ));
+                let (column, slot, width) = &columns[start];
+                let offset = match &edges {
+                    Some(edges) => step.from.clamp(*edges.start(), *edges.end()),
+                    None => centered_offset(*slot, *width, bounds, viewport),
+                };
+                return Some(((*column).clone(), offset));
             }
             index
         }
     };
-    // A step lands where showing the next column from the start leaves it,
-    // wherever the fingers let go.
-    let resting = step.map_or(resting, |step| step.from);
     let (column, slot, width) = &columns[index];
-    let far_edge = viewport.max.x - width;
-    let shown = (resting + slot).clamp(viewport.min.x.min(far_edge), viewport.min.x.max(far_edge));
-    let offset = (shown - slot).clamp(*edges.start(), *edges.end());
+    let offset = match &edges {
+        Some(edges) => {
+            // A step lands where showing the next column from the start leaves it,
+            // wherever the fingers let go.
+            let resting = step.map_or(resting, |step| step.from);
+            let far_edge = viewport.max.x - width;
+            let shown =
+                (resting + slot).clamp(viewport.min.x.min(far_edge), viewport.min.x.max(far_edge));
+            (shown - slot).clamp(*edges.start(), *edges.end())
+        }
+        None => centered_offset(*slot, *width, bounds, viewport),
+    };
     Some(((*column).clone(), offset))
 }
 
@@ -1456,7 +1518,8 @@ pub(super) fn lands_on_window(config: &Config, input: ScrollInput) -> bool {
     input == ScrollInput::Gesture && config.swipe_gesture_window_landing()
 }
 
-/// Ends a swipe on a column once the fingers lift, with `auto_center` off.
+/// Ends a swipe on a column once the fingers lift, with `auto_center` off or
+/// `window_landing` on.
 ///
 /// On lift it projects the momentum to where the strip would come to rest,
 /// picks the column [`landing`] gives for that offset, and focuses the window
@@ -1484,7 +1547,7 @@ fn resolve_settle_target(
     strip: &LayoutStrip,
     position_x: i32,
     scroll: &mut Scrolling,
-    viewport: IRect,
+    (bounds, viewport): (IRect, IRect),
     px_per_velocity: f64,
     env: &mut SettleStripEnv,
     commands: &mut Commands,
@@ -1492,7 +1555,9 @@ fn resolve_settle_target(
     if let Some(target) = scroll.settle {
         return Some(target);
     }
-    if let Some(fitted) = fitted_offsets(strip, &env.windows, viewport) {
+    if !env.config.auto_center()
+        && let Some(fitted) = fitted_offsets(strip, &env.windows, viewport)
+    {
         // Start from where the resisting strip shows, not the raw fingers.
         scroll.position = f64::from(position_x);
         scroll.velocity = 0.0;
@@ -1516,14 +1581,34 @@ fn resolve_settle_target(
             None,
         )
     };
-    let (column, target) = clamp_viewport_offset(
-        round_px(natural),
-        strip,
-        &env.windows,
-        &viewport,
-        &env.config,
-    )
-    .and_then(|resting| landing(resting, step, strip, &env.windows, viewport))?;
+    let (column, target) = if window_landing {
+        landing(
+            round_px(natural),
+            step,
+            strip,
+            &env.windows,
+            (bounds, viewport),
+            env.config.auto_center(),
+        )
+    } else {
+        clamp_viewport_offset(
+            round_px(natural),
+            strip,
+            &env.windows,
+            &viewport,
+            &env.config,
+        )
+        .and_then(|resting| {
+            landing(
+                resting,
+                step,
+                strip,
+                &env.windows,
+                (bounds, viewport),
+                env.config.auto_center(),
+            )
+        })
+    }?;
     let target = f64::from(target);
     scroll.settle = Some(target);
     // The fingers' own speed chose the landing. A strip stretched
@@ -1556,7 +1641,7 @@ fn settle_strip(
     mut commands: Commands,
 ) {
     for (entity, strip, child, fullscreen, mut position, mut scroll, repositioning) in strips {
-        if !settles(&env.config, fullscreen) || scroll.is_user_swiping {
+        if !settles(&env.config, scroll.input, fullscreen) || scroll.is_user_swiping {
             continue;
         }
         let finish = |commands: &mut Commands| {
@@ -1592,7 +1677,7 @@ fn settle_strip(
             strip,
             position.x,
             &mut scroll,
-            viewport,
+            (bounds, viewport),
             px_per_velocity,
             &mut env,
             &mut commands,
@@ -1899,22 +1984,29 @@ fn landing_detents(
     for (_, strip, child, fullscreen, position, mut scroll) in strips {
         if !scroll.is_user_swiping
             || !lands_on_window(&config, scroll.input)
-            || !settles(&config, fullscreen)
+            || !settles(&config, scroll.input, fullscreen)
         {
             continue;
         }
-        let Some((_, viewport)) = viewports(child, &displays, &config) else {
+        let Some((bounds, viewport)) = viewports(child, &displays, &config) else {
             continue;
         };
-        if fitted_offsets(strip, &windows, viewport).is_some() {
+        if !config.auto_center() && fitted_offsets(strip, &windows, viewport).is_some() {
             continue;
         }
         // The raw finger travel, as at release, not the resisted strip.
         let step = Step::of(&scroll, scroll.position, None, f64::from(viewport.width()));
         let column_top = |step| {
-            landing(position.x, Some(step), strip, &windows, viewport)
-                .and_then(|(column, _)| live_column_anchor(&column, &windows))
-                .map(|(entity, _, _)| entity)
+            landing(
+                position.x,
+                Some(step),
+                strip,
+                &windows,
+                (bounds, viewport),
+                config.auto_center(),
+            )
+            .and_then(|(column, _)| live_column_anchor(&column, &windows))
+            .map(|(entity, _, _)| entity)
         };
         // A swipe starts on the column it began on, even when its first frame
         // already moved the strip far enough to step.
@@ -1967,7 +2059,7 @@ fn scrolling_integrator(
         // velocity only decides a flick, never adds travel of its own.
         if scroll.is_user_swiping
             && lands_on_window(&config, scroll.input)
-            && settles(&config, fullscreen)
+            && settles(&config, scroll.input, fullscreen)
         {
             continue;
         }
@@ -1989,15 +2081,16 @@ fn apply_scrolling_constraints(
         if awaits_cover(entity, &scroll, &moves) {
             continue;
         }
-        let Some((_, viewport)) = viewports(child, &displays, &config) else {
+        let Some((bounds, viewport)) = viewports(child, &displays, &config) else {
             continue;
         };
+        let settling = settles(&config, scroll.input, fullscreen);
         constrain(
             strip,
             &mut position,
             &mut scroll,
-            settles(&config, fullscreen),
-            viewport,
+            settling,
+            (bounds, viewport),
             &windows,
             &config,
         );
@@ -2011,7 +2104,7 @@ fn constrain(
     position: &mut Position,
     scroll: &mut Scrolling,
     settling: bool,
-    viewport: IRect,
+    (bounds, viewport): (IRect, IRect),
     windows: &Windows,
     config: &Config,
 ) {
@@ -2019,6 +2112,7 @@ fn constrain(
     let width = f64::from(viewport.width());
     if scroll.is_user_swiping
         && settling
+        && !config.auto_center()
         && let Some(fitted) = fitted_offsets(strip, windows, viewport)
     {
         // Keep the raw finger position in `scroll.position`, so the stretch
@@ -2049,7 +2143,15 @@ fn constrain(
                 start,
                 toward_end: Some(toward_end),
             };
-            landing(from, Some(step), strip, windows, viewport).map(|(_, offset)| f64::from(offset))
+            landing(
+                from,
+                Some(step),
+                strip,
+                windows,
+                (bounds, viewport),
+                config.auto_center(),
+            )
+            .map(|(_, offset)| f64::from(offset))
         };
         if let (Some(next), Some(previous)) = (reach(true), reach(false)) {
             catch_at(scroll, caught, (next, previous), width);
@@ -2060,44 +2162,18 @@ fn constrain(
         }
     }
 
-    // Past either end of a strip that overflows, the fingers stretch it with
-    // resistance, as they stretch a strip that fits, and a settle can swing a
-    // little past an end before it lands there.
     if settling
-        && fitted_offsets(strip, windows, viewport).is_none()
-        && let Some(range) = settle_range(strip, windows, viewport)
+        && constrain_settle_bounds(
+            strip,
+            position,
+            scroll,
+            caught,
+            (bounds, viewport),
+            windows,
+            config,
+        )
     {
-        let (start, end) = (f64::from(*range.start()), f64::from(*range.end()));
-        let swiping = scroll.is_user_swiping && !lands_on_window(config, scroll.input);
-        if swiping {
-            catch_at(scroll, caught, (start, end), width);
-        }
-        let past_an_end = !(start..=end).contains(&scroll.position);
-        if swiping && (past_an_end || scroll.excess.is_some()) {
-            // Held within a viewport past either end, so fingers that turn
-            // back soon move the strip again.
-            let hold = (start - width, end + width);
-            scroll.position = scroll.position.clamp(hold.0, hold.1);
-            let (shown, slope) = resisted(scroll, (start, end), width);
-            position.x = round_px(shown);
-            scroll.slope = if pushed_against(scroll, scroll.position, hold, config) {
-                0.0
-            } else {
-                slope
-            };
-            return;
-        }
-        if !scroll.is_user_swiping && scroll.settle.is_some() && past_an_end {
-            // A settle swings a little past an end, and never past where it
-            // began, which a strip stretched or caught further out may be.
-            let swing = width / 8.0;
-            let from = scroll.ease.map_or(scroll.position, |ease| ease.from);
-            let (low, high) = ((start - swing).min(from), (end + swing).max(from));
-            let held = !(low..=high).contains(&scroll.position);
-            position.x = round_px(scroll.position.clamp(low, high));
-            scroll.slope = if held { 0.0 } else { 1.0 };
-            return;
-        }
+        return;
     }
 
     if let Some(clamped_offset) =
@@ -2130,6 +2206,71 @@ fn constrain(
         scroll.velocity = 0.0;
         scroll.slope = 0.0;
     }
+}
+
+/// Constrains a settling strip past its resting ends: stretches with resistance
+/// while continuous fingers pull past an end, and caps a settle's swing past
+/// an end (or preserves in-range centered offsets under `auto_center`).
+fn constrain_settle_bounds(
+    strip: &LayoutStrip,
+    position: &mut Position,
+    scroll: &mut Scrolling,
+    caught: Option<f64>,
+    (bounds, viewport): (IRect, IRect),
+    windows: &Windows,
+    config: &Config,
+) -> bool {
+    let settle_bounds = if config.auto_center() {
+        centered_settle_range(strip, windows, bounds, viewport)
+    } else {
+        fitted_offsets(strip, windows, viewport)
+            .is_none()
+            .then(|| settle_range(strip, windows, viewport))
+            .flatten()
+    };
+    let Some(range) = settle_bounds else {
+        return false;
+    };
+    let width = f64::from(viewport.width());
+    let (start, end) = (f64::from(*range.start()), f64::from(*range.end()));
+    let swiping = scroll.is_user_swiping && !lands_on_window(config, scroll.input);
+    if swiping {
+        catch_at(scroll, caught, (start, end), width);
+    }
+    let past_an_end = !(start..=end).contains(&scroll.position);
+    if swiping && (past_an_end || scroll.excess.is_some()) {
+        // Held within a viewport past either end, so fingers that turn
+        // back soon move the strip again.
+        let hold = (start - width, end + width);
+        scroll.position = scroll.position.clamp(hold.0, hold.1);
+        let (shown, slope) = resisted(scroll, (start, end), width);
+        position.x = round_px(shown);
+        scroll.slope = if pushed_against(scroll, scroll.position, hold, config) {
+            0.0
+        } else {
+            slope
+        };
+        return true;
+    }
+    if !scroll.is_user_swiping && scroll.settle.is_some() {
+        if past_an_end {
+            // A settle swings a little past an end, and never past where it
+            // began, which a strip stretched or caught further out may be.
+            let swing = width / 8.0;
+            let from = scroll.ease.map_or(scroll.position, |ease| ease.from);
+            let (low, high) = ((start - swing).min(from), (end + swing).max(from));
+            let held = !(low..=high).contains(&scroll.position);
+            position.x = round_px(scroll.position.clamp(low, high));
+            scroll.slope = if held { 0.0 } else { 1.0 };
+            return true;
+        }
+        if config.auto_center() {
+            position.x = round_px(scroll.position);
+            scroll.slope = 1.0;
+            return true;
+        }
+    }
+    false
 }
 
 #[instrument(level = Level::TRACE, skip_all)]
@@ -2299,8 +2440,9 @@ mod paging_tests {
             start: Some(left),
             toward_end: Some(true),
         };
-        let (column, offset) = landing(0, Some(step), &strip, &windows, viewport)
-            .expect("stack with live lower member must be selectable as a landing target");
+        let (column, offset) =
+            landing(0, Some(step), &strip, &windows, (viewport, viewport), false)
+                .expect("stack with live lower member must be selectable as a landing target");
         assert!(
             matches!(column, Column::Stack(ref items) if items == &[StackItem::Single(stale_top), StackItem::Single(live_bottom)]),
             "landing must select the stack column instead of dropping it: {column:?}"
