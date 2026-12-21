@@ -40,9 +40,9 @@ use crate::ecs::layout::{Column, LayoutStrip, StackItem, strip_signature};
 use crate::ecs::params::{ActiveDisplay, ActiveDisplayMut, Windows};
 use crate::ecs::scroll::{PageFocusRequest, PageGestureState, PageInFlight};
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, FloatsWhenRestored, FocusOnDeminimize,
-    FocusedMarker, ManualStripOffset, NativeFullscreenMarker, Position, RaiseWindow,
-    RepositionMarker, SelectedVirtualMarker, SpawnCommandsExt, Timeout, Unmanaged,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, FocusOnDeminimize, FocusedMarker,
+    ManualStripOffset, NativeFullscreenMarker, Position, RaiseWindow, RepositionMarker,
+    SelectedVirtualMarker, SpawnCommandsExt, Timeout, Unmanaged,
 };
 use crate::events::Event;
 use crate::manager::{Application, Display, Window, WindowManager};
@@ -489,7 +489,6 @@ struct FocusWindowEnv<'w, 's> {
     apps: Query<'w, 's, &'static Application>,
     workspaces: Query<'w, 's, &'static LayoutStrip>,
     pending_deminimize: Query<'w, 's, Entity, With<FocusOnDeminimize>>,
-    floats_when_restored: Query<'w, 's, (), With<FloatsWhenRestored>>,
 }
 
 /// Direct focus, previous-window focus, and Back/Forward steps share the same
@@ -541,43 +540,25 @@ fn command_focus_window(
     }
 
     if kind == FocusKind::Minimized {
+        // Restore and focus only once macOS reports `WindowDeminimized`. A
+        // failed `AXMinimized` read looks like "not minimized", so reading it
+        // here could tile a window that is still in the Dock.
         let Some(window) = env.windows.get(entity) else {
             return;
         };
-        if window.is_minimized() {
-            if let Err(err) = window.unminimize() {
-                debug!("failed to unminimize window {}: {err}", window.id());
-                return;
-            }
-            if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                entity_commands.try_insert((
+        if let Err(err) = window.unminimize() {
+            debug!("failed to unminimize window {}: {err}", window.id());
+            return;
+        }
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            // The entity has one `Timeout`, so drop any `VerifyFocus` that
+            // relied on it.
+            entity_commands
+                .try_remove::<crate::ecs::VerifyFocus>()
+                .try_insert((
                     FocusOnDeminimize,
                     Timeout::for_component::<FocusOnDeminimize>(FOCUS_ON_DEMINIMIZE_TIMEOUT),
                 ));
-            }
-            return;
-        }
-
-        // macOS already unminimized this window (missed notification): restore
-        // and focus immediately instead of waiting for a notification that will
-        // not arrive.
-        let floats = env.floats_when_restored.contains(entity);
-        if let Ok(mut entity_commands) = commands.get_entity(entity) {
-            entity_commands.try_remove::<(FocusOnDeminimize, Timeout)>();
-            if floats {
-                entity_commands
-                    .try_remove::<FloatsWhenRestored>()
-                    .try_insert(Unmanaged::Floating);
-            } else {
-                entity_commands.try_remove::<Unmanaged>();
-            }
-        }
-        commands.queue(move |world: &mut bevy::ecs::world::World| {
-            crate::ecs::display_rules::apply_deferred(world, entity);
-        });
-        focus_with_verification(entity, focused, None, FocusSource::Command, &mut commands);
-        if !floats {
-            commands.reshuffle_around(entity);
         }
         return;
     }

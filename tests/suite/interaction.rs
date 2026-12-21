@@ -4854,3 +4854,66 @@ fn focus_id_on_minimized_window_is_superseded_by_later_focus_command() {
     harness.settle();
     assert_focused!(harness.world(), 2);
 }
+
+/// `FocusId` on a minimized window waits for `WindowDeminimized` before it
+/// tiles and focuses the window, even when the app fails the `AXMinimized`
+/// read. Restoring on that read put the window back in its strip while it was
+/// still in the Dock.
+#[test]
+fn focus_id_waits_for_deminimize_when_minimized_read_fails() {
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.settle();
+    harness.run(vec![focus_step(Operation::FocusId(1))]);
+    harness.mock_state.os_minimize_window(0, true);
+    harness.settle();
+
+    harness
+        .mock_state
+        .update_window(0, |window| window.minimized_read_failures = u8::MAX);
+    harness.mock_state.hold_deminimize(0);
+    // A focus check left on the window would own its one `Timeout`.
+    let win0 = find_window_entity(0, harness.world());
+    harness.world().entity_mut(win0).insert((
+        crate::ecs::VerifyFocus::default(),
+        crate::ecs::Timeout::for_component::<crate::ecs::VerifyFocus>(Duration::from_secs(2)),
+    ));
+    harness.run(vec![focus_step(Operation::FocusId(0))]);
+    harness
+        .mock_state
+        .update_window(0, |window| window.minimized_read_failures = 0);
+    harness.settle();
+
+    assert!(
+        matches!(
+            harness.world().get::<Unmanaged>(win0),
+            Some(Unmanaged::Minimized)
+        ),
+        "the window stays minimized until macOS restores it"
+    );
+    let strip_entity = active_strip_entity(harness.world());
+    assert!(
+        !harness
+            .world()
+            .get::<LayoutStrip>(strip_entity)
+            .unwrap()
+            .contains(win0),
+        "a window still in the Dock must not take a column"
+    );
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::FocusOnDeminimize>(win0)
+            .is_some()
+            && harness.world().get::<crate::ecs::Timeout>(win0).is_some()
+            && harness
+                .world()
+                .get::<crate::ecs::VerifyFocus>(win0)
+                .is_none(),
+        "the bounded focus intent waits for the deminimize"
+    );
+    assert_focused!(harness.world(), 1);
+
+    harness.mock_state.os_minimize_window(0, false);
+    harness.settle();
+    assert_focused!(harness.world(), 0);
+}
