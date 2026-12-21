@@ -656,6 +656,7 @@ mod tests {
                         visible: true,
                     },
                     floating: false,
+                    minimized: false,
                     display_id: Some(1),
                     frame: None,
                     column: Some(0),

@@ -39,9 +39,9 @@ use spawn::{NewColumnSpec, size_new_column};
 
 use super::{
     ActiveDisplayMarker, AwaitingHandle, BProcess, DepartureConfirmed, DragReleasedOutsideMarker,
-    FloatsWhenRestored, FocusedMarker, FrontSwitchQuestion, MissionControlActive, MouseHeldMarker,
-    OpenedHidden, PreviousManagedStrip, Rejoin, StrayFocusEvent, SystemTheme, Timeout, Unmanaged,
-    WindowFocusQuestion,
+    FloatsWhenRestored, FocusOnDeminimize, FocusedMarker, FrontSwitchQuestion,
+    MissionControlActive, MouseHeldMarker, OpenedHidden, PreviousManagedStrip, Rejoin,
+    StrayFocusEvent, SystemTheme, Timeout, Unmanaged, WindowFocusQuestion,
 };
 use crate::config::{Config, FocusOnClose};
 use crate::ecs::focus::FocusHistory;
@@ -898,6 +898,7 @@ pub(super) struct AppMessageEnv<'w, 's> {
     applications: Query<'w, 's, (Entity, &'static Application, Option<&'static Children>)>,
     unmanaged_query: Query<'w, 's, &'static Unmanaged>,
     floats_when_restored: Query<'w, 's, (), With<FloatsWhenRestored>>,
+    focus_on_deminimize: Query<'w, 's, (), With<FocusOnDeminimize>>,
     workspaces: Query<
         'w,
         's,
@@ -1073,6 +1074,9 @@ pub(super) fn dispatch_application_messages(
                     && let Ok(mut entity_commands) = commands.get_entity(entity)
                 {
                     pending_minimized.insert(entity);
+                    if env.focus_on_deminimize.contains(entity) {
+                        entity_commands.try_remove::<(FocusOnDeminimize, Timeout)>();
+                    }
                     if matches!(env.unmanaged_query.get(entity), Ok(Unmanaged::Floating)) {
                         entity_commands.try_insert(FloatsWhenRestored);
                     }
@@ -1086,7 +1090,12 @@ pub(super) fn dispatch_application_messages(
                 {
                     pending_minimized.remove(&entity);
                     if matches!(env.unmanaged_query.get(entity), Ok(Unmanaged::Minimized)) {
-                        if env.floats_when_restored.contains(entity) {
+                        let floats = env.floats_when_restored.contains(entity);
+                        let should_focus = env.focus_on_deminimize.contains(entity);
+                        if should_focus {
+                            entity_commands.try_remove::<(FocusOnDeminimize, Timeout)>();
+                        }
+                        if floats {
                             entity_commands
                                 .try_remove::<FloatsWhenRestored>()
                                 .try_insert(Unmanaged::Floating);
@@ -1096,6 +1105,19 @@ pub(super) fn dispatch_application_messages(
                         commands.queue(move |world: &mut World| {
                             crate::ecs::display_rules::apply_deferred(world, entity);
                         });
+                        if should_focus {
+                            let focused = env.windows.focused().map(|(_, focused)| focused);
+                            crate::commands::focus_with_verification(
+                                entity,
+                                focused,
+                                None,
+                                crate::commands::FocusSource::Command,
+                                &mut commands,
+                            );
+                            if !floats {
+                                commands.reshuffle_around(entity);
+                            }
+                        }
                     }
                 }
             }

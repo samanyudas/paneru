@@ -1,9 +1,9 @@
 use accessibility_sys::{
     AXUIElementRef, AXValueCreate, AXValueGetValue, kAXChildrenAttribute, kAXCloseButtonAttribute,
     kAXErrorAttributeUnsupported, kAXErrorCannotComplete, kAXErrorNoValue, kAXErrorSuccess,
-    kAXFloatingWindowSubrole, kAXParentAttribute, kAXPositionAttribute, kAXRaiseAction,
-    kAXRoleAttribute, kAXSizeAttribute, kAXStandardWindowSubrole, kAXToolbarRole, kAXUnknownRole,
-    kAXUnknownSubrole, kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowRole,
+    kAXFloatingWindowSubrole, kAXMinimizedAttribute, kAXParentAttribute, kAXPositionAttribute,
+    kAXRaiseAction, kAXRoleAttribute, kAXSizeAttribute, kAXStandardWindowSubrole, kAXToolbarRole,
+    kAXUnknownRole, kAXUnknownSubrole, kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowRole,
 };
 use bevy::ecs::component::Component;
 use bevy::math::{IRect, IVec2};
@@ -571,6 +571,8 @@ pub trait WindowApi: Send + Sync {
     /// whether the window still exists.
     fn read_role(&self) -> Result<String>;
     fn is_minimized(&self) -> bool;
+    /// Asks macOS to deminiaturize the window (`AXMinimized = false`).
+    fn unminimize(&self) -> Result<()>;
     fn is_full_screen(&self) -> bool;
     /// Whether the window has a full-screen button. Every resizable standard
     /// window of the apps checked has one, and Chrome's Picture-in-Picture
@@ -1706,6 +1708,22 @@ impl WindowApi for WindowOS {
     #[instrument(level = Level::DEBUG, ret)]
     fn is_minimized(&self) -> bool {
         self.ax_element.minimized().is_ok_and(|minimized| minimized)
+    }
+
+    #[instrument(level = Level::DEBUG, ret)]
+    fn unminimize(&self) -> Result<()> {
+        // SAFETY: `kCFBooleanFalse` is an immutable CoreFoundation singleton.
+        let Some(value) = (unsafe { kCFBooleanFalse }) else {
+            return Err(Error::Generic(
+                "CoreFoundation boolean singleton missing".into(),
+            ));
+        };
+        ax_ffi::set_attribute_value(
+            &self.ax_element,
+            CFString::from_static_str(kAXMinimizedAttribute).as_ref(),
+            value,
+        )
+        .map_err(|err| ax_ffi::map_error(err, function_name!()))
     }
 
     fn is_full_screen(&self) -> bool {
