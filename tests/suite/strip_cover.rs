@@ -3223,6 +3223,38 @@ fn shown_frames_of(harness: &mut TestHarness, ids: &[WinID]) -> Vec<Vec<IRect>> 
     panic!("the morph ends");
 }
 
+/// Maximize, restore and maximize again before the cover comes down: the
+/// cover waits for the window the second time too, and opens onto it.
+#[test]
+fn a_maximize_under_a_restores_cover_opens_onto_the_window() {
+    let (mut harness, log) = harness(padded_resize_config());
+    send(
+        &mut harness,
+        resize(crate::types::commands::ResizeDirection::Shrink),
+    );
+    frames_of(&mut harness, &[0, 1]);
+    send(&mut harness, focus(Direction::East));
+    for _ in 0..40 {
+        harness.advance(ONE_FRAME);
+    }
+    take_pictures(&mut harness, &log);
+
+    // The window server shows the window late, so the first maximize still
+    // waits as the restore turns it.
+    harness.mock_state.show_late(1);
+    for _ in 0..3 {
+        send(&mut harness, maximize_cmd());
+        harness.advance(ONE_FRAME);
+        assert!(morphed(harness.world()), "one cover for all three presses");
+    }
+    assert!(log.borrow().opened.is_empty(), "the cover waits");
+    harness.mock_state.show_now(1);
+    for _ in 0..5 {
+        harness.advance(ONE_FRAME);
+    }
+    assert_eq!(log.borrow().opened, vec![1], "it opens onto the window");
+}
+
 /// Maximizing and restoring a tiled window both morph under the cover, even
 /// when edge padding changes the window's top and bottom edges, and the real
 /// windows move in one step without `FrameHold` writing an intermediate frame.
