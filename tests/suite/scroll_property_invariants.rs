@@ -341,6 +341,9 @@ fn run_paging_actions(
                 let stale_gen = current_gen.wrapping_sub(gen_offset.max(1));
                 let before_focus = focused_window_id(harness.world());
                 let before_snap = page_gesture_snapshot(harness.world());
+                // A strip that an ordinary swipe moves focuses the column it lands on.
+                let world = harness.world();
+                let strip_moving = world.query::<&Scrolling>().iter(world).next().is_some();
                 harness.world().write_message(PageFocusRequest {
                     direction: dir.clone(),
                     generation: stale_gen,
@@ -354,7 +357,8 @@ fn run_paging_actions(
                 {
                     let after_snap = page_gesture_snapshot(harness.world());
                     let after_focus = focused_window_id(harness.world());
-                    if after_snap.in_flight_awaiting || after_focus != before_focus {
+                    let request_moved_focus = !strip_moving && after_focus != before_focus;
+                    if after_snap.in_flight_awaiting || request_moved_focus {
                         return Some(format!(
                             "{label}: StaleGenerationNeverDispatches violated: stale gen {stale_gen} (current {current_gen}) mutated focus {before_focus:?} -> {after_focus:?}"
                         ));
@@ -512,6 +516,28 @@ fn run_paging_actions(
         out.opposing_reversals += local_stats.opposing_reversals;
     }
     None
+}
+
+#[test]
+fn a_swipe_that_lands_may_move_focus_as_a_stale_page_request_arrives() {
+    // Paging is off, so the swipe scrolls the strip, and focus follows it when it lands.
+    // Shrunk from seed 1100106.
+    let actions = [
+        PagingAction::ReloadConfig {
+            enabled: false,
+            reversed: true,
+        },
+        PagingAction::SwipeBurst {
+            distance_cm: -2.2,
+            fingers: 3,
+        },
+        PagingAction::AdvanceMs(160),
+        PagingAction::InjectStalePageRequest {
+            gen_offset: 3,
+            dir: Direction::East,
+        },
+    ];
+    assert_eq!(run_paging_actions(true, &actions, None), None);
 }
 
 #[test]
