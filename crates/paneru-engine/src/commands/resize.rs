@@ -227,7 +227,7 @@ fn target_width_ratio(operation: &Operation, current_ratio: f64, config: &Config
 
 fn apply_column_width_resize(
     entity: Entity,
-    (frame, viewport, size, next_ratio): (IRect, IRect, Size, f64),
+    (frame, display_bounds, viewport, size, next_ratio): (IRect, IRect, IRect, Size, f64),
     (restored, runs, interrupted, elapsed): (
         Option<RestoredFrame>,
         &Query<&WidthRun>,
@@ -262,7 +262,7 @@ fn apply_column_width_resize(
             .last()
             .is_ok_and(|column| column.window_iter().any(|window| window == entity))
             && frame.max.x == viewport.max.x,
-        ctx.config.auto_center(),
+        ctx.config.auto_center_for(display_bounds),
     );
     let origin = anchored_origin(anchor, frame, size, viewport);
     ctx.commands.reposition_entity(entity, origin);
@@ -376,11 +376,12 @@ pub(super) fn resize_window(
 
     let new_width = round_px(next_ratio * f64::from(viewport.width()));
     let size = Size::new(new_width, frame.height());
+    let display_bounds = active_display.display().bounds();
     let strip = active_display.strip();
     let strip_entity = active_display.active_strip_entity();
     apply_column_width_resize(
         entity,
-        (frame, viewport, size, next_ratio),
+        (frame, display_bounds, viewport, size, next_ratio),
         (restored, &runs, interrupted.0, time.elapsed()),
         (strip, strip_entity),
         &mut window_ctx,

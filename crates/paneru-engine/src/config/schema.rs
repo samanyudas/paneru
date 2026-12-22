@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
+use bevy::math::IRect;
 use regex::Regex;
 use serde::{Deserialize, Deserializer, de};
 use stdext::function_name;
@@ -266,8 +267,9 @@ pub struct MainOptions {
     /// second). At `14`, moves follow a ~237 ms spring and column resizes a
     /// 120 ms ease-out; unset means instant moves without animation.
     pub animation_speed: Option<f64>,
-    /// Automatically center the window when switching focus with keyboard.
-    pub auto_center: Option<bool>,
+    /// Automatically center the focused column when switching focus (`false`,
+    /// `"wide"` for displays with aspect ratio >= 2:1, or `true`).
+    pub auto_center: Option<AutoCenter>,
     /// Height of off-screen window slivers as a ratio (0.0–1.0) of the display height.
     /// Lower values hide the window's corner radius at screen edges.
     /// Default: 1.0 (full height).
@@ -498,6 +500,95 @@ impl From<MaximizedWindowSide> for crate::commands::Side {
         match side {
             MaximizedWindowSide::Left => Self::West,
             MaximizedWindowSide::Right => Self::East,
+        }
+    }
+}
+
+/// When focusing a column automatically centers it on its display.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoCenter {
+    /// Scroll only far enough to reveal the focused column (`auto_center = false`).
+    #[default]
+    Off,
+    /// Center on wide displays (aspect ratio >= 2:1); reveal on narrower displays (`auto_center = "wide"`).
+    Wide,
+    /// Center on every display (`auto_center = true`).
+    Always,
+}
+
+impl AutoCenter {
+    /// Whether `bounds` qualifies as a wide display (aspect ratio 2:1 or wider).
+    ///
+    /// Uses display bounds below the menu bar (`Display::bounds()`) rather than
+    /// usable viewport bounds so Dock auto-hide and outer padding never flip a
+    /// 16:9 or 16:10 display into wide mode, and uses aspect ratio rather than
+    /// logical width so display scaling does not misclassify high-density laptop
+    /// screens.
+    #[must_use]
+    pub const fn is_wide_display(bounds: IRect) -> bool {
+        let width = bounds.width();
+        let height = bounds.height();
+        height > 0 && width >= height.saturating_mul(2)
+    }
+
+    /// Whether automatic centering applies on a display with `display_bounds`.
+    #[must_use]
+    pub const fn applies_to(self, display_bounds: IRect) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Wide => Self::is_wide_display(display_bounds),
+            Self::Always => true,
+        }
+    }
+}
+
+impl From<bool> for AutoCenter {
+    fn from(value: bool) -> Self {
+        if value { Self::Always } else { Self::Off }
+    }
+}
+
+impl<'de> Deserialize<'de> for AutoCenter {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct AutoCenterVisitor;
+
+        impl de::Visitor<'_> for AutoCenterVisitor {
+            type Value = AutoCenter;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str(r#"false, true, or "wide""#)
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> std::result::Result<AutoCenter, E> {
+                Ok(AutoCenter::from(value))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<AutoCenter, E> {
+                if value == "wide" {
+                    Ok(AutoCenter::Wide)
+                } else {
+                    Err(E::invalid_value(de::Unexpected::Str(value), &self))
+                }
+            }
+        }
+
+        deserializer.deserialize_any(AutoCenterVisitor)
+    }
+}
+
+#[cfg(test)]
+impl serde::Serialize for AutoCenter {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => serializer.serialize_bool(false),
+            Self::Wide => serializer.serialize_str("wide"),
+            Self::Always => serializer.serialize_bool(true),
         }
     }
 }

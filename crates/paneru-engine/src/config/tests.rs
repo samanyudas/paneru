@@ -1014,6 +1014,26 @@ mod lua_setup_tests {
     }
 
     #[test]
+    fn setup_table_sets_auto_center_modes() {
+        let mode = |value: &str| {
+            config_from_source(&format!(
+                "return {{ options = {{ auto_center = {value} }} }}"
+            ))
+            .auto_center_mode()
+        };
+        assert_eq!(mode("false"), AutoCenter::Off);
+        assert_eq!(mode("\"wide\""), AutoCenter::Wide);
+        assert_eq!(mode("true"), AutoCenter::Always);
+
+        let lua = Lua::new();
+        let invalid = lua
+            .load("return { options = { auto_center = \"never\" } }")
+            .eval()
+            .expect("lua chunk should evaluate");
+        assert!(config_from_lua(&lua, invalid).is_err());
+    }
+
+    #[test]
     fn window_rule_role_and_subrole_are_matched() {
         let config = config_from_source(
             r#"return {
@@ -1430,4 +1450,73 @@ deceleration = nan
     assert!(!crate::ecs::ease::animates(crate::ecs::ease::duration(
         &zero_speed
     )));
+}
+
+#[test]
+fn auto_center_parses_bool_wide_and_rejects_invalid() {
+    let default_cfg = Config::try_from("[options]\n").unwrap();
+    assert_eq!(default_cfg.auto_center_mode(), AutoCenter::Off);
+
+    let off = Config::try_from("[options]\nauto_center = false\n").unwrap();
+    assert_eq!(off.auto_center_mode(), AutoCenter::Off);
+
+    let wide = Config::try_from("[options]\nauto_center = \"wide\"\n").unwrap();
+    assert_eq!(wide.auto_center_mode(), AutoCenter::Wide);
+
+    let always = Config::try_from("[options]\nauto_center = true\n").unwrap();
+    assert_eq!(always.auto_center_mode(), AutoCenter::Always);
+
+    for invalid in [
+        "[options]\nauto_center = \"never\"\n",
+        "[options]\nauto_center = \"always\"\n",
+        "[options]\nauto_center = 1\n",
+    ] {
+        assert!(
+            Config::try_from(invalid).is_err(),
+            "expected invalid auto_center config to fail: {invalid}"
+        );
+    }
+}
+
+#[test]
+fn auto_center_wide_display_qualification_uses_two_to_one_aspect_ratio() {
+    use bevy::math::IRect;
+
+    // 16:10 built-in MacBook displays (even at high logical width like 2048x1332) are not wide.
+    assert!(!AutoCenter::is_wide_display(IRect::new(0, 0, 2048, 1332)));
+    assert!(!AutoCenter::is_wide_display(IRect::new(0, 0, 1440, 900)));
+    // 16:9 standard displays are not wide.
+    assert!(!AutoCenter::is_wide_display(IRect::new(0, 0, 1920, 1080)));
+    assert!(!AutoCenter::is_wide_display(IRect::new(0, 0, 2560, 1440)));
+    assert!(!AutoCenter::is_wide_display(IRect::new(0, 0, 3840, 2160)));
+    // Portrait displays and degenerate zero/overflow heights are not wide.
+    assert!(!AutoCenter::is_wide_display(IRect::new(0, 0, 1440, 2560)));
+    assert!(!AutoCenter::is_wide_display(IRect::new(0, 0, 3440, 0)));
+    assert!(!AutoCenter::is_wide_display(IRect::new(
+        0,
+        0,
+        3440,
+        i32::MAX
+    )));
+
+    // 2:1, 21:9, and 32:9 displays qualify, including with non-zero display origins.
+    assert!(AutoCenter::is_wide_display(IRect::new(0, 0, 2880, 1440)));
+    assert!(AutoCenter::is_wide_display(IRect::new(0, 0, 2560, 1080)));
+    assert!(AutoCenter::is_wide_display(IRect::new(
+        2048,
+        0,
+        2048 + 3440,
+        1440
+    )));
+    assert!(AutoCenter::is_wide_display(IRect::new(0, 0, 3840, 1600)));
+    assert!(AutoCenter::is_wide_display(IRect::new(0, 0, 5120, 1440)));
+
+    let narrow = IRect::new(0, 0, 2048, 1332);
+    let wide = IRect::new(2048, 0, 2048 + 3440, 1440);
+    assert!(!AutoCenter::Off.applies_to(narrow));
+    assert!(!AutoCenter::Off.applies_to(wide));
+    assert!(!AutoCenter::Wide.applies_to(narrow));
+    assert!(AutoCenter::Wide.applies_to(wide));
+    assert!(AutoCenter::Always.applies_to(narrow));
+    assert!(AutoCenter::Always.applies_to(wide));
 }

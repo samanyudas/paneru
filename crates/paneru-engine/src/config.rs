@@ -59,9 +59,10 @@ pub(crate) use self::keymap::serialize_modifier;
 #[cfg(feature = "lua")]
 pub(crate) use self::keymap::{format_modifiers, prime_virtual_keymap, resolve_chord};
 pub use self::schema::{
-    DisplayLayoutPolicy, DisplayTarget, FocusOnClose, InitialWindowWidth, InitialWindowWidthMode,
-    Keybinding, MainOptions, MaximizedWindowSide, MissingWindowBehavior, RestoreOptions,
-    StackLimit, WindowParams, default_preset_column_widths, default_preset_stack_heights,
+    AutoCenter, DisplayLayoutPolicy, DisplayTarget, FocusOnClose, InitialWindowWidth,
+    InitialWindowWidthMode, Keybinding, MainOptions, MaximizedWindowSide, MissingWindowBehavior,
+    RestoreOptions, StackLimit, WindowParams, default_preset_column_widths,
+    default_preset_stack_heights,
 };
 use self::schema::{InnerConfig, sanitize_presets};
 
@@ -742,11 +743,13 @@ impl Config {
         self.inner().options.focus_on_close.unwrap_or_default()
     }
 
-    pub fn auto_center(&self) -> bool {
-        self.inner()
-            .options
-            .auto_center
-            .is_some_and(|center| center)
+    pub fn auto_center_mode(&self) -> AutoCenter {
+        self.inner().options.auto_center.unwrap_or_default()
+    }
+
+    /// Whether automatic centering applies on a display with `display_bounds`.
+    pub fn auto_center_for(&self, display_bounds: bevy::math::IRect) -> bool {
+        self.auto_center_mode().applies_to(display_bounds)
     }
 
     pub fn horizontal_mouse_warp(&self) -> Option<i16> {

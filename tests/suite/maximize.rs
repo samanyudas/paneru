@@ -1714,7 +1714,7 @@ fn a_full_width_window_fills_the_usable_area_when_maximized() {
 fn a_padding_reload_keeps_a_swiped_strip_where_it_was() {
     let config: Config = (
         MainOptions {
-            auto_center: Some(true),
+            auto_center: Some(crate::config::AutoCenter::Always),
             swipe_gesture_fingers: Some(3),
             ..Default::default()
         },

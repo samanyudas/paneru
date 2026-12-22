@@ -1550,7 +1550,7 @@ fn an_auto_centered_strip_held_at_its_start_has_no_speed() {
             slide_window_pictures: Some(true),
             animation_speed: Some(14.0),
             swipe_gesture_fingers: Some(3),
-            auto_center: Some(true),
+            auto_center: Some(crate::config::AutoCenter::Always),
             ..MainOptions::default()
         },
         vec![],
@@ -4708,7 +4708,7 @@ fn auto_center_swiping_timeout_preserves_scrolling_while_awaiting_cover() {
     let measure = |velocity: f64| -> f64 {
         let auto_center_config: Config = (
             MainOptions {
-                auto_center: Some(true),
+                auto_center: Some(crate::config::AutoCenter::Always),
                 slide_window_pictures: Some(true),
                 animation_speed: Some(14.0),
                 swipe_gesture_fingers: Some(3),

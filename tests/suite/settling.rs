@@ -1781,3 +1781,348 @@ fn window_landing_with_auto_center_settles_instantly_without_animation() {
     assert_focused!(harness.world(), 1);
     assert_eq!(window_x(harness.world(), 1), centered_x);
 }
+
+/// With `auto_center = "wide"`, a single session containing both a wide 21:9
+/// external display and a narrower 16:10 built-in display centers keyboard
+/// focus changes (including strip ends) on the wide display while keeping
+/// normal reveal behavior (and flush strip ends) on the narrower display.
+/// Manual `Operation::Center` still centers on the narrower display.
+#[test]
+fn wide_auto_center_centers_on_wide_display_and_reveals_on_narrow_display() {
+    const NARROW_DISPLAY: u32 = TEST_DISPLAY_ID;
+    const NARROW_SPACE: WorkspaceId = TEST_WORKSPACE_ID;
+    const WIDE_DISPLAY: u32 = 2;
+    const WIDE_SPACE: WorkspaceId = 200;
+
+    let narrow_bounds = IRect::new(0, 0, 2048, 1332);
+    let wide_bounds = IRect::new(2048, 0, 2048 + 3440, 1440);
+    let config = Config::try_from("[options]\nauto_center = \"wide\"\n").unwrap();
+
+    let mut harness = TestHarness::new().with_config(config);
+    harness.mock_state.remove_display(TEST_DISPLAY_ID);
+    harness
+        .mock_state
+        .add_display(NARROW_DISPLAY, narrow_bounds, vec![NARROW_SPACE]);
+    harness
+        .mock_state
+        .add_display(WIDE_DISPLAY, wide_bounds, vec![WIDE_SPACE]);
+    harness.mock_state.activate_display(WIDE_DISPLAY);
+    harness.mock_state.set_spaces_follow_frames(true);
+
+    let spawn_on =
+        |harness: &TestHarness, space: WorkspaceId, ids: &[WinID], bounds: IRect, width: i32| {
+            for (idx, &id) in ids.iter().enumerate() {
+                let x = bounds.min.x + i32::try_from(idx).unwrap() * width;
+                let frame = IRect::new(
+                    x,
+                    bounds.min.y + TEST_MENUBAR_HEIGHT,
+                    x + width,
+                    bounds.max.y,
+                );
+                harness
+                    .mock_state
+                    .spawn_window(TEST_PROCESS_ID, space, id, frame);
+            }
+        };
+    spawn_on(&harness, NARROW_SPACE, &[10, 11, 12], narrow_bounds, 900);
+    spawn_on(&harness, WIDE_SPACE, &[20, 21, 22], wide_bounds, 1200);
+    harness.advance(SETTLE);
+
+    // Wide display: first, middle, and last columns all center on wide_bounds.
+    let wide_centered_x = wide_bounds.center().x - 1200 / 2;
+    harness.mock_state.focus_window(20);
+    harness.mock_state.os_activate_display(WIDE_DISPLAY);
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), 20);
+    assert_eq!(
+        window_x(harness.world(), 20),
+        wide_centered_x,
+        "first column centers on wide display"
+    );
+
+    send(&mut harness, focus(Direction::East));
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), 21);
+    assert_eq!(
+        window_x(harness.world(), 21),
+        wide_centered_x,
+        "middle column centers on wide display"
+    );
+
+    send(&mut harness, focus(Direction::East));
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), 22);
+    assert_eq!(
+        window_x(harness.world(), 22),
+        wide_centered_x,
+        "last column centers on wide display"
+    );
+
+    // Narrow 16:10 display: normal reveal keeps strip ends flush with display edges.
+    harness.mock_state.focus_window(10);
+    harness.mock_state.os_activate_display(NARROW_DISPLAY);
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), 10);
+    assert_eq!(
+        window_x(harness.world(), 10),
+        0,
+        "first column stays flush at left edge on narrow display"
+    );
+
+    send(&mut harness, focus(Direction::East));
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), 11);
+    assert_eq!(
+        window_x(harness.world(), 11),
+        900,
+        "fully visible middle column stays in place on narrow display"
+    );
+
+    send(&mut harness, focus(Direction::East));
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), 12);
+    assert_eq!(
+        window_x(harness.world(), 12),
+        narrow_bounds.width() - 900,
+        "last column lands flush with right edge on narrow display"
+    );
+
+    // Manual Centre column still centers on the narrow display.
+    send(
+        &mut harness,
+        Event::Command {
+            command: Command::Window(Operation::Center),
+        },
+    );
+    harness.advance(SETTLE);
+    assert_eq!(
+        window_x(harness.world(), 12),
+        narrow_bounds.center().x - 900 / 2,
+        "manual Centre column works on narrow display in wide mode"
+    );
+}
+
+/// Cross-display keyboard focus (`Operation::FocusDisplay`) inserts
+/// `FocusedMarker` on the destination window before `ActiveDisplayMarker` moves
+/// to the destination display. `autocenter_window_on_focus` must evaluate
+/// `auto_center_for` against the focused window's own display so switching from
+/// a wide display to a narrow display never yanks the narrow window toward the
+/// wide display's center, and switching from narrow to wide still centers.
+#[test]
+fn wide_auto_center_cross_display_focus_uses_target_display_bounds() {
+    const NARROW_DISPLAY: u32 = TEST_DISPLAY_ID;
+    const NARROW_SPACE: WorkspaceId = TEST_WORKSPACE_ID;
+    const WIDE_DISPLAY: u32 = 2;
+    const WIDE_SPACE: WorkspaceId = 200;
+
+    let narrow_bounds = IRect::new(0, 0, 2048, 1332);
+    let wide_bounds = IRect::new(2048, 0, 2048 + 3440, 1440);
+    let config =
+        Config::try_from("[options]\nanimation_speed = 14\nauto_center = \"wide\"\n").unwrap();
+
+    let mut harness = TestHarness::new().with_config(config);
+    harness.mock_state.remove_display(TEST_DISPLAY_ID);
+    harness
+        .mock_state
+        .add_display(NARROW_DISPLAY, narrow_bounds, vec![NARROW_SPACE]);
+    harness
+        .mock_state
+        .add_display(WIDE_DISPLAY, wide_bounds, vec![WIDE_SPACE]);
+    harness.mock_state.activate_display(WIDE_DISPLAY);
+    harness.mock_state.set_spaces_follow_frames(true);
+
+    for (space, bounds, width, ids) in [
+        (NARROW_SPACE, narrow_bounds, 900, &[10, 11][..]),
+        (WIDE_SPACE, wide_bounds, 1200, &[20, 21][..]),
+    ] {
+        for (idx, &id) in ids.iter().enumerate() {
+            let x = bounds.min.x + i32::try_from(idx).unwrap() * width;
+            let frame = IRect::new(
+                x,
+                bounds.min.y + TEST_MENUBAR_HEIGHT,
+                x + width,
+                bounds.max.y,
+            );
+            harness
+                .mock_state
+                .spawn_window(TEST_PROCESS_ID, space, id, frame);
+        }
+    }
+    harness.advance(SETTLE);
+
+    // Establish window 10 as the narrow display's remembered focus, then start
+    // focused on the wide display (window 20 centered).
+    let wide_centered_x = wide_bounds.center().x - 1200 / 2;
+    harness.mock_state.focus_window(10);
+    harness.mock_state.os_activate_display(NARROW_DISPLAY);
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), 10);
+    assert_eq!(window_x(harness.world(), 10), 0);
+
+    harness.mock_state.focus_window(20);
+    harness.mock_state.os_activate_display(WIDE_DISPLAY);
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), 20);
+    assert_eq!(window_x(harness.world(), 20), wide_centered_x);
+    assert_eq!(window_x(harness.world(), 10), 0);
+
+    // Focus west onto the narrow display via keyboard command.
+    send(
+        &mut harness,
+        Event::Command {
+            command: Command::Window(Operation::FocusDisplay(Direction::West)),
+        },
+    );
+    harness.advance(ONE_FRAME);
+    assert_eq!(
+        window_x(harness.world(), 10),
+        0,
+        "narrow window must not jump toward wide display center on focus-display transition"
+    );
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), 10);
+    assert_eq!(
+        window_x(harness.world(), 10),
+        0,
+        "narrow window stays flush at left edge after focusing from wide display"
+    );
+
+    // Complete macOS display activation on the narrow display, then focus east
+    // back onto the wide display while ActiveDisplayMarker is still narrow.
+    harness.mock_state.os_activate_display(NARROW_DISPLAY);
+    harness.advance(ONE_FRAME);
+    send(
+        &mut harness,
+        Event::Command {
+            command: Command::Window(Operation::FocusDisplay(Direction::East)),
+        },
+    );
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), 20);
+    assert_eq!(
+        window_x(harness.world(), 20),
+        wide_centered_x,
+        "wide window remains centered after focusing from narrow display"
+    );
+}
+
+/// With `auto_center = "wide"`, an oversized column wider than a wide display's
+/// viewport stays clamped so it covers the entire viewport without leaving an
+/// empty gap on either side.
+#[test]
+fn wide_auto_center_clamps_oversized_column_to_cover_viewport() {
+    let wide_bounds = IRect::new(0, 0, 3440, 1440);
+    let config = Config::try_from("[options]\nauto_center = \"wide\"\n").unwrap();
+    let mut harness = TestHarness::new().with_config(config);
+    harness.mock_state.remove_display(TEST_DISPLAY_ID);
+    harness
+        .mock_state
+        .add_display(TEST_DISPLAY_ID, wide_bounds, vec![TEST_WORKSPACE_ID]);
+    harness.mock_state.activate_display(TEST_DISPLAY_ID);
+
+    for (id, width) in [(0, 1000), (1, 4000), (2, 1000)] {
+        harness = harness.with_window(id, move |window| {
+            window.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, width, wide_bounds.max.y);
+            window.minimum_size = Some(IVec2::new(width, 200));
+        });
+    }
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        focus(Direction::First),
+    ]);
+    send(&mut harness, focus(Direction::East));
+    harness.advance(SETTLE);
+
+    assert_focused!(harness.world(), 1);
+    let x = window_x(harness.world(), 1);
+    assert!(x <= 0, "oversized column covers left edge (x={x})");
+    assert!(
+        x + 4000 >= wide_bounds.width(),
+        "oversized column covers right edge (x={x})"
+    );
+}
+
+fn auto_center_swipe_harness(
+    bounds: IRect,
+    auto_center: &str,
+    window_landing: bool,
+) -> TestHarness {
+    let config = Config::try_from(
+        format!(
+            "[options]\nanimation_speed = 14\nauto_center = {auto_center}\n[swipe.gesture]\nfingers_count = 3\nwindow_landing = {window_landing}\nhaptics = false\n"
+        )
+        .as_str(),
+    )
+    .unwrap();
+    let mut harness = TestHarness::new().with_config(config);
+    harness.mock_state.remove_display(TEST_DISPLAY_ID);
+    harness
+        .mock_state
+        .add_display(TEST_DISPLAY_ID, bounds, vec![TEST_WORKSPACE_ID]);
+    harness.mock_state.activate_display(TEST_DISPLAY_ID);
+    for id in 0..3 {
+        harness = harness.with_window(id, move |window| {
+            window.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, 1200, bounds.max.y);
+        });
+    }
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        focus(Direction::First),
+    ]);
+    harness.mock_state.set_cursor_position(IVec2::new(1000, 5));
+    harness
+}
+
+/// With `auto_center = "wide"`, window-landing and continuous swipes follow
+/// auto-center on a wide display (21:9) and normal reveal on a narrow display
+/// (16:10).
+#[test]
+fn wide_auto_center_applies_to_swipes_per_display() {
+    let wide_bounds = IRect::new(0, 0, 3440, 1440);
+    let narrow_bounds = IRect::new(0, 0, 2048, 1332);
+    let wide_centered_x = (wide_bounds.width() - 1200) / 2;
+
+    // Wide display + window_landing = true: steps one column and centers it.
+    let mut harness = auto_center_swipe_harness(wide_bounds, "\"wide\"", true);
+    assert_eq!(window_x(harness.world(), 0), wide_centered_x);
+    drag(&mut harness, 0.08, 3);
+    harness.advance(SETTLE);
+    assert!(!is_scrolling(harness.world()));
+    assert_focused!(harness.world(), 1);
+    assert_eq!(window_x(harness.world(), 1), wide_centered_x);
+
+    // Narrow 16:10 display + window_landing = true: steps one column with edge-flush reveal.
+    let mut harness = auto_center_swipe_harness(narrow_bounds, "\"wide\"", true);
+    assert_eq!(window_x(harness.world(), 0), 0);
+    drag(&mut harness, 0.08, 3);
+    harness.advance(SETTLE);
+    assert!(!is_scrolling(harness.world()));
+    assert_focused!(harness.world(), 1);
+    assert_eq!(
+        window_x(harness.world(), 1),
+        narrow_bounds.width() - 1200,
+        "narrow display reveals column flush with right edge instead of centering"
+    );
+
+    // Narrow 16:10 display + continuous swipe: settles on column 1 flush with the right edge (not centered).
+    let mut harness = auto_center_swipe_harness(narrow_bounds, "\"wide\"", false);
+    send(&mut harness, swipe(0.02));
+    harness.advance(SETTLE);
+    assert!(!is_scrolling(harness.world()));
+    assert_focused!(harness.world(), 1);
+    assert_eq!(window_x(harness.world(), 1), narrow_bounds.width() - 1200);
+
+    // Wide 21:9 display + continuous swipe: matches `auto_center = true` exactly (magnetic snap toward center).
+    let mut wide_harness = auto_center_swipe_harness(wide_bounds, "\"wide\"", false);
+    let mut always_harness = auto_center_swipe_harness(wide_bounds, "true", false);
+    assert_eq!(window_x(wide_harness.world(), 0), wide_centered_x);
+    drag(&mut wide_harness, 0.08, 3);
+    wide_harness.advance(SETTLE);
+    drag(&mut always_harness, 0.08, 3);
+    always_harness.advance(SETTLE);
+    assert_eq!(
+        window_x(wide_harness.world(), 1),
+        window_x(always_harness.world(), 1),
+        "wide continuous swipe must match auto_center = true"
+    );
+}
