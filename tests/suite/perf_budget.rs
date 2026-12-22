@@ -99,8 +99,6 @@ struct CountingSink {
 impl WriteSink for CountingSink {
     type Window = i32;
 
-    fn begin(&mut self) {}
-
     fn set_position(&mut self, _window: &Self::Window, _origin: Origin) {
         self.writes.fetch_add(1, Ordering::Relaxed);
     }

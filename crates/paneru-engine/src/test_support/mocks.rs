@@ -462,8 +462,6 @@ impl WriteSink for MockApp {
     /// The window and the fill margins it had when the write was asked for.
     type Window = (WinID, u32, Margins);
 
-    fn begin(&mut self) {}
-
     fn set_position(&mut self, &(id, ax_generation, margins): &Self::Window, origin: Origin) {
         if let Some(inner) = self.inner.upgrade() {
             self.busy(&inner);

@@ -17,8 +17,6 @@ mod frame_commit_tests {
     impl<F: Fn(IRect, Size) -> Size + Send + 'static> WriteSink for Constrained<F> {
         type Window = ();
 
-        fn begin(&mut self) {}
-
         fn set_position(&mut self, (): &(), origin: Origin) {
             let mut frame = self.frame.lock().unwrap();
             *frame = IRect::from_corners(origin, origin + frame.size());
