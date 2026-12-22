@@ -404,7 +404,8 @@ pub struct MockState {
 /// app busy on its main thread.
 #[derive(Default)]
 struct WriteHolds {
-    held: Mutex<HashSet<Pid>>,
+    /// Each held app, and whether a call to it is waiting for the release.
+    held: Mutex<HashMap<Pid, bool>>,
     released: Condvar,
 }
 
@@ -415,19 +416,22 @@ impl WriteHolds {
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
     fn wait_while_held(&self, pid: Pid) {
-        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         // Writer threads are named in `WindowWriters::push`. A held write
         // anywhere else would stall the engine frame, so it fails the test.
         assert!(
-            !held.contains(&pid)
+            !held.contains_key(&pid)
                 || std::thread::current()
                     .name()
                     .is_some_and(|name| name.starts_with("window-writer-")),
             "an Accessibility call for held app {pid} ran on the engine's thread"
         );
+        if let Some(stuck) = held.get_mut(&pid) {
+            *stuck = true;
+        }
         let _ = self
             .released
-            .wait_timeout_while(held, Self::LIMIT, |held| held.contains(&pid))
+            .wait_timeout_while(held, Self::LIMIT, |held| held.contains_key(&pid))
             .unwrap_or_else(PoisonError::into_inner);
     }
 }
@@ -1539,7 +1543,19 @@ impl MockState {
             .held
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(pid);
+            .entry(pid)
+            .or_insert(false);
+    }
+
+    /// Whether a call to held app `pid` is waiting for its release. Requests
+    /// made before then can still replace the one the app gets stuck in.
+    pub fn is_stuck(&self, pid: Pid) -> bool {
+        let held = self
+            .holds
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        held.get(&pid).copied().unwrap_or(false)
     }
 
     pub fn release_writes(&self, pid: Pid) {

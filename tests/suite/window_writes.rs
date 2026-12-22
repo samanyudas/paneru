@@ -252,6 +252,12 @@ fn a_stuck_app_gets_only_the_newest_frame_once_it_answers() {
         if asked.last() != Some(&frame) {
             asked.push(frame);
         }
+        // The writer thread may wake late on a loaded machine. Frames asked
+        // for before it takes the first one would replace that one.
+        assert!(
+            eventually(FLUSH, || harness.mock_state.is_stuck(SLOW_APP)),
+            "the slow app is stuck in its first write"
+        );
     }
     harness.mock_state.release_writes(SLOW_APP);
     assert!(harness.mock_state.flush_writes(FLUSH));
