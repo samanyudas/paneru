@@ -44,6 +44,8 @@ pub struct MockAppAx {
     /// While `busy`, the app still answers the engine's one-question probe,
     /// like an app whose main thread is free only briefly between long blocks.
     pub answers_probes: bool,
+    /// Observer registration returns `Err` instead of `Ok(false)`.
+    pub observe_error: bool,
 }
 
 /// Data for a mocked application.
@@ -2212,6 +2214,9 @@ impl MockState {
         ma.expect_observe().returning(move || {
             let mut inner = s.inner.force_write();
             *inner.observe_calls.entry(pid).or_default() += 1;
+            if inner.apps.get(&pid).is_some_and(|a| a.ax.observe_error) {
+                return Err(Error::PermissionDenied("observer refused".to_string()));
+            }
             Ok(!inner.apps.get(&pid).is_some_and(|a| a.ax.busy))
         });
         ma.expect_observe_window().returning(|_| Ok(true));
@@ -2382,20 +2387,25 @@ impl MockState {
 
         let s = self.clone();
         wm.expect_find_existing_application_windows()
-            .returning(move |app, spaces, _config| {
-                let pid = app.pid();
-                let mut ids = s
-                    .inner
-                    .force_read()
+            .returning(move |app, spaces, config| {
+                let listed = app.window_list(config);
+                let inner = s.inner.force_read();
+                let mut windows = listed
                     .windows
-                    .values()
-                    .filter_map(|w| {
-                        (w.pid == pid && spaces.contains(&w.workspace_id)).then_some(w.id)
+                    .into_iter()
+                    .filter(|w| {
+                        inner
+                            .windows
+                            .get(&w.id())
+                            .is_some_and(|data| spaces.contains(&data.workspace_id))
                     })
                     .collect::<Vec<_>>();
-                ids.sort_unstable();
-                let windows = ids.into_iter().map(|id| s.create_window(id)).collect();
-                Ok((windows, vec![]))
+                windows.sort_unstable_by_key(|w| w.id());
+                Ok(crate::manager::ExistingApplicationWindows {
+                    windows,
+                    offscreen: vec![],
+                    complete: listed.complete,
+                })
             });
 
         let s = self.clone();

@@ -929,9 +929,20 @@ pub(in crate::ecs) fn apply_window_positions(
             continue;
         }
 
+        if !initializing && window.is_minimized() {
+            if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
+                entity_commands.try_insert(Unmanaged::Minimized);
+                if properties.display_target().is_some() {
+                    entity_commands.try_insert(crate::ecs::display_rules::DeferredDisplayRule(
+                        RuleScope::Display,
+                    ));
+                }
+            }
+            continue;
+        }
+
         if !initializing
             && !properties.above_ordinary()
-            && !window.is_minimized()
             && start_level_check(entity, window, ctx.windows.frame(entity), &mut ctx.commands)
         {
             continue;

@@ -126,6 +126,14 @@ mod geometry_tests {
     }
 }
 
+/// Result of scanning an already-running application's windows at startup.
+pub struct ExistingApplicationWindows {
+    pub windows: Vec<Window>,
+    pub offscreen: Vec<WinID>,
+    /// Whether `app.window_list` answered without timing out.
+    pub complete: bool,
+}
+
 #[automock]
 pub trait WindowManagerApi: Send + Sync {
     fn new_application(&self, process: &dyn ProcessApi) -> Result<Application>;
@@ -147,7 +155,7 @@ pub trait WindowManagerApi: Send + Sync {
         app: &mut Application,
         spaces: &[WorkspaceId],
         config: &Config,
-    ) -> Result<(Vec<Window>, Vec<WinID>)>;
+    ) -> Result<ExistingApplicationWindows>;
     fn find_window_at_point(&self, point: &CGPoint) -> Result<WinID>;
     /// Posts `press` again at `point`, where a real mouse's presses enter,
     /// which moves the pointer there.
@@ -410,30 +418,25 @@ impl WindowManagerApi for WindowManagerOS {
         app: &mut Application,
         spaces: &[WorkspaceId],
         config: &Config,
-    ) -> Result<(Vec<Window>, Vec<WinID>)> {
+    ) -> Result<ExistingApplicationWindows> {
         let global_window_list = existing_application_window_list(self.main_cid, app, spaces)?;
         if global_window_list.is_empty() {
             return Err(Error::InvalidInput(format!("No windows found for {app}")));
         }
         debug!("{app} has global windows: {global_window_list:?}");
 
-        let found_windows = app.window_list(config).windows;
-        if found_windows.len() == global_window_list.len() {
+        let listed = app.window_list(config);
+        let resolved = resolve_existing_application_windows(global_window_list, listed);
+        if resolved.offscreen.is_empty() {
             debug!("All windows for {:?} are now resolved", app.psn());
-            return Ok((found_windows, vec![]));
+        } else {
+            debug!(
+                "{:?} has {} windows that are not yet resolved",
+                app.psn(),
+                resolved.offscreen.len()
+            );
         }
-
-        let find_window = |window_id| found_windows.iter().find(|window| window.id() == window_id);
-        let offscreen_windows = global_window_list
-            .into_iter()
-            .filter(|&window_id| find_window(window_id).is_none())
-            .collect::<Vec<_>>();
-        debug!(
-            "{:?} has {} windows that are not yet resolved",
-            app.psn(),
-            offscreen_windows.len()
-        );
-        Ok((found_windows, offscreen_windows))
+        Ok(resolved)
     }
 
     fn find_window_at_point(&self, point: &CGPoint) -> Result<WinID> {
@@ -1076,6 +1079,31 @@ impl Drop for BruteforcePermit<'_> {
     }
 }
 
+fn resolve_existing_application_windows(
+    global_window_list: Vec<WinID>,
+    listed: app::WindowList,
+) -> ExistingApplicationWindows {
+    let found_windows = listed.windows;
+    if found_windows.len() == global_window_list.len() {
+        return ExistingApplicationWindows {
+            windows: found_windows,
+            offscreen: vec![],
+            complete: listed.complete,
+        };
+    }
+
+    let find_window = |window_id| found_windows.iter().find(|window| window.id() == window_id);
+    let offscreen = global_window_list
+        .into_iter()
+        .filter(|&window_id| find_window(window_id).is_none())
+        .collect::<Vec<_>>();
+    ExistingApplicationWindows {
+        windows: found_windows,
+        offscreen,
+        complete: listed.complete,
+    }
+}
+
 /// Attempts to find and add unresolved windows for a given application by brute-forcing `element_id` values.
 /// This is a workaround for macOS API limitations that do not return `AXUIElementRef` for windows on inactive spaces.
 ///
@@ -1194,8 +1222,7 @@ fn scan_elements<E, T>(
         if element_id - last_live > BRUTEFORCE_TRAILING_GAP {
             break ScanEnd::PastLastElement(element_id);
         }
-        // Checked periodically only: `Instant::now` can itself be a syscall.
-        if element_id.is_multiple_of(256) && Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             break ScanEnd::Deadline(element_id);
         }
         if let Some((window_id, element)) = element_at(element_id) {
@@ -1662,6 +1689,51 @@ mod tests {
 
         assert_eq!(found, [] as [i32; 0]);
         assert_eq!(end, ScanEnd::Deadline(0));
+    }
+
+    #[test]
+    fn scan_stops_at_the_deadline_before_256_elements() {
+        let mut window_list = vec![62288];
+        let deadline = Instant::now() + Duration::from_millis(5);
+        let mut calls = 0u64;
+
+        let (found, end) = scan_elements(
+            &mut window_list,
+            deadline,
+            |_| {
+                calls += 1;
+                while Instant::now() < deadline {
+                    std::hint::spin_loop();
+                }
+                None::<(WinID, WinID)>
+            },
+            Some,
+        );
+
+        assert_eq!(found, [] as [WinID; 0]);
+        assert_eq!(end, ScanEnd::Deadline(1));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn incomplete_startup_listing_still_computes_offscreen_windows() {
+        let mut answered = super::MockWindowApi::new();
+        answered.expect_id().return_const(10);
+
+        let resolved = super::resolve_existing_application_windows(
+            vec![10, 20, 30],
+            super::app::WindowList {
+                windows: vec![super::Window::new(Box::new(answered))],
+                complete: false,
+            },
+        );
+
+        assert!(!resolved.complete);
+        assert_eq!(
+            resolved.windows.iter().map(|w| w.id()).collect::<Vec<_>>(),
+            vec![10]
+        );
+        assert_eq!(resolved.offscreen, vec![20, 30]);
     }
 
     fn far_deadline() -> Instant {
