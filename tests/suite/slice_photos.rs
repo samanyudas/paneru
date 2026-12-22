@@ -4,6 +4,8 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bevy::ecs::system::RunSystemOnce as _;
@@ -1545,23 +1547,41 @@ fn a_stack_leaving_across_the_shared_edge_waits_for_a_slow_tuck() {
 /// window that is ready steps before the one whose app is slow.
 #[test]
 fn a_stack_leaving_across_the_shared_edge_waits_for_a_slow_tuck_stepped_last() {
-    assert_stack_leaves_together_in(5, 40, Some(4), true);
-    assert_stack_leaves_together_in(40, 5, Some(3), true);
+    for lands in [Lands::BeforeFrame, Lands::MidFrame] {
+        assert_stack_leaves_together_in(5, 40, Some(4), true, lands);
+        assert_stack_leaves_together_in(40, 5, Some(3), true, lands);
+    }
+}
+
+/// When the slow app of a leaving stack takes its tuck.
+#[derive(Clone, Copy, Debug)]
+enum Lands {
+    /// Before the frame that slides the photos starts.
+    BeforeFrame,
+    /// Within that frame, after the engine has stepped each slide's ease and
+    /// before it moves the photos.
+    MidFrame,
 }
 
 /// Windows 3 and 4, stacked at the shared edge, leave it with their photos
 /// arriving after `three` and `four` frames. Window `slow`, if any, belongs
 /// to another app, which takes its tuck 4 frames late.
 fn assert_stack_leaves_together(three: usize, four: usize, slow: Option<WinID>) {
-    assert_stack_leaves_together_in(three, four, slow, false);
+    assert_stack_leaves_together_in(three, four, slow, false, Lands::BeforeFrame);
 }
 
-/// `assert_stack_leaves_together`, with windows 3 and 4 each in an app of its
-/// own if `own_apps`.
-fn assert_stack_leaves_together_in(three: usize, four: usize, slow: Option<WinID>, own_apps: bool) {
-    const SLOW_APP: crate::platform::Pid = 2;
+/// The app of the window whose tuck comes late.
+const SLOW_APP: crate::platform::Pid = 2;
+
+/// Windows 3 and 4 at rest, stacked at the shared edge. Window `slow`, if any,
+/// belongs to [`SLOW_APP`], and the others of the stack to one more app if
+/// `own_apps`.
+fn stack_at_the_shared_edge(
+    log: &Rc<RefCell<Screen>>,
+    slow: Option<WinID>,
+    own_apps: bool,
+) -> TestHarness {
     const OTHER_APP: crate::platform::Pid = 3;
-    let log = Rc::new(RefCell::new(Screen::default()));
     let mut harness = TestHarness::new()
         .with_config(animated())
         .with_display(EXT_DISPLAY_ID, RIGHT, vec![EXT_WORKSPACE_ID])
@@ -1602,6 +1622,36 @@ fn assert_stack_leaves_together_in(three: usize, four: usize, slow: Option<WinID
         let rest = harness.mock_state.ax_frame(id);
         assert!(in_view(rest), "window {id} rests in view at {rest:?}");
     }
+    harness
+}
+
+/// `assert_stack_leaves_together`, with windows 3 and 4 each in an app of its
+/// own if `own_apps`, and the slow tuck taken when `lands` says.
+fn assert_stack_leaves_together_in(
+    three: usize,
+    four: usize,
+    slow: Option<WinID>,
+    own_apps: bool,
+    lands: Lands,
+) {
+    let log = Rc::new(RefCell::new(Screen::default()));
+    let mut harness = stack_at_the_shared_edge(&log, slow, own_apps);
+    let land = {
+        let apps = harness.mock_state.clone();
+        move || {
+            apps.release_writes(SLOW_APP);
+            assert!(apps.flush_writes(Duration::from_secs(5)));
+        }
+    };
+    let land_mid_frame = Arc::new(AtomicBool::new(false));
+    harness.before_photos_slide({
+        let (land, due) = (land.clone(), land_mid_frame.clone());
+        move || {
+            if due.swap(false, Ordering::Relaxed) {
+                land();
+            }
+        }
+    });
     let asks = (asks_for(&log, 3).len(), asks_for(&log, 4).len());
 
     harness
@@ -1624,7 +1674,10 @@ fn assert_stack_leaves_together_in(three: usize, four: usize, slow: Option<WinID
             harness.mock_state.hold_writes(SLOW_APP);
         }
         if held.map(|held| held + 4) == Some(frame) {
-            harness.mock_state.release_writes(SLOW_APP);
+            match lands {
+                Lands::BeforeFrame => land(),
+                Lands::MidFrame => land_mid_frame.store(true, Ordering::Relaxed),
+            }
         }
         harness.advance(Duration::from_millis(20));
         if held.is_none_or(|held| !(held..held + 4).contains(&frame)) {
@@ -1635,7 +1688,7 @@ fn assert_stack_leaves_together_in(three: usize, four: usize, slow: Option<WinID
 
     assert!(
         apart.iter().all(|apart| *apart <= 20),
-        "the two windows of the stack show at most 20 pt apart sideways, photos after {three} and {four} frames, slow tuck {slow:?}: {apart:?}"
+        "the two windows of the stack show at most 20 pt apart sideways, photos after {three} and {four} frames, slow tuck {slow:?} taken {lands:?}: {apart:?}"
     );
     let rest = showing(harness.world());
     assert_eq!(
@@ -3849,7 +3902,7 @@ fn step_slides_holds_zero_step_while_tucking_waits_with_animation_off() {
                 matches!(s, Slide::Tucking { .. }),
                 "stays in Slide::Tucking while waiting: {s:?}"
             );
-            ease.0.t()
+            ease.ease.t()
         })
         .expect("window 0 keeps SlideEase while waiting");
     assert_eq!(

@@ -1371,7 +1371,7 @@ fn slide_photos(
 ) {
     for (entity, window, mut slide, mut position, presented, tucked, mut ease) in &mut sliding {
         // The slide's ease has stepped this frame, before pacing.
-        let t = ease.0.t();
+        let t = ease.ease.t();
         let id = window.id();
         let Ok(mut entity_commands) = commands.get_entity(entity) else {
             continue;
@@ -1383,7 +1383,7 @@ fn slide_photos(
                 let next = holds.limit(entity, at, stepped);
                 let arrived = arrived && next == presented.0;
                 if stepped != at && next == at && !arrived {
-                    ease.0.restart();
+                    ease.ease.restart();
                 }
                 let moved = displays
                     .get(from.slice.display)
@@ -1483,8 +1483,8 @@ fn step_leaving_photo(
     let photo = env.slices.photo(id);
     if photo.is_some_and(|photo| photo.shown().is_some()) {
         position.0 = presented;
-        if ease.0.is_finished() {
-            ease.0.restart();
+        if ease.ease.is_finished() {
+            ease.ease.restart();
         }
         **slide = Slide::Tucking {
             at,
@@ -1606,7 +1606,7 @@ fn step_tucking_photo(
     let next = env.holds.limit(entity, at, next);
     let arrived = arrived && next == to;
     if stepped != at && next == at && !arrived {
-        ease.0.restart();
+        ease.ease.restart();
     }
     let moved = env
         .displays
@@ -1643,14 +1643,14 @@ fn step_tucking_photo(
 
 fn slide_photos_out(mut sliding: Sliding, env: SlideOutEnv, mut commands: Commands) {
     let mut moved_out = Vec::<Out>::new();
-    for (entity, waits) in Out::nearest_first(&sliding, &env.slices, env.time.elapsed()) {
+    for (entity, waits) in Out::nearest_first(&sliding, &env.slices) {
         let Ok((entity, window, mut slide, mut position, presented, _, mut ease)) =
             sliding.get_mut(entity)
         else {
             continue;
         };
         // The slide's ease has stepped this frame, before pacing.
-        let t = ease.0.t();
+        let t = ease.ease.t();
         let id = window.id();
         let Ok(mut entity_commands) = commands.get_entity(entity) else {
             continue;
@@ -1736,14 +1736,13 @@ impl Out {
     /// In one column, the windows that hold still this frame come first, then
     /// the windows that wait for their photos, then the photos that slide, so
     /// that each steps no further than the ones before it (#503). A window
-    /// holds still as its photo, in `slices`, takes over from it, or, as of
-    /// `now`, while macOS has yet to take its tuck under the photo, until the
-    /// engine time `until` of its `Slide::Tucking`. Each comes with whether
-    /// it holds still.
-    fn nearest_first(sliding: &Sliding, slices: &Slices, now: Duration) -> Vec<(Entity, bool)> {
+    /// holds still as its photo, in `slices`, takes over from it, or while its
+    /// [`SlideEase`] waits for macOS to take its tuck under the photo. Each
+    /// comes with whether it holds still.
+    fn nearest_first(sliding: &Sliding, slices: &Slices) -> Vec<(Entity, bool)> {
         let mut order = sliding
             .iter()
-            .filter_map(|(entity, window, slide, ..)| {
+            .filter_map(|(entity, window, slide, .., ease)| {
                 let rank = match *slide {
                     Slide::Leaving { .. }
                         if slices
@@ -1752,7 +1751,7 @@ impl Out {
                     {
                         0
                     }
-                    Slide::Tucking { until, .. } if window.write_pending() && now < until => 0,
+                    Slide::Tucking { .. } if ease.waits => 0,
                     Slide::Leaving { .. } => 1,
                     Slide::Tucking { .. } | Slide::Moving { .. } | Slide::Landing { .. } => 2,
                 };

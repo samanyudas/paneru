@@ -450,24 +450,24 @@ pub fn step_slides(
 ) {
     let duration = ease::duration(&config);
     for (window, slide, presented, mut ease) in slides {
-        let waits = matches!(*slide, Slide::Tucking { until, .. }
+        ease.waits = matches!(*slide, Slide::Tucking { until, .. }
             if window.write_pending() && time.elapsed() < until);
         match slide_heading(&slide, presented.0) {
             Some((at, to)) => {
                 if slide.is_added() {
-                    ease.0.restart();
+                    ease.ease.restart();
                 }
-                if waits {
-                    ease.0.hold();
+                if ease.waits {
+                    ease.ease.hold();
                 } else if let Some(step_secs) = step.step_for_motion(slide.is_added()) {
                     let now = time.elapsed_secs_f64();
-                    ease.0
+                    ease.ease
                         .step(at, to, slide.is_added(), (now, step_secs), duration);
                 } else {
-                    ease.0.hold();
+                    ease.ease.hold();
                 }
             }
-            None => ease.0 = Ease::default(),
+            None => ease.ease = Ease::default(),
         }
     }
 }

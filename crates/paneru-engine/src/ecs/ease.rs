@@ -428,7 +428,14 @@ pub struct SizeEase(pub Ease);
 /// The motion of a sliding photo, or of a window that leaves for its tuck,
 /// toward where its slide heads.
 #[derive(Component, Clone, Copy, Debug, Default)]
-pub struct SlideEase(pub Ease);
+pub struct SlideEase {
+    pub ease: Ease,
+    /// Whether the photo waits this frame for its window to tuck under it, at
+    /// most until the engine time `until` of its `Slide::Tucking`. macOS can
+    /// take the tuck partway through a frame, so the frame decides this once,
+    /// as it steps the ease.
+    pub waits: bool,
+}
 
 #[cfg(test)]
 mod tests {

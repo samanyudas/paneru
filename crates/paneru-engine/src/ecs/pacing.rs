@@ -653,7 +653,7 @@ type RowWindows<'w, 's> = Query<
 >;
 
 #[derive(SystemParam)]
-pub(super) struct PaceRowsEnv<'w, 's> {
+pub(crate) struct PaceRowsEnv<'w, 's> {
     focused: Query<'w, 's, Entity, Added<FocusedMarker>>,
     unfocused: RemovedComponents<'w, 's, FocusedMarker>,
     front_switches: MessageReader<'w, 's, Event>,
@@ -671,7 +671,7 @@ pub(super) struct PaceRowsEnv<'w, 's> {
 /// from its target as the column behind it, in the direction of motion, is
 /// from its own. Runs between the animation step and the frame write, and
 /// before the photos at shared edges step.
-pub(super) fn pace_rows(
+pub(crate) fn pace_rows(
     strips: Query<&LayoutStrip>,
     mut windows: RowWindows,
     mut slide_holds: ResMut<SlideHolds>,
@@ -838,7 +838,7 @@ fn member(
         .and_then(|(slide, presented)| crate::ecs::shared_edge::slide_heading(slide, presented.0))
     {
         // The photo steps by its slide's ease, which has stepped this frame.
-        let t = slide_ease.map_or(1.0, |ease| ease.0.t());
+        let t = slide_ease.map_or(1.0, |ease| ease.ease.t());
         let (step, _) = ease_step(at, heading_to, t);
         let record = tracked.entry(entity).or_default();
         let from = *record.slid_from.get_or_insert(at.x);

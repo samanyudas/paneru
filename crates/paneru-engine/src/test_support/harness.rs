@@ -134,6 +134,16 @@ impl TestHarness {
         self
     }
 
+    /// Runs `act` in every frame between the step of each slide's ease and the
+    /// move of its photo.
+    pub fn before_photos_slide(&mut self, act: impl FnMut() + Send + Sync + 'static) {
+        self.app.add_systems(
+            PostUpdate,
+            act.after(crate::ecs::shared_edge::step_slides)
+                .before(crate::ecs::pacing::pace_rows),
+        );
+    }
+
     /// Marks windows as already open when the engine started, which is what
     /// the `with_*window*` builders model.
     pub fn existed_at_launch(&mut self, ids: impl IntoIterator<Item = WinID>) {

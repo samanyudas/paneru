@@ -292,7 +292,7 @@ mod animation_step_tests {
             .advance_by(Duration::from_millis(16));
         schedule.run(&mut world);
 
-        let first_slide_t = world.get::<SlideEase>(slide_entity).unwrap().0.t();
+        let first_slide_t = world.get::<SlideEase>(slide_entity).unwrap().ease.t();
         let first_pos_t = world.get::<PositionEase>(move_entity).unwrap().0.t();
         let first_size_t = world.get::<SizeEase>(move_entity).unwrap().0.t();
         assert!(first_slide_t > 0.0, "ready pass must step SlideEase");
@@ -314,7 +314,7 @@ mod animation_step_tests {
             assert!(!world.resource::<AnimationStep>().is_ready());
             schedule.run(&mut world);
 
-            let slide_t = world.get::<SlideEase>(slide_entity).unwrap().0.t();
+            let slide_t = world.get::<SlideEase>(slide_entity).unwrap().ease.t();
             let pos_t = world.get::<PositionEase>(move_entity).unwrap().0.t();
             let size_t = world.get::<SizeEase>(move_entity).unwrap().0.t();
             assert_eq!(slide_t, 0.0, "skipped pass must hold SlideEase");
