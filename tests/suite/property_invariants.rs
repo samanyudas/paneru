@@ -2052,7 +2052,7 @@ fn setup_stacked_left_of_maximized_harness() -> (TestHarness, IRect) {
     let config: Config = (
         MainOptions {
             animation_speed: Some(0.2),
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             focus_follows_mouse: Some(false),
             ..MainOptions::default()
         },
@@ -2286,7 +2286,7 @@ fn setup_three_stacked_left_of_maximized_harness() -> (TestHarness, IRect) {
     let config: Config = (
         MainOptions {
             animation_speed: Some(0.2),
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             focus_follows_mouse: Some(false),
             ..MainOptions::default()
         },
@@ -2691,7 +2691,7 @@ fn bug_repro_same_pass_widening_preserves_cross_display_move() {
     let config: Config = (
         MainOptions {
             animation_speed: Some(0.2),
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             focus_follows_mouse: Some(false),
             ..MainOptions::default()
         },
@@ -3265,7 +3265,7 @@ fn build_two_display_harness(restored: Option<crate::ecs::state::PaneruState>) -
     let config: Config = (
         MainOptions {
             animation_speed: Some(1000.0),
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             focus_follows_mouse: Some(false),
             ..MainOptions::default()
         },
@@ -4330,7 +4330,7 @@ fn prop_cover_morph_config() -> Config {
             slide_window_pictures: Some(true),
             animation_speed: Some(14.0),
             preset_column_widths: vec![0.5, 0.75, 1.0],
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             focus_follows_mouse: Some(false),
             ..MainOptions::default()
         },

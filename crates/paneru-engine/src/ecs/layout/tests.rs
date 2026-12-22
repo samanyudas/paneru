@@ -1981,7 +1981,7 @@ fn test_scrolling_with_ease(position: f64, settle: f64, ease: crate::ecs::Settle
 fn test_compensate_left_removal_preserves_and_retargets_settle_ease() {
     let config: Config = (
         crate::config::MainOptions {
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             animation_speed: Some(14.0),
             ..Default::default()
         },
@@ -1992,6 +1992,7 @@ fn test_compensate_left_removal_preserves_and_retargets_settle_ease() {
         removed_width: 400,
         shift_settle: true,
         has_manual_offset: false,
+        display_bounds: IRect::new(0, 0, 1920, 1080),
         viewport_min_x: 0,
     };
 
@@ -2059,6 +2060,52 @@ fn test_compensate_left_removal_preserves_and_retargets_settle_ease() {
     assert_eq!(scrolling.settle, Some(0.0));
     assert_eq!(ease.start, 1.0);
     assert_eq!(ease.flick, None);
+}
+
+#[test]
+fn test_compensate_left_removal_wide_mode_depends_on_display_aspect_ratio() {
+    let config: Config = (
+        crate::config::MainOptions {
+            auto_center: Some(crate::config::AutoCenter::Wide),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    // Narrow 16:10 display (2048x1332): clamps rightward shift to viewport_min_x.
+    let mut narrow_pos = Position(Origin::new(-200, 0));
+    compensate_left_removal(
+        LeftRemovalShift {
+            removed_width: 500,
+            shift_settle: true,
+            has_manual_offset: false,
+            display_bounds: IRect::new(0, 0, 2048, 1332),
+            viewport_min_x: 0,
+        },
+        &mut narrow_pos,
+        None,
+        None,
+        &config,
+    );
+    assert_eq!(narrow_pos.0.x, 0);
+
+    // Wide 21:9 display (3440x1440): leaves centered strip unclamped.
+    let mut wide_pos = Position(Origin::new(-200, 0));
+    compensate_left_removal(
+        LeftRemovalShift {
+            removed_width: 500,
+            shift_settle: true,
+            has_manual_offset: false,
+            display_bounds: IRect::new(0, 0, 3440, 1440),
+            viewport_min_x: 0,
+        },
+        &mut wide_pos,
+        None,
+        None,
+        &config,
+    );
+    assert_eq!(wide_pos.0.x, 300);
 }
 
 #[test]

@@ -24,7 +24,7 @@ use crate::ecs::PreLaunchFrame;
 fn test_auto_center_keeps_new_focus_centered_during_strip_animation() {
     let config: Config = (
         MainOptions {
-            auto_center: Some(true),
+            auto_center: Some(crate::config::AutoCenter::Always),
             animation_speed: Some(8.0),
             ..Default::default()
         },
@@ -2303,7 +2303,7 @@ fn test_reshuffle_leftmost_pins_strip_to_left_edge_with_stale_frame() {
 
     let config: Config = (
         MainOptions {
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             animation_speed: Some(30.0),
             continuous_swipe: Some(false),
             ..Default::default()
@@ -2396,7 +2396,7 @@ fn test_stack_unstack_brings_focused_window_into_view() {
     let config: Config = (
         MainOptions {
             focus_follows_mouse: Some(false),
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             animation_speed: Some(10000.0),
             swipe_gesture_fingers: Some(3),
             ..Default::default()
@@ -2723,7 +2723,7 @@ fn a_focused_window_its_app_did_not_answer_for_is_found_at_its_next_focus() {
 fn manual_offset_config() -> Config {
     (
         MainOptions {
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             continuous_swipe: Some(false),
             animation_speed: Some(10000.0),
             swipe_gesture_fingers: Some(3),
@@ -3998,7 +3998,7 @@ fn swipe_ignores_stale_entity_at_strip_end() {
         MainOptions {
             swipe_gesture_fingers: Some(3),
             continuous_swipe: Some(true),
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             ..Default::default()
         },
         vec![],
@@ -4580,7 +4580,7 @@ index = 0
 fn test_removal_before_focus_during_settle_to_earlier_column_keeps_destination_target() {
     let config: Config = (
         MainOptions {
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             animation_speed: Some(8.0),
             ..Default::default()
         },
@@ -4685,7 +4685,7 @@ fn test_removal_before_focus_during_settle_to_earlier_column_keeps_destination_t
 fn test_parked_strip_with_previous_position_skips_reshuffle_until_unparked() {
     let config: Config = (
         MainOptions {
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             ..Default::default()
         },
         vec![],

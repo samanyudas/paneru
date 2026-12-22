@@ -37,9 +37,9 @@ use crate::ecs::params::{ActiveDisplay, GlobalState, WindowCtx, Windows};
 use crate::ecs::scroll::{PageGestureState, PageInFlight};
 use crate::ecs::workspace::RestoreFocusMarker;
 use crate::ecs::{
-    ActiveWorkspaceMarker, Bounds, LayoutPosition, Position, RaiseWindow, RefreshWindowSizeOnFocus,
-    RepositionMarker, ReshuffleAroundMarker, ResizeMarker, Scrolling, SendMessageTrigger,
-    SpawnCommandsExt, StrayFocusEvent,
+    ActiveWorkspaceMarker, Bounds, DockPosition, LayoutPosition, Position, RaiseWindow,
+    RefreshWindowSizeOnFocus, RepositionMarker, ReshuffleAroundMarker, ResizeMarker, Scrolling,
+    SendMessageTrigger, SpawnCommandsExt, StrayFocusEvent,
 };
 use crate::events::Event;
 use crate::manager::{Application, Display, Window, WindowManager};
@@ -970,13 +970,24 @@ struct AutocenterGuards<'w, 's> {
     restored: Query<'w, 's, &'static RestoreFocusMarker>,
 }
 
+type AutocenterStrips<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static LayoutStrip,
+        &'static ChildOf,
+        Option<&'static RepositionMarker>,
+        Option<&'static Scrolling>,
+    ),
+>;
+
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn autocenter_window_on_focus(
     focused: Single<(Entity, Has<PointerFollowsFocus>), Added<FocusedMarker>>,
     guards: AutocenterGuards,
-    strips: Query<(Option<&RepositionMarker>, Option<&Scrolling>), With<LayoutStrip>>,
+    strips: AutocenterStrips,
+    displays: Query<(&Display, Option<&DockPosition>)>,
     global_state: GlobalState,
-    active_display: ActiveDisplay,
     mut ctx: WindowCtx,
 ) {
     let (entity, from_command) = *focused;
@@ -1023,28 +1034,41 @@ fn autocenter_window_on_focus(
     {
         return;
     }
-    if active_display.active_strip().tabbed(entity) {
+    // Resolve the strip and display that own `entity` rather than
+    // `ActiveDisplay`: cross-display focus commands insert `FocusedMarker`
+    // before `ActiveDisplayMarker` moves to the destination display.
+    let Some((strip, child, moving, scrolling)) = strips
+        .iter()
+        .find(|(strip, _, _, _)| strip.contains(entity))
+    else {
+        return;
+    };
+    if strip.tabbed(entity) {
         return;
     }
     // A settling swipe already chose where the strip stops, measured against
     // where it is going rather than where it is mid-glide.
-    let (moving, scrolling) = strips
-        .get(active_display.active_strip_entity())
-        .unwrap_or_default();
     if scrolling.is_some_and(|scrolling| scrolling.settle.is_some()) {
         ctx.commands.ensure_visible(entity);
         return;
     }
-    if ctx.config.auto_center()
+    let Ok((display, dock)) = displays.get(child.parent()) else {
+        return;
+    };
+    let display_bounds = display.bounds();
+    let viewport = display.actual_display_bounds(dock, &ctx.config);
+    let auto_center = ctx.config.auto_center_for(display_bounds);
+    if auto_center
         && let Some((_, _, None)) = ctx.windows.get_managed(entity)
         && let Some(size) = ctx.windows.size(entity)
         && let Some(mut origin) = ctx.windows.origin(entity)
     {
-        let center = active_display.bounds().center();
+        let center = display_bounds.center();
         origin.x = center.x - size.x / 2;
+        origin.x = clamp_origin_to_viewport(origin, size, viewport).x;
         ctx.commands.reposition_entity(entity, origin);
     }
-    if !ctx.config.auto_center()
+    if !auto_center
         && ctx.config.continuous_swipe()
         && let Some(target) = moving
     {
@@ -1053,7 +1077,6 @@ fn autocenter_window_on_focus(
         {
             let projected = slot.0 + target.0;
             let frame = IRect::from_corners(projected, projected + frame.size());
-            let viewport = active_display.actual_bounds(&ctx.config);
             let strip_movement =
                 (clamp_origin_to_viewport(projected, frame.size(), viewport).x - projected.x).abs();
             if crate::ecs::layout::is_mostly_visible(frame, viewport, strip_movement, &ctx.config) {
@@ -1110,7 +1133,7 @@ fn mouse_follows_focus(
         // auto-center disabled), since the strip moves before its members are
         // laid out on a following tick.
         let frame = if (restored.iter().any(|marker| marker.entity == entity)
-            || !config.auto_center())
+            || !config.auto_center_for(display.bounds()))
             && let Some(layout) = windows.layout_position(entity)
         {
             let origin = layout.0 + reposition.map_or(position.0, |target| target.0);

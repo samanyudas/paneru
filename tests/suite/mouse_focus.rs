@@ -14,7 +14,7 @@ use super::*;
 fn mouse_focus_resumes_after_slide_without_intermediate_mouse_events() {
     let config: Config = (
         MainOptions {
-            auto_center: Some(true),
+            auto_center: Some(crate::config::AutoCenter::Always),
             focus_follows_mouse: Some(true),
             animation_speed: Some(30.0),
             ..Default::default()
@@ -76,7 +76,7 @@ fn keyboard_focus_survives_mouse_movement_during_slide() {
             let previous = 1;
             let config: Config = (
                 MainOptions {
-                    auto_center: Some(auto_center),
+                    auto_center: Some(auto_center.into()),
                     mouse_follows_focus: Some(mouse_follows_focus),
                     focus_follows_mouse: Some(true),
                     animation_speed: Some(12.0),
@@ -165,7 +165,7 @@ fn keyboard_focus_warps_mouse_to_centered_window() {
     for speed in [12.0, 30.0] {
         let config: Config = (
             MainOptions {
-                auto_center: Some(true),
+                auto_center: Some(crate::config::AutoCenter::Always),
                 mouse_follows_focus: Some(true),
                 focus_follows_mouse: Some(false),
                 animation_speed: Some(speed),
@@ -217,7 +217,7 @@ fn keyboard_focus_warps_mouse_without_auto_center() {
     for speed in [12.0, 30.0] {
         let config: Config = (
             MainOptions {
-                auto_center: Some(false),
+                auto_center: Some(crate::config::AutoCenter::Off),
                 mouse_follows_focus: Some(true),
                 focus_follows_mouse: Some(false),
                 animation_speed: Some(speed),
@@ -272,7 +272,7 @@ fn keyboard_focus_warps_mouse_without_auto_center() {
 fn keyboard_focus_does_not_warp_mouse_when_disabled() {
     let config: Config = (
         MainOptions {
-            auto_center: Some(true),
+            auto_center: Some(crate::config::AutoCenter::Always),
             mouse_follows_focus: Some(false),
             focus_follows_mouse: Some(false),
             animation_speed: Some(30.0),
@@ -305,7 +305,7 @@ fn keyboard_focus_does_not_warp_mouse_when_disabled() {
 fn assert_outside_focus_keeps_pointer(click: bool, rest: fn(&Window, &Window) -> Origin) {
     let config: Config = (
         MainOptions {
-            auto_center: Some(true),
+            auto_center: Some(crate::config::AutoCenter::Always),
             mouse_follows_focus: Some(true),
             focus_follows_mouse: Some(false),
             animation_speed: Some(30.0),
@@ -393,7 +393,7 @@ fn window_center_warps_mouse_only_when_it_follows_focus() {
     for follows in [false, true] {
         let config: Config = (
             MainOptions {
-                auto_center: Some(false),
+                auto_center: Some(crate::config::AutoCenter::Off),
                 mouse_follows_focus: Some(follows),
                 focus_follows_mouse: Some(false),
                 animation_speed: Some(30.0),
@@ -434,7 +434,7 @@ fn clicking_already_focused_window_does_not_recenter_strip() {
 
     let config: Config = (
         MainOptions {
-            auto_center: Some(true),
+            auto_center: Some(crate::config::AutoCenter::Always),
             focus_follows_mouse: Some(true),
             ..Default::default()
         },
@@ -515,7 +515,7 @@ fn clicking_partially_offscreen_focused_window_brings_it_into_view() {
 
     let config: Config = (
         MainOptions {
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             window_hidden_ratio: Some(0.1),
             ..Default::default()
         },
@@ -589,7 +589,7 @@ fn focus_follows_mouse_uses_final_sample_of_a_move_burst() {
     let config: Config = (
         MainOptions {
             focus_follows_mouse: Some(true),
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             ..Default::default()
         },
         vec![],
@@ -690,7 +690,7 @@ fn dragging_from_partially_offscreen_window_into_neighbor_does_not_scroll_on_rel
 
     let config: Config = (
         MainOptions {
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             window_hidden_ratio: Some(0.1),
             ..Default::default()
         },
@@ -786,7 +786,7 @@ fn dragging_out_of_partially_offscreen_window_suppresses_trailing_focus_scroll()
 
     let config: Config = (
         MainOptions {
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             window_hidden_ratio: Some(0.1),
             ..Default::default()
         },
@@ -894,7 +894,7 @@ fn releasing_drag_in_window_padding_does_not_scroll_back() {
 
     let config: Config = (
         MainOptions {
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             window_hidden_ratio: Some(0.1),
             ..Default::default()
         },

@@ -596,7 +596,7 @@ fn test_window_step_resize_defaults_to_five_points() {
 fn test_step_grow_then_shrink_keeps_a_fitting_strip_at_viewport_edges() {
     for focused in [0, 1] {
         let options = MainOptions {
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             continuous_swipe: Some(true),
             animation_speed: Some(10000.0),
             ..Default::default()
@@ -639,7 +639,7 @@ fn test_step_grow_then_shrink_keeps_a_fitting_strip_at_viewport_edges() {
 #[test]
 fn test_rapid_step_resize_keeps_the_right_edge_during_animation() {
     let options = MainOptions {
-        auto_center: Some(false),
+        auto_center: Some(crate::config::AutoCenter::Off),
         continuous_swipe: Some(true),
         animation_speed: Some(30.0),
         ..Default::default()
@@ -2128,7 +2128,7 @@ fn window_exists(world: &mut World, id: i32) -> bool {
 #[test]
 fn test_preset_cycle_returns_a_clamped_last_column_to_its_center() {
     let options = MainOptions {
-        auto_center: Some(false),
+        auto_center: Some(crate::config::AutoCenter::Off),
         preset_column_widths: vec![0.25, 0.5, 0.75],
         ..Default::default()
     };
@@ -2156,7 +2156,7 @@ fn test_preset_cycle_returns_a_clamped_last_column_to_its_center() {
 
 fn clamped_last_column_harness(animation_speed: Option<f64>) -> TestHarness {
     let options = MainOptions {
-        auto_center: Some(false),
+        auto_center: Some(crate::config::AutoCenter::Off),
         preset_column_widths: vec![0.25, 0.5, 0.75],
         animation_speed,
         ..Default::default()
@@ -2243,7 +2243,7 @@ fn test_a_refused_width_keeps_the_run_center() {
 #[test]
 fn test_a_mouse_resize_gesture_ends_the_width_run() {
     let options = MainOptions {
-        auto_center: Some(false),
+        auto_center: Some(crate::config::AutoCenter::Off),
         preset_column_widths: vec![0.25, 0.5, 0.75],
         mouse_resize_modifier: Some(crate::platform::Modifiers::ALT),
         ..Default::default()
@@ -2289,7 +2289,7 @@ fn test_refused_width_settles_left_right_and_center() {
         (0.45, Direction::Last, false, 400, 491),
     ] {
         let options = MainOptions {
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             ..Default::default()
         };
         let mut params = WindowParams::new(".*", None);
@@ -3184,7 +3184,7 @@ fn balance_harness(count: i32, auto_center: bool) -> TestHarness {
     balance_harness_with(
         count,
         MainOptions {
-            auto_center: Some(auto_center),
+            auto_center: Some(auto_center.into()),
             ..Default::default()
         },
     )
@@ -3304,7 +3304,7 @@ fn balance_pins_a_strip_that_now_fits_to_the_left_edge() {
     let mut h = balance_harness_with(
         3,
         MainOptions {
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             continuous_swipe: Some(false),
             ..Default::default()
         },
@@ -3561,7 +3561,7 @@ fn test_closing_window_left_of_focus_preserves_auto_center() {
     let mut half = WindowParams::new(".*", None);
     half.width = Some(InitialWindowWidth::Ratio(0.5));
     let options = MainOptions {
-        auto_center: Some(true),
+        auto_center: Some(crate::config::AutoCenter::Always),
         ..MainOptions::default()
     };
     let config: Config = (options, vec![half]).into();

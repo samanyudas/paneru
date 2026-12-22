@@ -1004,13 +1004,15 @@ pub(super) fn swiping_timeout(
             // `settle_strip` owns the strip from here, active or not, and
             // focus goes to the column it lands on, not to whatever slid
             // under the pointer.
-            if settles(&config, scroll.input, fullscreen) || awaits_cover(entity, &scroll, &moves) {
+            let view = viewports(child, &displays, &config);
+            if view.is_some_and(|(bounds, _)| settles(&config, scroll.input, fullscreen, bounds))
+                || awaits_cover(entity, &scroll, &moves)
+            {
                 continue;
             }
 
             // A strip whose display is gone has nowhere to glide.
-            let viewport_width = viewports(child, &displays, &config)
-                .map_or(0.0, |(bounds, _)| f64::from(bounds.width()));
+            let viewport_width = view.map_or(0.0, |(bounds, _)| f64::from(bounds.width()));
             if scroll.velocity.abs() * dt * viewport_width < MIN_VELOCITY_PX
                 && let Ok(mut entity_commands) = commands.get_entity(entity)
             {
@@ -1114,17 +1116,20 @@ fn apply_snap_force(
     const CENTER_MAGNETIC_FORCE: f64 = 10.0;
     const SNAP_DISPLAY_RATIO: f64 = 0.45;
 
-    if !config.auto_center() {
+    if config.auto_center_mode() == crate::config::AutoCenter::Off {
         return;
     }
 
     for (entity, strip, child, fullscreen, position, mut scroll) in strips {
-        if awaits_cover(entity, &scroll, &moves) || settles(&config, scroll.input, fullscreen) {
+        if awaits_cover(entity, &scroll, &moves) {
             continue;
         }
-        let Some((_, viewport)) = viewports(child, &displays, &config) else {
+        let Some((bounds, viewport)) = viewports(child, &displays, &config) else {
             continue;
         };
+        if !config.auto_center_for(bounds) || settles(&config, scroll.input, fullscreen, bounds) {
+            continue;
+        }
         let viewport_center = viewport.center().x;
         let snap_threshold = SNAP_DISPLAY_RATIO * f64::from(viewport.width());
 
@@ -1161,12 +1166,13 @@ fn apply_snap_force(
     }
 }
 
-/// Whether `input` ends by settling on a column. With `auto_center` off,
-/// every non-fullscreen swipe or wheel scroll settles. With `auto_center` on,
-/// continuous swipes keep upstream's centering snap, while window-landing
-/// swipes still step and settle one column at a time.
-fn settles(config: &Config, input: ScrollInput, fullscreen: bool) -> bool {
-    !fullscreen && (!config.auto_center() || lands_on_window(config, input))
+/// Whether `input` ends by settling on a column on `display_bounds`. With
+/// `auto_center` off for that display, every non-fullscreen swipe or wheel
+/// scroll settles. With `auto_center` active on that display, continuous swipes
+/// keep upstream's centering snap, while window-landing swipes still step and
+/// settle one column at a time.
+fn settles(config: &Config, input: ScrollInput, fullscreen: bool, display_bounds: IRect) -> bool {
+    !fullscreen && (!config.auto_center_for(display_bounds) || lands_on_window(config, input))
 }
 
 /// Where a strip comes to rest without momentum: back to where the swipe
@@ -1179,7 +1185,7 @@ fn resting_offset(
     (bounds, viewport): (IRect, IRect),
     config: &Config,
 ) -> Option<i32> {
-    let center = config.auto_center() && lands_on_window(config, scroll.input);
+    let center = config.auto_center_for(bounds) && lands_on_window(config, scroll.input);
     if !center && let Some(fitted) = fitted_offsets(strip, windows, viewport) {
         return Some(round_px(scroll.anchor.clamp(fitted.0, fitted.1)));
     }
@@ -1548,9 +1554,8 @@ fn resolve_settle_target(
     if let Some(target) = scroll.settle {
         return Some(target);
     }
-    if !env.config.auto_center()
-        && let Some(fitted) = fitted_offsets(strip, &env.windows, viewport)
-    {
+    let auto_center = env.config.auto_center_for(bounds);
+    if !auto_center && let Some(fitted) = fitted_offsets(strip, &env.windows, viewport) {
         // Start from where the resisting strip shows, not the raw fingers.
         scroll.position = f64::from(position_x);
         scroll.velocity = 0.0;
@@ -1588,7 +1593,7 @@ fn resolve_settle_target(
             strip,
             &env.windows,
             (bounds, viewport),
-            env.config.auto_center(),
+            auto_center,
         )
     })?;
     let target = f64::from(target);
@@ -1623,7 +1628,7 @@ fn settle_strip(
     mut commands: Commands,
 ) {
     for (entity, strip, child, fullscreen, mut position, mut scroll, repositioning) in strips {
-        if !settles(&env.config, scroll.input, fullscreen) || scroll.is_user_swiping {
+        if scroll.is_user_swiping {
             continue;
         }
         let finish = |commands: &mut Commands| {
@@ -1636,15 +1641,20 @@ fn settle_strip(
         if awaits_cover(entity, &scroll, &env.moves) {
             continue;
         }
+        // A strip whose display is gone has nowhere to settle.
+        let Some((bounds, viewport)) = viewports(child, &env.displays, &env.config) else {
+            if !fullscreen {
+                finish(&mut commands);
+            }
+            continue;
+        };
+        if !settles(&env.config, scroll.input, fullscreen, bounds) {
+            continue;
+        }
         if repositioning {
             finish(&mut commands);
             continue;
         }
-        // A strip whose display is gone has nowhere to settle.
-        let Some((bounds, viewport)) = viewports(child, &env.displays, &env.config) else {
-            finish(&mut commands);
-            continue;
-        };
 
         let travel_width = f64::from(bounds.width());
         let viewport_width = f64::from(viewport.width());
@@ -1964,16 +1974,17 @@ fn landing_detents(
     mut haptics: MessageWriter<PageHapticRequest>,
 ) {
     for (_, strip, child, fullscreen, position, mut scroll) in strips {
-        if !scroll.is_user_swiping
-            || !lands_on_window(&config, scroll.input)
-            || !settles(&config, scroll.input, fullscreen)
-        {
+        if !scroll.is_user_swiping || !lands_on_window(&config, scroll.input) {
             continue;
         }
         let Some((bounds, viewport)) = viewports(child, &displays, &config) else {
             continue;
         };
-        if !config.auto_center() && fitted_offsets(strip, &windows, viewport).is_some() {
+        if !settles(&config, scroll.input, fullscreen, bounds) {
+            continue;
+        }
+        let auto_center = config.auto_center_for(bounds);
+        if !auto_center && fitted_offsets(strip, &windows, viewport).is_some() {
             continue;
         }
         // The raw finger travel, as at release, not the resisted strip.
@@ -1985,7 +1996,7 @@ fn landing_detents(
                 strip,
                 &windows,
                 (bounds, viewport),
-                config.auto_center(),
+                auto_center,
             )
             .and_then(|(column, _)| live_column_anchor(&column, &windows))
             .map(|(entity, _, _)| entity)
@@ -2041,7 +2052,7 @@ fn scrolling_integrator(
         // velocity only decides a flick, never adds travel of its own.
         if scroll.is_user_swiping
             && lands_on_window(&config, scroll.input)
-            && settles(&config, scroll.input, fullscreen)
+            && settles(&config, scroll.input, fullscreen, bounds)
         {
             continue;
         }
@@ -2066,7 +2077,7 @@ fn apply_scrolling_constraints(
         let Some((bounds, viewport)) = viewports(child, &displays, &config) else {
             continue;
         };
-        let settling = settles(&config, scroll.input, fullscreen);
+        let settling = settles(&config, scroll.input, fullscreen, bounds);
         constrain(
             strip,
             &mut position,
@@ -2090,11 +2101,12 @@ fn constrain(
     windows: &Windows,
     config: &Config,
 ) {
+    let auto_center = config.auto_center_for(bounds);
     let caught = std::mem::take(&mut scroll.caught);
     let width = f64::from(viewport.width());
     if scroll.is_user_swiping
         && settling
-        && !config.auto_center()
+        && !auto_center
         && let Some(fitted) = fitted_offsets(strip, windows, viewport)
     {
         // Keep the raw finger position in `scroll.position`, so the stretch
@@ -2131,7 +2143,7 @@ fn constrain(
                 strip,
                 windows,
                 (bounds, viewport),
-                config.auto_center(),
+                auto_center,
             )
             .map(|(_, offset)| f64::from(offset))
         };
@@ -2202,7 +2214,8 @@ fn constrain_settle_bounds(
     windows: &Windows,
     config: &Config,
 ) -> bool {
-    let settle_bounds = if config.auto_center() {
+    let auto_center = config.auto_center_for(bounds);
+    let settle_bounds = if auto_center {
         centered_settle_range(strip, windows, bounds, viewport)
     } else {
         fitted_offsets(strip, windows, viewport)
@@ -2246,7 +2259,7 @@ fn constrain_settle_bounds(
             scroll.slope = if held { 0.0 } else { 1.0 };
             return true;
         }
-        if config.auto_center() {
+        if auto_center {
             position.x = round_px(scroll.position);
             scroll.slope = 1.0;
             return true;

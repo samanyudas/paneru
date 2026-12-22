@@ -900,7 +900,7 @@ fn test_exit_keeps_hidden_windows_on_their_display() {
 fn test_center_survives_display_round_trip() {
     let config: Config = (
         MainOptions {
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             continuous_swipe: Some(false),
             animation_speed: Some(10000.0),
             ..Default::default()
@@ -1654,7 +1654,7 @@ fn exit_cleanup_keeps_a_moved_window_on_its_current_display() {
 fn assert_display_round_trip_refits_source_strip(continuous_swipe: bool) {
     let harness = display_round_trip_harness(
         MainOptions {
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             continuous_swipe: Some(continuous_swipe),
             ..Default::default()
         },
@@ -1769,7 +1769,7 @@ fn source_frames(harness: &TestHarness) -> [IRect; 3] {
 fn test_move_to_display_right_aligns_overflowing_arrival_after_width_adaptation() {
     let mut harness = source_strip_after_arrival(
         MainOptions {
-            auto_center: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
             ..Default::default()
         },
         0,
@@ -1889,7 +1889,7 @@ fn test_arrival_keeps_all_fit_and_auto_center_placement() {
     for (auto_center, middle_width) in [(false, 200), (true, 890)] {
         let mut harness = source_strip_after_arrival(
             MainOptions {
-                auto_center: Some(auto_center),
+                auto_center: Some(auto_center.into()),
                 ..Default::default()
             },
             0,
@@ -2103,7 +2103,7 @@ fn test_source_refit_preserves_overflow_and_auto_center_anchoring() {
     for (auto_center, middle_width) in [(false, 1400), (true, 890)] {
         let mut harness = source_strip_after_arrival(
             MainOptions {
-                auto_center: Some(auto_center),
+                auto_center: Some(auto_center.into()),
                 ..Default::default()
             },
             0,

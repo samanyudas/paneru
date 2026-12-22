@@ -435,15 +435,20 @@ fn compensate_refused_column_width(world: &mut World, entity: Entity, delta: i32
     else {
         return;
     };
-    let Some(viewport_min_x) = world.get::<Display>(parent_display).map(|display| {
-        display
-            .actual_display_bounds(
-                world.get::<DockPosition>(parent_display),
-                world.resource::<Config>(),
+    let Some((display_bounds, viewport_min_x)) =
+        world.get::<Display>(parent_display).map(|display| {
+            (
+                display.bounds(),
+                display
+                    .actual_display_bounds(
+                        world.get::<DockPosition>(parent_display),
+                        world.resource::<Config>(),
+                    )
+                    .min
+                    .x,
             )
-            .min
-            .x
-    }) else {
+        })
+    else {
         return;
     };
 
@@ -461,8 +466,8 @@ fn compensate_refused_column_width(world: &mut World, entity: Entity, delta: i32
             let shift_current = focused
                 .and_then(|focused| strip.index_of(focused).ok())
                 .is_some_and(|focused_idx| col_idx < focused_idx);
-            let clamp_rightward =
-                (!config.auto_center() && !has_manual_offset).then_some(viewport_min_x);
+            let clamp_rightward = (!config.auto_center_for(display_bounds) && !has_manual_offset)
+                .then_some(viewport_min_x);
             crate::ecs::scroll::absorb_column_delta(
                 strip,
                 crate::ecs::scroll::ColumnDelta {

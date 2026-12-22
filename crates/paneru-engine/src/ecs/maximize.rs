@@ -457,7 +457,7 @@ fn toggle_maximize(
             frame,
             strip_entity,
             &mut strip,
-            viewport,
+            (display.bounds(), viewport),
             &config,
             &mut commands,
         );
@@ -552,7 +552,7 @@ fn toggle_tiled(
     frame: IRect,
     strip_entity: Entity,
     strip: &mut LayoutStrip,
-    viewport: IRect,
+    (display_bounds, viewport): (IRect, IRect),
     config: &Config,
     commands: &mut Commands,
 ) {
@@ -579,7 +579,7 @@ fn toggle_tiled(
             viewport,
             index == Some(0),
             index.is_some_and(|index| index + 1 == strip.len()),
-            config.auto_center(),
+            config.auto_center_for(display_bounds),
         );
         let before = Before::new(
             ViewportShare::of(frame.width(), viewport.width()),

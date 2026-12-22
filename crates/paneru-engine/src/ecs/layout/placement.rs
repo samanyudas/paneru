@@ -262,6 +262,7 @@ pub(crate) struct LeftRemovalShift {
     pub removed_width: i32,
     pub shift_settle: bool,
     pub has_manual_offset: bool,
+    pub display_bounds: IRect,
     pub viewport_min_x: i32,
 }
 
@@ -278,7 +279,7 @@ pub(crate) fn compensate_left_removal(
     scrolling: Option<&mut Scrolling>,
     config: &Config,
 ) {
-    let clamp_left = !config.auto_center() && !shift.has_manual_offset;
+    let clamp_left = !config.auto_center_for(shift.display_bounds) && !shift.has_manual_offset;
     position.0.x = shift_origin_after_left_removal(
         position.0.x,
         shift.removed_width,
@@ -357,10 +358,15 @@ impl RemovableStripItem<'_, '_> {
         if let Some((removed_idx, removed_width)) =
             remove_left_column_width(&mut self.strip, entity, effective_focused, windows)
             && let Some(position) = self.position.as_deref_mut()
-            && let Some(viewport_min_x) = self
+            && let Some((display_bounds, viewport_min_x)) = self
                 .child_of
                 .and_then(|parent| displays.get(parent.parent()).ok())
-                .map(|(display, dock)| display.actual_display_bounds(dock, config).min.x)
+                .map(|(display, dock)| {
+                    (
+                        display.bounds(),
+                        display.actual_display_bounds(dock, config).min.x,
+                    )
+                })
         {
             // A pending settle whose destination column sits before the removed
             // column did not shift in slot coordinates; keep its target and
@@ -376,6 +382,7 @@ impl RemovableStripItem<'_, '_> {
                     removed_width,
                     shift_settle,
                     has_manual_offset: self.has_manual_offset,
+                    display_bounds,
                     viewport_min_x,
                 },
                 position,
@@ -1208,6 +1215,7 @@ fn compute_reshuffled_origin(
     let projected_frame = IRect::from_corners(projected_min, projected_min + size);
     let display_bounds = ctx.display_bounds;
 
+    let auto_center = config.auto_center_for(ctx.raw_display_bounds);
     let mut desired_min = if input.arrival.is_some() {
         input.frame.min
     } else {
@@ -1215,7 +1223,7 @@ fn compute_reshuffled_origin(
     };
     if let Some(run) = input.width_run {
         desired_min.x = anchored_origin(run.anchor, input.frame, size, display_bounds).x;
-    } else if config.auto_center() && !input.refit && input.arrival.is_none() {
+    } else if auto_center && !input.refit && input.arrival.is_none() {
         desired_min.x = ctx.raw_display_bounds.center().x - size.x / 2;
     } else if resizing
         && !input.refit
@@ -1227,7 +1235,7 @@ fn compute_reshuffled_origin(
     let clamped_min = clamp_origin_to_viewport(desired_min, size, display_bounds);
     let mut strip_position = (clamped_min - input.slot).with_y(display_bounds.min.y);
 
-    if !config.auto_center()
+    if !auto_center
         && (!config.continuous_swipe()
             || input.arrival.is_some_and(|arrival| {
                 arrival.destination == ctx.strip_entity && arrival.at_crossed_edge
@@ -1242,7 +1250,7 @@ fn compute_reshuffled_origin(
         };
     }
 
-    let refitted_x = if input.refit && !config.auto_center() {
+    let refitted_x = if input.refit && !auto_center {
         content.and_then(|range| {
             let target = if config.continuous_swipe() {
                 ctx.strip_target.x
@@ -1310,7 +1318,7 @@ pub(in crate::ecs) fn reshuffle_layout_strip(
         };
         let content = strip_content_range(ctx.strip, &windows);
         if arrival.is_some_and(|arrival| arrival.destination == ctx.strip_entity)
-            && !config.auto_center()
+            && !config.auto_center_for(ctx.raw_display_bounds)
             && ctx
                 .strip
                 .last()

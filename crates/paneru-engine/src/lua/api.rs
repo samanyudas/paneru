@@ -726,7 +726,12 @@ fn main_options_to_lua(lua: &Lua, config: &Config) -> mlua::Result<Table> {
     options.set("preset_column_widths", config.preset_column_widths())?;
     options.set("preset_stack_heights", config.preset_stack_heights())?;
     options.set("animation_speed", *animation_speed)?;
-    options.set("auto_center", config.auto_center())?;
+    let auto_center = match config.auto_center_mode() {
+        crate::config::AutoCenter::Off => false.into_lua(lua)?,
+        crate::config::AutoCenter::Wide => "wide".into_lua(lua)?,
+        crate::config::AutoCenter::Always => true.into_lua(lua)?,
+    };
+    options.set("auto_center", auto_center)?;
     options.set("sliver_height", config.sliver_height())?;
     options.set("sliver_width", config.sliver_width())?;
     populate_main_options_behavior(lua, config, &options)?;
