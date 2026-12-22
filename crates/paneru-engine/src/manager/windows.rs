@@ -44,11 +44,20 @@ use crate::util::{AXUIAttributes, AXUIWrapper, MacResult};
 static ENHANCED_UI_STATES: LazyLock<Mutex<HashMap<Pid, Arc<Mutex<EnhancedUiState>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// How long an observed-off `AXEnhancedUserInterface` flag is trusted before
-/// re-reading. Chromium-based browsers can turn it on mid-session when an
-/// assistive client connects; only `kAXErrorAttributeUnsupported` is cached
-/// permanently.
-const ENHANCED_UI_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// How long an unanswered `AXEnhancedUserInterface` read or write
+/// (`kAXErrorCannotComplete`) suppresses rechecks so an unresponsive app does
+/// not stall every write for the full AX timeout. Only
+/// `kAXErrorAttributeUnsupported` is cached permanently.
+const ENHANCED_UI_UNANSWERED_BACKOFF: Duration = Duration::from_secs(1);
+
+/// If an `AXEnhancedUserInterface` read waited longer than this, the app's
+/// main thread was busy and an external accessibility tool may have queued a
+/// write behind our read in the app's Mach port. Re-checking once the queue
+/// drains narrows that TOCTOU window before sending `AXPosition`/`AXSize`.
+const ENHANCED_UI_QUEUE_DRAIN_THRESHOLD: Duration = Duration::from_millis(2);
+
+/// Upper bound on reassert iterations before a single window write.
+const ENHANCED_UI_MAX_REASSERT_ATTEMPTS: usize = 4;
 
 /// What reading an app's `AXEnhancedUserInterface` attribute returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,8 +79,9 @@ struct EnhancedUiState {
     active_operations: usize,
     /// Permanently skip apps that do not implement the attribute.
     unsupported: bool,
-    /// A confirmed false value is trusted until this instant, never a read error.
-    off_until: Option<Instant>,
+    /// Back off rechecks after `kAXErrorCannotComplete` so a hung app does not
+    /// pay the AX messaging timeout on every write.
+    read_backoff_until: Option<Instant>,
     /// Retained after a failed restoration so our own false value isn't cached.
     restore_pending: bool,
 }
@@ -81,7 +91,7 @@ impl EnhancedUiState {
         &mut self,
         now: Instant,
         read_flag: impl FnOnce() -> Result<EnhancedUiFlag>,
-        disable: impl FnOnce(),
+        disable: impl FnOnce() -> Result<()>,
     ) -> Result<bool> {
         if self.unsupported {
             return Ok(false);
@@ -90,28 +100,80 @@ impl EnhancedUiState {
             self.active_operations += 1;
             return Ok(true);
         }
-        if self.off_until.is_some_and(|until| now < until) {
-            return Ok(false);
-        }
         if !self.restore_pending {
-            match read_flag()? {
-                EnhancedUiFlag::Unsupported => {
+            if self.read_backoff_until.is_some_and(|until| now < until) {
+                return Ok(false);
+            }
+            match read_flag() {
+                Ok(EnhancedUiFlag::Unsupported) => {
                     self.unsupported = true;
+                    self.read_backoff_until = None;
                     return Ok(false);
                 }
-                EnhancedUiFlag::Disabled => {
-                    self.off_until = Some(now + ENHANCED_UI_RECHECK_INTERVAL);
+                Ok(EnhancedUiFlag::Disabled) => {
+                    self.read_backoff_until = None;
                     return Ok(false);
                 }
-                EnhancedUiFlag::Enabled => self.off_until = None,
+                Ok(EnhancedUiFlag::Enabled) => {
+                    self.read_backoff_until = None;
+                }
+                Err(err) => {
+                    if matches!(err, Error::CannotComplete(_)) {
+                        self.read_backoff_until = Some(now + ENHANCED_UI_UNANSWERED_BACKOFF);
+                    }
+                    return Err(err);
+                }
             }
         }
         // AX setters can change app state before returning an error. Once a
         // write is attempted, owe a restoration even if it reports failure.
         self.restore_pending = true;
-        disable();
+        if let Err(err) = disable()
+            && matches!(err, Error::CannotComplete(_))
+        {
+            self.read_backoff_until = Some(now + ENHANCED_UI_UNANSWERED_BACKOFF);
+        }
         self.active_operations = 1;
         Ok(true)
+    }
+
+    /// Re-reads the flag while a guard is already held and disables it again if
+    /// another accessibility tool turned it back on mid-burst.
+    fn reassert(
+        &mut self,
+        now: Instant,
+        read_flag: impl FnOnce() -> Result<EnhancedUiFlag>,
+        disable: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
+        if self.unsupported || self.read_backoff_until.is_some_and(|until| now < until) {
+            return Ok(false);
+        }
+        match read_flag() {
+            Ok(EnhancedUiFlag::Unsupported) => {
+                self.unsupported = true;
+                self.read_backoff_until = None;
+                Ok(false)
+            }
+            Ok(EnhancedUiFlag::Disabled) => {
+                self.read_backoff_until = None;
+                Ok(false)
+            }
+            Ok(EnhancedUiFlag::Enabled) => {
+                self.read_backoff_until = None;
+                if let Err(err) = disable()
+                    && matches!(err, Error::CannotComplete(_))
+                {
+                    self.read_backoff_until = Some(now + ENHANCED_UI_UNANSWERED_BACKOFF);
+                }
+                Ok(true)
+            }
+            Err(err) => {
+                if matches!(err, Error::CannotComplete(_)) {
+                    self.read_backoff_until = Some(now + ENHANCED_UI_UNANSWERED_BACKOFF);
+                }
+                Err(err)
+            }
+        }
     }
 
     fn release(&mut self, restore: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -129,6 +191,37 @@ struct EnhancedUiGuard<F: FnOnce() -> Result<()>> {
     state: Arc<Mutex<EnhancedUiState>>,
     restore: Option<F>,
     pid: Pid,
+}
+
+impl<F: FnOnce() -> Result<()>> EnhancedUiGuard<F> {
+    fn reassert(
+        &self,
+        now: Instant,
+        read_flag: impl FnOnce() -> Result<EnhancedUiFlag>,
+        disable: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
+        let mut locked = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pid = self.pid;
+        let redisabled = locked.reassert(now, read_flag, || {
+            disable().inspect_err(|err| {
+                warn!(pid, "error re-disabling enhanced UI: {err}");
+            })
+        })?;
+        trace!(
+            target: "paneru::ax_diagnostics",
+            pid,
+            redisabled,
+            active_operations = locked.active_operations,
+            unsupported = locked.unsupported,
+            read_backed_off = locked.read_backoff_until.is_some(),
+            restore_pending = locked.restore_pending,
+            "rechecked enhanced UI guard"
+        );
+        Ok(redisabled)
+    }
 }
 
 impl<F: FnOnce() -> Result<()>> Drop for EnhancedUiGuard<F> {
@@ -183,12 +276,12 @@ fn acquire_enhanced_ui<F: FnOnce() -> Result<()>>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let acquired = locked.acquire(now, read_flag, || {
-        if let Err(err) = disable() {
+        disable().inspect_err(|err| {
             warn!(
                 pid,
                 "error disabling enhanced UI; retaining restoration guard: {err}"
             );
-        }
+        })
     })?;
     trace!(
         target: "paneru::ax_diagnostics",
@@ -196,7 +289,7 @@ fn acquire_enhanced_ui<F: FnOnce() -> Result<()>>(
         acquired,
         active_operations = locked.active_operations,
         unsupported = locked.unsupported,
-        off_cached = locked.off_until.is_some(),
+        read_backed_off = locked.read_backoff_until.is_some(),
         restore_pending = locked.restore_pending,
         "acquired enhanced UI guard"
     );
@@ -206,6 +299,39 @@ fn acquire_enhanced_ui<F: FnOnce() -> Result<()>>(
         restore: Some(restore),
         pid,
     }))
+}
+
+/// Turns the flag off before one window write if it is on, and leaves `guard`
+/// holding the restoration. Reads the flag again after a disable or a slow
+/// read, because another tool may have turned it on meanwhile.
+fn drive_enhanced_ui_disable<F: FnOnce() -> Result<()>>(
+    guard: &mut Option<EnhancedUiGuard<F>>,
+    state: &Arc<Mutex<EnhancedUiState>>,
+    pid: Pid,
+    mut read_flag: impl FnMut() -> Result<EnhancedUiFlag>,
+    mut disable: impl FnMut() -> Result<()>,
+    mut make_restore: impl FnMut() -> F,
+) -> Result<()> {
+    for _ in 0..ENHANCED_UI_MAX_REASSERT_ATTEMPTS {
+        let started = Instant::now();
+        let disabled = if let Some(active) = guard.as_ref() {
+            active.reassert(started, &mut read_flag, &mut disable)?
+        } else {
+            *guard = acquire_enhanced_ui(
+                state.clone(),
+                pid,
+                started,
+                &mut read_flag,
+                &mut disable,
+                make_restore(),
+            )?;
+            guard.is_some()
+        };
+        if !disabled && started.elapsed() < ENHANCED_UI_QUEUE_DRAIN_THRESHOLD {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn decode_enhanced_ui_read(ax_error: OSStatus, value: Option<bool>) -> Result<EnhancedUiFlag> {
@@ -256,7 +382,11 @@ fn verify_enhanced_ui_write(
     result
 }
 
-fn set_enhanced_ui(app_element: &CFRetained<AXUIWrapper>, enabled: bool, pid: Pid) -> Result<()> {
+fn set_enhanced_ui_raw(
+    app_element: &CFRetained<AXUIWrapper>,
+    enabled: bool,
+    pid: Pid,
+) -> Result<ax_ffi::AxResult<()>> {
     // SAFETY: `kCFBooleanTrue` and `kCFBooleanFalse` are immutable CoreFoundation singletons.
     let Some(value) = (unsafe {
         if enabled {
@@ -282,6 +412,31 @@ fn set_enhanced_ui(app_element: &CFRetained<AXUIWrapper>, enabled: bool, pid: Pi
         ax_error,
         "AXEnhancedUserInterface write"
     );
+    Ok(result)
+}
+
+/// Issues `AXUIElementSetAttributeValue` for `AXEnhancedUserInterface` without
+/// a verification readback. Used on the per-write disable path, where the next
+/// reassert iteration reads the attribute back and checks queue-drain latency.
+fn set_enhanced_ui_unverified(
+    app_element: &CFRetained<AXUIWrapper>,
+    enabled: bool,
+    pid: Pid,
+) -> Result<()> {
+    match set_enhanced_ui_raw(app_element, enabled, pid)? {
+        // Apps like Chrome apply the attribute even when returning an AX error
+        // such as -25208; only surface CannotComplete so backoff still engages.
+        Err(accessibility_sys::kAXErrorCannotComplete) => Err(ax_ffi::map_error(
+            accessibility_sys::kAXErrorCannotComplete,
+            "set AXEnhancedUserInterface",
+        )),
+        Ok(()) | Err(_) => Ok(()),
+    }
+}
+
+fn set_enhanced_ui(app_element: &CFRetained<AXUIWrapper>, enabled: bool, pid: Pid) -> Result<()> {
+    let result = set_enhanced_ui_raw(app_element, enabled, pid)?;
+    let ax_error = result.err().unwrap_or(kAXErrorSuccess);
     verify_enhanced_ui_write(
         enabled,
         result.map_err(|err| ax_ffi::map_error(err, "set AXEnhancedUserInterface")),
@@ -359,8 +514,9 @@ type RestoreEnhancedUi = Box<dyn FnOnce() -> Result<()> + Send>;
 struct AxApp {
     pid: Option<Pid>,
     app: Option<CFRetained<AXUIWrapper>>,
-    /// Held from [`WriteSink::begin`] to [`WriteSink::finish`], so the app
-    /// keeps `AXEnhancedUserInterface` off for a whole motion of writes.
+    /// Held from the first observed-on write until [`WriteSink::finish`], so
+    /// the app keeps `AXEnhancedUserInterface` off for a whole motion of writes
+    /// and gets it back once writes settle or the engine stops.
     enhanced_ui: Option<EnhancedUiGuard<RestoreEnhancedUi>>,
     /// The app did not answer a position or size write in time.
     unanswered: bool,
@@ -390,17 +546,20 @@ impl AxApp {
     /// Suppresses app-driven move/resize animations until the guard drops.
     /// With `AXEnhancedUserInterface` on, apps like Chrome, Firefox, and Zen
     /// Browser animate every move and resize, which breaks window
-    /// management. Accessibility clients such as Kindavim turn it on.
-    fn disable_enhanced_ui(&self) -> Option<EnhancedUiGuard<RestoreEnhancedUi>> {
-        let pid = self.pid?;
-        let app_element = self.app.clone()?;
-        let restore_element = app_element.clone();
-        let restore: RestoreEnhancedUi =
-            Box::new(move || set_enhanced_ui(&restore_element, true, pid));
-        acquire_enhanced_ui(
-            enhanced_ui_state(pid),
+    /// management. Accessibility clients such as Kindavim turn it on, and may
+    /// re-enable it mid-burst while the writer is still moving windows.
+    fn ensure_enhanced_ui_disabled(&mut self) {
+        let Some(pid) = self.pid else {
+            return;
+        };
+        let Some(app_element) = self.app.clone() else {
+            return;
+        };
+        let state = enhanced_ui_state(pid);
+        if let Err(err) = drive_enhanced_ui_disable(
+            &mut self.enhanced_ui,
+            &state,
             pid,
-            Instant::now(),
             || {
                 read_enhanced_ui(&app_element).inspect(|flag| {
                     trace!(
@@ -411,28 +570,30 @@ impl AxApp {
                     );
                 })
             },
-            || set_enhanced_ui(&app_element, false, pid),
-            restore,
-        )
-        .inspect_err(|err| warn!(pid, "error reading enhanced UI: {err}"))
-        .ok()
-        .flatten()
+            || set_enhanced_ui_unverified(&app_element, false, pid),
+            || {
+                let restore_element = app_element.clone();
+                Box::new(move || set_enhanced_ui(&restore_element, true, pid))
+            },
+        ) {
+            warn!(pid, "error reading enhanced UI: {err}");
+        }
     }
 }
 
 impl WriteSink for AxApp {
     type Window = AxWindow;
 
-    fn begin(&mut self) {
-        self.enhanced_ui = self.disable_enhanced_ui();
-    }
+    fn begin(&mut self) {}
 
     fn set_position(&mut self, window: &AxWindow, origin: Origin) {
+        self.ensure_enhanced_ui_disabled();
         let result = set_ax_position(&window.element, origin + window.margins.min);
         self.unanswered |= result == Err(kAXErrorCannotComplete);
     }
 
     fn set_size(&mut self, window: &AxWindow, size: Size) {
+        self.ensure_enhanced_ui_disabled();
         let result = set_ax_size(
             &window.element,
             size - window.margins.min - window.margins.max,
@@ -2215,7 +2376,7 @@ mod tests {
         let state = state.lock().unwrap();
         assert_eq!(state.active_operations, 0);
         assert!(!state.unsupported);
-        assert!(state.off_until.is_none());
+        assert!(state.read_backoff_until.is_none());
         assert!(!state.restore_pending);
     }
 
@@ -2297,7 +2458,7 @@ mod tests {
     }
 
     #[test]
-    fn enhanced_ui_disabled_is_cached_briefly_then_rechecked() {
+    fn enhanced_ui_disabled_is_rechecked_immediately_without_ttl_blind_spot() {
         let state = Arc::new(Mutex::new(EnhancedUiState::default()));
         let t0 = Instant::now();
         let guard = acquire_enhanced_ui(
@@ -2311,24 +2472,13 @@ mod tests {
         .unwrap();
         assert!(guard.is_none());
 
-        // Within the 5s recheck window, skip the AX read.
-        let guard = acquire_enhanced_ui(
-            state.clone(),
-            1,
-            t0 + Duration::from_secs(1),
-            || panic!("must use cached false within recheck interval"),
-            || panic!("cached false must not be disabled"),
-            || panic!("cached false must not be restored"),
-        )
-        .unwrap();
-        assert!(guard.is_none());
-
-        // After the 5s recheck window expires, re-read and detect a mid-session enable.
+        // Even 100 ms later (well within the old 5s TTL), a mid-session enable
+        // is detected and disabled immediately.
         let restorations = AtomicUsize::new(0);
         let guard = acquire_enhanced_ui(
             state.clone(),
             1,
-            t0 + ENHANCED_UI_RECHECK_INTERVAL,
+            t0 + Duration::from_millis(100),
             || Ok(EnhancedUiFlag::Enabled),
             || Ok(()),
             || {
@@ -2342,8 +2492,394 @@ mod tests {
         assert_eq!(restorations.load(Ordering::Relaxed), 1);
         let state = state.lock().unwrap();
         assert!(!state.unsupported);
-        assert!(state.off_until.is_none());
+        assert!(state.read_backoff_until.is_none());
         assert_eq!(state.active_operations, 0);
+    }
+
+    #[test]
+    fn enhanced_ui_cannot_complete_backs_off_then_retries() {
+        let state = Arc::new(Mutex::new(EnhancedUiState::default()));
+        let t0 = Instant::now();
+        let err = acquire_enhanced_ui(
+            state.clone(),
+            1,
+            t0,
+            || Err(Error::CannotComplete("read AXEnhancedUserInterface".into())),
+            || panic!("must not disable after a read timeout"),
+            || panic!("must not restore after a read timeout"),
+        );
+        assert!(matches!(err, Err(Error::CannotComplete(_))));
+        assert!(state.lock().unwrap().read_backoff_until.is_some());
+
+        // Within the unanswered backoff window, skip reading so an unresponsive
+        // app does not stall every write batch.
+        let skipped = acquire_enhanced_ui(
+            state.clone(),
+            1,
+            t0 + Duration::from_millis(100),
+            || panic!("must back off reads while unresponsive"),
+            || panic!("must not disable while backed off"),
+            || panic!("must not restore while backed off"),
+        )
+        .unwrap();
+        assert!(skipped.is_none());
+
+        // Once the backoff expires, re-read and acquire normally.
+        let restorations = AtomicUsize::new(0);
+        let guard = acquire_enhanced_ui(
+            state.clone(),
+            1,
+            t0 + ENHANCED_UI_UNANSWERED_BACKOFF,
+            || Ok(EnhancedUiFlag::Enabled),
+            || Ok(()),
+            || {
+                restorations.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("must retry after unanswered backoff expires");
+        drop(guard);
+        assert_eq!(restorations.load(Ordering::Relaxed), 1);
+        assert!(state.lock().unwrap().read_backoff_until.is_none());
+    }
+
+    struct MidBurstSink {
+        state: Arc<Mutex<EnhancedUiState>>,
+        flag: Arc<AtomicBool>,
+        guard: Option<EnhancedUiGuard<RestoreEnhancedUi>>,
+        disables: Arc<AtomicUsize>,
+        restores: Arc<AtomicUsize>,
+        flag_during_writes: Arc<Mutex<Vec<bool>>>,
+        pid: Pid,
+    }
+
+    impl MidBurstSink {
+        fn check_flag(&mut self) {
+            let _ = drive_enhanced_ui_disable(
+                &mut self.guard,
+                &self.state,
+                self.pid,
+                || Ok(flag_from(self.flag.load(Ordering::SeqCst))),
+                || {
+                    self.disables.fetch_add(1, Ordering::SeqCst);
+                    self.flag.store(false, Ordering::SeqCst);
+                    Ok(())
+                },
+                || {
+                    let flag = self.flag.clone();
+                    let restores = self.restores.clone();
+                    Box::new(move || {
+                        restores.fetch_add(1, Ordering::SeqCst);
+                        flag.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                },
+            );
+        }
+    }
+
+    impl WriteSink for MidBurstSink {
+        type Window = ();
+
+        fn begin(&mut self) {}
+
+        fn set_position(&mut self, (): &(), _origin: Origin) {
+            self.check_flag();
+            self.flag_during_writes
+                .lock()
+                .unwrap()
+                .push(self.flag.load(Ordering::SeqCst));
+        }
+
+        fn set_size(&mut self, (): &(), _size: Size) {
+            self.check_flag();
+        }
+
+        fn read_frame(&mut self, (): &()) -> Option<IRect> {
+            None
+        }
+
+        fn raise(&mut self, (): &()) {}
+
+        fn finish(&mut self) {
+            self.guard = None;
+        }
+    }
+
+    fn mid_burst_write(x: i32) -> crate::manager::window_writer::PendingWrite<()> {
+        crate::manager::window_writer::PendingWrite {
+            window: (),
+            from: IRect::new(0, 0, 100, 100),
+            to: IRect::new(x, 0, x + 100, 100),
+            position: true,
+            size: false,
+            move_first: false,
+            size_limited: Arc::default(),
+        }
+    }
+
+    /// Regression test for miri#751 (miss a): `AXEnhancedUserInterface` is off
+    /// when a window-writer burst begins, then an external accessibility tool
+    /// turns it on mid-burst before the next write batch arrives.
+    #[test]
+    fn enhanced_ui_enabled_mid_burst_from_off_is_disabled_and_restored() {
+        let state = Arc::new(Mutex::new(EnhancedUiState::default()));
+        let flag = Arc::new(AtomicBool::new(false));
+        let disables = Arc::new(AtomicUsize::new(0));
+        let restores = Arc::new(AtomicUsize::new(0));
+        let flag_during_writes = Arc::new(Mutex::new(Vec::new()));
+
+        let writers = WindowWriters::new(Duration::from_secs(5), Duration::from_secs(10), {
+            let state = state.clone();
+            let flag = flag.clone();
+            let disables = disables.clone();
+            let restores = restores.clone();
+            let flag_during_writes = flag_during_writes.clone();
+            move |_| MidBurstSink {
+                state: state.clone(),
+                flag: flag.clone(),
+                guard: None,
+                disables: disables.clone(),
+                restores: restores.clone(),
+                flag_during_writes: flag_during_writes.clone(),
+                pid: 42,
+            }
+        });
+        let key = crate::manager::window_writer::WriteKey::next();
+
+        // Batch 1: the flag is off, so nothing is disabled and no guard is held.
+        writers.push(42, key, mid_burst_write(10));
+        assert!(writers.wait_landed(42, key, Duration::from_secs(1)));
+        assert_eq!(disables.load(Ordering::SeqCst), 0);
+        assert_eq!(restores.load(Ordering::SeqCst), 0);
+
+        // External accessibility tool turns AXEnhancedUserInterface on mid-burst.
+        flag.store(true, Ordering::SeqCst);
+
+        // Batch 2 (same burst, before settle): the check before the write sees it,
+        // disables it before writing, and acquires the restoration guard.
+        writers.push(42, key, mid_burst_write(20));
+        assert!(writers.wait_landed(42, key, Duration::from_secs(1)));
+        assert_eq!(disables.load(Ordering::SeqCst), 1);
+        assert_eq!(restores.load(Ordering::SeqCst), 0);
+        assert!(!flag.load(Ordering::SeqCst));
+
+        // Burst ends (settle or Miri stop/quit): guard drops and restores true.
+        assert!(writers.flush(Duration::from_secs(1)));
+        assert_eq!(*flag_during_writes.lock().unwrap(), vec![false, false]);
+        assert_eq!(restores.load(Ordering::SeqCst), 1);
+        assert!(flag.load(Ordering::SeqCst));
+        assert_eq!(state.lock().unwrap().active_operations, 0);
+    }
+
+    /// Regression test for miri#751 (miss b): `AXEnhancedUserInterface` is on
+    /// when a burst begins (so Miri disables it and holds a guard), then an
+    /// external accessibility tool sets it back to true mid-burst (once or
+    /// repeatedly). Each subsequent batch must re-disable it while keeping one
+    /// guard and restoring true exactly once when the burst finishes.
+    #[test]
+    fn enhanced_ui_reenabled_mid_burst_while_guarded_is_redisabled_and_restored_once() {
+        let state = Arc::new(Mutex::new(EnhancedUiState::default()));
+        let flag = Arc::new(AtomicBool::new(true));
+        let disables = Arc::new(AtomicUsize::new(0));
+        let restores = Arc::new(AtomicUsize::new(0));
+        let flag_during_writes = Arc::new(Mutex::new(Vec::new()));
+
+        let writers = WindowWriters::new(Duration::from_secs(5), Duration::from_secs(10), {
+            let state = state.clone();
+            let flag = flag.clone();
+            let disables = disables.clone();
+            let restores = restores.clone();
+            let flag_during_writes = flag_during_writes.clone();
+            move |_| MidBurstSink {
+                state: state.clone(),
+                flag: flag.clone(),
+                guard: None,
+                disables: disables.clone(),
+                restores: restores.clone(),
+                flag_during_writes: flag_during_writes.clone(),
+                pid: 43,
+            }
+        });
+        let key = crate::manager::window_writer::WriteKey::next();
+
+        // Batch 1: the flag is on, so the engine disables it and holds 1 guard.
+        writers.push(43, key, mid_burst_write(10));
+        assert!(writers.wait_landed(43, key, Duration::from_secs(1)));
+        assert_eq!(disables.load(Ordering::SeqCst), 1);
+        assert_eq!(state.lock().unwrap().active_operations, 1);
+
+        // External tool sets flag back to true mid-burst twice.
+        for x in [20, 30] {
+            flag.store(true, Ordering::SeqCst);
+            writers.push(43, key, mid_burst_write(x));
+            assert!(writers.wait_landed(43, key, Duration::from_secs(1)));
+            assert!(!flag.load(Ordering::SeqCst));
+            assert_eq!(state.lock().unwrap().active_operations, 1);
+            assert_eq!(restores.load(Ordering::SeqCst), 0);
+        }
+
+        // Batch 4 with flag still off: no redundant disable.
+        writers.push(43, key, mid_burst_write(40));
+        assert!(writers.wait_landed(43, key, Duration::from_secs(1)));
+        assert_eq!(disables.load(Ordering::SeqCst), 3);
+
+        // Burst ends: single restore turns flag back to true.
+        assert!(writers.flush(Duration::from_secs(1)));
+        assert_eq!(
+            *flag_during_writes.lock().unwrap(),
+            vec![false, false, false, false]
+        );
+        assert_eq!(restores.load(Ordering::SeqCst), 1);
+        assert!(flag.load(Ordering::SeqCst));
+        assert_eq!(state.lock().unwrap().active_operations, 0);
+    }
+
+    #[test]
+    fn enhanced_ui_off_throughout_burst_is_never_disabled_or_turned_on() {
+        let state = Arc::new(Mutex::new(EnhancedUiState::default()));
+        let flag = Arc::new(AtomicBool::new(false));
+        let disables = Arc::new(AtomicUsize::new(0));
+        let restores = Arc::new(AtomicUsize::new(0));
+        let flag_during_writes = Arc::new(Mutex::new(Vec::new()));
+
+        let writers = WindowWriters::new(Duration::from_secs(5), Duration::from_secs(10), {
+            let state = state.clone();
+            let flag = flag.clone();
+            let disables = disables.clone();
+            let restores = restores.clone();
+            let flag_during_writes = flag_during_writes.clone();
+            move |_| MidBurstSink {
+                state: state.clone(),
+                flag: flag.clone(),
+                guard: None,
+                disables: disables.clone(),
+                restores: restores.clone(),
+                flag_during_writes: flag_during_writes.clone(),
+                pid: 44,
+            }
+        });
+        let key = crate::manager::window_writer::WriteKey::next();
+
+        for x in [10, 20, 30] {
+            writers.push(44, key, mid_burst_write(x));
+            assert!(writers.wait_landed(44, key, Duration::from_secs(1)));
+        }
+        assert!(writers.flush(Duration::from_secs(1)));
+        assert_eq!(disables.load(Ordering::SeqCst), 0);
+        assert_eq!(restores.load(Ordering::SeqCst), 0);
+        assert!(!flag.load(Ordering::SeqCst));
+        assert_eq!(state.lock().unwrap().active_operations, 0);
+    }
+
+    #[test]
+    fn enhanced_ui_reassert_backs_off_on_cannot_complete_and_still_restores() {
+        let state = Arc::new(Mutex::new(EnhancedUiState::default()));
+        let t0 = Instant::now();
+        let restores = AtomicUsize::new(0);
+        let guard = acquire_enhanced_ui(
+            state.clone(),
+            1,
+            t0,
+            || Ok(EnhancedUiFlag::Enabled),
+            || Ok(()),
+            || {
+                restores.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        let err = guard.reassert(
+            t0 + Duration::from_millis(20),
+            || Err(Error::CannotComplete("read AXEnhancedUserInterface".into())),
+            || panic!("must not disable on read timeout"),
+        );
+        assert!(matches!(err, Err(Error::CannotComplete(_))));
+
+        // Skipped during backoff window.
+        assert!(
+            !guard
+                .reassert(
+                    t0 + Duration::from_millis(200),
+                    || panic!("must back off reads while unresponsive"),
+                    || panic!("must not disable while backed off"),
+                )
+                .unwrap()
+        );
+
+        // Retried after backoff window expires.
+        let redisables = AtomicUsize::new(0);
+        assert!(
+            guard
+                .reassert(
+                    t0 + Duration::from_millis(20) + ENHANCED_UI_UNANSWERED_BACKOFF,
+                    || Ok(EnhancedUiFlag::Enabled),
+                    || {
+                        redisables.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(redisables.load(Ordering::Relaxed), 1);
+
+        drop(guard);
+        assert_eq!(restores.load(Ordering::Relaxed), 1);
+        assert_eq!(state.lock().unwrap().active_operations, 0);
+    }
+
+    #[test]
+    fn enhanced_ui_slow_read_rechecks_to_catch_queued_enable() {
+        let state = Arc::new(Mutex::new(EnhancedUiState::default()));
+        let mut guard: Option<EnhancedUiGuard<RestoreEnhancedUi>> = None;
+        let reads = AtomicUsize::new(0);
+        let disables = AtomicUsize::new(0);
+        let restores = Arc::new(AtomicUsize::new(0));
+        let flag = Arc::new(AtomicBool::new(false));
+
+        drive_enhanced_ui_disable(
+            &mut guard,
+            &state,
+            45,
+            || {
+                let n = reads.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Simulate a slow read that waited behind main-thread work,
+                    // during which an external tool queued `set(true)`.
+                    thread::sleep(ENHANCED_UI_QUEUE_DRAIN_THRESHOLD + Duration::from_millis(2));
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(EnhancedUiFlag::Disabled)
+                } else {
+                    Ok(flag_from(flag.load(Ordering::SeqCst)))
+                }
+            },
+            || {
+                disables.fetch_add(1, Ordering::SeqCst);
+                flag.store(false, Ordering::SeqCst);
+                Ok(())
+            },
+            || {
+                let restores = restores.clone();
+                let flag = flag.clone();
+                Box::new(move || {
+                    restores.fetch_add(1, Ordering::SeqCst);
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            },
+        )
+        .unwrap();
+
+        assert!(guard.is_some());
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        assert_eq!(disables.load(Ordering::SeqCst), 1);
+        assert!(!flag.load(Ordering::SeqCst));
+        drop(guard);
+        assert_eq!(restores.load(Ordering::SeqCst), 1);
+        assert!(flag.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -2396,7 +2932,23 @@ mod tests {
         .unwrap();
         assert!(guard.is_none());
         assert!(!no_value_state.lock().unwrap().unsupported);
-        assert!(no_value_state.lock().unwrap().off_until.is_some());
+        assert!(no_value_state.lock().unwrap().read_backoff_until.is_none());
+        let restorations = AtomicUsize::new(0);
+        let guard = acquire_enhanced_ui(
+            no_value_state,
+            1,
+            t0,
+            || Ok(EnhancedUiFlag::Enabled),
+            || Ok(()),
+            || {
+                restorations.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("no-value must recheck on the next batch");
+        drop(guard);
+        assert_eq!(restorations.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -2415,7 +2967,7 @@ mod tests {
         {
             let state = state.lock().unwrap();
             assert!(!state.unsupported);
-            assert!(state.off_until.is_none());
+            assert!(state.read_backoff_until.is_none());
             assert!(!state.restore_pending);
             assert_eq!(state.active_operations, 0);
         }
@@ -2473,7 +3025,7 @@ mod tests {
         let state = state.lock().unwrap();
         assert_eq!(state.active_operations, 0);
         assert!(!state.unsupported);
-        assert!(state.off_until.is_none());
+        assert!(state.read_backoff_until.is_none());
         assert!(!state.restore_pending);
     }
 
@@ -2537,7 +3089,7 @@ mod tests {
             assert_eq!(state.active_operations, 0);
             assert!(state.restore_pending);
             assert!(!state.unsupported);
-            assert!(state.off_until.is_none());
+            assert!(state.read_backoff_until.is_none());
         }
         let retry = acquire_enhanced_ui(
             state.clone(),
@@ -2556,7 +3108,7 @@ mod tests {
         assert!(enabled.load(Ordering::Relaxed));
         let state = state.lock().unwrap();
         assert!(!state.unsupported);
-        assert!(state.off_until.is_none());
+        assert!(state.read_backoff_until.is_none());
         assert!(!state.restore_pending);
         assert_eq!(state.active_operations, 0);
     }
