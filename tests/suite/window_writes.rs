@@ -1105,8 +1105,6 @@ struct ScriptedSink {
 impl crate::manager::window_writer::WriteSink for ScriptedSink {
     type Window = ();
 
-    fn begin(&mut self) {}
-
     fn set_position(&mut self, (): &(), origin: Origin) {
         let mut state = self.state.lock().unwrap();
         state.ops.push(SinkOp::Position(origin));

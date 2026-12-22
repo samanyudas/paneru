@@ -12,9 +12,8 @@
 //! slow app skips positions it could not keep up with instead of replaying
 //! them late.
 //!
-//! A writer begins its app before the first batch of a motion and finishes
-//! it only once no write has come for a settle time, so the frames of one
-//! motion do not each pay for the begin and finish.
+//! A writer finishes its app only once no write has come for a settle time,
+//! so the frames of one motion do not each pay for the finish.
 //!
 //! A raise is an accessibility call the app serves the same way, so it
 //! queues on the same writer and runs before the writes taken with it. A
@@ -57,8 +56,6 @@ const SLOW_WRITE: Duration = Duration::from_millis(100);
 pub trait WriteSink: Send + 'static {
     /// What the sink needs to address one window.
     type Window: Send + 'static;
-    /// Runs before the first batch of writes after the sink finished.
-    fn begin(&mut self);
     fn set_position(&mut self, window: &Self::Window, origin: Origin);
     fn set_size(&mut self, window: &Self::Window, size: Size);
     fn read_frame(&mut self, window: &Self::Window) -> Option<IRect>;
@@ -397,8 +394,8 @@ struct Queue<W> {
     raise: Option<W>,
     /// The writer is raising the window it took from `raise`.
     raising: bool,
-    /// The writer called its sink's `begin` and not yet `finish`.
-    begun: bool,
+    /// The writer has taken writes since its sink last finished.
+    needs_finish: bool,
     /// A flush waits for the writer to finish its sink.
     finish_now: bool,
     /// Questions for the app, asked after the raise and writes taken with
@@ -430,18 +427,16 @@ impl<W> Queue<W> {
     }
 
     fn is_finished(&self) -> bool {
-        self.is_empty() && !self.begun
+        self.is_empty() && !self.needs_finish
     }
 }
 
 /// What a writer does next.
 enum Next<W> {
-    /// Raises `raise`, then writes a batch, after beginning the sink if
-    /// `begin`, then asks `questions`.
+    /// Raises `raise`, then writes a batch, then asks `questions`.
     Write {
         raise: Option<W>,
         batch: HashMap<WriteKey, PendingWrite<W>>,
-        begin: bool,
         questions: Vec<Question>,
     },
     /// Finishes the sink.
@@ -458,7 +453,7 @@ impl<W> Mailbox<W> {
                 in_flight: HashSet::new(),
                 raise: None,
                 raising: false,
-                begun: false,
+                needs_finish: false,
                 finish_now: false,
                 questions: Vec::new(),
                 questions_in_flight: 0,
@@ -468,36 +463,35 @@ impl<W> Mailbox<W> {
         }
     }
 
-    /// Takes every queued raise and write. With none, waits `settle` and
-    /// then finishes a begun sink, or waits `idle` and then leaves.
+    /// Takes every queued raise, write, and question. With none, waits
+    /// `settle` and then finishes a sink that has had writes, or waits
+    /// `idle` and then leaves.
     fn next(&self, idle: Duration, settle: Duration) -> Next<W> {
         let mut queue = lock(&self.queue);
-        let deadline = Instant::now() + if queue.begun { settle } else { idle };
+        let deadline = Instant::now() + if queue.needs_finish { settle } else { idle };
         loop {
             if queue.has_work() {
                 let raise = queue.raise.take();
                 queue.raising = raise.is_some();
                 let batch = std::mem::take(&mut queue.pending);
                 queue.in_flight.extend(batch.keys().copied());
-                // A raise alone needs no begin.
-                let begin = !batch.is_empty() && !queue.begun;
-                queue.begun |= begin;
+                // A raise or question alone needs no finish.
+                queue.needs_finish |= !batch.is_empty();
                 let questions = std::mem::take(&mut queue.questions);
                 queue.questions_in_flight = questions.len();
                 return Next::Write {
                     raise,
                     batch,
-                    begin,
                     questions,
                 };
             }
-            if queue.begun && queue.finish_now {
+            if queue.needs_finish && queue.finish_now {
                 queue.finish_now = false;
                 return Next::Finish;
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return if queue.begun {
+                return if queue.needs_finish {
                     Next::Finish
                 } else {
                     Next::Leave
@@ -528,7 +522,7 @@ impl<W> Mailbox<W> {
 
     fn finished(&self) {
         let mut queue = lock(&self.queue);
-        queue.begun = false;
+        queue.needs_finish = false;
         if queue.pending.is_empty() {
             queue.finish_now = false;
         }
@@ -539,7 +533,7 @@ impl<W> Mailbox<W> {
     /// Asks the writer to finish its sink once nothing is queued.
     fn finish_soon(&self) {
         let mut queue = lock(&self.queue);
-        if queue.begun || !queue.pending.is_empty() {
+        if queue.needs_finish || !queue.pending.is_empty() {
             queue.finish_now = true;
             drop(queue);
             self.work.notify_one();
@@ -625,16 +619,12 @@ impl<S: WriteSink> Shared<S> {
                 Next::Write {
                     raise,
                     batch,
-                    begin,
                     questions,
                 } => {
                     let questions_guard = (!questions.is_empty()).then(|| QuestionsGuard(mailbox));
                     objc2::rc::autoreleasepool(|_| {
                         if let Some(window) = &raise {
                             sink.raise(window);
-                        }
-                        if begin {
-                            sink.begin();
                         }
                         let mut writes = batch.into_iter().collect::<Vec<_>>();
                         writes.sort_by_key(|(_, write)| write.back_first());
@@ -862,7 +852,6 @@ impl<S: WriteSink> WindowWriters<S> {
         let mut sink = (self.shared.open_sink)(pid);
         objc2::rc::autoreleasepool(|_| {
             let limited = *lock(&write.size_limited);
-            sink.begin();
             if Shared::write(&mut sink, &write) {
                 *lock(&write.size_limited) = limited;
                 lock(&self.shared.unanswered).insert(key, UnansweredWrite::of(&write));
@@ -1192,8 +1181,6 @@ mod tests {
     impl<F: Fn(IRect, Size) -> Size + Send + 'static> WriteSink for Constrained<F> {
         type Window = ();
 
-        fn begin(&mut self) {}
-
         fn set_position(&mut self, (): &(), origin: Origin) {
             self.ops.push(Op::Position(origin));
             self.frame = IRect::from_corners(origin, origin + self.frame.size());
@@ -1358,7 +1345,6 @@ mod tests {
         }
         impl WriteSink for Partial {
             type Window = ();
-            fn begin(&mut self) {}
             fn set_position(&mut self, (): &(), origin: Origin) {
                 self.ops.push(Op::Position(origin));
             }
@@ -1418,7 +1404,6 @@ mod tests {
 
     impl WriteSink for Scripted {
         type Window = ();
-        fn begin(&mut self) {}
         fn set_position(&mut self, (): &(), origin: Origin) {
             self.ops.push(Op::Position(origin));
         }
@@ -1532,7 +1517,6 @@ mod tests {
 
     impl WriteSink for Shelf {
         type Window = ();
-        fn begin(&mut self) {}
         fn set_position(&mut self, (): &(), origin: Origin) {
             let mut app = self.0.lock().unwrap();
             app.1.push(Op::Position(origin));
@@ -1635,7 +1619,6 @@ mod writer_tests {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Op {
-        Begin,
         Position(u32, Origin),
         Size(u32, Size),
         Raise(u32),
@@ -1726,10 +1709,6 @@ mod writer_tests {
 
     impl WriteSink for FakeApp {
         type Window = u32;
-
-        fn begin(&mut self) {
-            self.probe.record(self.pid, Op::Begin);
-        }
 
         fn set_position(&mut self, window: &u32, origin: Origin) {
             self.probe.hang_if_held(self.pid);
@@ -1833,7 +1812,7 @@ mod writer_tests {
         assert!(writers.flush(SECOND));
         assert_eq!(
             probe.log(1),
-            vec![Op::Begin, Op::Position(7, Origin::new(10, 0)), Op::Finish]
+            vec![Op::Position(7, Origin::new(10, 0)), Op::Finish]
         );
     }
 
@@ -1853,7 +1832,6 @@ mod writer_tests {
         assert_eq!(
             probe.log(1),
             vec![
-                Op::Begin,
                 Op::Size(7, Size::new(100, 200)),
                 Op::Position(7, Origin::new(10, 0)),
                 Op::Finish,
@@ -1877,7 +1855,6 @@ mod writer_tests {
         assert_eq!(
             probe.log(1),
             vec![
-                Op::Begin,
                 Op::Position(7, Origin::new(10, 0)),
                 Op::Size(7, Size::new(100, 200)),
                 Op::Finish,
@@ -1899,7 +1876,6 @@ mod writer_tests {
         assert_eq!(
             probe.log(1),
             vec![
-                Op::Begin,
                 Op::Position(7, Origin::new(10, 0)),
                 Op::Size(7, Size::new(100, 100)),
                 Op::Finish,
@@ -1924,7 +1900,7 @@ mod writer_tests {
         );
         assert!(writers.is_pending(1, key(7)));
         assert!(!writers.wait_landed(1, key(7), Duration::from_millis(20)));
-        assert_eq!(probe.log(1), vec![Op::Begin]);
+        assert_eq!(probe.log(1), vec![]);
 
         probe.release(1);
         assert!(writers.wait_landed(1, key(7), SECOND));
@@ -1933,7 +1909,6 @@ mod writer_tests {
         assert_eq!(
             probe.log(1),
             vec![
-                Op::Begin,
                 Op::Position(7, Origin::new(10, 0)),
                 Op::Position(7, Origin::new(20, 0)),
                 Op::Finish,
@@ -1943,7 +1918,7 @@ mod writer_tests {
 
     /// Raising a window is a call its app serves on its main thread, and a
     /// busy app answers it late. The caller never waits for it, a newer raise
-    /// replaces one still queued, and a raise alone does not begin the app.
+    /// replaces one still queued, and a raise alone does not finish the app.
     #[test]
     fn a_raise_does_not_wait_for_a_hung_app() {
         let (probe, entered) = Probe::new();
@@ -1984,7 +1959,6 @@ mod writer_tests {
         assert_eq!(
             probe.log(1),
             vec![
-                Op::Begin,
                 Op::Position(8, Origin::new(10, 0)),
                 Op::Raise(7),
                 Op::Position(8, Origin::new(20, 0)),
@@ -2016,48 +1990,55 @@ mod writer_tests {
         assert_eq!(
             probe.log(2),
             vec![
-                Op::Begin,
                 Op::Position(8, Origin::new(40, 0)),
                 Op::Position(8, Origin::new(50, 0)),
             ]
         );
-        assert_eq!(probe.log(1), vec![Op::Begin]);
+        assert_eq!(probe.log(1), vec![]);
 
         probe.release(1);
         assert!(writers.flush(SECOND));
         assert_eq!(
             probe.log(1),
-            vec![Op::Begin, Op::Position(7, Origin::new(10, 0)), Op::Finish]
+            vec![Op::Position(7, Origin::new(10, 0)), Op::Finish]
         );
     }
 
     /// Each frame of a motion reaches the app as a batch of its own. Some
     /// apps take longer to finish a batch than a frame lasts (Chromium
     /// rebuilds its accessibility tree when `AXEnhancedUserInterface` comes
-    /// back on), so the app stays begun from one frame to the next.
+    /// back on), so the app finishes once after the motion, not between
+    /// frames, and a subsequent flush with no writes does not finish it again.
     #[test]
-    fn an_app_stays_begun_between_the_frames_of_one_motion() {
+    fn an_app_finishes_once_after_the_frames_of_one_motion() {
         let (probe, _entered) = Probe::new();
         let writers = writers(&probe, SECOND, SETTLE);
         for x in [10, 20, 30] {
             writers.push(1, key(7), moved(7, x));
             assert!(writers.wait_landed(1, key(7), SECOND));
         }
-        assert!(writers.flush(SECOND));
         assert_eq!(
             probe.log(1),
             vec![
-                Op::Begin,
                 Op::Position(7, Origin::new(10, 0)),
                 Op::Position(7, Origin::new(20, 0)),
                 Op::Position(7, Origin::new(30, 0)),
-                Op::Finish,
             ]
         );
+        assert!(writers.flush(SECOND));
+        let expected = vec![
+            Op::Position(7, Origin::new(10, 0)),
+            Op::Position(7, Origin::new(20, 0)),
+            Op::Position(7, Origin::new(30, 0)),
+            Op::Finish,
+        ];
+        assert_eq!(probe.log(1), expected);
+        assert!(writers.flush(SECOND));
+        assert_eq!(probe.log(1), expected);
     }
 
     /// The writer finishes its app once writes stop for the settle time,
-    /// without leaving, and begins it again for the next write.
+    /// without leaving, and finishes it again after the next write.
     #[test]
     fn an_app_finishes_once_writes_stop_for_the_settle_time() {
         let (probe, _entered) = Probe::new();
@@ -2074,10 +2055,8 @@ mod writer_tests {
         assert_eq!(
             probe.log(1),
             vec![
-                Op::Begin,
                 Op::Position(7, Origin::new(10, 0)),
                 Op::Finish,
-                Op::Begin,
                 Op::Position(7, Origin::new(20, 0)),
                 Op::Finish,
             ]
@@ -2153,7 +2132,6 @@ mod writer_tests {
         assert_eq!(
             probe.log(1),
             vec![
-                Op::Begin,
                 Op::Position(7, Origin::new(10, 0)),
                 Op::Size(7, Size::new(200, 100)),
                 Op::Position(7, Origin::new(40, 0)),
@@ -2182,7 +2160,7 @@ mod writer_tests {
         assert!(writers.flush(SECOND));
         assert_eq!(
             probe.log(1),
-            vec![Op::Begin, Op::Position(7, Origin::new(10, 0)), Op::Finish]
+            vec![Op::Position(7, Origin::new(10, 0)), Op::Finish]
         );
         releaser.join().unwrap();
     }
@@ -2207,10 +2185,8 @@ mod writer_tests {
         assert_eq!(
             probe.log(1),
             vec![
-                Op::Begin,
                 Op::Position(7, Origin::new(10, 0)),
                 Op::Finish,
-                Op::Begin,
                 Op::Position(7, Origin::new(20, 0)),
                 Op::Finish,
             ]
@@ -2262,8 +2238,6 @@ mod writer_tests {
 
         impl WriteSink for StageSink {
             type Window = ();
-
-            fn begin(&mut self) {}
 
             fn set_position(&mut self, (): &(), origin: Origin) {
                 self.positions.push(origin);
@@ -2360,7 +2334,7 @@ mod writer_tests {
         let answer = writers.ask(1, move || seen.log(1));
         assert_eq!(
             answered(&answer),
-            Some(vec![Op::Begin, Op::Position(7, Origin::new(10, 0))])
+            Some(vec![Op::Position(7, Origin::new(10, 0))])
         );
     }
 
@@ -2417,7 +2391,6 @@ mod writer_tests {
             probe.log(1),
             vec![
                 Op::Raise(9),
-                Op::Begin,
                 Op::Position(8, Origin::new(20, 0)),
                 Op::Position(7, Origin::new(10, 0)),
                 Op::Finish,
@@ -2425,16 +2398,20 @@ mod writer_tests {
         );
     }
 
-    /// An app that answers at once has its frame read in the same call.
+    /// An app that answers at once has its frame read in the same call, and
+    /// a question alone never calls `finish`.
     #[test]
     fn a_frame_read_of_an_app_that_answers_at_once_is_ready_at_once() {
         let (probe, _entered) = Probe::new();
-        let mut writes = FrameWrites::new(Arc::new(writers(&probe, SECOND, SETTLE)));
+        let pool = Arc::new(writers(&probe, SECOND, SETTLE));
+        let mut writes = FrameWrites::new(pool.clone());
         assert!(matches!(
             writes.poll_frame(Some(1), false, || Ok(READ_A)),
             Poll::Ready(Ok(READ_A))
         ));
         assert_eq!(writes.frame(), READ_A);
+        assert!(pool.flush(SECOND));
+        assert_eq!(probe.log(1), vec![]);
     }
 
     /// A hung app holds up no read of its window's frame. The read is
@@ -2608,8 +2585,8 @@ mod writer_tests {
         max_width: Option<i32>,
         unanswered_remaining: usize,
         unanswered_sizes: usize,
-        begun: bool,
-        begin_finish_error: bool,
+        wrote_since_finish: bool,
+        finish_without_write: bool,
     }
 
     struct FlakySink {
@@ -2620,16 +2597,9 @@ mod writer_tests {
     impl WriteSink for FlakySink {
         type Window = ();
 
-        fn begin(&mut self) {
-            let mut s = lock(&self.state);
-            if s.begun {
-                s.begin_finish_error = true;
-            }
-            s.begun = true;
-        }
-
         fn set_position(&mut self, (): &(), origin: Origin) {
             let mut s = lock(&self.state);
+            s.wrote_since_finish = true;
             if s.unanswered_remaining > 0 {
                 s.unanswered_remaining -= 1;
                 self.saw_unanswered = true;
@@ -2641,6 +2611,7 @@ mod writer_tests {
 
         fn set_size(&mut self, (): &(), size: Size) {
             let mut s = lock(&self.state);
+            s.wrote_since_finish = true;
             if s.unanswered_remaining > 0 {
                 s.unanswered_remaining -= 1;
                 self.saw_unanswered = true;
@@ -2669,10 +2640,10 @@ mod writer_tests {
 
         fn finish(&mut self) {
             let mut s = lock(&self.state);
-            if !s.begun {
-                s.begin_finish_error = true;
+            if !s.wrote_since_finish {
+                s.finish_without_write = true;
             }
-            s.begun = false;
+            s.wrote_since_finish = false;
         }
     }
 
@@ -2689,8 +2660,8 @@ mod writer_tests {
             // Each attempt moves, then asks again for the limited size.
             unanswered_remaining: 4,
             unanswered_sizes: 0,
-            begun: false,
-            begin_finish_error: false,
+            wrote_since_finish: false,
+            finish_without_write: false,
         }));
         let shared_state = state.clone();
         let pool = Arc::new(WindowWriters::new(SECOND, SETTLE, move |_| FlakySink {
@@ -2704,6 +2675,8 @@ mod writer_tests {
         let target = IRect::new(500, 40, 900, 640);
         writes.place(Some(1), || (), target);
         assert!(pool.flush(SECOND));
+        assert!(!lock(&state).wrote_since_finish);
+        assert!(!lock(&state).finish_without_write);
         assert_eq!(*lock(&writes.size_limited), limited);
         assert_eq!(lock(&state).os_frame, initial, "both attempts were dropped");
         assert_eq!(
@@ -2721,7 +2694,8 @@ mod writer_tests {
             "re-issuing the target frame after recovery must not short-circuit"
         );
         assert_eq!(writes.frame(), target);
-        assert!(!lock(&state).begin_finish_error);
+        assert!(!lock(&state).wrote_since_finish);
+        assert!(!lock(&state).finish_without_write);
     }
 
     /// An app can apply the move of a write and leave only its size
@@ -2764,8 +2738,8 @@ mod writer_tests {
                     max_width: None,
                     unanswered_remaining: 0,
                     unanswered_sizes: if pid.is_some() { 2 } else { 1 },
-                    begun: false,
-                    begin_finish_error: false,
+                    wrote_since_finish: false,
+                    finish_without_write: false,
                 }));
                 let shared_state = state.clone();
                 let pool = Arc::new(WindowWriters::new(SECOND, SETTLE, move |_| FlakySink {
@@ -2775,6 +2749,8 @@ mod writer_tests {
                 let mut writes = FrameWrites::new(pool.clone()).starting_at(initial);
                 writes.place(pid, || (), target);
                 assert!(pool.flush(SECOND));
+                assert!(!lock(&state).wrote_since_finish, "{name}, {pid:?}");
+                assert!(!lock(&state).finish_without_write, "{name}, {pid:?}");
                 assert_eq!(
                     lock(&state).os_frame,
                     IRect::new(500, 40, 900, 640),
@@ -2783,6 +2759,8 @@ mod writer_tests {
 
                 request(&mut writes, pid);
                 assert!(pool.flush(SECOND));
+                assert!(!lock(&state).wrote_since_finish, "{name}, {pid:?}");
+                assert!(!lock(&state).finish_without_write, "{name}, {pid:?}");
                 assert_eq!(lock(&state).os_frame, expected, "{name}, {pid:?}");
                 assert_eq!(writes.frame(), expected, "{name}, {pid:?}");
             }
@@ -2808,8 +2786,8 @@ mod writer_tests {
                 max_width: None,
                 unanswered_remaining: 0,
                 unanswered_sizes: 0,
-                begun: false,
-                begin_finish_error: false,
+                wrote_since_finish: false,
+                finish_without_write: false,
             }));
             let shared_state = state.clone();
             let pool = Arc::new(WindowWriters::new(
@@ -2870,6 +2848,10 @@ mod writer_tests {
                     pool.flush(SECOND),
                     "seed={seed} step={step}: flush timed out"
                 );
+                assert!(
+                    !lock(&state).wrote_since_finish,
+                    "seed={seed} step={step}: flush returned with unfinished writes"
+                );
                 lock(&state).unanswered_remaining = 0;
                 writes.place(Some(1), || (), desired);
                 assert!(pool.flush(SECOND));
@@ -2880,8 +2862,12 @@ mod writer_tests {
                 );
                 assert_eq!(writes.frame(), desired);
                 assert!(
-                    !lock(&state).begin_finish_error,
-                    "seed={seed} step={step}: begin/finish protocol violated"
+                    !lock(&state).wrote_since_finish,
+                    "seed={seed} step={step}: flush returned with unfinished writes"
+                );
+                assert!(
+                    !lock(&state).finish_without_write,
+                    "seed={seed} step={step}: finish ran without a prior write"
                 );
             }
         }

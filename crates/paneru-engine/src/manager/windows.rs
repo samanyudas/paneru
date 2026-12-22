@@ -584,8 +584,6 @@ impl AxApp {
 impl WriteSink for AxApp {
     type Window = AxWindow;
 
-    fn begin(&mut self) {}
-
     fn set_position(&mut self, window: &AxWindow, origin: Origin) {
         self.ensure_enhanced_ui_disabled();
         let result = set_ax_position(&window.element, origin + window.margins.min);
@@ -2581,8 +2579,6 @@ mod tests {
 
     impl WriteSink for MidBurstSink {
         type Window = ();
-
-        fn begin(&mut self) {}
 
         fn set_position(&mut self, (): &(), _origin: Origin) {
             self.check_flag();
