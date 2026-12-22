@@ -384,6 +384,11 @@ impl Ease {
         self.t = 0.0;
     }
 
+    /// Whether the motion holds in place for this frame.
+    pub fn holds(&self) -> bool {
+        self.t == 0.0
+    }
+
     /// Whether the active motion has reached the end of its curve.
     pub fn is_finished(&self) -> bool {
         self.progress >= 1.0 || self.t >= 1.0
