@@ -1977,6 +1977,7 @@ mod tests {
     use crate::manager::app::MockApplicationApi;
     use crate::manager::{Answer, MockWindowApi};
     use crate::platform::WinID;
+    use crate::test_support::{prop_multiplier, prop_seed};
     use bevy::ecs::system::IntoSystem as _;
     use bevy::ecs::world::World;
     use std::sync::Arc;
@@ -2316,12 +2317,9 @@ mod tests {
 
     #[test]
     fn prop_visit_history_multi_step_forget_and_click_invariants() {
-        let multiplier = std::env::var("PANERU_PROP_MULTIPLIER")
-            .ok()
-            .and_then(|raw| raw.parse::<u64>().ok())
-            .map_or(1, |value| value.clamp(1, 100));
+        let multiplier = prop_multiplier();
         let pool = visit_entities(10);
-        let mut state: u64 = 0x5649_5349_5401;
+        let mut state: u64 = 0x5649_5349_5401 ^ prop_seed();
         let mut next_u64 = || {
             state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
             let mut z = state;

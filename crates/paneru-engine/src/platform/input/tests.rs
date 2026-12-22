@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{prop_multiplier, prop_seed};
 
 fn three_fingers(x: f64) -> Vec<SwipeSample<usize>> {
     // 360 pt wide (~127 mm), 240 pt tall (~84.7 mm): typical MacBook trackpad.
@@ -1564,11 +1565,8 @@ fn assert_prop_swipe_outcome(
 
 #[test]
 fn prop_swipe_accumulator_invariants() {
-    let multiplier = std::env::var("PANERU_PROP_MULTIPLIER")
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .map_or(1, |value| value.clamp(1, 100));
-    let mut state: u64 = 0x5357_4950_E001;
+    let multiplier = prop_multiplier();
+    let mut state: u64 = 0x5357_4950_E001 ^ prop_seed();
     let mut next_u64 = || {
         state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = state;

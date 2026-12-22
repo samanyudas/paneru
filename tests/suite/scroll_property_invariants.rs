@@ -47,14 +47,6 @@ use super::*;
 const SECOND_SPACE_ID: WorkspaceId = TEST_WORKSPACE_ID + 1;
 const MAX_PENDING_PAGE_STEPS: u64 = 64;
 
-/// Scales randomized seed budgets when `PANERU_PROP_MULTIPLIER` is set.
-fn prop_multiplier() -> u64 {
-    std::env::var("PANERU_PROP_MULTIPLIER")
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .map_or(1, |value| value.clamp(1, 100))
-}
-
 #[derive(Clone)]
 struct SplitMix64(u64);
 
@@ -525,8 +517,7 @@ fn run_paging_actions(
 #[test]
 fn prop_paging_state_machine_invariants() {
     let mut stats = PagingPropStats::default();
-    let seeds = 25 * prop_multiplier();
-    for seed in 0..seeds {
+    for seed in prop_seeds(25) {
         let initial_stall_focus = seed % 3 == 0;
         let mut rng = SplitMix64::new(0x5041_4745_0001 ^ seed);
         let actions: Vec<PagingAction> = (0..26)
@@ -1221,8 +1212,7 @@ fn run_swipe_settle_actions(
 #[test]
 fn prop_swipe_settle_cover_and_manual_offset_invariants() {
     let mut stats = SwipePropStats::default();
-    let seeds = 20 * prop_multiplier();
-    for seed in 0..seeds {
+    for seed in prop_seeds(20) {
         let mut rng = SplitMix64::new(0x5357_4950_4501 ^ seed);
         let actions: Vec<SwipeSettleAction> = (0..28)
             .map(|step| match rng.usize(18) {

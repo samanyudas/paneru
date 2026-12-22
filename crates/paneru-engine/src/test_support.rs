@@ -21,12 +21,14 @@
 
 pub mod harness;
 pub mod mocks;
+pub mod property;
 
 pub use crate::events::Event;
 pub use crate::manager::Window;
 pub use crate::platform::WorkspaceId;
 pub use harness::*;
 pub use mocks::*;
+pub use property::*;
 
 pub const TEST_PROCESS_ID: i32 = 1;
 pub const TEST_DISPLAY_ID: u32 = 1;
