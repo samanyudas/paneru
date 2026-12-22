@@ -4,6 +4,7 @@ use super::placement::*;
 use super::*;
 use crate::ecs::{LayoutPosition, Position, RepositionMarker, Scrolling, WidthAnchor};
 use crate::manager::Origin;
+use crate::test_support::{prop_multiplier, prop_seed};
 use bevy::ecs::entity::EntityHashMap;
 use bevy::prelude::*;
 
@@ -2583,11 +2584,8 @@ fn assert_constrained_heights_seed(
 
 #[test]
 fn prop_constrained_stack_height_invariants() {
-    let multiplier = std::env::var("PANERU_PROP_MULTIPLIER")
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .map_or(1, |value| value.clamp(1, 100));
-    let mut state: u64 = 0x4249_4E50_4143;
+    let multiplier = prop_multiplier();
+    let mut state: u64 = 0x4249_4E50_4143 ^ prop_seed();
     let next_u64 = |state: &mut u64| {
         *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = *state;

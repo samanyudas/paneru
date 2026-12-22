@@ -5304,11 +5304,8 @@ fn cover_reload_while_allowed_retires_prior_refusal_and_keeps_post_reload_morph_
 )]
 #[test]
 fn prop_capture_access_cover_refusal_latching_across_timeouts_retitles_and_reloads() {
-    let multiplier = std::env::var("PANERU_PROP_MULTIPLIER")
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .map_or(1, |value| value.clamp(1, 100));
-    let mut rng: u64 = 0x4341_5054_0001;
+    let multiplier = prop_multiplier();
+    let mut rng: u64 = 0x4341_5054_0001 ^ prop_seed();
     let mut next_u64 = || {
         rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = rng;

@@ -1617,6 +1617,7 @@ mod tests {
 #[cfg(test)]
 mod writer_tests {
     use super::*;
+    use crate::test_support::{prop_multiplier, prop_seed};
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::{Receiver, Sender, channel};
@@ -2790,11 +2791,8 @@ mod writer_tests {
 
     #[test]
     fn prop_frame_writes_unanswered_retry_and_convergence() {
-        let multiplier = std::env::var("PANERU_PROP_MULTIPLIER")
-            .ok()
-            .and_then(|raw| raw.parse::<u64>().ok())
-            .map_or(1, |value| value.clamp(1, 100));
-        let mut rng: u64 = 0x5752_4954_E001;
+        let multiplier = prop_multiplier();
+        let mut rng: u64 = 0x5752_4954_E001 ^ prop_seed();
         let mut next_u64 = || {
             rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
             let mut z = rng;

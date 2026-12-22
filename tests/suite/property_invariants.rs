@@ -28,15 +28,6 @@ use crate::types::argv::parse_command;
 
 use super::*;
 
-/// Scales randomized property-test seed budgets when `PANERU_PROP_MULTIPLIER` is set
-/// (e.g., nightly CI sets `PANERU_PROP_MULTIPLIER=10` for 10x coverage).
-fn prop_multiplier() -> u64 {
-    std::env::var("PANERU_PROP_MULTIPLIER")
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .map_or(1, |value| value.clamp(1, 100))
-}
-
 #[derive(Clone)]
 struct SplitMix64(u64);
 
@@ -328,7 +319,7 @@ fn prop_layout_strip_structural_and_geometry_invariants() {
         .map(|(i, e)| (*e, 300 + i32::try_from(i).unwrap() * 50))
         .collect();
 
-    for seed in 0..(200_u64 * prop_multiplier()) {
+    for seed in prop_seeds(200) {
         let mut rng = SplitMix64::new(0x5354_5249_5000 ^ seed);
         let ops: Vec<StripOp> = (0..45)
             .map(|_| match rng.usize(9) {
@@ -522,14 +513,14 @@ fn prop_drag_fsm_eligibility_and_release_termination() {
         display: TEST_DISPLAY_ID,
         index: usize::try_from(p.x.max(0) / 200).unwrap_or(0),
     };
-    for seed in 0..(400_u64 * prop_multiplier()) {
+    for seed in prop_seeds(400) {
         run_drag_fsm_seed(seed, window, &hit);
     }
 }
 
 #[test]
 fn prop_argv_round_trip_and_unknown_binding_tolerance() {
-    let mut rng = SplitMix64::new(0x4152_4756_0001);
+    let mut rng = SplitMix64::new(0x4152_4756_0001 ^ prop_seed());
     let dirs = [
         Direction::North,
         Direction::South,
@@ -948,7 +939,7 @@ fn prop_ecs_random_action_sequences_preserve_world_invariants() {
     ];
     let sides = [Side::West, Side::East];
 
-    for seed in 0..(16_u64 * prop_multiplier()) {
+    for seed in prop_seeds(16) {
         let mut rng = SplitMix64::new(0x4543_5300_0000 ^ seed);
         let actions: Vec<WorldAction> = (0..18)
             .map(|_| match rng.usize(21) {
@@ -2792,7 +2783,7 @@ fn bug_repro_same_pass_widening_preserves_cross_display_move() {
 
 #[test]
 fn prop_toml_config_parser_totality_and_no_panics() {
-    let mut rng = SplitMix64::new(0x544F_4D4C_F001);
+    let mut rng = SplitMix64::new(0x544F_4D4C_F001 ^ prop_seed());
     let fragments = [
         "[options]\n",
         "[bindings]\n",
@@ -2838,7 +2829,7 @@ fn prop_toml_config_parser_totality_and_no_panics() {
 
 #[test]
 fn prop_argv_parser_totality_and_canonical_round_trip() {
-    let mut rng = SplitMix64::new(0x4152_4756_F002);
+    let mut rng = SplitMix64::new(0x4152_4756_F002 ^ prop_seed());
     let tokens = [
         "",
         "window",
@@ -3060,7 +3051,7 @@ fn random_paneru_state(rng: &mut SplitMix64, case: usize) -> crate::ecs::state::
 fn prop_state_json_deserializer_totality_and_round_trip() {
     use crate::ecs::state::PaneruState;
 
-    let mut rng = SplitMix64::new(0x5354_4154_E001);
+    let mut rng = SplitMix64::new(0x5354_4154_E001 ^ prop_seed());
     let fragments = [
         "{",
         "}",
@@ -3532,8 +3523,7 @@ fn run_multi_display_actions(actions: &[MultiDisplayAction]) -> Option<String> {
 
 #[test]
 fn prop_ecs_multi_display_reconcile_refusal_and_restore_invariants() {
-    let seeds = 12 * prop_multiplier();
-    for seed in 0..seeds {
+    for seed in prop_seeds(12) {
         let mut rng = SplitMix64::new(0x4D55_4C54_D150 ^ seed);
         let actions: Vec<MultiDisplayAction> = (0..14)
             .map(|_| match rng.usize(10) {
@@ -3585,7 +3575,7 @@ fn prop_layout_strip_constrained_minimums_and_maximums() {
     let mut world = World::new();
     let pool: Vec<Entity> = (0..8).map(|_| world.spawn_empty().id()).collect();
 
-    for seed in 0..(150_u64 * prop_multiplier()) {
+    for seed in prop_seeds(150) {
         let mut rng = SplitMix64::new(0x434F_4E53_5452 ^ seed);
         let mut strip = LayoutStrip::new(TEST_WORKSPACE_ID, 0);
         let mut widths = HashMap::new();
@@ -3695,7 +3685,7 @@ fn prop_layout_strip_constrained_minimums_and_maximums() {
 
 #[test]
 fn prop_config_numeric_sanitization_and_preset_order() {
-    let mut rng = SplitMix64::new(0x434F_4E46_0005);
+    let mut rng = SplitMix64::new(0x434F_4E46_0005 ^ prop_seed());
     let float_tokens = [
         "nan", "+nan", "-nan", "inf", "-inf", "0.0", "-1.0", "0.01", "0.25", "0.5", "0.75", "1.0",
         "1.5", "14.0", "999.0",
@@ -3869,8 +3859,7 @@ fn prop_drag_drop_undo_and_pressed_without_drag_invariants() {
         button: MouseButton::Left,
     };
 
-    let seeds = 10 * prop_multiplier();
-    for seed in 0..seeds {
+    for seed in prop_seeds(10) {
         let mut rng = SplitMix64::new(0x4452_4F50_00D0 ^ seed);
         let mut harness = TestHarness::new().with_windows(3);
         harness.advance(Duration::from_millis(500));
@@ -4823,8 +4812,7 @@ fn run_cover_morph_actions(
 #[test]
 fn prop_cover_morph_lifecycle_unveil_and_stale_generation_invariants() {
     let mut stats = CoverMorphStats::default();
-    let seeds = 20 * prop_multiplier();
-    for seed in 0..seeds {
+    for seed in prop_seeds(20) {
         let mut rng = SplitMix64::new(0x434F_5645_5201 ^ seed);
         let actions: Vec<CoverMorphAction> = (0..28)
             .map(|step| match rng.usize(16) {
@@ -5212,8 +5200,7 @@ fn run_refused_maximize_morph(
 #[test]
 fn prop_cover_morph_refused_maximize_rollback_invariants() {
     let mut rollbacks = 0_usize;
-    let seeds = 15 * prop_multiplier();
-    for seed in 0..seeds {
+    for seed in prop_seeds(15) {
         let mut rng = SplitMix64::new(0x5245_4655_5345 ^ seed);
         let cap_width = rng.range_i32(420, 740);
         let disturbances: Vec<RefusedMaxDisturbance> = (0..12)
