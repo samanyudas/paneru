@@ -1643,7 +1643,7 @@ fn step_tucking_photo(
 
 fn slide_photos_out(mut sliding: Sliding, env: SlideOutEnv, mut commands: Commands) {
     let mut moved_out = Vec::<Out>::new();
-    for (entity, waits) in Out::nearest_first(&sliding, &env.slices, env.time.elapsed()) {
+    for (entity, waits) in Out::nearest_first(&sliding, &env.slices) {
         let Ok((entity, window, mut slide, mut position, presented, _, mut ease)) =
             sliding.get_mut(entity)
         else {
@@ -1736,14 +1736,15 @@ impl Out {
     /// In one column, the windows that hold still this frame come first, then
     /// the windows that wait for their photos, then the photos that slide, so
     /// that each steps no further than the ones before it (#503). A window
-    /// holds still as its photo, in `slices`, takes over from it, or, as of
-    /// `now`, while macOS has yet to take its tuck under the photo, until the
-    /// engine time `until` of its `Slide::Tucking`. Each comes with whether
-    /// it holds still.
-    fn nearest_first(sliding: &Sliding, slices: &Slices, now: Duration) -> Vec<(Entity, bool)> {
+    /// holds still as its photo, in `slices`, takes over from it, or while
+    /// `step_slides` holds its ease, as macOS has yet to take its tuck under
+    /// the photo. An app can take the tuck later in the same frame, so asking
+    /// it again here would let the rest of the column step without the photo.
+    /// Each comes with whether it holds still.
+    fn nearest_first(sliding: &Sliding, slices: &Slices) -> Vec<(Entity, bool)> {
         let mut order = sliding
             .iter()
-            .filter_map(|(entity, window, slide, ..)| {
+            .filter_map(|(entity, window, slide, _, _, _, ease)| {
                 let rank = match *slide {
                     Slide::Leaving { .. }
                         if slices
@@ -1752,7 +1753,7 @@ impl Out {
                     {
                         0
                     }
-                    Slide::Tucking { until, .. } if window.write_pending() && now < until => 0,
+                    Slide::Tucking { .. } if ease.0.holds() => 0,
                     Slide::Leaving { .. } => 1,
                     Slide::Tucking { .. } | Slide::Moving { .. } | Slide::Landing { .. } => 2,
                 };

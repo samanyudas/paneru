@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bevy::ecs::system::RunSystemOnce as _;
 use bevy::math::{IRect, IVec2};
-use bevy::prelude::World;
+use bevy::prelude::{IntoScheduleConfigs as _, PostUpdate, ResMut, Resource, World};
 use bevy::time::{Time, TimeUpdateStrategy, Virtual};
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{
@@ -1557,8 +1557,62 @@ fn assert_stack_leaves_together(three: usize, four: usize, slow: Option<WinID>) 
 }
 
 /// `assert_stack_leaves_together`, with windows 3 and 4 each in an app of its
-/// own if `own_apps`.
+/// own if `own_apps`. The slow app takes its tuck between two frames, and then
+/// in the middle of one.
 fn assert_stack_leaves_together_in(three: usize, four: usize, slow: Option<WinID>, own_apps: bool) {
+    assert_stack_leaves_together_when(three, four, slow, own_apps, false);
+    if slow.is_some() {
+        assert_stack_leaves_together_when(three, four, slow, own_apps, true);
+    }
+}
+
+/// Lets the app `pid` take its held writes once.
+#[derive(Resource)]
+struct TakesHeldWrites {
+    state: MockState,
+    pid: Option<crate::platform::Pid>,
+}
+
+impl TakesHeldWrites {
+    fn take(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            self.state.release_writes(pid);
+            assert!(self.state.flush_writes(Duration::from_secs(5)));
+        }
+    }
+}
+
+/// Lets the app `pid` take its held writes, now or in the middle of the next frame.
+fn take_writes(harness: &mut TestHarness, pid: crate::platform::Pid, mid_frame: bool) {
+    let mut takes = TakesHeldWrites {
+        state: harness.mock_state.clone(),
+        pid: Some(pid),
+    };
+    if mid_frame {
+        harness.app.insert_resource(takes);
+        harness.app.add_systems(
+            PostUpdate,
+            take_writes_mid_frame
+                .after(crate::ecs::shared_edge::step_slides)
+                .before(crate::ecs::pacing::pace_rows),
+        );
+    } else {
+        takes.take();
+    }
+}
+
+/// Runs after the slides' eases step and before the photos do.
+fn take_writes_mid_frame(mut takes: ResMut<TakesHeldWrites>) {
+    takes.take();
+}
+
+fn assert_stack_leaves_together_when(
+    three: usize,
+    four: usize,
+    slow: Option<WinID>,
+    own_apps: bool,
+    mid_frame: bool,
+) {
     const SLOW_APP: crate::platform::Pid = 2;
     const OTHER_APP: crate::platform::Pid = 3;
     let log = Rc::new(RefCell::new(Screen::default()));
@@ -1624,7 +1678,7 @@ fn assert_stack_leaves_together_in(three: usize, four: usize, slow: Option<WinID
             harness.mock_state.hold_writes(SLOW_APP);
         }
         if held.map(|held| held + 4) == Some(frame) {
-            harness.mock_state.release_writes(SLOW_APP);
+            take_writes(&mut harness, SLOW_APP, mid_frame);
         }
         harness.advance(Duration::from_millis(20));
         if held.is_none_or(|held| !(held..held + 4).contains(&frame)) {
@@ -1635,7 +1689,7 @@ fn assert_stack_leaves_together_in(three: usize, four: usize, slow: Option<WinID
 
     assert!(
         apart.iter().all(|apart| *apart <= 20),
-        "the two windows of the stack show at most 20 pt apart sideways, photos after {three} and {four} frames, slow tuck {slow:?}: {apart:?}"
+        "the two windows of the stack show at most 20 pt apart sideways, photos after {three} and {four} frames, slow tuck {slow:?}, taken mid-frame {mid_frame}: {apart:?}"
     );
     let rest = showing(harness.world());
     assert_eq!(

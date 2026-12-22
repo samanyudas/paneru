@@ -321,7 +321,7 @@ struct Shown {
 /// with the rest of its row, and which landing windows the window server
 /// shows where they rest. The photos step after that.
 #[derive(Resource, Default)]
-pub(crate) struct SlideHolds {
+pub struct SlideHolds {
     bounds: EntityHashMap<i32>,
     landed: EntityHashSet,
 }
@@ -653,7 +653,7 @@ type RowWindows<'w, 's> = Query<
 >;
 
 #[derive(SystemParam)]
-pub(super) struct PaceRowsEnv<'w, 's> {
+pub struct PaceRowsEnv<'w, 's> {
     focused: Query<'w, 's, Entity, Added<FocusedMarker>>,
     unfocused: RemovedComponents<'w, 's, FocusedMarker>,
     front_switches: MessageReader<'w, 's, Event>,
@@ -671,7 +671,7 @@ pub(super) struct PaceRowsEnv<'w, 's> {
 /// from its target as the column behind it, in the direction of motion, is
 /// from its own. Runs between the animation step and the frame write, and
 /// before the photos at shared edges step.
-pub(super) fn pace_rows(
+pub fn pace_rows(
     strips: Query<&LayoutStrip>,
     mut windows: RowWindows,
     mut slide_holds: ResMut<SlideHolds>,
