@@ -710,10 +710,17 @@ fn discover_unresolved(
         .collect();
     let config = world.resource::<Config>().clone();
     let listed: Vec<_> = world
-        .query::<(Entity, &Application)>()
+        .query::<(
+            Entity,
+            &Application,
+            Option<&crate::ecs::AwaitingAccessibility>,
+        )>()
         .iter(world)
-        .filter(|(app, _)| closed_apps.as_ref().is_none_or(|apps| apps.contains(app)))
-        .flat_map(|(_, app)| app.window_list(&config).windows)
+        .filter(|(app, _, awaiting)| {
+            awaiting.is_none_or(crate::ecs::AwaitingAccessibility::is_answered)
+                && closed_apps.as_ref().is_none_or(|apps| apps.contains(app))
+        })
+        .flat_map(|(_, app, _)| app.window_list(&config).windows)
         .filter(|window| unresolved.contains(&window.id()))
         .collect();
     for id in &unresolved {

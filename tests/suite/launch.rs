@@ -435,3 +435,539 @@ fn an_app_launched_hidden_and_never_shown_takes_no_column() {
         "a hidden app's window takes no column"
     );
 }
+
+const STARTUP_BUSY_APP: Pid = 13;
+const STARTUP_BUSY_WINDOW_1: WinID = 130;
+const STARTUP_BUSY_WINDOW_2: WinID = 131;
+const STARTUP_BUSY_WINDOW_3: WinID = 132;
+
+fn strip_window_ids(harness: &mut TestHarness) -> Vec<WinID> {
+    let world = harness.world();
+    let entities = world
+        .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+        .iter(world)
+        .flat_map(LayoutStrip::all_windows)
+        .collect::<Vec<_>>();
+    entities
+        .into_iter()
+        .filter_map(|entity| world.get::<Window>(entity).map(|window| window.id()))
+        .collect()
+}
+
+fn tracked_window_count(harness: &mut TestHarness, id: WinID) -> usize {
+    let world = harness.world();
+    world
+        .query::<&Window>()
+        .iter(world)
+        .filter(|window| window.id() == id)
+        .count()
+}
+
+/// An app that is already running when Miri starts, but too busy to answer
+/// Accessibility, has all of its existing windows tiled once it responds,
+/// with no duplicates, without hammering the main loop while busy or being
+/// lost after 60 s. (miri#754)
+#[test]
+fn an_existing_app_busy_at_startup_tiles_once_it_answers() {
+    let mut harness = TestHarness::new().with_windows(1).with_app(
+        STARTUP_BUSY_APP,
+        "com.example.startup-busy",
+        "Startup busy",
+        |app| {
+            app.ax.busy = true;
+            app.is_frontmost = false;
+        },
+    );
+    let state = harness.mock_state.clone();
+    let busy_windows = [
+        (STARTUP_BUSY_WINDOW_1, 200),
+        (STARTUP_BUSY_WINDOW_2, 400),
+        (STARTUP_BUSY_WINDOW_3, 600),
+    ];
+    for (id, x) in busy_windows {
+        state.spawn_window(
+            STARTUP_BUSY_APP,
+            TEST_WORKSPACE_ID,
+            id,
+            IRect::new(x, 100, x + 700, 600),
+        );
+    }
+    harness.existed_at_launch([
+        STARTUP_BUSY_WINDOW_1,
+        STARTUP_BUSY_WINDOW_2,
+        STARTUP_BUSY_WINDOW_3,
+    ]);
+
+    harness.advance(Duration::from_secs(10));
+    let calls_at_10s = state.observe_calls(STARTUP_BUSY_APP);
+    let reads_at_10s = state.window_list_reads(STARTUP_BUSY_APP);
+    for (id, _) in busy_windows {
+        assert!(!tiled(&mut harness, id), "a busy app is not tiled");
+    }
+    assert!(
+        calls_at_10s <= 1,
+        "main loop asked busy startup app {calls_at_10s} times in 10 s, at most 1 expected"
+    );
+    assert_eq!(
+        reads_at_10s, 0,
+        "main loop should not call window_list() while busy"
+    );
+
+    // Stay busy past WINDOW_RECOVERY_ATTEMPTS (60 s) to confirm the startup app
+    // is not despawned and still recovers once it answers.
+    harness.advance(Duration::from_secs(65));
+    let calls_at_75s = state.observe_calls(STARTUP_BUSY_APP);
+    let reads_at_75s = state.window_list_reads(STARTUP_BUSY_APP);
+    assert!(
+        calls_at_75s <= 1,
+        "main loop asked busy startup app {calls_at_75s} times in 75 s, at most 1 expected"
+    );
+    assert_eq!(
+        reads_at_75s, 0,
+        "main loop should not call window_list() while busy"
+    );
+
+    state.update_app(STARTUP_BUSY_APP, |app| app.ax.busy = false);
+    harness.advance(Duration::from_secs(2));
+
+    let ids = strip_window_ids(&mut harness);
+    for (id, _) in busy_windows {
+        assert!(
+            tiled(&mut harness, id),
+            "existing window {id} must tile once the busy startup app responds"
+        );
+        assert_eq!(tracked_window_count(&mut harness, id), 1);
+        assert_eq!(
+            ids.iter().filter(|&&w| w == id).count(),
+            1,
+            "window {id} must appear once in the strip, got {ids:?}"
+        );
+    }
+    assert_eq!(
+        focused_window(&mut harness),
+        Some(0),
+        "recovery of a background startup app must not steal focus"
+    );
+}
+
+/// A minimized window of a busy startup app stays out of the strip with
+/// `Unmanaged::Minimized` when the app responds, and joins the strip once it
+/// is unminimized. (miri#754)
+#[test]
+fn a_minimized_window_of_a_busy_startup_app_stays_out_of_the_strip_until_deminimized() {
+    let mut harness = TestHarness::new().with_windows(1).with_app(
+        STARTUP_BUSY_APP,
+        "com.example.startup-busy",
+        "Startup busy",
+        |app| {
+            app.ax.busy = true;
+            app.is_frontmost = false;
+        },
+    );
+    let state = harness.mock_state.clone();
+    state.spawn_window(
+        STARTUP_BUSY_APP,
+        TEST_WORKSPACE_ID,
+        STARTUP_BUSY_WINDOW_1,
+        IRect::new(200, 100, 900, 600),
+    );
+    state.update_window(STARTUP_BUSY_WINDOW_1, |window| window.minimized = true);
+    state.spawn_window(
+        STARTUP_BUSY_APP,
+        TEST_WORKSPACE_ID,
+        STARTUP_BUSY_WINDOW_2,
+        IRect::new(400, 100, 1100, 600),
+    );
+    harness.existed_at_launch([STARTUP_BUSY_WINDOW_1, STARTUP_BUSY_WINDOW_2]);
+
+    harness.advance(Duration::from_secs(3));
+    state.update_app(STARTUP_BUSY_APP, |app| app.ax.busy = false);
+    harness.advance(Duration::from_secs(2));
+
+    assert!(
+        !tiled(&mut harness, STARTUP_BUSY_WINDOW_1),
+        "minimized window of a busy startup app must not take a column"
+    );
+    assert_eq!(
+        unmanaged(&mut harness, STARTUP_BUSY_WINDOW_1).as_deref(),
+        Some("Minimized")
+    );
+    assert!(
+        tiled(&mut harness, STARTUP_BUSY_WINDOW_2),
+        "non-minimized sibling window must tile"
+    );
+    assert_eq!(
+        strip_window_ids(&mut harness),
+        vec![0, STARTUP_BUSY_WINDOW_2]
+    );
+
+    state.update_window(STARTUP_BUSY_WINDOW_1, |window| window.minimized = false);
+    harness.world().write_message(Event::WindowDeminimized {
+        window_id: STARTUP_BUSY_WINDOW_1,
+    });
+    harness.advance(Duration::from_secs(1));
+
+    assert!(
+        tiled(&mut harness, STARTUP_BUSY_WINDOW_1),
+        "unminimizing the recovered window must tile it as usual"
+    );
+}
+
+/// If a newer window arrives for the busy startup app before recovery runs
+/// (giving the Application entity a `Children` component), recovery still
+/// discovers and tiles the older pre-existing window with no duplicates.
+/// (miri#754)
+#[test]
+fn an_existing_app_busy_at_startup_with_a_newer_window_still_tiles_older_windows() {
+    let mut harness = TestHarness::new().with_windows(1).with_app(
+        STARTUP_BUSY_APP,
+        "com.example.startup-busy",
+        "Startup busy",
+        |app| {
+            app.ax.busy = true;
+            app.is_frontmost = false;
+        },
+    );
+    let state = harness.mock_state.clone();
+    state.spawn_window(
+        STARTUP_BUSY_APP,
+        TEST_WORKSPACE_ID,
+        STARTUP_BUSY_WINDOW_1,
+        IRect::new(200, 100, 900, 600),
+    );
+    harness.existed_at_launch([STARTUP_BUSY_WINDOW_1]);
+
+    harness.advance(Duration::from_secs(3));
+    assert!(!tiled(&mut harness, STARTUP_BUSY_WINDOW_1));
+
+    // A newer window spawns before recovery completes, giving the Application
+    // entity a child window (`Children`).
+    let newer = state.spawn_window(
+        STARTUP_BUSY_APP,
+        TEST_WORKSPACE_ID,
+        STARTUP_BUSY_WINDOW_2,
+        IRect::new(400, 100, 1100, 600),
+    );
+    harness
+        .world()
+        .trigger(crate::ecs::SpawnWindowTrigger(vec![newer]));
+    harness.advance(Duration::from_millis(200));
+    assert!(tiled(&mut harness, STARTUP_BUSY_WINDOW_2));
+    assert!(!tiled(&mut harness, STARTUP_BUSY_WINDOW_1));
+
+    state.update_app(STARTUP_BUSY_APP, |app| app.ax.busy = false);
+    harness.advance(Duration::from_secs(2));
+
+    let ids = strip_window_ids(&mut harness);
+    assert!(
+        tiled(&mut harness, STARTUP_BUSY_WINDOW_1),
+        "older window must still be discovered even when the app already has a child window"
+    );
+    assert!(tiled(&mut harness, STARTUP_BUSY_WINDOW_2));
+    assert_eq!(tracked_window_count(&mut harness, STARTUP_BUSY_WINDOW_1), 1);
+    assert_eq!(tracked_window_count(&mut harness, STARTUP_BUSY_WINDOW_2), 1);
+    assert_eq!(
+        ids.iter().filter(|&&w| w == STARTUP_BUSY_WINDOW_1).count(),
+        1
+    );
+    assert_eq!(
+        ids.iter().filter(|&&w| w == STARTUP_BUSY_WINDOW_2).count(),
+        1
+    );
+}
+
+/// If `observe()` succeeds at startup but listing the app's windows times out
+/// on one of its windows, the answered window tiles immediately and the missed
+/// window tiles within 5 s once the app answers for it. (miri#754)
+#[test]
+fn an_existing_app_that_times_out_listing_windows_at_startup_recovers() {
+    let mut harness = TestHarness::new().with_windows(1).with_app(
+        STARTUP_BUSY_APP,
+        "com.example.startup-partly-busy",
+        "Startup partly busy",
+        |app| {
+            app.is_frontmost = false;
+        },
+    );
+    let state = harness.mock_state.clone();
+    for (id, x) in [(STARTUP_BUSY_WINDOW_1, 200), (STARTUP_BUSY_WINDOW_2, 400)] {
+        state.spawn_window(
+            STARTUP_BUSY_APP,
+            TEST_WORKSPACE_ID,
+            id,
+            IRect::new(x, 100, x + 700, 600),
+        );
+    }
+    state.update_window(STARTUP_BUSY_WINDOW_2, |window| {
+        window.ax.unanswered = true;
+    });
+    harness.existed_at_launch([STARTUP_BUSY_WINDOW_1, STARTUP_BUSY_WINDOW_2]);
+
+    harness.advance(Duration::from_secs(2));
+    assert!(
+        tiled(&mut harness, STARTUP_BUSY_WINDOW_1),
+        "the answered window tiles at startup"
+    );
+    assert!(
+        !tiled(&mut harness, STARTUP_BUSY_WINDOW_2),
+        "the unanswered window waits"
+    );
+
+    state.update_window(STARTUP_BUSY_WINDOW_2, |window| {
+        window.ax.unanswered = false;
+    });
+    harness.advance(Duration::from_secs(5));
+
+    assert!(
+        tiled(&mut harness, STARTUP_BUSY_WINDOW_2),
+        "the missed window tiles once the app answers for it"
+    );
+    assert_eq!(tracked_window_count(&mut harness, STARTUP_BUSY_WINDOW_1), 1);
+    assert_eq!(tracked_window_count(&mut harness, STARTUP_BUSY_WINDOW_2), 1);
+}
+
+/// A partial startup window listing that lasts longer than the 10 s launch
+/// watch backs off instead of hammering `window_list()` every 200 ms, and
+/// still tiles the missed window once it answers. (miri#754)
+#[test]
+fn a_partial_startup_listing_past_ten_seconds_still_recovers() {
+    let mut harness = TestHarness::new().with_windows(1).with_app(
+        STARTUP_BUSY_APP,
+        "com.example.startup-partly-busy",
+        "Startup partly busy",
+        |app| {
+            app.is_frontmost = false;
+        },
+    );
+    let state = harness.mock_state.clone();
+    for (id, x) in [(STARTUP_BUSY_WINDOW_1, 200), (STARTUP_BUSY_WINDOW_2, 400)] {
+        state.spawn_window(
+            STARTUP_BUSY_APP,
+            TEST_WORKSPACE_ID,
+            id,
+            IRect::new(x, 100, x + 700, 600),
+        );
+    }
+    state.update_window(STARTUP_BUSY_WINDOW_2, |window| {
+        window.ax.unanswered = true;
+    });
+    harness.existed_at_launch([STARTUP_BUSY_WINDOW_1, STARTUP_BUSY_WINDOW_2]);
+
+    // Stay partly unanswered for 12 s (past the 10 s APP_OBSERVABLE_TIMEOUT).
+    harness.advance(Duration::from_secs(12));
+    let reads_at_12s = state.window_list_reads(STARTUP_BUSY_APP);
+    assert!(
+        tiled(&mut harness, STARTUP_BUSY_WINDOW_1),
+        "the answered window tiles at startup"
+    );
+    assert!(
+        !tiled(&mut harness, STARTUP_BUSY_WINDOW_2),
+        "the unanswered window waits"
+    );
+    assert!(
+        reads_at_12s <= 5,
+        "partial listing should back off instead of polling every 200 ms (got {reads_at_12s} reads in 12 s)"
+    );
+
+    state.update_window(STARTUP_BUSY_WINDOW_2, |window| {
+        window.ax.unanswered = false;
+    });
+    // Miss 4 rests for 8 s before probing again.
+    harness.advance(Duration::from_secs(10));
+
+    assert!(
+        tiled(&mut harness, STARTUP_BUSY_WINDOW_2),
+        "the missed window tiles once the app answers for it, even past 10 s (reads_at_12s={reads_at_12s})"
+    );
+    assert_eq!(tracked_window_count(&mut harness, STARTUP_BUSY_WINDOW_1), 1);
+    assert_eq!(tracked_window_count(&mut harness, STARTUP_BUSY_WINDOW_2), 1);
+}
+
+/// If `observe()` returns `Err` for a few seconds at startup and then
+/// succeeds, the engine backs off instead of giving up for the whole session
+/// and tiles the app's existing window once registration succeeds. (miri#754)
+#[test]
+fn an_existing_app_whose_observe_errors_at_startup_recovers_once_it_succeeds() {
+    let mut harness = TestHarness::new().with_windows(1).with_app(
+        STARTUP_BUSY_APP,
+        "com.example.startup-error",
+        "Startup error",
+        |app| {
+            app.ax.observe_error = true;
+            app.is_frontmost = false;
+        },
+    );
+    let state = harness.mock_state.clone();
+    state.spawn_window(
+        STARTUP_BUSY_APP,
+        TEST_WORKSPACE_ID,
+        STARTUP_BUSY_WINDOW_1,
+        IRect::new(200, 100, 900, 600),
+    );
+    harness.existed_at_launch([STARTUP_BUSY_WINDOW_1]);
+
+    harness.advance(Duration::from_secs(3));
+    assert!(!tiled(&mut harness, STARTUP_BUSY_WINDOW_1));
+    let calls_at_3s = state.observe_calls(STARTUP_BUSY_APP);
+    assert!(
+        calls_at_3s <= 4,
+        "observer errors should back off (got {calls_at_3s} calls in 3 s)"
+    );
+
+    state.update_app(STARTUP_BUSY_APP, |app| app.ax.observe_error = false);
+    harness.advance(Duration::from_secs(5));
+
+    assert!(
+        tiled(&mut harness, STARTUP_BUSY_WINDOW_1),
+        "existing window must tile once observe() stops returning Err"
+    );
+    assert!(
+        state.observe_calls(STARTUP_BUSY_APP) >= 2,
+        "engine must retry observe() after initial Err"
+    );
+    assert_eq!(tracked_window_count(&mut harness, STARTUP_BUSY_WINDOW_1), 1);
+    assert_eq!(focused_window(&mut harness), Some(0));
+}
+
+/// A startup-busy app that answers off-thread probes in brief gaps but still
+/// times out observer registration backs off exponentially instead of stalling
+/// the main loop every second, and still tiles once it stops being busy.
+/// (miri#754)
+#[test]
+fn an_existing_app_that_answers_probes_but_stays_busy_backs_off() {
+    let mut harness = TestHarness::new().with_windows(1).with_app(
+        STARTUP_BUSY_APP,
+        "com.example.startup-flap",
+        "Startup flap",
+        |app| {
+            app.ax.busy = true;
+            app.ax.answers_probes = true;
+            app.is_frontmost = false;
+        },
+    );
+    let state = harness.mock_state.clone();
+    state.spawn_window(
+        STARTUP_BUSY_APP,
+        TEST_WORKSPACE_ID,
+        STARTUP_BUSY_WINDOW_1,
+        IRect::new(200, 100, 900, 600),
+    );
+    harness.existed_at_launch([STARTUP_BUSY_WINDOW_1]);
+
+    harness.advance(Duration::from_secs(60));
+    assert!(!tiled(&mut harness, STARTUP_BUSY_WINDOW_1));
+    let calls = state.observe_calls(STARTUP_BUSY_APP);
+    assert!(
+        calls <= 7,
+        "main loop asked flapping startup app {calls} times in 60 s, at most 7 expected"
+    );
+
+    state.update_app(STARTUP_BUSY_APP, |app| app.ax.busy = false);
+    harness.advance(Duration::from_secs(32));
+    assert!(
+        tiled(&mut harness, STARTUP_BUSY_WINDOW_1),
+        "window tiles once the flapping startup app stops being busy"
+    );
+}
+
+/// A busy startup app that answers within the session restore grace period
+/// restores into its saved column without duplicating windows or stealing
+/// focus. (miri#754)
+#[test]
+fn an_existing_app_busy_at_startup_restores_into_saved_session_without_stealing_focus() {
+    use crate::ecs::state::{
+        PaneruState, SavedColumn, SavedDisplay, SavedRect, SavedStrip, SavedWindow, SavedWorkspace,
+    };
+    use crate::platform::ProcessSerialNumber;
+
+    let saved = |window_id: WinID, pid: Pid, bundle_id: &str| SavedWindow {
+        window_id,
+        pid,
+        psn: ProcessSerialNumber {
+            high: 0,
+            low: pid.cast_unsigned(),
+        },
+        bundle_id: bundle_id.to_string(),
+        title: format!("Window {window_id}"),
+        identifier: "main".to_string(),
+        role: "AXWindow".to_string(),
+        subrole: "AXStandardWindow".to_string(),
+        maximized: None,
+        width: None,
+    };
+    let state_file = PaneruState {
+        version: 1,
+        timestamp: 0,
+        active_display_id: Some(TEST_DISPLAY_ID),
+        displays: vec![SavedDisplay {
+            display_id: TEST_DISPLAY_ID,
+            bounds: SavedRect {
+                min_x: 0,
+                min_y: 0,
+                max_x: TEST_DISPLAY_WIDTH,
+                max_y: TEST_DISPLAY_HEIGHT,
+            },
+            active: true,
+            workspace_ids: vec![TEST_WORKSPACE_ID],
+            display_uuid: None,
+        }],
+        workspaces: vec![SavedWorkspace {
+            workspace_id: TEST_WORKSPACE_ID,
+            display_id: Some(TEST_DISPLAY_ID),
+            active_virtual_index: Some(0),
+            strips: vec![SavedStrip {
+                virtual_index: 0,
+                columns: vec![
+                    SavedColumn::Single(saved(
+                        STARTUP_BUSY_WINDOW_1,
+                        STARTUP_BUSY_APP,
+                        "com.example.startup-busy",
+                    )),
+                    SavedColumn::Single(saved(0, TEST_PROCESS_ID, "test")),
+                ],
+                view: None,
+            }],
+        }],
+    };
+
+    let mut harness = TestHarness::new()
+        .with_windows(1)
+        .with_app(
+            STARTUP_BUSY_APP,
+            "com.example.startup-busy",
+            "Startup busy",
+            |app| {
+                app.ax.busy = true;
+                app.is_frontmost = false;
+            },
+        )
+        .with_state(state_file);
+    let state = harness.mock_state.clone();
+    state.focus_window_unreported(0);
+    state.spawn_window(
+        STARTUP_BUSY_APP,
+        TEST_WORKSPACE_ID,
+        STARTUP_BUSY_WINDOW_1,
+        IRect::new(200, 100, 900, 600),
+    );
+    harness.existed_at_launch([STARTUP_BUSY_WINDOW_1]);
+
+    // Busy for 1 s (inside the 2 s default restore_startup_grace), then answers.
+    harness.advance(Duration::from_secs(1));
+    assert!(!tiled(&mut harness, STARTUP_BUSY_WINDOW_1));
+    assert_eq!(focused_window(&mut harness), Some(0));
+
+    state.update_app(STARTUP_BUSY_APP, |app| app.ax.busy = false);
+    harness.advance(Duration::from_secs(1));
+
+    assert_eq!(
+        strip_window_ids(&mut harness),
+        vec![STARTUP_BUSY_WINDOW_1, 0],
+        "recovered startup window must restore into its saved column order with no duplicates"
+    );
+    assert_eq!(
+        focused_window(&mut harness),
+        Some(0),
+        "restoring a background startup window must not steal focus"
+    );
+}

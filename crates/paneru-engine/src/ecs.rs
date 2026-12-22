@@ -277,7 +277,7 @@ fn register_update_systems(app: &mut bevy::app::App) {
     app.add_systems(
         Update,
         (
-            systems::retry_application_observers.run_if(on_timer(CLOSED_WINDOW_CHECK_FREQ)),
+            systems::retry_application_observers.run_if(on_timer(APP_OBSERVABILITY_CHECK_FREQ)),
             systems::recover_windowless_applications
                 .run_if(not(resource_exists::<Initializing>))
                 .run_if(on_timer(CLOSED_WINDOW_CHECK_FREQ)),
@@ -960,14 +960,16 @@ pub struct AboveOrdinaryCheck {
 #[derive(Component)]
 pub struct BruteforceWindows(Task<Vec<Window>>);
 
-/// A launched process whose app did not answer Accessibility in time when the
-/// engine registered its observers, so it has no `Application` yet. Until the
-/// app answers a probe on a worker thread, the main loop makes no AX call to
-/// it. Then the process gets a fresh launch watch.
+/// A launched process or startup application whose app did not answer
+/// Accessibility in time when the engine registered its observers or listed
+/// its windows. Until the app answers a probe on a worker thread, the main
+/// loop makes no observer registration, window listing, or unresolved-window
+/// discovery AX calls to it. Then the process gets a fresh launch watch, or
+/// the application retries observer registration and lists its windows.
 #[derive(Component)]
 pub struct AwaitingAccessibility {
     /// How many times the app answered a probe and then was still too busy
-    /// to observe.
+    /// to observe or list windows.
     misses: u32,
     phase: AccessibilityProbe,
 }
@@ -987,6 +989,10 @@ impl AwaitingAccessibility {
                 bevy::time::TimerMode::Once,
             )),
         }
+    }
+
+    pub(crate) fn is_answered(&self) -> bool {
+        matches!(self.phase, AccessibilityProbe::Answered)
     }
 
     /// Rests longer after each miss, up to 30 s, so an app that is free only

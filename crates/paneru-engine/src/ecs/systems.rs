@@ -270,17 +270,39 @@ pub fn add_existing_application(
     for (mut app, entity) in fresh_apps {
         let mut offscreen_windows = vec![];
 
-        let observed = app.observe().is_ok_and(|result| result);
-        if !observed && let Ok(mut entity_commands) = commands.get_entity(entity) {
-            entity_commands.try_insert(PendingApplicationObservation);
-        }
-        if observed
-            && let Ok((found_windows, offscreen)) = window_manager
-                .find_existing_application_windows(&mut app, &spaces, &config)
-                .inspect_err(|err| warn!("{err}"))
-        {
-            offscreen_windows.extend(offscreen);
-            commands.trigger(SpawnWindowTrigger(found_windows));
+        match app.observe() {
+            Ok(true) => {
+                if let Ok(found) = window_manager
+                    .find_existing_application_windows(&mut app, &spaces, &config)
+                    .inspect_err(|err| warn!("{err}"))
+                {
+                    if !found.windows.is_empty() {
+                        commands.trigger(SpawnWindowTrigger(found.windows));
+                    }
+                    offscreen_windows.extend(found.offscreen);
+                    if !found.complete
+                        && let Ok(mut entity_commands) = commands.get_entity(entity)
+                    {
+                        entity_commands.try_insert(AwaitingAccessibility::probe_now());
+                    }
+                }
+            }
+            result => {
+                if let Err(err) = result {
+                    debug!("failed to register observers for '{}': {err}", app.name());
+                } else {
+                    debug!(
+                        "'{}' is too busy to observe at startup; waiting for it",
+                        app.name()
+                    );
+                }
+                if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                    entity_commands.try_insert((
+                        PendingApplicationObservation,
+                        AwaitingAccessibility::probe_now(),
+                    ));
+                }
+            }
         }
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_remove::<ExistingMarker>();
@@ -572,32 +594,55 @@ pub(super) fn add_launched_process(
     }
 }
 
-/// Probes each process that was too busy to observe, off the main thread, and
-/// gives it a fresh launch watch once its app answers.
+type WaitingForAccessibility<'w, 's> = Populated<
+    'w,
+    's,
+    (
+        Entity,
+        Option<&'static BProcess>,
+        Option<&'static Application>,
+        &'static mut AwaitingAccessibility,
+        Has<PendingApplicationObservation>,
+    ),
+>;
+
+/// Probes each process or startup application that was too busy to observe or
+/// list windows, off the main thread, and re-arms its watch once its app
+/// answers.
 pub(super) fn await_accessibility(
-    waiting: Populated<(Entity, &BProcess, &mut AwaitingAccessibility)>,
+    waiting: WaitingForAccessibility,
     window_manager: Res<WindowManager>,
     clock: Res<Time>,
     mut commands: Commands,
 ) {
     const PROBE_INTERVAL: Duration = Duration::from_millis(500);
 
-    for (entity, process, mut state) in waiting {
+    for (entity, process, app, mut state, pending_observation) in waiting {
+        let Some(pid) = process
+            .map(|process| process.pid())
+            .or_else(|| app.map(|app| app.pid()))
+        else {
+            continue;
+        };
         let phase = &mut state.phase;
         match phase {
             AccessibilityProbe::Resting(timer) => {
                 if timer.tick(clock.delta()).is_finished() {
-                    *phase = AccessibilityProbe::Probing(
-                        window_manager.probe_accessibility(process.pid()),
-                    );
+                    *phase = AccessibilityProbe::Probing(window_manager.probe_accessibility(pid));
                 }
             }
             AccessibilityProbe::Probing(task) => match future::block_on(future::poll_once(task)) {
                 Some(true) => {
                     *phase = AccessibilityProbe::Answered;
-                    let watch = launch_watch(process.name(), &mut commands);
-                    if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                        entity_commands.try_insert(watch);
+                    if let Some(process) = process {
+                        let watch = launch_watch(process.name(), &mut commands);
+                        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                            entity_commands.try_insert(watch);
+                        }
+                    } else if !pending_observation
+                        && let Ok(mut entity_commands) = commands.get_entity(entity)
+                    {
+                        entity_commands.try_insert(app_listing_watch());
                     }
                 }
                 Some(false) => {
@@ -611,18 +656,42 @@ pub(super) fn await_accessibility(
     }
 }
 
-/// Adds windows for a newly launched application.
+type FreshApplications<'w, 's> = Populated<
+    'w,
+    's,
+    (
+        &'static mut Application,
+        Entity,
+        Has<Children>,
+        Option<&'static mut AwaitingAccessibility>,
+        Has<PendingApplicationObservation>,
+    ),
+    With<FreshMarker>,
+>;
+
+type PendingObservationApplications<'w, 's> = Populated<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut Application,
+        &'static mut AwaitingAccessibility,
+    ),
+    With<PendingApplicationObservation>,
+>;
+
+/// Adds windows for a newly launched or late-responding application.
 /// This system processes `Application` entities marked with `FreshMarker`.
 /// It queries the application's window list, filters out already existing windows, and triggers `SpawnWindowTrigger` events for new windows.
 /// The `FreshMarker` is removed from the application entity after processing.
 ///
 /// # Arguments
 ///
-/// * `app_query` - A `Populated` query for `(&mut Application, Entity)` with `With<FreshMarker>`.
+/// * `app_query` - A `Populated` query for fresh `Application` entities.
 /// * `windows` - A query for all `Window` components, used to check for existing windows.
 /// * `commands` - Bevy commands to spawn entities and manage components.
 pub(super) fn add_launched_application(
-    app_query: Populated<(&mut Application, Entity, Has<Children>), With<FreshMarker>>,
+    app_query: FreshApplications,
     windows: Windows,
     config: Res<Config>,
     mut commands: Commands,
@@ -630,11 +699,39 @@ pub(super) fn add_launched_application(
     // TODO: maybe refactor this with add_existing_application_windows()
     let find_window = |window_id| windows.find(window_id);
 
-    for (app, entity, has_children) in app_query {
+    for (app, entity, has_children, awaiting, pending_observation) in app_query {
         let listed = app.window_list(&config);
         let mut create_windows = listed.windows;
         // Retain the non-existing windows, so they can be created.
         create_windows.retain(|window| find_window(window.id()).is_none());
+
+        if !listed.complete
+            && let Some(mut awaiting) = awaiting
+        {
+            if !create_windows.is_empty() {
+                debug!(
+                    "spawn! (polling path found {} new windows for {entity})",
+                    create_windows.len(),
+                );
+                commands.trigger(SpawnWindowTrigger(create_windows));
+            }
+            debug!(
+                "'{}' did not answer for every window; backing off until it responds",
+                app.name()
+            );
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_remove::<FreshMarker>();
+            }
+            awaiting.missed();
+            continue;
+        }
+        if listed.complete
+            && !pending_observation
+            && awaiting.is_some()
+            && let Ok(mut entity_commands) = commands.get_entity(entity)
+        {
+            entity_commands.try_remove::<AwaitingAccessibility>();
+        }
 
         // An app that did not answer for every window is listed again on the
         // next tick, until its launch timeout ends.
@@ -668,15 +765,28 @@ pub(super) fn add_launched_application(
 
 /// Retry on the retained Application, preserving already registered callbacks.
 pub(super) fn retry_application_observers(
-    mut apps: Populated<(Entity, &mut Application), With<PendingApplicationObservation>>,
+    mut apps: PendingObservationApplications,
     mut commands: Commands,
 ) {
-    for (entity, mut app) in &mut apps {
-        if app.observe().is_ok_and(|ready| ready) {
-            if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                entity_commands.try_remove::<PendingApplicationObservation>();
+    for (entity, mut app, mut awaiting) in &mut apps {
+        if !awaiting.is_answered() {
+            continue;
+        }
+        match app.observe() {
+            Ok(true) => {
+                if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                    entity_commands
+                        .try_remove::<PendingApplicationObservation>()
+                        .try_insert(app_listing_watch());
+                }
+                debug!("application observers ready for pid {}", app.pid());
             }
-            debug!("application observers ready for pid {}", app.pid());
+            result => {
+                if let Err(err) = result {
+                    debug!("failed to register observers for '{}': {err}", app.name());
+                }
+                awaiting.missed();
+            }
         }
     }
 }
