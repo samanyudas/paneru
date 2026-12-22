@@ -4933,6 +4933,26 @@ fn cover_morph_defers_unveil_when_shifted_edge_rounding_underestimates_width() {
     );
 }
 
+/// A fresh picture at the maximized width arrives while the cover still
+/// waits for the window at its old width, so it must not show yet.
+#[test]
+fn a_fresh_picture_waits_while_a_turned_cover_waits_for_the_window() {
+    let actions = [
+        CoverMorphAction::Advance {
+            dt_ms: 80,
+            morph_share_pct: Some(100),
+        },
+        CoverMorphAction::Resize(ResizeDirection::Shrink),
+        CoverMorphAction::Resize(ResizeDirection::Grow),
+        CoverMorphAction::Maximize,
+        CoverMorphAction::Resize(ResizeDirection::Shrink),
+        CoverMorphAction::DeliverPhoto(CoverPhotoDelivery::LatestOk),
+    ];
+    if let Some(reason) = run_cover_morph_actions(&actions, None) {
+        panic!("{reason}");
+    }
+}
+
 #[derive(Clone, Debug)]
 enum RefusedMaxDisturbance {
     Step(u64),
@@ -5195,6 +5215,33 @@ fn run_refused_maximize_morph(
         }
     }
     None
+}
+
+/// A second maximize that lands while the restore's cover is still up waits
+/// for the window, as the first one does. The cover used to turn straight
+/// toward the width the app refuses.
+#[test]
+fn a_maximize_pressed_under_a_restores_cover_waits_for_the_window() {
+    use RefusedMaxDisturbance::{ManualRestore, Step, ToggleShowLate};
+
+    // Pressed again in the next frame.
+    let quick = vec![ManualRestore, ManualRestore];
+    // Pressed again 200 ms later, while the app has yet to show the restored
+    // frame, so the cover stays up.
+    let slow_app = vec![
+        Step(20),
+        ToggleShowLate(true),
+        ManualRestore,
+        Step(100),
+        Step(100),
+        ManualRestore,
+        ToggleShowLate(false),
+    ];
+    for presses in [quick, slow_app] {
+        if let Some(reason) = run_refused_maximize_morph(600, &presses, None) {
+            panic!("{presses:?}: {reason}");
+        }
+    }
 }
 
 #[test]

@@ -531,6 +531,7 @@ fn turn_active_morph(
     // or focus move: the pictures turn there from where they show,
     // at the speed they have, and the real windows go at once.
     let (share, rate) = morph.progress();
+    let at_rest = morph.stage != Stage::Moving || morph.elapsed >= morph.length();
     let shown = prev_frames
         .iter()
         .map(|frame| frame.at(share))
@@ -582,26 +583,36 @@ fn turn_active_morph(
         })
         .collect();
     morph.note_hidden();
-    // The frames head elsewhere, onto pictures.
-    morph.open.clear();
+    // The frames head elsewhere, onto pictures. Pictures at rest wait for a
+    // window that a maximize grows, as a new cover does: its app may refuse
+    // the width. Pictures on the move keep their speed instead.
+    let now = env.time.elapsed();
+    morph.open = if at_rest {
+        morph_open_windows(ctx.maximize_target, morph, &env.photos, now)
+    } else {
+        Vec::new()
+    };
     morph.entry = entry;
     morph.elapsed = 0.0;
     morph.counted = 0.0;
     morph.duration = duration;
     morph.stage = if morph.frames.iter().all(|frame| frame.from == frame.to) {
         Stage::Landing {
-            deadline: env.time.elapsed() + LANDING_TIMEOUT,
+            deadline: now + LANDING_TIMEOUT,
             settled: 0,
         }
-    } else {
+    } else if morph.open.is_empty() {
         Stage::Moving
+    } else {
+        Stage::Waiting { waited: 0.0 }
     };
     let guard = morph.guard.take();
     morph.guard = Some(snap(
         ctx.entity, position, ctx.target, &ctx.row, guard, commands,
     ));
-    head_pictures(morph, screen, &env.photos, env.time.elapsed(), &[]);
-    screen.morph(morph.display, &morph.sent(), &morph.shares(), PATH_STEP);
+    if morph.open.is_empty() {
+        launch(morph, screen, &env.photos, now, &[]);
+    }
     debug!("cover over resized strip {} turned", ctx.entity);
 }
 
@@ -1664,7 +1675,9 @@ pub(super) fn apply_morph_replies(
 /// wider than the new picture).
 fn unveil_ready_pictures(morphs: &mut Query<&mut CoverMorph>, screen: &mut dyn super::CoverScreen) {
     for mut morph in morphs.iter_mut() {
-        if morph.pending_unveil.is_empty() {
+        // The pictures of a waiting morph rest, and a fresh one shows a window
+        // at the size it has yet to open to.
+        if morph.pending_unveil.is_empty() || matches!(morph.stage, Stage::Waiting { .. }) {
             continue;
         }
         let share = morph.progress().0;
