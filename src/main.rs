@@ -440,6 +440,12 @@ mod exit_code_tests {
             exit_code_from_app_exit(AppExit::from_code(PERMISSION_REVOKED_EXIT_CODE)),
             ExitCode::from(PERMISSION_REVOKED_EXIT_CODE)
         );
+        assert_eq!(
+            exit_code_from_app_exit(AppExit::from_code(
+                paneru_engine::manager::WINDOW_CONFLICT_EXIT_CODE
+            )),
+            ExitCode::from(paneru_engine::manager::WINDOW_CONFLICT_EXIT_CODE)
+        );
         assert_ne!(
             exit_code_from_app_exit(AppExit::from_code(PERMISSION_REVOKED_EXIT_CODE)),
             ExitCode::SUCCESS

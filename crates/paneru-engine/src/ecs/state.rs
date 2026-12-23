@@ -1124,7 +1124,11 @@ pub fn cleanup_on_exit(
     initializing: Option<Res<Initializing>>,
     env: SessionSaveEnv,
 ) {
-    if exit_events.read().next().is_none() {
+    let Some(exit) = exit_events.read().next() else {
+        return;
+    };
+    if *exit == AppExit::from_code(crate::manager::WINDOW_CONFLICT_EXIT_CODE) {
+        info!("Exiting after external window conflict, keeping the saved session");
         return;
     }
     if initializing.is_some() {

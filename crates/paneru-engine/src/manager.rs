@@ -1267,6 +1267,11 @@ fn claim_unresolved_window<T>(
 /// permission-wait flow.
 pub const PERMISSION_REVOKED_EXIT_CODE: u8 = 77;
 
+/// Exit status returned by `paneru launch` when another process repeatedly
+/// overrides tiled window frames, so Miri can stop cleanly without restarting
+/// into a cross-process window-movement loop.
+pub const WINDOW_CONFLICT_EXIT_CODE: u8 = 78;
+
 #[derive(Clone)]
 struct ActiveTrustSignal {
     api_disabled: Arc<AtomicBool>,

@@ -16,5 +16,6 @@ mod tests {
     mod property_invariants;
     mod scroll_property_invariants;
     mod session_restore;
+    mod window_conflict;
     mod window_writes;
 }
