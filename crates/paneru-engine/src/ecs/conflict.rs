@@ -34,13 +34,11 @@ pub const SIZE_CONFLICT_MIN_PX: i32 = 48;
 const SIZE_ONLY_ORIGIN_TOLERANCE_PX: i32 = 8;
 
 /// Multi-window tug-of-war: two distinct windows each reversed at least twice
-/// within [`CONFLICT_WINDOW`].
+/// within [`CONFLICT_WINDOW`]. Requiring repeated reversals per window prevents
+/// a one-shot startup or session-restore echo across several windows from
+/// false-tripping.
 pub const MULTI_WINDOW_MIN_WINDOWS: usize = 2;
 pub const MULTI_WINDOW_REVERSALS_EACH: usize = 2;
-
-/// Multi-window sweep: three distinct windows position-displaced off their
-/// written slots within [`CONFLICT_WINDOW`].
-pub const SWEEP_MIN_WINDOWS: usize = 3;
 
 /// Single-window tug-of-war: sustained back-and-forth reversals within
 /// [`CONFLICT_WINDOW`] even when only one window is open.
@@ -57,7 +55,6 @@ struct ConflictSample {
     entity: Entity,
     window_id: WinID,
     at: Duration,
-    pos_delta: i32,
     macos_tile_hold: bool,
 }
 
@@ -183,24 +180,17 @@ impl WindowConflictGuard {
             entity,
             window_id,
             at: now,
-            pos_delta,
             macos_tile_hold,
         });
 
-        let mut per_window: EntityHashMap<(usize, bool)> = EntityHashMap::default();
+        let mut per_window: EntityHashMap<usize> = EntityHashMap::default();
         for sample in &self.samples {
-            let entry = per_window.entry(sample.entity).or_insert((0, false));
-            entry.0 += 1;
-            entry.1 |= sample.pos_delta >= POS_CONFLICT_MIN_PX;
+            *per_window.entry(sample.entity).or_insert(0) += 1;
         }
 
         let repeated_windows = per_window
             .values()
-            .filter(|(count, _)| *count >= MULTI_WINDOW_REVERSALS_EACH)
-            .count();
-        let displaced_windows = per_window
-            .values()
-            .filter(|(_, displaced)| *displaced)
+            .filter(|count| **count >= MULTI_WINDOW_REVERSALS_EACH)
             .count();
         let total = self.samples.len();
         let non_tile_hold_total = self
@@ -210,7 +200,6 @@ impl WindowConflictGuard {
             .count();
 
         if repeated_windows >= MULTI_WINDOW_MIN_WINDOWS
-            || displaced_windows >= SWEEP_MIN_WINDOWS
             || non_tile_hold_total >= SINGLE_WINDOW_REVERSALS
         {
             self.tripped = true;
@@ -220,7 +209,6 @@ impl WindowConflictGuard {
             warn!(
                 total_reversals = total,
                 repeated_windows,
-                displaced_windows,
                 ?window_ids,
                 exit_code = WINDOW_CONFLICT_EXIT_CODE,
                 "external window conflict detected; stopping engine to yield control"
@@ -292,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn three_window_position_sweep_trips_immediately() {
+    fn single_pass_displacement_across_three_windows_does_not_trip_without_repeat() {
         let mut guard = WindowConflictGuard::default();
         let t1 = Duration::from_millis(250);
         for i in 1..=3 {
@@ -302,8 +290,8 @@ mod tests {
         }
         assert!(!guard.observe_frame(entity(1), 1, IRect::new(0, 0, 300, 800), t1));
         assert!(!guard.observe_frame(entity(2), 2, IRect::new(100, 0, 400, 800), t1));
-        assert!(guard.observe_frame(entity(3), 3, IRect::new(200, 0, 500, 800), t1));
-        assert!(guard.is_tripped());
+        assert!(!guard.observe_frame(entity(3), 3, IRect::new(200, 0, 500, 800), t1));
+        assert!(!guard.is_tripped());
     }
 
     #[test]
