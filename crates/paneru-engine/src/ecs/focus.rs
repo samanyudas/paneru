@@ -380,7 +380,10 @@ impl Plugin for FocusEventsPlugin {
             (
                 order_overlapping_stacks
                     .in_set(super::PostUpdateSet::Ui)
-                    .run_if(overlapping_stacks_need_ordering),
+                    .run_if(overlapping_stacks_need_ordering)
+                    .run_if(bevy::ecs::schedule::common_conditions::not(
+                        super::conflict::conflict_tripped,
+                    )),
                 complete_page_focus.in_set(super::PostUpdateSet::Ui).run_if(
                     (|paging: Res<PageGestureState>| paging.in_flight.is_some()).or_else(
                         bevy::ecs::schedule::common_conditions::on_message::<PageFocusConfirmed>,

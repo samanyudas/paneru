@@ -1495,94 +1495,34 @@ pub(super) fn finish_covered_placements(
     }
 }
 
-#[derive(SystemParam)]
-pub(super) struct VerifyPositionEnv<'w, 's> {
-    strips: Query<'w, 's, &'static LayoutStrip>,
-    swipes: Query<'w, 's, &'static crate::ecs::Scrolling>,
-    drag: Option<Res<'w, crate::ecs::drag::DragState>>,
-    window_manager: Res<'w, WindowManager>,
-    display_reconcile: Option<Res<'w, crate::ecs::display::DisplayReconcileState>>,
-    conflict: Option<ResMut<'w, crate::ecs::conflict::WindowConflictGuard>>,
-    time: Res<'w, Time>,
-    exit: MessageWriter<'w, AppExit>,
-}
-
-type VerifyPositionWindows<'w, 's> = Populated<
-    'w,
-    's,
-    (
-        Entity,
-        &'static mut Window,
-        &'static Position,
-        &'static mut VerifyWindowPosition,
-        Has<Unmanaged>,
-    ),
-    Without<FloatingMaximized>,
->;
-
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn verify_window_position(
-    mut windows: VerifyPositionWindows,
-    mut env: VerifyPositionEnv,
+    mut windows: Populated<
+        (Entity, &mut Window, &Position, &mut VerifyWindowPosition),
+        Without<FloatingMaximized>,
+    >,
+    mut conflict: Option<ResMut<crate::ecs::conflict::WindowConflictGuard>>,
     mut commands: Commands,
 ) {
-    if env
-        .conflict
-        .as_deref()
-        .is_some_and(crate::ecs::conflict::WindowConflictGuard::is_tripped)
-    {
-        return;
-    }
-    let now = env.time.elapsed();
-    let swiping = env.swipes.iter().any(|scrolling| scrolling.is_user_swiping);
-    let can_check_conflict = !swiping
-        && env
-            .drag
-            .as_deref()
-            .is_none_or(|drag| *drag == crate::ecs::drag::DragState::Idle)
-        && !env.window_manager.left_button_down()
-        && env
-            .display_reconcile
-            .as_deref()
-            .is_none_or(|reconcile| !reconcile.is_settling());
-
-    for (entity, mut window, position, mut verification, unmanaged) in &mut windows {
+    for (entity, mut window, position, mut verification) in &mut windows {
         // Checked once the engine's own write has landed, without spending
         // an attempt on the frame the window is leaving.
         if window.write_pending() {
             continue;
         }
-        let observed = window.update_frame();
-        if observed.as_ref().is_ok_and(|frame| frame.min == position.0) {
+        if window
+            .update_frame()
+            .is_ok_and(|frame| frame.min == position.0)
+        {
             if let Ok(mut entity_commands) = commands.get_entity(entity) {
                 entity_commands.try_remove::<VerifyWindowPosition>();
             }
             continue;
         }
 
-        let is_tiled = !unmanaged
-            && env
-                .strips
-                .iter()
-                .any(|strip| crate::ecs::drag::tiled_in(strip, entity));
-        if is_tiled
-            && can_check_conflict
-            && let Ok(frame) = observed
-            && let Some(ref mut conflict) = env.conflict
-            && conflict.observe_frame(entity, window.id(), frame, now)
-        {
-            crate::ecs::conflict::write_conflict_exit(&mut env.exit);
-            return;
-        }
-
-        let before = window.frame();
         window.reposition(position.0);
-        let target = window.frame();
-        if is_tiled
-            && target != before
-            && let Some(ref mut conflict) = env.conflict
-        {
-            conflict.record_write(entity, target);
+        if let Some(ref mut conflict) = conflict {
+            conflict.record_write(entity, window.frame());
         }
         if verification.tick()
             && let Ok(mut entity_commands) = commands.get_entity(entity)

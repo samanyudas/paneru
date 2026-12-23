@@ -304,30 +304,66 @@ fn acquire_enhanced_ui<F: FnOnce() -> Result<()>>(
 /// Turns the flag off before one window write if it is on, and leaves `guard`
 /// holding the restoration. Reads the flag again after a disable or a slow
 /// read, because another tool may have turned it on meanwhile.
+#[cfg(test)]
 fn drive_enhanced_ui_disable<F: FnOnce() -> Result<()>>(
+    guard: &mut Option<EnhancedUiGuard<F>>,
+    state: &Arc<Mutex<EnhancedUiState>>,
+    pid: Pid,
+    read_flag: impl FnMut() -> Result<EnhancedUiFlag>,
+    disable: impl FnMut() -> Result<()>,
+    make_restore: impl FnMut() -> F,
+) -> Result<()> {
+    drive_enhanced_ui_disable_until(guard, state, pid, read_flag, disable, make_restore, || {
+        false
+    })
+}
+
+/// [`drive_enhanced_ui_disable`] that stops before any further Accessibility
+/// call once `is_aborted()` returns `true`.
+fn drive_enhanced_ui_disable_until<F: FnOnce() -> Result<()>>(
     guard: &mut Option<EnhancedUiGuard<F>>,
     state: &Arc<Mutex<EnhancedUiState>>,
     pid: Pid,
     mut read_flag: impl FnMut() -> Result<EnhancedUiFlag>,
     mut disable: impl FnMut() -> Result<()>,
     mut make_restore: impl FnMut() -> F,
+    is_aborted: impl Fn() -> bool,
 ) -> Result<()> {
     for _ in 0..ENHANCED_UI_MAX_REASSERT_ATTEMPTS {
+        if is_aborted() {
+            break;
+        }
         let started = Instant::now();
+        let mut checked_read = || {
+            if is_aborted() {
+                return Ok(EnhancedUiFlag::Disabled);
+            }
+            let result = read_flag();
+            if is_aborted() {
+                return Ok(EnhancedUiFlag::Disabled);
+            }
+            result
+        };
+        let mut checked_disable = || {
+            if is_aborted() {
+                return Ok(());
+            }
+            disable()
+        };
         let disabled = if let Some(active) = guard.as_ref() {
-            active.reassert(started, &mut read_flag, &mut disable)?
+            active.reassert(started, &mut checked_read, &mut checked_disable)?
         } else {
             *guard = acquire_enhanced_ui(
                 state.clone(),
                 pid,
                 started,
-                &mut read_flag,
-                &mut disable,
+                &mut checked_read,
+                &mut checked_disable,
                 make_restore(),
             )?;
             guard.is_some()
         };
-        if !disabled && started.elapsed() < ENHANCED_UI_QUEUE_DRAIN_THRESHOLD {
+        if is_aborted() || (!disabled && started.elapsed() < ENHANCED_UI_QUEUE_DRAIN_THRESHOLD) {
             break;
         }
     }
@@ -496,6 +532,12 @@ pub(super) fn flush_window_writes(timeout: Duration) -> bool {
     WRITERS.flush(timeout)
 }
 
+/// Discards queued window writes and raises, then finishes active writer sinks
+/// within `timeout` so apps recover `AXEnhancedUserInterface` on conflict exit.
+pub(super) fn abort_window_writes(timeout: Duration) -> bool {
+    WRITERS.abort_and_finish(timeout)
+}
+
 /// Asks `pid`'s app `question` on its window writer, after the moves,
 /// resizes, and raise asked for it so far. Waits only briefly on the app, so
 /// an app that answers at once has its answer ready.
@@ -543,12 +585,19 @@ impl AxApp {
         }
     }
 
+    fn is_aborted() -> bool {
+        WRITERS.is_aborted()
+    }
+
     /// Suppresses app-driven move/resize animations until the guard drops.
     /// With `AXEnhancedUserInterface` on, apps like Chrome, Firefox, and Zen
     /// Browser animate every move and resize, which breaks window
     /// management. Accessibility clients such as Kindavim turn it on, and may
     /// re-enable it mid-burst while the writer is still moving windows.
     fn ensure_enhanced_ui_disabled(&mut self) {
+        if Self::is_aborted() {
+            return;
+        }
         let Some(pid) = self.pid else {
             return;
         };
@@ -556,7 +605,7 @@ impl AxApp {
             return;
         };
         let state = enhanced_ui_state(pid);
-        if let Err(err) = drive_enhanced_ui_disable(
+        if let Err(err) = drive_enhanced_ui_disable_until(
             &mut self.enhanced_ui,
             &state,
             pid,
@@ -575,6 +624,7 @@ impl AxApp {
                 let restore_element = app_element.clone();
                 Box::new(move || set_enhanced_ui(&restore_element, true, pid))
             },
+            Self::is_aborted,
         ) {
             warn!(pid, "error reading enhanced UI: {err}");
         }
@@ -585,13 +635,29 @@ impl WriteSink for AxApp {
     type Window = AxWindow;
 
     fn set_position(&mut self, window: &AxWindow, origin: Origin) {
+        if Self::is_aborted() {
+            return;
+        }
         self.ensure_enhanced_ui_disabled();
+        if Self::is_aborted() {
+            return;
+        }
         let result = set_ax_position(&window.element, origin + window.margins.min);
         self.unanswered |= result == Err(kAXErrorCannotComplete);
     }
 
+    fn restore_position(&mut self, window: &AxWindow, origin: Origin) {
+        let _ = set_ax_position(&window.element, origin + window.margins.min);
+    }
+
     fn set_size(&mut self, window: &AxWindow, size: Size) {
+        if Self::is_aborted() {
+            return;
+        }
         self.ensure_enhanced_ui_disabled();
+        if Self::is_aborted() {
+            return;
+        }
         let result = set_ax_size(
             &window.element,
             size - window.margins.min - window.margins.max,
@@ -604,11 +670,14 @@ impl WriteSink for AxApp {
     }
 
     fn read_frame(&mut self, window: &AxWindow) -> Option<IRect> {
-        let frame = ax_frame(&window.element).ok()?;
+        let frame = ax_frame_until(&window.element, Self::is_aborted).ok()?;
         Some(window.margins.tracked(frame))
     }
 
     fn raise(&mut self, window: &AxWindow) {
+        if Self::is_aborted() {
+            return;
+        }
         ax_raise(&window.element);
     }
 
@@ -1065,7 +1134,21 @@ fn ax_rect(position: &AXUIWrapper, size: &AXUIWrapper) -> IRect {
 
 /// Reads an element's frame through Accessibility.
 pub(super) fn ax_frame(element: &CFRetained<AXUIWrapper>) -> Result<IRect> {
+    ax_frame_until(element, || false)
+}
+
+/// [`ax_frame`] that stops before each Accessibility read once `is_aborted()`
+/// returns `true`.
+fn ax_frame_until(
+    element: &CFRetained<AXUIWrapper>,
+    is_aborted: impl Fn() -> bool,
+) -> Result<IRect> {
     let read = |attribute: &'static str| {
+        if is_aborted() {
+            return Err(Error::Generic(
+                "window writer cancelled before Accessibility read".to_string(),
+            ));
+        }
         let name = CFString::from_static_str(attribute);
         // SAFETY: `kAXPositionAttribute` and `kAXSizeAttribute` yield `AXValue` objects wrapped
         // as `AXUIWrapper`.
@@ -1972,7 +2055,9 @@ impl WindowApi for WindowOS {
         let pid = self.pid().ok();
         let window = self.ax_window();
         self.writes.poll_frame(pid, fresh, move || {
-            Ok(window.margins.tracked(ax_frame(&window.element)?))
+            Ok(window
+                .margins
+                .tracked(ax_frame_until(&window.element, AxApp::is_aborted)?))
         })
     }
 
@@ -3640,5 +3725,41 @@ mod tests {
             1,
             "expected all delayed focus deliveries to reuse a single worker thread"
         );
+    }
+
+    #[test]
+    fn drive_enhanced_ui_disable_until_stops_after_read_on_abort() {
+        let state = Arc::new(Mutex::new(EnhancedUiState::default()));
+        let mut guard: Option<EnhancedUiGuard<RestoreEnhancedUi>> = None;
+        let aborted = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let disables = Arc::new(AtomicUsize::new(0));
+
+        let a_read = aborted.clone();
+        let r_count = reads.clone();
+        let d_count = disables.clone();
+        let a_check = aborted.clone();
+        drive_enhanced_ui_disable_until(
+            &mut guard,
+            &state,
+            42,
+            move || {
+                r_count.fetch_add(1, Ordering::SeqCst);
+                // Cancellation arrives while the AX read is in flight.
+                a_read.store(true, Ordering::SeqCst);
+                Ok(EnhancedUiFlag::Enabled)
+            },
+            move || {
+                d_count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || Box::new(|| Ok(())),
+            move || a_check.load(Ordering::SeqCst),
+        )
+        .expect("abort stops cleanly");
+
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(disables.load(Ordering::SeqCst), 0);
+        assert!(guard.is_none());
     }
 }

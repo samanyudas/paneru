@@ -1122,12 +1122,27 @@ pub fn periodic_state_save(env: SessionSaveEnv) {
 pub fn cleanup_on_exit(
     mut exit_events: MessageReader<AppExit>,
     initializing: Option<Res<Initializing>>,
+    conflict: Option<Res<crate::ecs::conflict::WindowConflictGuard>>,
     env: SessionSaveEnv,
 ) {
-    let Some(exit) = exit_events.read().next() else {
+    let (saw_exit, saw_conflict) =
+        exit_events
+            .read()
+            .fold((false, false), |(_, conflict), exit| {
+                (
+                    true,
+                    conflict
+                        || *exit == AppExit::from_code(crate::manager::WINDOW_CONFLICT_EXIT_CODE),
+                )
+            });
+    if !saw_exit {
         return;
-    };
-    if *exit == AppExit::from_code(crate::manager::WINDOW_CONFLICT_EXIT_CODE) {
+    }
+    if conflict
+        .as_deref()
+        .is_some_and(crate::ecs::conflict::WindowConflictGuard::is_tripped)
+        || saw_conflict
+    {
         info!("Exiting after external window conflict, keeping the saved session");
         return;
     }

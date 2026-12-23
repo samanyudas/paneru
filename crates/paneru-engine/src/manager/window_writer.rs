@@ -32,7 +32,7 @@ use bevy::math::IRect;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Poll;
 use std::thread;
@@ -57,6 +57,13 @@ pub trait WriteSink: Send + 'static {
     /// What the sink needs to address one window.
     type Window: Send + 'static;
     fn set_position(&mut self, window: &Self::Window, origin: Origin);
+    /// Moves `window` back to `origin` when unwinding a temporary offscreen
+    /// resize-staging move during conflict cancellation. Unlike
+    /// [`Self::set_position`], this bypasses cancellation gating so a staged
+    /// window is never left offscreen.
+    fn restore_position(&mut self, window: &Self::Window, origin: Origin) {
+        self.set_position(window, origin);
+    }
     fn set_size(&mut self, window: &Self::Window, size: Size);
     fn read_frame(&mut self, window: &Self::Window) -> Option<IRect>;
     /// Brings the window in front of its app's other windows.
@@ -196,38 +203,52 @@ impl<W> PendingWrite<W> {
 /// Returns the frame read back after a size was written, if any read
 /// succeeded.
 pub fn apply<S: WriteSink>(sink: &mut S, write: &PendingWrite<S::Window>) -> Option<IRect> {
-    apply_from(sink, write, write.from.size())
+    apply_from_until(sink, write, write.from.size(), &|| false)
 }
 
 /// [`apply`] for a window that has the size `taken`, which an app that
 /// limited the size gave it in place of the size in `write.from`.
-fn apply_from<S: WriteSink>(
+/// Stops before the next Accessibility call once `aborted()` returns `true`.
+fn apply_from_until<S: WriteSink>(
     sink: &mut S,
     write: &PendingWrite<S::Window>,
     taken: Size,
+    aborted: &impl Fn() -> bool,
 ) -> Option<IRect> {
+    if aborted() {
+        return None;
+    }
     let window = &write.window;
     let size = write.to.size();
     let narrows = size.x < taken.x && write.to.min.y == write.from.min.y;
     match (write.position, write.size) {
         (true, true) if narrows || write.move_first => {
             sink.set_position(window, write.to.min);
+            if aborted() {
+                return None;
+            }
             let moved = IRect::from_corners(write.to.min, write.to.min + taken);
-            resize(sink, window, moved, size, write.to.min).frame
+            resize_until(sink, window, moved, size, write.to.min, aborted).frame
         }
         (true, true) => {
             // A size staged offscreen ends at the target position, not back
             // where the window was: each move after a large resize waits for
             // the app to draw at its new size, which can take a busy browser
             // hundreds of milliseconds.
-            let resized = resize(sink, window, write.from, size, write.to.min);
+            let resized = resize_until(sink, window, write.from, size, write.to.min, aborted);
+            if aborted() {
+                return resized.frame;
+            }
             if !resized.placed {
                 sink.set_position(window, write.to.min);
+            }
+            if aborted() {
+                return resized.frame;
             }
             match resized.frame {
                 Some(observed) if observed.size() != size => {
                     let moved = IRect::from_corners(write.to.min, write.to.min + observed.size());
-                    resize(sink, window, moved, size, write.to.min).frame
+                    resize_until(sink, window, moved, size, write.to.min, aborted).frame
                 }
                 observed => observed
                     .map(|frame| IRect::from_corners(write.to.min, write.to.min + frame.size())),
@@ -237,12 +258,12 @@ fn apply_from<S: WriteSink>(
             sink.set_position(window, write.to.min);
             None
         }
-        (false, true) => resize(sink, window, write.from, size, write.to.min).frame,
+        (false, true) => resize_until(sink, window, write.from, size, write.to.min, aborted).frame,
         (false, false) => None,
     }
 }
 
-/// What [`resize`] left the window at.
+/// What [`resize_until`] left the window at.
 struct Resized {
     /// The last frame read back, if any read succeeded.
     frame: Option<IRect>,
@@ -251,9 +272,7 @@ struct Resized {
     placed: bool,
 }
 
-/// Sets `size`, and retries from an offscreen origin while the app only
-/// partly applies a wider size, then puts a staged window at `origin`,
-/// unless the last staging origin already was `origin`.
+#[cfg(test)]
 fn resize<S: WriteSink>(
     sink: &mut S,
     window: &S::Window,
@@ -261,12 +280,45 @@ fn resize<S: WriteSink>(
     size: Size,
     origin: Origin,
 ) -> Resized {
+    resize_until(sink, window, from, size, origin, &|| false)
+}
+
+/// Sets `size`, and retries from an offscreen origin while the app only
+/// partly applies a wider size, then puts a staged window at `origin`,
+/// unless the last staging origin already was `origin`.
+/// Stops before the next Accessibility call once `aborted()` returns `true`.
+fn resize_until<S: WriteSink>(
+    sink: &mut S,
+    window: &S::Window,
+    from: IRect,
+    size: Size,
+    origin: Origin,
+    aborted: &impl Fn() -> bool,
+) -> Resized {
+    if aborted() {
+        return Resized {
+            frame: None,
+            placed: false,
+        };
+    }
     sink.set_size(window, size);
 
     let mut observed = from;
     let mut last = None;
     let mut staged = None;
+    let unwind_staging = |sink: &mut S, staged: Option<Origin>| {
+        if staged.is_some() {
+            sink.restore_position(window, from.min);
+        }
+    };
     for attempt in 1..=3 {
+        if aborted() {
+            unwind_staging(sink, staged);
+            return Resized {
+                frame: last,
+                placed: false,
+            };
+        }
         let Some(actual) = sink.read_frame(window) else {
             break;
         };
@@ -281,13 +333,34 @@ fn resize<S: WriteSink>(
             staging_x = staging_origin.x,
             "retrying partially constrained AX resize from an offscreen origin"
         );
-        staged = Some(staging_origin);
         observed = actual;
+        if aborted() {
+            unwind_staging(sink, staged);
+            return Resized {
+                frame: last,
+                placed: false,
+            };
+        }
         sink.set_position(window, staging_origin);
+        staged = Some(staging_origin);
+        if aborted() {
+            unwind_staging(sink, staged);
+            return Resized {
+                frame: last,
+                placed: false,
+            };
+        }
         sink.set_size(window, size);
     }
 
     if staged.is_none() {
+        return Resized {
+            frame: last,
+            placed: false,
+        };
+    }
+    if aborted() {
+        unwind_staging(sink, staged);
         return Resized {
             frame: last,
             placed: false,
@@ -302,8 +375,22 @@ fn resize<S: WriteSink>(
         );
         last = Some(settled);
     }
+    if aborted() {
+        unwind_staging(sink, staged);
+        return Resized {
+            frame: last,
+            placed: false,
+        };
+    }
     if settled.is_none_or(|frame| frame.min != origin) {
         sink.set_position(window, origin);
+        if aborted() {
+            unwind_staging(sink, staged);
+            return Resized {
+                frame: last,
+                placed: false,
+            };
+        }
     }
     Resized {
         frame: last.map(|frame| IRect::from_corners(origin, origin + frame.size())),
@@ -369,6 +456,10 @@ struct Shared<S: WriteSink> {
     /// checks its queue is still empty and leaves, so a push never lands in a
     /// writer that has already gone.
     writers: Mutex<HashMap<Pid, Arc<Mailbox<S::Window>>>>,
+    /// Latched under `writers` by [`WindowWriters::abort_and_finish`] during
+    /// conflict shutdown so active writers stop before their next AX call and
+    /// no new writers, queued work, or inline fallbacks start.
+    aborted: AtomicBool,
     open_sink: Box<dyn Fn(Option<Pid>) -> S + Send + Sync>,
     idle: Duration,
     settle: Duration,
@@ -530,6 +621,23 @@ impl<W> Mailbox<W> {
         self.landed.notify_all();
     }
 
+    /// Discards queued frame writes, raises, and questions, then asks the
+    /// writer to finish its sink once any in-flight AX call returns.
+    fn discard_and_finish(&self) {
+        let mut queue = lock(&self.queue);
+        queue.pending.clear();
+        queue.raise = None;
+        queue.questions.clear();
+        if queue.needs_finish {
+            queue.finish_now = true;
+            drop(queue);
+            self.work.notify_one();
+        } else {
+            drop(queue);
+            self.landed.notify_all();
+        }
+    }
+
     /// Asks the writer to finish its sink once nothing is queued.
     fn finish_soon(&self) {
         let mut queue = lock(&self.queue);
@@ -566,22 +674,54 @@ impl<W> Drop for QuestionsGuard<'_, W> {
 }
 
 impl<S: WriteSink> Shared<S> {
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
     /// Writes one window's frame through `sink`, asking again for a size
     /// the app limited before. Returns whether the app left a part of it
     /// unanswered.
+    #[cfg(test)]
     fn write(sink: &mut S, write: &PendingWrite<S::Window>) -> bool {
+        Self::write_until(sink, write, &|| false)
+    }
+
+    /// [`Self::write`] that stops before the next Accessibility call once
+    /// `aborted()` returns `true`.
+    fn write_until(
+        sink: &mut S,
+        write: &PendingWrite<S::Window>,
+        aborted: &impl Fn() -> bool,
+    ) -> bool {
+        if aborted() {
+            return false;
+        }
         let limited = *lock(&write.size_limited);
         let observed = match limited {
             // The app limited the size at the old position, so ask again
             // only at the new one.
             Some(taken) if !write.size => {
                 sink.set_position(&write.window, write.to.min);
+                if aborted() {
+                    return false;
+                }
                 let moved = IRect::from_corners(write.to.min, write.to.min + taken);
-                resize(sink, &write.window, moved, write.to.size(), write.to.min).frame
+                resize_until(
+                    sink,
+                    &write.window,
+                    moved,
+                    write.to.size(),
+                    write.to.min,
+                    aborted,
+                )
+                .frame
             }
-            Some(taken) => apply_from(sink, write, taken),
-            None => apply(sink, write),
+            Some(taken) => apply_from_until(sink, write, taken, aborted),
+            None => apply_from_until(sink, write, write.from.size(), aborted),
         };
+        if aborted() {
+            return false;
+        }
         if write.size || limited.is_some() {
             *lock(&write.size_limited) = observed
                 .map(|frame| frame.size())
@@ -623,16 +763,22 @@ impl<S: WriteSink> Shared<S> {
                 } => {
                     let questions_guard = (!questions.is_empty()).then(|| QuestionsGuard(mailbox));
                     objc2::rc::autoreleasepool(|_| {
-                        if let Some(window) = &raise {
+                        if let Some(window) = &raise
+                            && !self.is_aborted()
+                        {
                             sink.raise(window);
                         }
                         let mut writes = batch.into_iter().collect::<Vec<_>>();
                         writes.sort_by_key(|(_, write)| write.back_first());
                         let mut again = Vec::new();
                         for (key, write) in writes {
+                            if self.is_aborted() {
+                                break;
+                            }
                             let limited = *lock(&write.size_limited);
                             let asked = Instant::now();
-                            let unanswered = Self::write(&mut sink, &write);
+                            let unanswered =
+                                Self::write_until(&mut sink, &write, &|| self.is_aborted());
                             let took = asked.elapsed();
                             if took >= SLOW_WRITE {
                                 debug!(pid, to = ?write.to, ms = took.as_millis(), "slow write");
@@ -649,6 +795,9 @@ impl<S: WriteSink> Shared<S> {
                         // writing again at once held each of them for
                         // another timeout behind the app that was busy.
                         for (key, write, limited) in again {
+                            if self.is_aborted() {
+                                break;
+                            }
                             // A newer frame for the window takes on this
                             // one's parts instead, starting from the last
                             // frame applied to the window.
@@ -660,7 +809,7 @@ impl<S: WriteSink> Shared<S> {
                                 continue;
                             }
                             debug!(pid, to = ?write.to, "writing a frame again that the app left unanswered");
-                            if Self::write(&mut sink, &write) {
+                            if Self::write_until(&mut sink, &write, &|| self.is_aborted()) {
                                 // The retry went unanswered too: restore the
                                 // pre-write size limit and either merge into a
                                 // newer write that arrived mid-retry or record
@@ -683,6 +832,9 @@ impl<S: WriteSink> Shared<S> {
                     // Asked after the batch lands, so a wait on the writes
                     // never waits on a question as well.
                     for question in questions {
+                        if self.is_aborted() {
+                            break;
+                        }
                         objc2::rc::autoreleasepool(|_| question());
                     }
                     drop(questions_guard);
@@ -713,6 +865,7 @@ impl<S: WriteSink> WindowWriters<S> {
         Self {
             shared: Arc::new(Shared {
                 writers: Mutex::new(HashMap::new()),
+                aborted: AtomicBool::new(false),
                 open_sink: Box::new(open_sink),
                 idle,
                 settle,
@@ -720,6 +873,13 @@ impl<S: WriteSink> WindowWriters<S> {
                 unanswered: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// Whether [`Self::abort_and_finish`] has latched conflict shutdown for
+    /// this pool.
+    #[must_use]
+    pub fn is_aborted(&self) -> bool {
+        self.shared.is_aborted()
     }
 
     /// `pid`'s writer, started if none runs. `None` if no thread could
@@ -750,6 +910,9 @@ impl<S: WriteSink> WindowWriters<S> {
     /// queued for window `key`. Never waits on the app.
     pub fn push(&self, pid: Pid, key: WriteKey, mut write: PendingWrite<S::Window>) {
         let mut writers = lock(&self.shared.writers);
+        if self.shared.is_aborted() {
+            return;
+        }
         let Some(mailbox) = self.writer(&mut writers, pid) else {
             drop(writers);
             self.write_inline(Some(pid), key, write);
@@ -783,6 +946,9 @@ impl<S: WriteSink> WindowWriters<S> {
     /// still queued. Never waits on the app.
     pub fn raise(&self, pid: Pid, window: S::Window) {
         let mut writers = lock(&self.shared.writers);
+        if self.shared.is_aborted() {
+            return;
+        }
         let Some(mailbox) = self.writer(&mut writers, pid) else {
             drop(writers);
             self.raise_inline(Some(pid), &window);
@@ -802,6 +968,9 @@ impl<S: WriteSink> WindowWriters<S> {
         question: impl FnOnce() -> T + Send + 'static,
     ) -> Answer<T> {
         let mut writers = lock(&self.shared.writers);
+        if self.shared.is_aborted() {
+            return Answer::waiting();
+        }
         let Some(mailbox) = self.writer(&mut writers, pid) else {
             drop(writers);
             return Answer::ready(question());
@@ -825,6 +994,9 @@ impl<S: WriteSink> WindowWriters<S> {
     /// the app missed that wait within the last [`BUSY_FOR`]. Returns
     /// whether the app gave it.
     pub fn wait_briefly<T>(&self, pid: Pid, answer: &Answer<T>) -> bool {
+        if self.shared.is_aborted() {
+            return false;
+        }
         let now = Instant::now();
         let busy = lock(&self.shared.busy)
             .get(&pid)
@@ -842,17 +1014,23 @@ impl<S: WriteSink> WindowWriters<S> {
 
     /// Raises `window` on the calling thread.
     pub fn raise_inline(&self, pid: Option<Pid>, window: &S::Window) {
+        if self.shared.is_aborted() {
+            return;
+        }
         let mut sink = (self.shared.open_sink)(pid);
         objc2::rc::autoreleasepool(|_| sink.raise(window));
     }
 
     /// Writes `write` for window `key` on the calling thread.
     fn write_inline(&self, pid: Option<Pid>, key: WriteKey, mut write: PendingWrite<S::Window>) {
+        if self.shared.is_aborted() {
+            return;
+        }
         self.take_on_unanswered(key, &mut write);
         let mut sink = (self.shared.open_sink)(pid);
         objc2::rc::autoreleasepool(|_| {
             let limited = *lock(&write.size_limited);
-            if Shared::write(&mut sink, &write) {
+            if Shared::write_until(&mut sink, &write, &|| self.shared.is_aborted()) {
                 *lock(&write.size_limited) = limited;
                 lock(&self.shared.unanswered).insert(key, UnansweredWrite::of(&write));
             }
@@ -910,6 +1088,31 @@ impl<S: WriteSink> WindowWriters<S> {
         let mailboxes = self.mailboxes();
         for mailbox in &mailboxes {
             mailbox.finish_soon();
+        }
+        mailboxes
+            .iter()
+            .all(|mailbox| mailbox.wait_until(deadline, Queue::is_finished))
+    }
+
+    /// Latches shutdown for the pool, discards queued frame writes, raises,
+    /// and questions on every existing writer, rejects new writers and inline
+    /// fallbacks, waits for any in-flight AX call to return, and finishes
+    /// every active sink within `timeout` so apps recover
+    /// `AXEnhancedUserInterface` without receiving queued placements.
+    pub fn abort_and_finish(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mailboxes = {
+            let writers = lock(&self.shared.writers);
+            self.shared.aborted.store(true, Ordering::Release);
+            writers.values().cloned().collect::<Vec<_>>()
+        };
+        for mailbox in &mailboxes {
+            mailbox.discard_and_finish();
+        }
+        if timeout.is_zero() {
+            return mailboxes
+                .iter()
+                .all(|mailbox| lock(&mailbox.queue).is_finished());
         }
         mailboxes
             .iter()
@@ -2871,5 +3074,251 @@ mod writer_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn abort_and_finish_discards_queued_writes_and_finishes_active_sink() {
+        struct BlockingSink {
+            started: Arc<std::sync::Barrier>,
+            release: Arc<std::sync::Barrier>,
+            applied: Arc<Mutex<Vec<Origin>>>,
+            resizes: Arc<AtomicUsize>,
+            finishes: Arc<AtomicUsize>,
+        }
+
+        impl WriteSink for BlockingSink {
+            type Window = ();
+
+            fn set_position(&mut self, (): &(), origin: Origin) {
+                let mut applied = lock(&self.applied);
+                let first = applied.is_empty();
+                applied.push(origin);
+                drop(applied);
+                if first {
+                    self.started.wait();
+                    self.release.wait();
+                }
+            }
+
+            fn set_size(&mut self, (): &(), _size: Size) {
+                self.resizes.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn read_frame(&mut self, (): &()) -> Option<IRect> {
+                Some(IRect::new(0, 0, 100, 100))
+            }
+
+            fn raise(&mut self, (): &()) {}
+
+            fn finish(&mut self) {
+                self.finishes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let resizes = Arc::new(AtomicUsize::new(0));
+        let finishes = Arc::new(AtomicUsize::new(0));
+
+        let s_started = started.clone();
+        let s_release = release.clone();
+        let s_applied = applied.clone();
+        let s_resizes = resizes.clone();
+        let s_finishes = finishes.clone();
+        let pool = Arc::new(WindowWriters::new(SECOND, SECOND, move |_| BlockingSink {
+            started: s_started.clone(),
+            release: s_release.clone(),
+            applied: s_applied.clone(),
+            resizes: s_resizes.clone(),
+            finishes: s_finishes.clone(),
+        }));
+
+        let mut win1 = FrameWrites::new(pool.clone());
+        win1.track(IRect::new(0, 0, 100, 100));
+        let mut win2 = FrameWrites::new(pool.clone());
+        win2.track(IRect::new(0, 0, 100, 100));
+
+        // First write narrows and moves (position then resize), blocking inside
+        // set_position while in flight.
+        win1.place(Some(1), || (), IRect::new(50, 0, 130, 100));
+        started.wait();
+
+        // Queue a second write on another window while the first is in flight.
+        win2.reposition(Some(1), || (), Origin::new(250, 0));
+
+        // Release the blocked AX call only once abort_and_finish has latched
+        // cancellation on the pool, so ordering never depends on a timer.
+        let p = pool.clone();
+        let r = release.clone();
+        let releaser = std::thread::spawn(move || {
+            while !p.is_aborted() {
+                std::thread::yield_now();
+            }
+            r.wait();
+        });
+
+        assert!(pool.abort_and_finish(SECOND));
+        releaser.join().expect("releaser joined");
+
+        // Only the already in-flight set_position ran: the follow-up set_size
+        // on win1 and the queued write on win2 were both skipped.
+        assert_eq!(*lock(&applied), vec![Origin::new(50, 0)]);
+        assert_eq!(resizes.load(Ordering::SeqCst), 0);
+        // Active sink still finished so AXEnhancedUserInterface is restored.
+        assert_eq!(finishes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn abort_after_offscreen_staging_unwinds_to_starting_origin() {
+        struct StagingAbortSink {
+            started: Arc<std::sync::Barrier>,
+            release: Arc<std::sync::Barrier>,
+            positions: Arc<Mutex<Vec<Origin>>>,
+            restores: Arc<Mutex<Vec<Origin>>>,
+            resizes: Arc<AtomicUsize>,
+            finishes: Arc<AtomicUsize>,
+        }
+
+        impl WriteSink for StagingAbortSink {
+            type Window = ();
+
+            fn set_position(&mut self, (): &(), origin: Origin) {
+                lock(&self.positions).push(origin);
+                self.started.wait();
+                self.release.wait();
+            }
+
+            fn restore_position(&mut self, (): &(), origin: Origin) {
+                lock(&self.restores).push(origin);
+            }
+
+            fn set_size(&mut self, (): &(), _size: Size) {
+                self.resizes.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn read_frame(&mut self, (): &()) -> Option<IRect> {
+                // Report partial width growth (100 -> 140 < target 200) so
+                // resize_until stages the window offscreen left by 60 pt.
+                Some(IRect::new(50, 0, 190, 100))
+            }
+
+            fn raise(&mut self, (): &()) {}
+
+            fn finish(&mut self) {
+                self.finishes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let positions = Arc::new(Mutex::new(Vec::new()));
+        let restores = Arc::new(Mutex::new(Vec::new()));
+        let resizes = Arc::new(AtomicUsize::new(0));
+        let finishes = Arc::new(AtomicUsize::new(0));
+
+        let s_started = started.clone();
+        let s_release = release.clone();
+        let s_positions = positions.clone();
+        let s_restores = restores.clone();
+        let s_resizes = resizes.clone();
+        let s_finishes = finishes.clone();
+        let pool = Arc::new(WindowWriters::new(SECOND, SECOND, move |_| {
+            StagingAbortSink {
+                started: s_started.clone(),
+                release: s_release.clone(),
+                positions: s_positions.clone(),
+                restores: s_restores.clone(),
+                resizes: s_resizes.clone(),
+                finishes: s_finishes.clone(),
+            }
+        }));
+
+        let mut win = FrameWrites::new(pool.clone());
+        win.track(IRect::new(50, 0, 150, 100));
+        // Grow width from 100 -> 200 so resize_until stages offscreen at x = -10.
+        win.resize(Some(1), || (), Size::new(200, 100));
+        started.wait();
+
+        let p = pool.clone();
+        let r = release.clone();
+        let releaser = std::thread::spawn(move || {
+            while !p.is_aborted() {
+                std::thread::yield_now();
+            }
+            r.wait();
+        });
+
+        assert!(pool.abort_and_finish(SECOND));
+        releaser.join().expect("releaser joined");
+
+        // Staging moved to x = -10, then abort skipped the retry set_size and
+        // unwound back to the pre-staging origin (50, 0) via restore_position.
+        assert_eq!(*lock(&positions), vec![Origin::new(-10, 0)]);
+        assert_eq!(*lock(&restores), vec![Origin::new(50, 0)]);
+        assert_eq!(resizes.load(Ordering::SeqCst), 1);
+        assert_eq!(finishes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn abort_latches_pool_and_rejects_new_writers_raises_and_inline_writes() {
+        struct CountingSink {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl WriteSink for CountingSink {
+            type Window = ();
+
+            fn set_position(&mut self, (): &(), _origin: Origin) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn set_size(&mut self, (): &(), _size: Size) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn read_frame(&mut self, (): &()) -> Option<IRect> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+
+            fn raise(&mut self, (): &()) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn finish(&mut self) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let pool = Arc::new(WindowWriters::new(SECOND, SECOND, move |_| CountingSink {
+            calls: c.clone(),
+        }));
+
+        assert!(pool.abort_and_finish(Duration::ZERO));
+        assert!(pool.is_aborted());
+
+        // New pid writer, raise, question, and inline fallbacks must all be
+        // rejected once shutdown is latched.
+        let mut win = FrameWrites::new(pool.clone());
+        win.track(IRect::new(0, 0, 100, 100));
+        win.reposition(Some(42), || (), Origin::new(200, 0));
+        win.reposition(None, || (), Origin::new(300, 0));
+        pool.raise(99, ());
+        pool.raise_inline(Some(99), &());
+        let question_ran = Arc::new(AtomicBool::new(false));
+        let q = question_ran.clone();
+        let answer = pool.ask(77, move || {
+            q.store(true, Ordering::SeqCst);
+            123
+        });
+        assert!(!pool.wait_briefly(77, &answer));
+        assert!(answer.take().is_none());
+
+        assert_eq!(pool.writers(), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!question_ran.load(Ordering::SeqCst));
     }
 }
