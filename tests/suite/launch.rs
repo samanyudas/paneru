@@ -648,9 +648,12 @@ fn an_existing_app_busy_at_startup_with_a_newer_window_still_tiles_older_windows
         STARTUP_BUSY_WINDOW_2,
         IRect::new(400, 100, 1100, 600),
     );
+    // The app answers for its new window, and then goes quiet again.
+    state.update_app(STARTUP_BUSY_APP, |app| app.ax.busy = false);
     harness
         .world()
         .trigger(crate::ecs::SpawnWindowTrigger(vec![newer]));
+    state.update_app(STARTUP_BUSY_APP, |app| app.ax.busy = true);
     harness.advance(Duration::from_millis(200));
     assert!(tiled(&mut harness, STARTUP_BUSY_WINDOW_2));
     assert!(!tiled(&mut harness, STARTUP_BUSY_WINDOW_1));

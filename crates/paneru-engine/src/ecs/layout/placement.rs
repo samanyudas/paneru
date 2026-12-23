@@ -114,6 +114,7 @@ pub(crate) struct RemovableStrip {
     pub(crate) scrolling: Option<&'static mut Scrolling>,
     pub(crate) child_of: Option<&'static ChildOf>,
     pub(crate) active: Has<ActiveWorkspaceMarker>,
+    pub(crate) selected: Has<SelectedVirtualMarker>,
     pub(crate) has_previous_position: Has<PreviousStripPosition>,
     pub(crate) has_manual_offset: Has<ManualStripOffset>,
 }
@@ -934,9 +935,9 @@ pub(in crate::ecs) fn layout_strip_changed(
 
     for (entity, frame, viewport_width) in changed {
         if let Ok((_, mut bounds, mut layout_position, resize)) = windows.get_mut(entity) {
-            if layout_position.0 != frame.min {
-                layout_position.0 = frame.min;
-            }
+            // Marked as changed even at the same place, because a window that
+            // came from another strip still sits where that one had it.
+            layout_position.0 = frame.min;
             if resize.is_none()
                 && size_limits.get(entity).is_ok_and(|(_, _, _, o)| o)
                 && frame.width() <= viewport_width
@@ -1923,7 +1924,7 @@ pub(super) fn hidden_frame(
     frame
 }
 
-pub(super) fn overlap_area(a: IRect, b: IRect) -> i64 {
+pub(crate) fn overlap_area(a: IRect, b: IRect) -> i64 {
     let shared = a.intersect(b);
     if shared.is_empty() {
         0

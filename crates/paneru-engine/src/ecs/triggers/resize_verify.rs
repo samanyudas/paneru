@@ -20,7 +20,7 @@ use crate::ecs::{
     Release, RepositionMarker, ResizeMarker, SpawnCommandsExt, StepPartners, Unmanaged,
     VerifyWindowSize, WidthLimits, WidthRun, WidthSettlementPhase,
 };
-use crate::manager::{Size, Window};
+use crate::manager::{Size, Window, WindowManager};
 
 pub(super) type SizeCheckReady = (
     Without<ResizeMarker>,
@@ -48,6 +48,7 @@ pub(in crate::ecs) struct SizeVerification<'w, 's> {
     width_limits: Query<'w, 's, &'static WidthLimits>,
     native_resizes: Query<'w, 's, &'static crate::ecs::drag::NativeResizeStart>,
     step_partners: Query<'w, 's, &'static StepPartners>,
+    window_manager: Res<'w, WindowManager>,
     time: Res<'w, Time>,
 }
 
@@ -71,6 +72,11 @@ pub(in crate::ecs) fn window_resize_verifier(
     mut verification: SizeVerification,
     mut commands: Commands,
 ) {
+    // No app answers a read while the screen is locked, so a check waits
+    // instead of using up its attempts.
+    if requested.is_empty() || verification.window_manager.screen_locked() {
+        return;
+    }
     let mut batch = RefusalBatch::default();
     for (entity, mut request) in &mut requested {
         let Ok((mut window, position, bounds)) = verification.windows.get_mut(entity) else {

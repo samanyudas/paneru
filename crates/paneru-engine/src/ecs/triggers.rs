@@ -48,6 +48,7 @@ use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{
     Column, DisplayViewports, ExposeFocusedSurvivorAfterRemoval, LayoutStrip, RemovableStrips,
 };
+use crate::ecs::maximize::FloatingMaximized;
 use crate::ecs::native_membership::{NativeMembership, NativeScope};
 use crate::ecs::params::{GlobalState, WindowCtx, Windows};
 use crate::ecs::systems::{app_listing_watch, launch_watch};
@@ -1150,6 +1151,12 @@ pub(super) fn dispatch_application_messages(
     }
 }
 
+fn clamp_origin_to_bounds(origin: IRect, size: Size, bounds: IRect) -> IRect {
+    let max = (bounds.max - size).max(bounds.min);
+    let min = origin.min.clamp(bounds.min, max);
+    IRect::from_corners(min, min + size)
+}
+
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 pub(super) fn window_unmanaged_trigger(
     trigger: On<Add<Unmanaged>>,
@@ -1165,12 +1172,6 @@ pub(super) fn window_unmanaged_trigger(
     const UNMANAGED_MAX_SCREEN_RATIO_NUM: i32 = 4;
     const UNMANAGED_MAX_SCREEN_RATIO_DEN: i32 = 5;
     const UNMANAGED_POP_OFFSET: i32 = 32;
-
-    fn clamp_origin_to_bounds(origin: IRect, size: Size, bounds: IRect) -> IRect {
-        let max = (bounds.max - size).max(bounds.min);
-        let min = origin.min.clamp(bounds.min, max);
-        IRect::from_corners(min, min + size)
-    }
 
     fn offset_frame_within_bounds(frame: IRect, bounds: IRect, offset: i32) -> IRect {
         let candidates = [
@@ -1209,11 +1210,13 @@ pub(super) fn window_unmanaged_trigger(
     debug!("Entity {entity} is floating.");
 
     // A window on a virtual row that isn't on screen is off-screen by design;
-    // popping it onto the active display would paint it over the row the user
-    // is actually looking at.
-    let parked_out_of_view = workspaces
-        .iter()
-        .any(|item| !item.active && item.strip.contains(entity));
+    // popping it onto a display would paint it over the row the user is
+    // actually looking at. Every display shows a row, not just the active one.
+    let home = workspaces.iter().find(|item| item.strip.contains(entity));
+    let parked_out_of_view = home
+        .as_ref()
+        .is_some_and(|item| !item.active && !item.selected);
+    let home_display = home.and_then(|item| item.child_of.map(ChildOf::parent));
 
     // Drop the strip membership first, before anything below can bail early —
     // a floating window still reserves column space in the strip otherwise,
@@ -1229,7 +1232,12 @@ pub(super) fn window_unmanaged_trigger(
         }
     }
 
-    let Some((display, dock)) = active_display.map(|display| *display) else {
+    // The window pops out where it is tiled, also on a display that is not the
+    // active one. A window caught on its way there can still be off screen.
+    let Some((display, dock)) = home_display
+        .and_then(|display| displays.get(display).ok())
+        .or_else(|| active_display.map(|display| *display))
+    else {
         return;
     };
     let display_bounds = display.actual_display_bounds(dock, &ctx.config);
@@ -1455,6 +1463,9 @@ fn insert_preserving_focus(
 
 #[derive(SystemParam)]
 pub(super) struct ManagedTriggerEnv<'w, 's> {
+    window_manager: Res<'w, WindowManager>,
+    native: ResMut<'w, NativeMembership>,
+    unmanaged: Query<'w, 's, &'static Unmanaged>,
     displays: Query<
         'w,
         's,
@@ -1592,18 +1603,29 @@ fn place_managed_window_in_strip(
         }
     }
 
+    // A native full-screen Space holds only its own window, so the window
+    // joins a desktop of the same display.
+    let (active, _, _, _, _, _, _, display) = workspaces
+        .iter()
+        .find(|(_, _, _, _, _, active, _, _)| *active)?;
+    let display = display.map(ChildOf::parent);
+    let target = workspaces
+        .iter()
+        .filter(|(_, strip, _, _, _, _, _, parent)| {
+            !strip.is_fullscreen() && parent.map(ChildOf::parent) == display
+        })
+        .min_by_key(|(entity, strip, ..)| (*entity != active, strip.virtual_index))
+        .map(|(entity, ..)| entity)?;
     let (
         strip_entity,
         mut active_strip,
         mut position,
         reposition,
         scrolling,
-        _,
+        active,
         has_previous_position,
         _,
-    ) = workspaces
-        .iter_mut()
-        .find(|(_, _, _, _, _, active, _, _)| *active)?;
+    ) = workspaces.get_mut(target).ok()?;
     let target_index = insert_at.unwrap_or_else(|| {
         // Insert at the column the floating window visually overlaps so the
         // strip doesn't have to scroll to the end to expose the new column.
@@ -1625,7 +1647,7 @@ fn place_managed_window_in_strip(
             insertion: target_index,
             entity,
             other_focused,
-            preserve_viewport: !has_previous_position,
+            preserve_viewport: active && !has_previous_position,
             column_width,
         },
         StripMotionMut {
@@ -1635,7 +1657,7 @@ fn place_managed_window_in_strip(
         },
         &ctx.config,
     );
-    Some((strip_entity, true, has_other_focused))
+    Some((strip_entity, active, has_other_focused))
 }
 
 fn clamped_managed_column_width(
@@ -1663,6 +1685,21 @@ fn clamped_managed_column_width(
         .filter(|&width| width > 0)
 }
 
+/// The strip that window `entity` left when it stopped being managed, if it
+/// can go back there. A strip on no display belongs to a Space that macOS
+/// removed.
+fn previous_strip(entity: Entity, env: &ManagedTriggerEnv) -> Option<PreviousManagedStrip> {
+    let previous = env.previous_strips.get(entity).ok().copied()?;
+    env.workspaces
+        .iter()
+        .any(|(_, strip, _, _, _, active, _, parent)| {
+            previous.left(strip)
+                && parent.is_some()
+                && (active || previous.rejoin == Rejoin::AnyRow)
+        })
+        .then_some(previous)
+}
+
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 pub(super) fn window_managed_trigger(
     trigger: On<Remove<Unmanaged>>,
@@ -1688,29 +1725,25 @@ pub(super) fn window_managed_trigger(
         .windows
         .get(entity)
         .is_some_and(|window| !window.is_alive())
+        && !env.window_manager.screen_locked()
     {
-        // The marker was removed because the windows was destroyed.
+        // The marker was removed because the windows was destroyed. Every
+        // window looks destroyed while the screen is locked.
         return;
     }
 
     debug!("Entity {entity} is managed again.");
     ctx.commands.set_oversized_width(entity, false);
+    // A maximized floating window keeps its frame out of the layout, so it
+    // takes its size from before.
+    if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
+        entity_commands.try_remove::<FloatingMaximized>();
+    }
     let Some((active_display, active_dock, _)) = env.displays.iter().find(|(_, _, active)| *active)
     else {
         return;
     };
-    let previous = env
-        .previous_strips
-        .get(entity)
-        .ok()
-        .copied()
-        .filter(|previous| {
-            previous.rejoin == Rejoin::AnyRow
-                || env
-                    .workspaces
-                    .iter()
-                    .any(|(_, strip, _, _, _, active, _, _)| active && previous.left(strip))
-        });
+    let previous = previous_strip(entity, &env);
     let target_display = previous
         .and_then(|previous| {
             env.workspaces
@@ -1762,6 +1795,16 @@ pub(super) fn window_managed_trigger(
     if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
         entity_commands.try_remove::<PreviousManagedStrip>();
     }
+    // macOS can move a hidden or minimized window to another Space, and the
+    // shown strip is a guess for a window that left none, so macOS is asked.
+    if previous.is_none()
+        || matches!(
+            env.unmanaged.get(entity),
+            Ok(Unmanaged::Hidden | Unmanaged::Minimized)
+        )
+    {
+        env.native.request(NativeScope::EverySpace);
+    }
 
     if let Some((strip_entity, false, _)) = landed_in {
         // This strip isn't on screen, so the window's current frame (possibly
@@ -1810,6 +1853,7 @@ pub(super) fn confirm_space_departures(
     windows: Windows,
     awaiting: Query<(), With<AwaitingHandle>>,
     window_manager: Res<WindowManager>,
+    mut native: ResMut<NativeMembership>,
     mut commands: Commands,
 ) {
     for event in messages.read() {
@@ -1832,6 +1876,7 @@ pub(super) fn confirm_space_departures(
         };
         if window.is_alive() {
             debug!("Window {window_id} still present, this was SLS workspace change.");
+            native.request(NativeScope::EverySpace);
             entity_commands.try_remove::<DepartureConfirmed>();
         } else if window_manager.screen_locked()
             || matches!(window_manager.window_ordered_in(*window_id), Ok(true))

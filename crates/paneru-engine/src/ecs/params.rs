@@ -18,7 +18,7 @@ use crate::{
         RepositionMarker, ResizeMarker, Scrolling, Unmanaged, VerifyWindowSize, WidthRatio,
         layout::LayoutStrip,
     },
-    manager::{Application, Display, Origin, Size, Window},
+    manager::{Application, Display, Origin, Size, Window, WindowManager},
     platform::{ProcessSerialNumber, WinID},
 };
 
@@ -215,6 +215,7 @@ pub struct FrameActivity<'w, 's> {
     window_focus_questions: Query<'w, 's, (), With<crate::ecs::WindowFocusQuestion>>,
     shown_space: Option<Res<'w, crate::ecs::shown_space::ShownSpaceCheck>>,
     dim_state: Option<Res<'w, crate::ecs::focus::WindowDimState>>,
+    window_manager: Option<Res<'w, WindowManager>>,
 }
 
 impl FrameActivity<'_, '_> {
@@ -225,7 +226,7 @@ impl FrameActivity<'_, '_> {
             || !self.scrolling.is_empty()
             || !self.flash_messages.is_empty()
             || !self.awaiting_handles.is_empty()
-            || !self.size_checks.is_empty()
+            || self.checks_a_size()
             || !self.level_checks.is_empty()
             || !self.width_settlements.is_empty()
             || !self.drag_edges.is_empty()
@@ -253,6 +254,16 @@ impl FrameActivity<'_, '_> {
                 .as_ref()
                 .is_some_and(|resize| !matches!(**resize, crate::ecs::drag::PointerResize::Idle))
             || self.awaits_an_app()
+    }
+
+    /// Whether a size check can go on. It waits while the screen is locked,
+    /// so it needs no frames then.
+    fn checks_a_size(&self) -> bool {
+        !self.size_checks.is_empty()
+            && !self
+                .window_manager
+                .as_ref()
+                .is_some_and(|manager| manager.screen_locked())
     }
 
     /// Whether a question asked of an app's writer waits for its answer,
