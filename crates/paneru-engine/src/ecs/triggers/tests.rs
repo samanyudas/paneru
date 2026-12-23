@@ -1,4 +1,5 @@
 use super::resize_verify::{LATE_RESIZE_GRACE, SizeCheckReady};
+use super::rules::changed_config_files;
 use super::spawn::starting_width;
 use super::*;
 use crate::tests::{TestHarness, find_window_entity};
@@ -521,4 +522,59 @@ fn test_size_verification_preserves_queued_height_correction_on_width_refusal() 
     run_queued_height_reconcile_case(640, 750, (Some(640), None));
     run_queued_height_reconcile_case(500, 500, (None, Some(500)));
     run_queued_height_reconcile_case(800, 800, (Some(800), None));
+}
+
+/// Which files a reload reads after `kinds` arrive for a config file that is,
+/// or is not, there.
+fn reloaded(name: &str, there: bool, kinds: &[notify::EventKind]) -> usize {
+    let path = std::env::temp_dir().join(format!("paneru-{name}-{}.toml", std::process::id()));
+    if there {
+        std::fs::write(&path, "").expect("writing the config");
+    }
+    let events = kinds
+        .iter()
+        .map(|&kind| notify::Event::new(kind).add_path(path.clone()))
+        .collect::<Vec<_>>();
+    let changed = changed_config_files(events.iter());
+    if there {
+        std::fs::remove_file(&path).expect("removing the config");
+    }
+    assert!(changed.iter().all(|changed| *changed == path));
+    changed.len()
+}
+
+/// The events are the ones macOS sent for each kind of save (miri#765).
+#[test]
+fn a_config_file_reloads_once_however_a_program_saves_it() {
+    use notify::EventKind::{Create, Modify, Remove};
+    use notify::event::{CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode};
+    let created = Create(CreateKind::File);
+    let content = Modify(ModifyKind::Data(DataChange::Content));
+    let metadata = |kind| Modify(ModifyKind::Metadata(kind));
+    let removed = Remove(RemoveKind::File);
+    let renamed = Modify(ModifyKind::Name(RenameMode::Any));
+
+    let extended = metadata(MetadataKind::Extended);
+    for (name, kinds) in [
+        ("in-place", vec![created, extended, content]),
+        ("rename", vec![renamed, renamed]),
+        ("git-checkout", vec![removed, content, created, content]),
+        ("hard-link", vec![removed, created]),
+        ("symlink-target", vec![metadata(MetadataKind::WriteTime)]),
+        ("symlink-target-back", vec![Create(CreateKind::Any)]),
+    ] {
+        assert_eq!(reloaded(name, true, &kinds), 1, "{name}");
+    }
+}
+
+#[test]
+fn a_config_file_that_is_gone_or_unchanged_does_not_reload() {
+    use notify::EventKind::{Modify, Remove};
+    use notify::event::{MetadataKind, ModifyKind, RemoveKind, RenameMode};
+    let renamed = Modify(ModifyKind::Name(RenameMode::Any));
+    let removed = Remove(RemoveKind::File);
+    let attributes = Modify(ModifyKind::Metadata(MetadataKind::Extended));
+
+    assert_eq!(reloaded("gone", false, &[renamed, removed]), 0);
+    assert_eq!(reloaded("attributes", true, &[attributes]), 0);
 }

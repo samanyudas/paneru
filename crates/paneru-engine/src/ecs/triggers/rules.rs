@@ -5,8 +5,9 @@ use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Has, Without};
 use bevy::ecs::system::{Commands, Local, NonSendMut, Populated, Query, Res, ResMut, SystemParam};
 use bevy::ecs::world::World;
-use notify::event::{DataChange, MetadataKind, ModifyKind};
+use notify::event::{MetadataKind, ModifyKind};
 use notify::{EventKind, Watcher};
+use std::path::PathBuf;
 use tracing::{Level, debug, error, info, instrument};
 
 use crate::config::Config;
@@ -324,6 +325,41 @@ pub(crate) fn apply_config_side_effects(
     }
 }
 
+/// The TOML files to reload after `events`, each one once.
+///
+/// Programs save in different ways. Some write into the file. Others put a new
+/// file in its place, which macOS reports as only a rename, or as a removal
+/// and a creation. So this asks whether the file is there now, not what the
+/// event says happened to it. Only a change of permissions or extended
+/// attributes says that the content is the same.
+pub(super) fn changed_config_files<'a>(
+    events: impl Iterator<Item = &'a notify::Event>,
+) -> Vec<PathBuf> {
+    let mut changed = Vec::new();
+    for event in events {
+        match event.kind {
+            // `PollWatcher` reports a new modification time.
+            EventKind::Modify(ModifyKind::Metadata(MetadataKind::WriteTime)) => (),
+            EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(_)) => continue,
+            _ => (),
+        }
+        for path in &event.paths {
+            // The Lua init script shares this watcher and `ConfigRefresh` event;
+            // it is reloaded separately by `lua_reload_system`. Skip it here so
+            // we never try to TOML-parse a Lua file.
+            let is_lua = path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"));
+            if !is_lua && !changed.contains(path) && path.exists() {
+                changed.push(path.clone());
+            }
+        }
+    }
+    changed
+}
+
+/// Reloads the configuration when its file changes. A file that is gone keeps
+/// the last settings and stays watched, because a new one may take its place.
 pub(in crate::ecs) fn refresh_configuration_trigger(
     mut messages: MessageReader<Event>,
     window_manager: Res<WindowManager>,
@@ -333,66 +369,35 @@ pub(in crate::ecs) fn refresh_configuration_trigger(
     mut displays: Query<&mut Display>,
     applications: Query<&Application>,
 ) {
-    for event in messages.read() {
-        let Event::ConfigRefresh(event) = event else {
-            continue;
-        };
-
-        let Some(ref mut watcher) = watcher else {
-            continue;
-        };
-
-        match &event.kind {
-            EventKind::Modify(
-                // When using the RecommendedWatcher, the event triggers on file data.
-                // When using PollWatcher, it triggers on modification time.
-                ModifyKind::Metadata(MetadataKind::WriteTime)
-                | ModifyKind::Data(DataChange::Content),
-            ) => (),
-            EventKind::Remove(_) => {
-                for path in &event.paths {
-                    _ = watcher.unwatch(path).inspect_err(|err| {
-                        error!("unwatching the config '{}': {err}", path.display());
-                    });
-                }
-                continue;
-            }
-            _ => continue,
-        }
-
-        // An init.lua disables the TOML path entirely, so there is nothing here
-        // to reload — see `CONFIGURATION_FILE`.
-        if crate::config::CONFIGURATION_FILE.is_none() {
-            continue;
-        }
-
-        for path in &event.paths {
-            // The Lua init script shares this watcher and `ConfigRefresh` event;
-            // it is reloaded separately by `lua_reload_system`. Skip it here so
-            // we never try to TOML-parse a Lua file.
-            if path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
-            {
-                continue;
-            }
-            if let Some(symlink) = symlink_target(path) {
-                debug!(
-                    "symlink '{}' changed, replacing the watcher.",
-                    symlink.display()
-                );
-                if let Some(new_watcher) =
-                    crate::ecs::rewatch_configs(&window_manager, path.as_path())
-                {
-                    **watcher = new_watcher;
-                }
-            }
-            info!("Reloading configuration file; {}", path.display());
-            _ = config.reload_config(path.as_path()).inspect_err(|err| {
-                error!("loading config '{}': {err}", path.display());
-            });
-        }
-
-        apply_config_side_effects(&config, &mut displays, &windows, &applications);
+    let changed = changed_config_files(messages.read().filter_map(|event| match event {
+        Event::ConfigRefresh(event) => Some(event),
+        _ => None,
+    }));
+    let Some(ref mut watcher) = watcher else {
+        return;
+    };
+    // An init.lua disables the TOML path entirely, so there is nothing here
+    // to reload (see `CONFIGURATION_FILE`).
+    if changed.is_empty() || crate::config::CONFIGURATION_FILE.is_none() {
+        return;
     }
+
+    for path in &changed {
+        if let Some(symlink) = symlink_target(path) {
+            debug!(
+                "symlink '{}' changed, replacing the watcher.",
+                symlink.display()
+            );
+            if let Some(new_watcher) = crate::ecs::rewatch_configs(&window_manager, path.as_path())
+            {
+                **watcher = new_watcher;
+            }
+        }
+        info!("Reloading configuration file; {}", path.display());
+        _ = config.reload_config(path.as_path()).inspect_err(|err| {
+            error!("loading config '{}': {err}", path.display());
+        });
+    }
+
+    apply_config_side_effects(&config, &mut displays, &windows, &applications);
 }
