@@ -182,7 +182,9 @@ pub trait WindowManagerApi: Send + Sync {
     /// Whether the left mouse button is down right now, as the window
     /// server sees it, whatever events the tap did or did not deliver.
     fn left_button_down(&self) -> bool;
-    fn dim_windows(&self, windows: &[WinID], level: f32);
+    /// Sets per-window brightness (`0.0` = normal, `1.0` = bright,
+    /// `-1.0` = dark) in a single `WindowServer` call.
+    fn dim_windows(&self, windows: &[(WinID, f32)]);
     /// Onscreen floating/PiP overlay windows (such as Chromium or `PIPAgent`
     /// Picture-in-Picture windows) that may not be tracked as ECS entities.
     fn floating_overlay_window_ids(&self) -> Vec<WinID>;
@@ -596,16 +598,21 @@ impl WindowManagerApi for WindowManagerOS {
         Ok(watcher)
     }
 
-    /// level: 0.0 = normal, 1.0 = bright, -1.0 = dark
-    fn dim_windows(&self, windows: &[WinID], level: f32) {
+    /// Sets per-window brightness (`0.0` = normal, `1.0` = bright, `-1.0` = dark)
+    /// in a single `SLSSetWindowListBrightness` call.
+    fn dim_windows(&self, windows: &[(WinID, f32)]) {
+        if windows.is_empty() {
+            return;
+        }
         let Ok(count) = isize::try_from(windows.len()) else {
             return;
         };
-        let levels = vec![level; windows.len()];
+        let ids: Vec<WinID> = windows.iter().map(|&(id, _)| id).collect();
+        let levels: Vec<f32> = windows.iter().map(|&(_, level)| level).collect();
 
         if let Some(err) = skylight::set_window_list_brightness(
             self.main_cid,
-            windows.as_ptr(),
+            ids.as_ptr(),
             levels.as_ptr(),
             count,
         ) {

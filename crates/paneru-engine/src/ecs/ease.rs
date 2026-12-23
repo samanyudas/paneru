@@ -119,6 +119,25 @@ pub fn resize_duration_at(speed: f64) -> f64 {
     RESIZE_DURATION * MIRI_SPEED / speed
 }
 
+/// How long an inactive-window brightness fade lasts at Miri's
+/// `animation_speed` of 14, in seconds.
+const DIM_FADE_DURATION: f64 = 0.15;
+
+/// How long an inactive-window brightness fade lasts, in seconds: 150 ms at
+/// Miri's `animation_speed` of 14, scaled with the speed as [`duration`] and
+/// [`resize_duration`] are. Unset or very high `animation_speed` makes it
+/// shorter than a frame, so [`animates`] returns `false` and brightness
+/// changes in one step.
+pub fn dim_fade_duration(config: &Config) -> f64 {
+    dim_fade_duration_at(config.animation_speed())
+}
+
+/// How long an inactive-window brightness fade lasts at an `animation_speed`
+/// of `speed`.
+pub fn dim_fade_duration_at(speed: f64) -> f64 {
+    DIM_FADE_DURATION * MIRI_SPEED / speed
+}
+
 /// Whether a motion of `duration` seconds takes more than one step.
 pub fn animates(duration: f64) -> bool {
     duration.is_finite() && duration >= frame_secs()

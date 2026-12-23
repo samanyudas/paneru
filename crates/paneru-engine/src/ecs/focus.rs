@@ -31,10 +31,12 @@ use crate::commands::visible_floating_entities;
 use crate::config::Config;
 use crate::ecs::display::FloatingLayer;
 use crate::ecs::drag::DragState;
+use crate::ecs::ease;
 use crate::ecs::layout::{Column, LayoutStrip, StackItem, clamp_origin_to_viewport};
 use crate::ecs::maximize::FloatingMaximized;
 use crate::ecs::params::{ActiveDisplay, GlobalState, WindowCtx, Windows};
 use crate::ecs::scroll::{PageGestureState, PageInFlight};
+use crate::ecs::systems::AnimationStep;
 use crate::ecs::workspace::RestoreFocusMarker;
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, DockPosition, LayoutPosition, Position, RaiseWindow,
@@ -408,6 +410,7 @@ impl Plugin for FocusEventsPlugin {
         );
         app.init_resource::<ConfirmedTrackedFocus>();
         app.init_resource::<UnconfirmedFallbackFocus>();
+        app.init_resource::<WindowDimState>();
         app.add_observer(maintain_focus_singleton)
             .add_observer(maintain_verify_focus_singleton)
             .add_observer(virtual_strip_activated)
@@ -1179,10 +1182,35 @@ pub(super) struct ConfirmedTrackedFocus(pub u64);
 #[derive(Resource, Default)]
 pub(super) struct UnconfirmedFallbackFocus(pub Option<WinID>);
 
-#[derive(Default)]
-struct WindowDimState {
-    applied: std::collections::HashMap<WinID, f32>,
-    extra_applied: std::collections::HashMap<WinID, f32>,
+/// Brightness delta below which an active fade snaps to its target.
+const DIM_SNAP_EPSILON: f32 = 1e-4;
+
+#[derive(Clone, Copy, Debug)]
+struct DimFade {
+    from: f32,
+    target: f32,
+    elapsed: f64,
+    duration: f64,
+}
+
+/// Quadratic ease-out interpolation from `from` to `target` at normalized
+/// `progress` in `[0.0, 1.0]`.
+fn dim_fade_value(from: f32, target: f32, progress: f64) -> f32 {
+    let s = progress.clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - s) * (1.0 - s);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "eased is in [0.0, 1.0]; f32 precision is sufficient for window brightness"
+    )]
+    let t = eased as f32;
+    from + (target - from) * t
+}
+
+#[derive(Resource, Default)]
+pub struct WindowDimState {
+    applied: HashMap<WinID, f32>,
+    extra_applied: HashMap<WinID, f32>,
+    fades: HashMap<WinID, DimFade>,
     cached_extra_ids: Vec<WinID>,
     last_extra_poll: Option<Instant>,
     last_tracked_focused: Option<WinID>,
@@ -1190,6 +1218,22 @@ struct WindowDimState {
     untracked_focused: Option<WinID>,
     last_effective_focused: Option<WinID>,
     did_startup_reset: bool,
+}
+
+impl WindowDimState {
+    pub(crate) fn is_fading(&self) -> bool {
+        !self.fades.is_empty()
+    }
+
+    /// Returns untracked floating/PiP window IDs that currently have brightness
+    /// applied, so exit cleanup restores them alongside tracked ECS windows.
+    pub(crate) fn extra_dimmed_ids(&self) -> impl Iterator<Item = WinID> + '_ {
+        self.extra_applied.keys().copied()
+    }
+
+    pub(crate) fn clear_fades(&mut self) {
+        self.fades.clear();
+    }
 }
 
 #[derive(SystemParam)]
@@ -1200,16 +1244,116 @@ struct DimmingEnv<'w, 's> {
     window_manager: Res<'w, WindowManager>,
     config: Res<'w, Config>,
     theme: Option<Res<'w, SystemTheme>>,
-    state: Local<'s, WindowDimState>,
+    animation_step: Option<Res<'w, AnimationStep>>,
+    state: ResMut<'w, WindowDimState>,
     live_ids: Local<'s, std::collections::HashSet<WinID>>,
 }
 
 #[derive(Clone, Copy)]
 struct DimPolicy {
     active_ratio: Option<f32>,
+    fade_duration: Option<f64>,
     dim_floating: bool,
     focused_id: Option<WinID>,
     force_poll: bool,
+}
+
+/// Reconciles one window's brightness toward `desired`, either in one step or
+/// along a per-window ease-out fade in `fades`. Returns `Some(level)` when
+/// `WindowServer` should be updated on this tick.
+fn step_window_brightness(
+    id: WinID,
+    applied: &mut HashMap<WinID, f32>,
+    fades: &mut HashMap<WinID, DimFade>,
+    desired: f32,
+    policy: DimPolicy,
+    step: AnimationStep,
+    remove_when_undimmed: bool,
+) -> Option<f32> {
+    let previous = applied.get(&id).copied();
+
+    let Some(duration) = policy.fade_duration else {
+        fades.remove(&id);
+        if previous == Some(desired) {
+            if remove_when_undimmed && desired == 0.0 {
+                applied.remove(&id);
+            }
+            return None;
+        }
+        if desired == 0.0 && previous.is_none() && policy.active_ratio.is_none() {
+            return None;
+        }
+        if remove_when_undimmed && desired == 0.0 {
+            applied.remove(&id);
+        } else {
+            applied.insert(id, desired);
+        }
+        return Some(desired);
+    };
+
+    if previous == Some(desired) {
+        fades.remove(&id);
+        if remove_when_undimmed && desired == 0.0 {
+            applied.remove(&id);
+        }
+        return None;
+    }
+
+    // First sighting of a window that should be at full brightness: reset once
+    // without fading in case an earlier engine crashed while it was dimmed.
+    if previous.is_none() && desired == 0.0 {
+        fades.remove(&id);
+        if !remove_when_undimmed {
+            applied.insert(id, 0.0);
+        }
+        return Some(0.0);
+    }
+
+    let current = previous.unwrap_or(0.0);
+    let newly_started = !fades
+        .get(&id)
+        .is_some_and(|fade| (fade.target - desired).abs() <= DIM_SNAP_EPSILON);
+    if newly_started {
+        fades.insert(
+            id,
+            DimFade {
+                from: current,
+                target: desired,
+                elapsed: 0.0,
+                duration,
+            },
+        );
+    }
+
+    let dt = step.step_for_motion(newly_started)?;
+    if dt <= 0.0 {
+        if previous.is_none() {
+            applied.insert(id, current);
+        }
+        return None;
+    }
+
+    let fade = fades.get_mut(&id)?;
+    fade.elapsed += dt;
+    let (next_level, done) = if fade.elapsed >= fade.duration {
+        (desired, true)
+    } else {
+        let candidate = dim_fade_value(fade.from, fade.target, fade.elapsed / fade.duration);
+        if (candidate - desired).abs() <= DIM_SNAP_EPSILON {
+            (desired, true)
+        } else {
+            (candidate, false)
+        }
+    };
+    if done {
+        fades.remove(&id);
+    }
+    if done && remove_when_undimmed && desired == 0.0 {
+        applied.remove(&id);
+    } else {
+        applied.insert(id, next_level);
+    }
+    (previous != Some(next_level)).then_some(next_level)
 }
 
 fn update_dim_focus_tracking(
@@ -1230,6 +1374,13 @@ fn update_dim_focus_tracking(
     }
     if !env.state.applied.is_empty() {
         env.state.applied.retain(|id, _| env.live_ids.contains(id));
+    }
+    if !env.state.fades.is_empty() {
+        let state = &mut *env.state;
+        let live_ids = &*env.live_ids;
+        state
+            .fades
+            .retain(|id, _| live_ids.contains(id) || state.extra_applied.contains_key(id));
     }
 
     for event in env.events.read() {
@@ -1275,19 +1426,22 @@ fn update_dim_focus_tracking(
 fn reconcile_tracked_dimming(
     windows: &Query<(&Window, Option<&Unmanaged>, Has<FocusedMarker>)>,
     policy: DimPolicy,
+    step: AnimationStep,
     state: &mut WindowDimState,
-    to_dim: &mut Vec<WinID>,
-    to_undim: &mut Vec<WinID>,
+    updates: &mut Vec<(WinID, f32)>,
 ) {
     let has_focused = policy.focused_id.is_some();
+    let remove_when_undimmed = policy.active_ratio.is_none();
     for (window, unmanaged, _) in windows {
         let id = window.id();
         let is_focused = policy.focused_id == Some(id);
         // Keep hidden/minimized windows in `state.applied` while dimmed so
-        // disabling dimming still resets their brightness before they return.
+        // disabling dimming still resets their brightness before they return,
+        // but cancel any in-flight fade so it cannot keep the engine awake.
         if matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden))
             && policy.active_ratio.is_some()
         {
+            state.fades.remove(&id);
             continue;
         }
         let eligible = match unmanaged {
@@ -1299,33 +1453,23 @@ fn reconcile_tracked_dimming(
             Some(ratio) if has_focused && !is_focused && eligible => ratio,
             _ => 0.0,
         };
-        let previous = state.applied.get(&id).copied();
-        if previous == Some(desired) {
-            if policy.active_ratio.is_none() && desired == 0.0 {
-                state.applied.remove(&id);
-            }
-            continue;
-        }
-        if desired == 0.0 && previous.is_none() && policy.active_ratio.is_none() {
-            continue;
-        }
-        if desired == 0.0 {
-            to_undim.push(id);
-            if policy.active_ratio.is_none() {
-                state.applied.remove(&id);
-            } else {
-                state.applied.insert(id, 0.0);
-            }
-        } else {
-            to_dim.push(id);
-            state.applied.insert(id, desired);
+        if let Some(level) = step_window_brightness(
+            id,
+            &mut state.applied,
+            &mut state.fades,
+            desired,
+            policy,
+            step,
+            remove_when_undimmed,
+        ) {
+            updates.push((id, level));
         }
     }
 }
 
 /// Reconciles per-window `WindowServer` brightness (`SLSSetWindowListBrightness`)
 /// across all displays whenever focus, floating state, theme, or dimming
-/// settings change.
+/// settings change, smoothly fading transitions when animations are enabled.
 fn sync_window_dimming(
     windows: Query<(&Window, Option<&Unmanaged>, Has<FocusedMarker>)>,
     mut env: DimmingEnv,
@@ -1337,6 +1481,11 @@ fn sync_window_dimming(
         .filter(|ratio| ratio.is_finite() && *ratio != 0.0)
         .map(|ratio| ratio.clamp(-1.0, 1.0));
     let dim_floating = env.config.dim_floating_windows();
+    let fade_duration = active_ratio.and_then(|_| {
+        let duration = ease::dim_fade_duration(&env.config);
+        ease::animates(duration).then_some(duration)
+    });
+    let step = env.animation_step.as_deref().copied().unwrap_or_default();
 
     let (focused_id, focus_changed) = update_dim_focus_tracking(&windows, &mut env);
 
@@ -1345,7 +1494,8 @@ fn sync_window_dimming(
         if active_ratio.is_none() {
             let ids = env.window_manager.all_window_ids();
             if !ids.is_empty() {
-                env.window_manager.dim_windows(&ids, 0.0);
+                let reset: Vec<(WinID, f32)> = ids.into_iter().map(|id| (id, 0.0)).collect();
+                env.window_manager.dim_windows(&reset);
             }
             return;
         }
@@ -1353,37 +1503,39 @@ fn sync_window_dimming(
 
     // Fast path: dimming is off and all tracked/extra brightness state is already clean,
     // while focus state above stays up to date if dimming turns on later (e.g. theme change).
-    if active_ratio.is_none() && env.state.applied.is_empty() && env.state.extra_applied.is_empty()
+    if active_ratio.is_none()
+        && env.state.applied.is_empty()
+        && env.state.extra_applied.is_empty()
+        && env.state.fades.is_empty()
     {
         return;
     }
 
     let policy = DimPolicy {
         active_ratio,
+        fade_duration,
         dim_floating,
         focused_id,
         force_poll: env.config.is_changed() || focus_changed,
     };
-    let mut to_dim = Vec::new();
-    let mut to_undim = Vec::new();
+    let mut updates = Vec::new();
 
-    reconcile_tracked_dimming(&windows, policy, &mut env.state, &mut to_dim, &mut to_undim);
+    reconcile_tracked_dimming(&windows, policy, step, &mut env.state, &mut updates);
     reconcile_extra_floating_dimming(
         &env.window_manager,
         policy,
+        step,
         &env.live_ids,
         &mut env.state,
-        &mut to_dim,
-        &mut to_undim,
+        &mut updates,
     );
 
-    if !to_undim.is_empty() {
-        env.window_manager.dim_windows(&to_undim, 0.0);
+    if policy.fade_duration.is_none() {
+        env.state.fades.clear();
     }
-    if let Some(ratio) = active_ratio
-        && !to_dim.is_empty()
-    {
-        env.window_manager.dim_windows(&to_dim, ratio);
+
+    if !updates.is_empty() {
+        env.window_manager.dim_windows(&updates);
     }
 }
 
@@ -1392,10 +1544,10 @@ fn sync_window_dimming(
 fn reconcile_extra_floating_dimming(
     window_manager: &WindowManager,
     policy: DimPolicy,
+    step: AnimationStep,
     live_ids: &std::collections::HashSet<WinID>,
     state: &mut WindowDimState,
-    to_dim: &mut Vec<WinID>,
-    to_undim: &mut Vec<WinID>,
+    updates: &mut Vec<(WinID, f32)>,
 ) {
     if let Some(ratio) = policy.active_ratio
         && policy.dim_floating
@@ -1423,36 +1575,62 @@ fn reconcile_extra_floating_dimming(
                         return false;
                     }
                     if !existing.is_empty() && !existing.contains(id) {
+                        state.fades.remove(id);
                         return false;
                     }
                     // Still onscreen but no longer elevated: undim it now.
                     if onscreen.contains(id) && !eligible.contains(id) {
-                        to_undim.push(*id);
+                        state.fades.remove(id);
+                        updates.push((*id, 0.0));
                         return false;
                     }
                     true
                 });
             }
         }
-        // If an untracked floating window just took focus, undim it immediately.
+        // If an untracked floating window is focused, return it to full brightness.
         if let Some(fid) = policy.focused_id
-            && state.extra_applied.remove(&fid).is_some()
+            && state.extra_applied.contains_key(&fid)
+            && let Some(level) = step_window_brightness(
+                fid,
+                &mut state.extra_applied,
+                &mut state.fades,
+                0.0,
+                policy,
+                step,
+                true,
+            )
         {
-            to_undim.push(fid);
+            updates.push((fid, level));
         }
         for &id in &state.cached_extra_ids {
             if live_ids.contains(&id) || Some(id) == policy.focused_id {
                 continue;
             }
-            if state.extra_applied.get(&id) != Some(&ratio) {
-                to_dim.push(id);
-                state.extra_applied.insert(id, ratio);
+            if let Some(level) = step_window_brightness(
+                id,
+                &mut state.extra_applied,
+                &mut state.fades,
+                ratio,
+                policy,
+                step,
+                false,
+            ) {
+                updates.push((id, level));
             }
+        }
+        if !state.fades.is_empty() {
+            state.fades.retain(|id, _| {
+                live_ids.contains(id)
+                    || Some(*id) == policy.focused_id
+                    || state.cached_extra_ids.contains(id)
+            });
         }
     } else if !state.extra_applied.is_empty() {
         for (id, _) in state.extra_applied.drain() {
+            state.fades.remove(&id);
             if !live_ids.contains(&id) {
-                to_undim.push(id);
+                updates.push((id, 0.0));
             }
         }
         state.cached_extra_ids.clear();
@@ -3007,7 +3185,7 @@ bindings_passthrough = ["ctrl-h"]
         );
     }
 
-    type DimCalls = std::sync::Arc<std::sync::Mutex<Vec<(Vec<WinID>, f32)>>>;
+    type DimCalls = std::sync::Arc<std::sync::Mutex<Vec<Vec<(WinID, f32)>>>>;
 
     struct DimmingTestWorld {
         world: World,
@@ -3025,7 +3203,7 @@ bindings_passthrough = ["ctrl-h"]
         Window::new(Box::new(api))
     }
 
-    fn setup_dimming_world() -> DimmingTestWorld {
+    fn setup_dimming_world_with_config(config: Config) -> DimmingTestWorld {
         use std::sync::{Arc, Mutex};
         let calls = Arc::new(Mutex::new(Vec::new()));
         let recorded = calls.clone();
@@ -3041,21 +3219,19 @@ bindings_passthrough = ["ctrl-h"]
             .returning(move || Some(onscreen_reader.lock().unwrap().clone()));
         wm.expect_all_window_ids()
             .returning(|| vec![1, 2, 3, 99, 100]);
-        wm.expect_dim_windows().returning(move |ids, level| {
-            let mut sorted = ids.to_vec();
-            sorted.sort_unstable();
-            recorded.lock().unwrap().push((sorted, level));
+        wm.expect_dim_windows().returning(move |entries| {
+            let mut sorted = entries.to_vec();
+            sorted.sort_unstable_by_key(|&(id, _)| id);
+            recorded.lock().unwrap().push(sorted);
         });
 
         let mut world = World::new();
         world.init_resource::<Messages<Event>>();
         world.init_resource::<ConfirmedTrackedFocus>();
         world.init_resource::<UnconfirmedFallbackFocus>();
+        world.init_resource::<WindowDimState>();
         world.insert_resource(WindowManager(Box::new(wm)));
-        world.insert_resource(
-            Config::try_from("[decorations.inactive.dim]\nopacity = -0.5\ndim_floating = false")
-                .unwrap(),
-        );
+        world.insert_resource(config);
 
         let front_app = {
             let mut app = MockApplicationApi::new();
@@ -3083,6 +3259,26 @@ bindings_passthrough = ["ctrl-h"]
         }
     }
 
+    fn setup_dimming_world() -> DimmingTestWorld {
+        setup_dimming_world_with_config(
+            Config::try_from("[decorations.inactive.dim]\nopacity = -0.5\ndim_floating = false")
+                .unwrap(),
+        )
+    }
+
+    fn run_fade_tick(
+        world: &mut World,
+        clock_sys: bevy::ecs::system::SystemId,
+        dim_sys: bevy::ecs::system::SystemId,
+        dt_ms: u64,
+    ) {
+        world
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(dt_ms));
+        world.run_system(clock_sys).unwrap();
+        world.run_system(dim_sys).unwrap();
+    }
+
     #[test]
     fn sync_window_dimming_reconciles_focus_floating_and_disable() {
         let DimmingTestWorld {
@@ -3100,7 +3296,7 @@ bindings_passthrough = ["ctrl-h"]
         world.run_system(sys).unwrap();
         assert_eq!(
             *calls.lock().unwrap(),
-            vec![(vec![1, 3], 0.0), (vec![2], -0.5)]
+            vec![vec![(1, 0.0), (2, -0.5), (3, 0.0)]]
         );
         calls.lock().unwrap().clear();
 
@@ -3112,10 +3308,7 @@ bindings_passthrough = ["ctrl-h"]
         world.entity_mut(tiled_a).remove::<FocusedMarker>();
         world.entity_mut(tiled_b).insert(FocusedMarker);
         world.run_system(sys).unwrap();
-        assert_eq!(
-            *calls.lock().unwrap(),
-            vec![(vec![2], 0.0), (vec![1], -0.5)]
-        );
+        assert_eq!(*calls.lock().unwrap(), vec![vec![(1, -0.5), (2, 0.0)]]);
         calls.lock().unwrap().clear();
 
         // Enable dim_floating: floating_c (ECS) and untracked PiP windows 99, 100 dim immediately.
@@ -3124,7 +3317,10 @@ bindings_passthrough = ["ctrl-h"]
                 .unwrap(),
         );
         world.run_system(sys).unwrap();
-        assert_eq!(*calls.lock().unwrap(), vec![(vec![3, 99, 100], -0.5)]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![vec![(3, -0.5), (99, -0.5), (100, -0.5)]]
+        );
         calls.lock().unwrap().clear();
 
         // Untracked floating window 99 takes keyboard focus: 99 undims and tiled_b dims.
@@ -3132,10 +3328,7 @@ bindings_passthrough = ["ctrl-h"]
             .resource_mut::<Messages<Event>>()
             .write(Event::WindowFocused { window_id: 99 });
         world.run_system(sys).unwrap();
-        assert_eq!(
-            *calls.lock().unwrap(),
-            vec![(vec![99], 0.0), (vec![2], -0.5)]
-        );
+        assert_eq!(*calls.lock().unwrap(), vec![vec![(2, -0.5), (99, 0.0)]]);
         calls.lock().unwrap().clear();
 
         // Stale WindowFocused for a tracked window (even with an unconfirmed
@@ -3151,10 +3344,7 @@ bindings_passthrough = ["ctrl-h"]
         world.entity_mut(tiled_b).insert(FocusedMarker);
         world.resource_mut::<ConfirmedTrackedFocus>().0 += 1;
         world.run_system(sys).unwrap();
-        assert_eq!(
-            *calls.lock().unwrap(),
-            vec![(vec![2], 0.0), (vec![99], -0.5)]
-        );
+        assert_eq!(*calls.lock().unwrap(), vec![vec![(2, 0.0), (99, -0.5)]]);
         calls.lock().unwrap().clear();
 
         // Window 100 loses its elevated level while staying onscreen: undimmed on next poll.
@@ -3167,7 +3357,7 @@ bindings_passthrough = ["ctrl-h"]
                 .unwrap(),
         );
         world.run_system(sys).unwrap();
-        assert_eq!(*calls.lock().unwrap(), vec![(vec![100], 0.0)]);
+        assert_eq!(*calls.lock().unwrap(), vec![vec![(100, 0.0)]]);
         calls.lock().unwrap().clear();
 
         // Window 99 becomes tracked in the same frame dimming is disabled, and tiled_a is hidden:
@@ -3178,40 +3368,388 @@ bindings_passthrough = ["ctrl-h"]
         world.entity_mut(tiled_a).insert(Unmanaged::Hidden);
         world.insert_resource(Config::default());
         world.run_system(sys).unwrap();
-        assert_eq!(*calls.lock().unwrap(), vec![(vec![1, 3, 99], 0.0)]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![vec![(1, 0.0), (3, 0.0), (99, 0.0)]]
+        );
     }
 
     #[test]
     fn sync_window_dimming_resets_windows_on_startup_when_disabled() {
         use std::sync::{Arc, Mutex};
-        type DimCalls = Arc<Mutex<Vec<(Vec<WinID>, f32)>>>;
 
         let calls: DimCalls = Arc::new(Mutex::new(Vec::new()));
         let recorded = calls.clone();
 
         let mut wm = crate::manager::MockWindowManagerApi::new();
         wm.expect_all_window_ids().returning(|| vec![10, 20, 99]);
-        wm.expect_dim_windows().returning(move |ids, level| {
-            let mut sorted = ids.to_vec();
-            sorted.sort_unstable();
-            recorded.lock().unwrap().push((sorted, level));
+        wm.expect_dim_windows().returning(move |entries| {
+            let mut sorted = entries.to_vec();
+            sorted.sort_unstable_by_key(|&(id, _)| id);
+            recorded.lock().unwrap().push(sorted);
         });
 
         let mut world = World::new();
         world.init_resource::<Messages<Event>>();
         world.init_resource::<ConfirmedTrackedFocus>();
         world.init_resource::<UnconfirmedFallbackFocus>();
+        world.init_resource::<WindowDimState>();
         world.insert_resource(WindowManager(Box::new(wm)));
         world.insert_resource(Config::default());
 
         // Even with zero tracked ECS windows, startup resets all WindowServer windows.
         let sys = world.register_system(sync_window_dimming);
         world.run_system(sys).unwrap();
-        assert_eq!(*calls.lock().unwrap(), vec![(vec![10, 20, 99], 0.0)]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![vec![(10, 0.0), (20, 0.0), (99, 0.0)]]
+        );
         calls.lock().unwrap().clear();
 
         // Subsequent idle frame with dimming off makes zero calls.
         world.run_system(sys).unwrap();
         assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sync_window_dimming_fades_smoothly_on_focus_change_and_stops_when_idle() {
+        use crate::ecs::params::FrameActivity;
+        use crate::ecs::systems::{ACTIVE_ANIMATION_INTERVAL_MS, step_animation_clock};
+
+        let DimmingTestWorld {
+            mut world,
+            calls,
+            tiled_a,
+            tiled_b,
+            ..
+        } = setup_dimming_world_with_config(
+            Config::try_from(
+                "[options]\nanimation_speed = 14.0\n[decorations.inactive.dim]\nopacity = -0.25\ndim_floating = false",
+            )
+            .unwrap(),
+        );
+        world.insert_resource(Time::<()>::default());
+        world.insert_resource(AnimationStep::paced(Duration::from_millis(u64::from(
+            ACTIVE_ANIMATION_INTERVAL_MS,
+        ))));
+        let clock_sys = world.register_system(step_animation_clock);
+        let dim_sys = world.register_system(sync_window_dimming);
+        let mid_frame_sys = world.register_system(|activity: FrameActivity| activity.mid_frame());
+
+        // Settle initial startup dimming (tiled_a = 0.0, tiled_b = -0.25).
+        for _ in 0..25 {
+            run_fade_tick(&mut world, clock_sys, dim_sys, 8);
+        }
+        assert!(!world.run_system(mid_frame_sys).unwrap());
+        calls.lock().unwrap().clear();
+
+        // Switch focus from tiled_a (1) to tiled_b (2) after an idle gap.
+        world.entity_mut(tiled_a).remove::<FocusedMarker>();
+        world.entity_mut(tiled_b).insert(FocusedMarker);
+
+        // First waking tick after 500 ms idle is capped to one active frame.
+        run_fade_tick(&mut world, clock_sys, dim_sys, 500);
+        assert!(
+            world.run_system(mid_frame_sys).unwrap(),
+            "FrameActivity must stay active while windows are fading"
+        );
+
+        let mut elapsed_ms = 0u64;
+        while world.run_system(mid_frame_sys).unwrap() && elapsed_ms < 250 {
+            run_fade_tick(&mut world, clock_sys, dim_sys, 8);
+            elapsed_ms += 8;
+        }
+        assert!(
+            !world.run_system(mid_frame_sys).unwrap(),
+            "fade did not finish within 250 ms"
+        );
+        assert!(
+            elapsed_ms <= 200,
+            "fade took {elapsed_ms} ms after first step, expected <= 200 ms"
+        );
+
+        let recorded = calls.lock().unwrap().clone();
+        let levels_for = |win_id: WinID| -> Vec<f32> {
+            recorded
+                .iter()
+                .filter_map(|batch| {
+                    batch
+                        .iter()
+                        .find(|&&(id, _)| id == win_id)
+                        .map(|&(_, lvl)| lvl)
+                })
+                .collect()
+        };
+        let a_levels = levels_for(1);
+        let b_levels = levels_for(2);
+
+        let a_mid: Vec<f32> = a_levels
+            .iter()
+            .copied()
+            .filter(|&lvl| lvl < 0.0 && lvl > -0.25)
+            .collect();
+        let b_mid: Vec<f32> = b_levels
+            .iter()
+            .copied()
+            .filter(|&lvl| lvl < 0.0 && lvl > -0.25)
+            .collect();
+        assert!(
+            a_mid.len() >= 3 && b_mid.len() >= 3,
+            "expected at least 3 intermediate brightness levels; a={a_levels:?} b={b_levels:?}"
+        );
+        assert!(
+            a_levels.windows(2).all(|w| w[1] < w[0]),
+            "dimming window must decrease monotonically: {a_levels:?}"
+        );
+        assert!(
+            b_levels.windows(2).all(|w| w[1] > w[0]),
+            "brightening window must increase monotonically: {b_levels:?}"
+        );
+        assert_eq!(a_levels.last().copied(), Some(-0.25));
+        assert_eq!(b_levels.last().copied(), Some(0.0));
+
+        // Once the fade ends, idle ticks emit zero WindowServer calls.
+        calls.lock().unwrap().clear();
+        for _ in 0..5 {
+            run_fade_tick(&mut world, clock_sys, dim_sys, 500);
+        }
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(!world.run_system(mid_frame_sys).unwrap());
+    }
+
+    #[test]
+    fn sync_window_dimming_interrupted_fade_continues_from_current_brightness() {
+        use crate::ecs::systems::{ACTIVE_ANIMATION_INTERVAL_MS, step_animation_clock};
+
+        let DimmingTestWorld {
+            mut world,
+            calls,
+            tiled_a,
+            tiled_b,
+            ..
+        } = setup_dimming_world_with_config(
+            Config::try_from(
+                "[options]\nanimation_speed = 14.0\n[decorations.inactive.dim]\nopacity = -0.25\ndim_floating = false",
+            )
+            .unwrap(),
+        );
+        world.insert_resource(Time::<()>::default());
+        world.insert_resource(AnimationStep::paced(Duration::from_millis(u64::from(
+            ACTIVE_ANIMATION_INTERVAL_MS,
+        ))));
+        let clock_sys = world.register_system(step_animation_clock);
+        let dim_sys = world.register_system(sync_window_dimming);
+
+        for _ in 0..25 {
+            run_fade_tick(&mut world, clock_sys, dim_sys, 8);
+        }
+        calls.lock().unwrap().clear();
+
+        // Start fading A -> dimmed, B -> bright, then reverse after ~48 ms.
+        world.entity_mut(tiled_a).remove::<FocusedMarker>();
+        world.entity_mut(tiled_b).insert(FocusedMarker);
+        for _ in 0..6 {
+            run_fade_tick(&mut world, clock_sys, dim_sys, 8);
+        }
+        assert!(world.resource::<WindowDimState>().is_fading());
+        let a_at_turn = world.resource::<WindowDimState>().applied[&1];
+        let b_at_turn = world.resource::<WindowDimState>().applied[&2];
+        assert!(
+            a_at_turn < 0.0 && a_at_turn > -0.25,
+            "window 1 should be mid-fade before reversal: {a_at_turn}"
+        );
+        assert!(
+            b_at_turn < 0.0 && b_at_turn > -0.25,
+            "window 2 should be mid-fade before reversal: {b_at_turn}"
+        );
+
+        // Reverse focus back to A before the first fade completes.
+        calls.lock().unwrap().clear();
+        world.entity_mut(tiled_b).remove::<FocusedMarker>();
+        world.entity_mut(tiled_a).insert(FocusedMarker);
+        for _ in 0..25 {
+            run_fade_tick(&mut world, clock_sys, dim_sys, 8);
+        }
+        assert!(!world.resource::<WindowDimState>().is_fading());
+
+        let recorded = calls.lock().unwrap().clone();
+        let a_after: Vec<f32> = recorded
+            .iter()
+            .filter_map(|batch| batch.iter().find(|&&(id, _)| id == 1).map(|&(_, lvl)| lvl))
+            .collect();
+        let b_after: Vec<f32> = recorded
+            .iter()
+            .filter_map(|batch| batch.iter().find(|&&(id, _)| id == 2).map(|&(_, lvl)| lvl))
+            .collect();
+
+        assert!(a_after.len() >= 3 && b_after.len() >= 3);
+        // First step after reversal must continue from the mid-fade brightness
+        // without jumping to full (0.0) or fully dimmed (-0.25).
+        assert!(
+            a_after[0] > a_at_turn && a_after[0] < 0.0,
+            "window 1 jumped on reversal: from {a_at_turn} to {:?}",
+            a_after[0]
+        );
+        assert!(
+            b_after[0] < b_at_turn && b_after[0] > -0.25,
+            "window 2 jumped on reversal: from {b_at_turn} to {:?}",
+            b_after[0]
+        );
+        assert!(a_after.windows(2).all(|w| w[1] > w[0]));
+        assert!(b_after.windows(2).all(|w| w[1] < w[0]));
+        assert_eq!(a_after.last().copied(), Some(0.0));
+        assert_eq!(b_after.last().copied(), Some(-0.25));
+    }
+
+    #[test]
+    fn sync_window_dimming_changes_instantly_when_animations_disabled() {
+        use crate::ecs::systems::{ACTIVE_ANIMATION_INTERVAL_MS, step_animation_clock};
+
+        let DimmingTestWorld {
+            mut world,
+            calls,
+            tiled_a,
+            tiled_b,
+            ..
+        } = setup_dimming_world_with_config(
+            Config::try_from(
+                "[options]\nanimation_speed = 14.0\n[decorations.inactive.dim]\nopacity = -0.25\ndim_floating = false",
+            )
+            .unwrap(),
+        );
+        world.insert_resource(Time::<()>::default());
+        world.insert_resource(AnimationStep::paced(Duration::from_millis(u64::from(
+            ACTIVE_ANIMATION_INTERVAL_MS,
+        ))));
+        let clock_sys = world.register_system(step_animation_clock);
+        let dim_sys = world.register_system(sync_window_dimming);
+
+        for _ in 0..25 {
+            run_fade_tick(&mut world, clock_sys, dim_sys, 8);
+        }
+        calls.lock().unwrap().clear();
+
+        // Start a fade, then disable animations (Reduce Motion / Animate window movement off).
+        world.entity_mut(tiled_a).remove::<FocusedMarker>();
+        world.entity_mut(tiled_b).insert(FocusedMarker);
+        run_fade_tick(&mut world, clock_sys, dim_sys, 16);
+        assert!(world.resource::<WindowDimState>().is_fading());
+        calls.lock().unwrap().clear();
+
+        world.insert_resource(
+            Config::try_from("[decorations.inactive.dim]\nopacity = -0.25\ndim_floating = false")
+                .unwrap(),
+        );
+        run_fade_tick(&mut world, clock_sys, dim_sys, 8);
+        assert!(!world.resource::<WindowDimState>().is_fading());
+        assert_eq!(*calls.lock().unwrap(), vec![vec![(1, -0.25), (2, 0.0)]]);
+        calls.lock().unwrap().clear();
+
+        // Next focus change with animations disabled snaps in one step.
+        world.entity_mut(tiled_b).remove::<FocusedMarker>();
+        world.entity_mut(tiled_a).insert(FocusedMarker);
+        run_fade_tick(&mut world, clock_sys, dim_sys, 8);
+        assert!(!world.resource::<WindowDimState>().is_fading());
+        assert_eq!(*calls.lock().unwrap(), vec![vec![(1, 0.0), (2, -0.25)]]);
+    }
+
+    #[test]
+    fn sync_window_dimming_disable_exit_and_hide_clear_mid_fade() {
+        use crate::ecs::systems::{
+            ACTIVE_ANIMATION_INTERVAL_MS, cleanup_on_exit, step_animation_clock,
+        };
+
+        let DimmingTestWorld {
+            mut world,
+            calls,
+            tiled_a,
+            tiled_b,
+            ..
+        } = setup_dimming_world_with_config(
+            Config::try_from(
+                "[options]\nanimation_speed = 14.0\n[decorations.inactive.dim]\nopacity = -0.25\ndim_floating = true",
+            )
+            .unwrap(),
+        );
+        world.init_resource::<Messages<bevy::app::AppExit>>();
+        world.insert_resource(Time::<()>::default());
+        world.insert_resource(AnimationStep::paced(Duration::from_millis(u64::from(
+            ACTIVE_ANIMATION_INTERVAL_MS,
+        ))));
+        let clock_sys = world.register_system(step_animation_clock);
+        let dim_sys = world.register_system(sync_window_dimming);
+        let exit_sys = world.register_system(cleanup_on_exit);
+
+        // Start initial fade (tracked + extra floating 99, 100) and pause mid-fade.
+        run_fade_tick(&mut world, clock_sys, dim_sys, 16);
+        assert!(world.resource::<WindowDimState>().is_fading());
+        calls.lock().unwrap().clear();
+
+        // Turning dimming off mid-fade immediately returns every window to 0.0.
+        world.insert_resource(Config::default());
+        run_fade_tick(&mut world, clock_sys, dim_sys, 8);
+        assert!(!world.resource::<WindowDimState>().is_fading());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![vec![(2, 0.0), (3, 0.0), (99, 0.0), (100, 0.0)]]
+        );
+        calls.lock().unwrap().clear();
+
+        // Re-enable dimming, start a fade, then hide tiled_b and despawn tiled_a mid-fade:
+        // neither may strand a fade in WindowDimState.
+        world.insert_resource(
+            Config::try_from(
+                "[options]\nanimation_speed = 14.0\n[decorations.inactive.dim]\nopacity = -0.25\ndim_floating = false",
+            )
+            .unwrap(),
+        );
+        run_fade_tick(&mut world, clock_sys, dim_sys, 16);
+        assert!(world.resource::<WindowDimState>().is_fading());
+        world.entity_mut(tiled_b).insert(Unmanaged::Hidden);
+        world.entity_mut(tiled_a).despawn();
+        run_fade_tick(&mut world, clock_sys, dim_sys, 8);
+        assert!(!world.resource::<WindowDimState>().is_fading());
+
+        // Start a fresh fade with extra floating windows and run exit cleanup mid-fade.
+        world.spawn((make_dim_win(4), FocusedMarker));
+        world.spawn(make_dim_win(5));
+        world.insert_resource(
+            Config::try_from(
+                "[options]\nanimation_speed = 14.0\n[decorations.inactive.dim]\nopacity = -0.25\ndim_floating = true",
+            )
+            .unwrap(),
+        );
+        run_fade_tick(&mut world, clock_sys, dim_sys, 16);
+        assert!(world.resource::<WindowDimState>().is_fading());
+        calls.lock().unwrap().clear();
+
+        // `cleanup_on_exit` checks `accessibility_trusted` after resetting brightness;
+        // replace with a mock that also answers `accessibility_trusted = false`.
+        let exit_calls: DimCalls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let exit_recorded = exit_calls.clone();
+        let mut exit_wm = crate::manager::MockWindowManagerApi::new();
+        exit_wm.expect_accessibility_trusted().returning(|| false);
+        exit_wm.expect_dim_windows().returning(move |entries| {
+            let mut sorted = entries.to_vec();
+            sorted.sort_unstable_by_key(|&(id, _)| id);
+            exit_recorded.lock().unwrap().push(sorted);
+        });
+        world.insert_resource(WindowManager(Box::new(exit_wm)));
+        world
+            .resource_mut::<Messages<bevy::app::AppExit>>()
+            .write(bevy::app::AppExit::Success);
+        world.run_system(exit_sys).unwrap();
+        assert!(!world.resource::<WindowDimState>().is_fading());
+        assert_eq!(
+            *exit_calls.lock().unwrap(),
+            vec![vec![
+                (2, 0.0),
+                (3, 0.0),
+                (4, 0.0),
+                (5, 0.0),
+                (99, 0.0),
+                (100, 0.0),
+            ]]
+        );
     }
 }

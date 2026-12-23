@@ -6,7 +6,7 @@ use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::Has;
-use bevy::ecs::system::{NonSendMut, Query, Res, SystemParam};
+use bevy::ecs::system::{NonSendMut, Query, Res, ResMut, SystemParam};
 use bevy::math::IRect;
 use tracing::{info, warn};
 
@@ -43,6 +43,7 @@ pub fn cleanup_on_exit(
     displays: Query<&Display>,
     window_manager: Res<WindowManager>,
     mut overlays: ExitOverlays,
+    mut dim_state: Option<ResMut<crate::ecs::focus::WindowDimState>>,
 ) {
     for _ in exit_events.read() {
         if let Some(ref mut covers) = overlays.covers {
@@ -56,12 +57,21 @@ pub fn cleanup_on_exit(
         if let Some(ref mut drag_overlay) = overlays.drag_overlay {
             drag_overlay.0.remove();
         }
-        let ids = all_windows
+        let mut ids = all_windows
             .iter()
             .map(|(_, w, _, _)| w.id())
             .collect::<Vec<_>>();
+        if let Some(ref mut dim_state) = dim_state {
+            for id in dim_state.extra_dimmed_ids() {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            dim_state.clear_fades();
+        }
         info!("exit cleanup: restoring {} window(s)", ids.len());
-        window_manager.dim_windows(&ids, 0.0);
+        let reset: Vec<(WinID, f32)> = ids.into_iter().map(|id| (id, 0.0)).collect();
+        window_manager.dim_windows(&reset);
 
         if let Some(ref mut overlay_mgr) = overlays.overlay_mgr {
             overlay_mgr.remove_all();

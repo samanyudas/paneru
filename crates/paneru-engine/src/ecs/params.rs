@@ -214,6 +214,7 @@ pub struct FrameActivity<'w, 's> {
     front_switches: Query<'w, 's, &'static crate::ecs::FrontSwitchQuestion>,
     window_focus_questions: Query<'w, 's, (), With<crate::ecs::WindowFocusQuestion>>,
     shown_space: Option<Res<'w, crate::ecs::shown_space::ShownSpaceCheck>>,
+    dim_state: Option<Res<'w, crate::ecs::focus::WindowDimState>>,
 }
 
 impl FrameActivity<'_, '_> {
@@ -237,6 +238,7 @@ impl FrameActivity<'_, '_> {
                 .shown_space
                 .as_ref()
                 .is_some_and(|check| check.is_pending())
+            || self.dim_state.as_ref().is_some_and(|dim| dim.is_fading())
             || self
                 .native_resizes
                 .iter()
