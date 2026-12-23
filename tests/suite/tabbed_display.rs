@@ -470,3 +470,220 @@ fn test_stack_layout_config_reload_switches_between_full_height_and_split() {
         })
         .run(commands);
 }
+
+#[derive(Clone, Copy)]
+struct StackMotionSample {
+    origin: IVec2,
+    size: IVec2,
+    resize: Option<IVec2>,
+}
+
+fn read_stack_motion_pair(world: &mut World) -> (StackMotionSample, StackMotionSample) {
+    use crate::ecs::{Bounds, Position, ResizeMarker};
+
+    let mut query = world.query::<(
+        &crate::manager::Window,
+        &Position,
+        &Bounds,
+        Option<&ResizeMarker>,
+    )>();
+    let mut frames = std::collections::HashMap::new();
+    for (win, pos, bounds, resize) in query.iter(world) {
+        frames.insert(
+            win.id(),
+            StackMotionSample {
+                origin: pos.0,
+                size: bounds.0,
+                resize: resize.map(|r| r.0),
+            },
+        );
+    }
+    (frames[&0], frames[&1])
+}
+
+#[test]
+fn test_stack_layout_change_animates_heights_in_lockstep_and_retargets_mid_flight() {
+    use std::time::Duration;
+
+    let viewport_top = TEST_MENUBAR_HEIGHT;
+    let expected_height = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+    let viewport_bottom = TEST_DISPLAY_HEIGHT;
+
+    let animated_split =
+        Config::try_from("[options]\nanimation_speed = 14\nstack_layout = \"split\"\n")
+            .expect("animated split config");
+    let animated_full =
+        Config::try_from("[options]\nanimation_speed = 14\nstack_layout = \"full_height\"\n")
+            .expect("animated full_height config");
+
+    let mut harness = TestHarness::new()
+        .with_windows(3)
+        .with_config(animated_split.clone());
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(Side::West)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(1));
+
+    let split_h0 = window_height(harness.world(), 0);
+    let split_h1 = window_height(harness.world(), 1);
+    assert_eq!(split_h0 + split_h1, expected_height);
+
+    // Switch to full_height and advance into the middle of the 237 ms spring.
+    *harness.world().resource_mut::<Config>() = animated_full;
+    harness.advance(Duration::from_millis(48));
+
+    let (top, bottom) = read_stack_motion_pair(harness.world());
+    assert_eq!(
+        top.resize,
+        Some(IVec2::new(TEST_WINDOW_WIDTH, expected_height)),
+        "top stacked window should carry a full-height ResizeMarker mid-morph"
+    );
+    assert_eq!(
+        bottom.resize,
+        Some(IVec2::new(TEST_WINDOW_WIDTH, expected_height)),
+        "bottom stacked window should carry a full-height ResizeMarker mid-morph"
+    );
+    assert!(
+        top.size.y > split_h0 && top.size.y < expected_height,
+        "expected top window mid-morph height between {split_h0} and {expected_height}, got {}",
+        top.size.y
+    );
+    assert!(
+        bottom.size.y > split_h1 && bottom.size.y < expected_height,
+        "expected bottom window mid-morph height between {split_h1} and {expected_height}, got {}",
+        bottom.size.y
+    );
+    assert_eq!(top.origin.y, viewport_top);
+    assert!(
+        (bottom.origin.y + bottom.size.y - viewport_bottom).abs() <= 2,
+        "lower window bottom edge drifted from viewport bottom mid-morph: y={}, h={}, bottom={viewport_bottom}",
+        bottom.origin.y,
+        bottom.size.y
+    );
+
+    // Reverse back to split mid-flight while the full-height morph is still running.
+    *harness.world().resource_mut::<Config>() = animated_split;
+    harness.advance(Duration::from_millis(48));
+    let (reversed_top, reversed_bottom) = read_stack_motion_pair(harness.world());
+    assert!(
+        reversed_top.resize.is_some() && reversed_bottom.resize.is_some(),
+        "mid-flight reversal should retarget ResizeMarkers: {:?}, {:?}",
+        reversed_top.resize,
+        reversed_bottom.resize
+    );
+    assert!(
+        reversed_top.size.y < expected_height && reversed_bottom.size.y < expected_height,
+        "reversed heights should stay below full height: {}, {}",
+        reversed_top.size.y,
+        reversed_bottom.size.y
+    );
+    assert!(
+        (reversed_bottom.origin.y + reversed_bottom.size.y - viewport_bottom).abs() <= 4,
+        "lower window bottom edge drifted during mid-flight reversal: y={}, h={}, bottom={viewport_bottom}",
+        reversed_bottom.origin.y,
+        reversed_bottom.size.y
+    );
+
+    // Let the spring settle completely and verify exact even split with no leftover markers.
+    harness.advance(Duration::from_secs(1));
+    let (settled_top, settled_bottom) = read_stack_motion_pair(harness.world());
+    assert!(settled_top.resize.is_none() && settled_bottom.resize.is_none());
+    assert_eq!(settled_top.size.y, expected_height / 2);
+    assert_eq!(settled_bottom.size.y, expected_height - settled_top.size.y);
+}
+
+/// A tall stack on a display without focus morphs like the focused one: the
+/// heights ease, and the bottom row, which moves by most of the display, eases
+/// with them instead of jumping to the top.
+#[test]
+fn test_stack_layout_change_animates_a_tall_stack_on_an_unfocused_display() {
+    use std::time::Duration;
+
+    use crate::ecs::{Bounds, Position};
+
+    const ROWS: i32 = 6;
+    let ext = IRect::new(
+        TEST_DISPLAY_WIDTH,
+        0,
+        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+        1440,
+    );
+    let config = |layout: &str| {
+        Config::try_from(
+            format!("[options]\nanimation_speed = 14\nstack_limit = \"fit\"\nstack_layout = \"{layout}\"\n").as_str(),
+        )
+        .expect("animated config")
+    };
+    let mut harness = TestHarness::new()
+        .with_config(config("full_height"))
+        .with_display(EXT_DISPLAY_ID, ext, vec![EXT_WORKSPACE_ID])
+        .with_windows(1);
+    for row in 0..ROWS {
+        harness = harness.with_workspace_window(100 + row, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(ext.min.x + 400 * row, 20, ext.min.x + 400 * (row + 1), 1440);
+        });
+    }
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_secs(1));
+    harness.mock_state.focus_window(100);
+    harness.advance(Duration::from_secs(1));
+    harness.run(vec![Event::Command {
+        command: Command::Window(Operation::Focus(Direction::First)),
+    }]);
+    harness.advance(Duration::from_secs(1));
+    for _ in 1..ROWS {
+        harness.run(vec![
+            Event::Command {
+                command: Command::Window(Operation::Focus(Direction::East)),
+            },
+            Event::Command {
+                command: Command::Window(Operation::Stack(Side::West)),
+            },
+        ]);
+        harness.advance(Duration::from_secs(1));
+    }
+    harness.mock_state.focus_window(0);
+    harness.advance(Duration::from_secs(1));
+    assert_focused!(harness.world(), 0);
+    *harness.world().resource_mut::<Config>() = config("split");
+    harness.advance(Duration::from_secs(1));
+
+    let low = (100..100 + ROWS)
+        .max_by_key(|id| window_frame(harness.world(), *id).min.y)
+        .expect("a stacked window");
+    let bottom_row = |harness: &mut TestHarness| {
+        let entity = find_window_entity(low, harness.world());
+        let world = harness.world();
+        (
+            world.get::<Position>(entity).expect("a position").0.y,
+            world.get::<Bounds>(entity).expect("bounds").0.y,
+        )
+    };
+    let (split_y, split_height) = bottom_row(&mut harness);
+    assert!(
+        split_height < 300,
+        "six rows share the column: {split_height}"
+    );
+
+    *harness.world().resource_mut::<Config>() = config("full_height");
+    harness.advance(Duration::from_millis(48));
+    let (y, height) = bottom_row(&mut harness);
+    harness.advance(Duration::from_secs(1));
+    let (full_y, full_height) = bottom_row(&mut harness);
+
+    assert!(split_y - full_y > full_height * 8 / 10);
+    assert!(
+        height > split_height && height < full_height,
+        "the height eases: {split_height} -> {height} -> {full_height}"
+    );
+    assert!(
+        y < split_y && y > full_y,
+        "the bottom row slides up with its height: {split_y} -> {y} -> {full_y}"
+    );
+}

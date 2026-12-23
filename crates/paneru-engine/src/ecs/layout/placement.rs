@@ -9,10 +9,11 @@ use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::RemovedComponents;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Changed, Has, Or, QueryData, With, Without};
+use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::{not, resource_exists};
 use bevy::ecs::system::{
-    Commands, EntityCommands, Local, ParamSet, Populated, Query, Res, SystemParam,
+    Commands, EntityCommands, Local, ParamSet, Populated, Query, Res, ResMut, SystemParam,
 };
 use bevy::math::{IRect, IVec2};
 use bevy::time::{Time, Timer, TimerMode};
@@ -476,6 +477,7 @@ pub(crate) fn origin_exposing(
 
 impl Plugin for LayoutEventsPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<StackLayoutMorphs>();
         app.add_systems(
             Update,
             (
@@ -813,12 +815,36 @@ type TopBarQueries<'w, 's> = Query<
 
 type MeasuredTopBars = Vec<(Entity, Option<Option<i32>>)>;
 
+/// Stacked windows whose height eases smoothly via [`ResizeMarker`] after a
+/// `[options].stack_layout` toggle (`Split` <-> `FullHeight`).
+///
+/// `pending` is populated by [`relayout_on_stack_layout_change`] and consumed
+/// by [`layout_strip_changed`] in the same tick. `active` holds windows whose
+/// height morph is still in flight so [`LayoutPassSizing`] reads their target
+/// height rather than intermediate animated heights, preventing split-row
+/// drift across frames and mid-flight reversals.
+#[derive(Default, Resource)]
+pub(in crate::ecs) struct StackLayoutMorphs {
+    pending: EntityHashSet,
+    active: EntityHashSet,
+}
+
+#[derive(SystemParam)]
+pub(in crate::ecs) struct LayoutStripChangedEnv<'w, 's> {
+    size_limits: SizeLimits<'w, 's>,
+    top_bars: TopBarQueries<'w, 's>,
+    displays: DisplayViewports<'w, 's>,
+    config: Res<'w, Config>,
+    morphs: Option<ResMut<'w, StackLayoutMorphs>>,
+}
+
 struct LayoutPassSizing<'a, 'w1, 's1, 'w2, 's2, 'w3, 's3> {
     windows: &'a WindowFrames<'w1, 's1>,
     size_limits: &'a SizeLimits<'w2, 's2>,
     top_bars: &'a TopBarQueries<'w3, 's3>,
     measured: &'a RefCell<MeasuredTopBars>,
     full_height_stacks: bool,
+    active_morphs: Option<&'a EntityHashSet>,
 }
 
 impl ColumnWidthSource for LayoutPassSizing<'_, '_, '_, '_, '_, '_, '_> {
@@ -827,9 +853,17 @@ impl ColumnWidthSource for LayoutPassSizing<'_, '_, '_, '_, '_, '_, '_> {
             .get(entity)
             .map(|(position, bounds, _, resize)| {
                 // Width changes reserve their final column slot immediately.
-                // Stack rows follow the animated height so the native window
-                // can grow before its bottom edge moves upward.
-                let size = resize.map_or(bounds.0, |resize| bounds.0.with_x(resize.0.x));
+                // Stack-layout morphs reserve their target height so mid-flight
+                // passes keep even split proportions; other vertical resizes
+                // follow the animated height so native windows can grow before
+                // their bottom edge moves upward.
+                let size = match resize {
+                    Some(resize) if self.active_morphs.is_some_and(|set| set.contains(&entity)) => {
+                        resize.0
+                    }
+                    Some(resize) => bounds.0.with_x(resize.0.x),
+                    None => bounds.0,
+                };
                 IRect::from_corners(position.0, position.0 + size)
             })
             .ok()
@@ -890,30 +924,35 @@ impl StripSizingSource for LayoutPassSizing<'_, '_, '_, '_, '_, '_, '_> {
 pub(in crate::ecs) fn layout_strip_changed(
     mut changed_strips: Populated<(&mut LayoutStrip, &ChildOf), Changed<LayoutStrip>>,
     mut windows: WindowFrames,
-    size_limits: SizeLimits,
-    top_bars: TopBarQueries,
-    displays: DisplayViewports,
-    config: Res<Config>,
+    mut env: LayoutStripChangedEnv,
     mut commands: Commands,
 ) {
+    if let Some(morphs) = env.morphs.as_deref_mut() {
+        morphs.active.retain(|&entity| {
+            windows
+                .get(entity)
+                .is_ok_and(|(_, _, _, resize)| resize.is_some())
+        });
+    }
     let measured = RefCell::new(Vec::new());
     let mut changed = Vec::new();
     {
         let sizing = LayoutPassSizing {
             windows: &windows,
-            size_limits: &size_limits,
-            top_bars: &top_bars,
+            size_limits: &env.size_limits,
+            top_bars: &env.top_bars,
             measured: &measured,
-            full_height_stacks: config.stack_layout() == StackLayout::FullHeight,
+            full_height_stacks: env.config.stack_layout() == StackLayout::FullHeight,
+            active_morphs: env.morphs.as_deref().map(|morphs| &morphs.active),
         };
         for (mut layout_strip, child_of) in &mut changed_strips {
             if layout_strip.is_fullscreen() {
                 continue;
             }
-            let Ok((display, dock)) = displays.get(child_of.parent()) else {
+            let Ok((display, dock)) = env.displays.get(child_of.parent()) else {
                 continue;
             };
-            let viewport = display.actual_display_bounds(dock, &config).size();
+            let viewport = display.actual_display_bounds(dock, &env.config).size();
             changed.extend(
                 layout_strip
                     .relative_positions_with(viewport, &sizing)
@@ -940,17 +979,41 @@ pub(in crate::ecs) fn layout_strip_changed(
     }
 
     for (entity, frame, viewport_width) in changed {
+        let morph_pending = env
+            .morphs
+            .as_deref_mut()
+            .is_some_and(|morphs| morphs.pending.remove(&entity));
         if let Ok((_, mut bounds, mut layout_position, resize)) = windows.get_mut(entity) {
             if layout_position.0 != frame.min {
                 layout_position.0 = frame.min;
             }
             if resize.is_none()
-                && size_limits.get(entity).is_ok_and(|(_, _, _, o)| o)
+                && env.size_limits.get(entity).is_ok_and(|(_, _, _, o)| o)
                 && frame.width() <= viewport_width
             {
                 commands.set_oversized_width(entity, false);
             }
-            if resize.is_none() && bounds.0 != frame.size() {
+            if morph_pending {
+                let target = frame.size();
+                if bounds.0 != target {
+                    if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                        entity_commands.try_insert(ResizeMarker(target));
+                        if frame.height() < bounds.0.y || frame.width() != bounds.0.x {
+                            entity_commands.try_insert(VerifyWindowSize::default());
+                        }
+                    }
+                    if let Some(morphs) = env.morphs.as_deref_mut() {
+                        morphs.active.insert(entity);
+                    }
+                } else if resize.is_some()
+                    && let Ok(mut entity_commands) = commands.get_entity(entity)
+                {
+                    entity_commands.try_remove::<ResizeMarker>();
+                    if let Some(morphs) = env.morphs.as_deref_mut() {
+                        morphs.active.remove(&entity);
+                    }
+                }
+            } else if resize.is_none() && bounds.0 != frame.size() {
                 // A smaller height is checked once the window settles, so an
                 // app that refuses it has its minimum recorded. Growth is not
                 // checked here: a window that cannot grow gets the height it
@@ -965,6 +1028,9 @@ pub(in crate::ecs) fn layout_strip_changed(
                 bounds.0 = frame.size();
             }
         }
+    }
+    if let Some(morphs) = env.morphs.as_deref_mut() {
+        morphs.pending.clear();
     }
 }
 
@@ -1015,18 +1081,31 @@ pub(super) fn relayout_on_edge_padding_change(
 /// Lays every strip with stacks out again when `[options].stack_layout`
 /// changes, as a config reload can do. Switching back to `Split` marks each
 /// stack for an even split so full-height windows divide the column cleanly.
+/// When animations are enabled, each display's shown stacks morph their heights
+/// via [`ResizeMarker`] in lockstep with their vertical repositioning.
 pub(super) fn relayout_on_stack_layout_change(
     config: Res<Config>,
     mut last: Local<Option<StackLayout>>,
-    mut strips: Query<&mut LayoutStrip>,
+    mut strips: Query<(&mut LayoutStrip, Has<SelectedVirtualMarker>)>,
+    mut morphs: ResMut<StackLayoutMorphs>,
 ) {
     let current = config.stack_layout();
     let Some(previous) = last.replace(current).filter(|old| *old != current) else {
         return;
     };
-    for mut strip in &mut strips {
+    let animate = crate::ecs::ease::animates(crate::ecs::ease::duration(&config));
+    for (mut strip, shown) in &mut strips {
         if strip.is_fullscreen() || !strip.has_stacks() {
             continue;
+        }
+        if animate && shown {
+            for column in strip.columns() {
+                if let Column::Stack(items) = column
+                    && items.len() > 1
+                {
+                    morphs.pending.extend(column.window_iter());
+                }
+            }
         }
         if previous == StackLayout::FullHeight && current == StackLayout::Split {
             strip.mark_stacks_even_split();
@@ -1588,7 +1667,28 @@ pub(super) struct PositionWindowParams<'w, 's> {
     snap_guards: Query<'w, 's, &'static SnapStripMarker>,
     displays: DisplayViewports<'w, 's>,
     drag: Option<Res<'w, crate::ecs::drag::DragState>>,
+    morphs: Option<Res<'w, StackLayoutMorphs>>,
     config: Res<'w, Config>,
+}
+
+impl PositionWindowParams<'_, '_> {
+    /// How far `entity` may move vertically before the move counts as one off
+    /// screen. A low row of a tall stack crosses most of the display when the
+    /// stack layout changes, so a window still easing to its height after that
+    /// has no limit.
+    fn move_threshold(
+        &self,
+        viewport: IRect,
+        entity: Entity,
+        resize: Option<&ResizeMarker>,
+    ) -> Option<u32> {
+        let morphing = resize.is_some()
+            && (self.morphs.as_deref()).is_some_and(|morphs| morphs.active.contains(&entity));
+        if morphing {
+            return Some(u32::MAX);
+        }
+        u32::try_from(viewport.height() * 8 / 10).ok()
+    }
 }
 
 struct WindowMotionTarget {
@@ -1703,7 +1803,7 @@ pub(super) fn position_layout_windows(
             continue;
         };
         let viewport = display.actual_display_bounds(dock, &params.config);
-        let Ok(vertical_move_threshold) = u32::try_from(viewport.height() * 8 / 10) else {
+        let Some(vertical_move_threshold) = params.move_threshold(viewport, entity, resize) else {
             continue;
         };
 
