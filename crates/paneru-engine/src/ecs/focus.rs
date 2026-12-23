@@ -1873,6 +1873,7 @@ fn overlapping_stack_order(
 #[derive(SystemParam)]
 struct StackOrderEnv<'w, 's> {
     window_manager: Res<'w, WindowManager>,
+    config: Res<'w, Config>,
     retained: ResMut<'w, RetainedStackSelection>,
     wait: ResMut<'w, StackOrderWait>,
     time: Res<'w, Time>,
@@ -1962,8 +1963,8 @@ fn collect_stack_raises(
                 .filter(|entity| items.iter().any(|item| item.contains(*entity)))
                 .or_else(|| env.retained.front_in(items));
             let tops = items.iter().filter_map(StackItem::top).collect::<Vec<_>>();
-            let tabbed_display = tops.iter().any(|top| strip.is_tabbed_display(*top));
-            let order = (!tabbed_display && stack_overlaps(&tops, &frame))
+            let full_height = strip.column_is_full_height_stack(column, &env.config);
+            let order = (!full_height && stack_overlaps(&tops, &frame))
                 .then(|| overlapping_stack_order(items, front, shown));
             let waiting = !waited_long_enough
                 && inputs

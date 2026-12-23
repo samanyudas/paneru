@@ -8,7 +8,7 @@ use bevy::math::IRect;
 use stdext::function_name;
 use tracing::{Level, instrument};
 
-use crate::config::{Config, StackLimit};
+use crate::config::{Config, StackLayout, StackLimit};
 use crate::ecs::params::Windows;
 use crate::ecs::{OversizedWidth, WidthLimits};
 use crate::errors::{Error, Result};
@@ -70,6 +70,10 @@ pub trait StripSizingSource: ColumnWidthSource {
 
     fn top_bar_height(&self, _entity: Entity) -> i32 {
         FALLBACK_TOP_BAR_HEIGHT
+    }
+
+    fn full_height_stacks(&self) -> bool {
+        false
     }
 }
 
@@ -194,16 +198,25 @@ pub(crate) const MIN_WINDOW_HEIGHT: i32 = 200;
 /// measure, in points.
 pub const FALLBACK_TOP_BAR_HEIGHT: i32 = 52;
 
-/// How many windows a stack may hold in a column `column_height` tall: the
-/// configured limit, capped at how many fit at [`MIN_WINDOW_HEIGHT`], and
-/// never below one.
+/// How many windows a stack may hold in a column `column_height` tall: in
+/// split mode, the configured limit capped at how many fit at
+/// [`MIN_WINDOW_HEIGHT`] (never below one); in full-height mode, the
+/// configured count without display-height capping, or `usize::MAX` for `"fit"`.
 #[must_use]
 pub fn effective_stack_limit(config: &Config, column_height: i32) -> usize {
-    let configured = match config.stack_limit() {
-        StackLimit::Count(count) => Some(count.get()),
-        StackLimit::Fit => None,
-    };
-    effective_stack_limit_count(configured, column_height, MIN_WINDOW_HEIGHT)
+    match config.stack_layout() {
+        StackLayout::Split => {
+            let configured = match config.stack_limit() {
+                StackLimit::Count(count) => Some(count.get()),
+                StackLimit::Fit => None,
+            };
+            effective_stack_limit_count(configured, column_height, MIN_WINDOW_HEIGHT)
+        }
+        StackLayout::FullHeight => match config.stack_limit() {
+            StackLimit::Count(count) => count.get(),
+            StackLimit::Fit => usize::MAX,
+        },
+    }
 }
 
 /// `LayoutStrip` manages a horizontal strip of `Panel`s, where each panel can contain a single window or a stack of windows.
@@ -1253,13 +1266,14 @@ impl LayoutStrip {
                 }
             };
 
-            // A tabbed display shares one frame across every member, sidestepping
-            // `binpack_heights`'s `MIN_WINDOW_HEIGHT` capacity limit.
+            // A tabbed or full-height display shares one frame across every member,
+            // sidestepping `binpack_heights`'s `MIN_WINDOW_HEIGHT` capacity limit.
             let is_tabbed_column = matches!(column, Column::Stack(_))
-                && items
-                    .iter()
-                    .flat_map(StackItem::window_iter)
-                    .any(|e| self.tabbed_stacks.contains(&e));
+                && (sizing.full_height_stacks()
+                    || items
+                        .iter()
+                        .flat_map(StackItem::window_iter)
+                        .any(|e| self.tabbed_stacks.contains(&e)));
             let splits_evenly = items
                 .iter()
                 .flat_map(StackItem::window_iter)
@@ -1500,6 +1514,27 @@ impl LayoutStrip {
         self.even_splits.clear();
     }
 
+    /// Whether the strip holds at least one `Column::Stack`.
+    pub fn has_stacks(&self) -> bool {
+        self.columns
+            .iter()
+            .any(|column| matches!(column, Column::Stack(_)))
+    }
+
+    /// Marks every `Column::Stack` in this strip to split its height evenly on
+    /// the next layout pass, returning whether the strip holds any stack.
+    pub fn mark_stacks_even_split(&mut self) -> bool {
+        let mut any = false;
+        for column in &self.columns {
+            if let Column::Stack(items) = column {
+                any = true;
+                self.even_splits
+                    .extend(items.first().and_then(StackItem::top));
+            }
+        }
+        any
+    }
+
     /// What maximized window `entity` returns to, or `None` when it is not
     /// maximized.
     pub fn maximized(&self, entity: Entity) -> Option<&Before> {
@@ -1631,6 +1666,36 @@ impl LayoutStrip {
     /// tabs. Independent of `tabbed()` (native-OS-tab detection).
     pub fn is_tabbed_display(&self, entity: Entity) -> bool {
         self.tabbed_stacks.contains(&entity)
+    }
+
+    /// Whether `column` is a multi-window `Column::Stack` currently displayed
+    /// at full column height - either because `stack_layout` is `FullHeight` or
+    /// because the column was toggled into tabbed display.
+    pub fn column_is_full_height_stack(&self, column: &Column, config: &Config) -> bool {
+        match column {
+            Column::Stack(items) if items.len() > 1 => {
+                config.stack_layout() == StackLayout::FullHeight
+                    || items
+                        .iter()
+                        .flat_map(StackItem::window_iter)
+                        .any(|entity| self.tabbed_stacks.contains(&entity))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `entity` belongs to a multi-window `Column::Stack` currently
+    /// displayed at full column height.
+    pub fn is_full_height_stack(&self, entity: Entity, config: &Config) -> bool {
+        if self.is_tabbed_display(entity) {
+            return true;
+        }
+        config.stack_layout() == StackLayout::FullHeight
+            && self
+                .index_of(entity)
+                .ok()
+                .and_then(|index| self.columns.get(index))
+                .is_some_and(|col| matches!(col, Column::Stack(items) if items.len() > 1))
     }
 
     /// Given `entity` in a tabbed `Column::Stack`, returns the next tab,

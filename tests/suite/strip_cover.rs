@@ -2046,6 +2046,46 @@ fn a_move_into_a_stack_is_covered() {
     );
 }
 
+/// With full-height stacks enabled, stacked members share one frame and an
+/// unfocused stack's active member may sit above its last row. The cover skips
+/// the strip so live windows animate instead of drawing an occluded member on top.
+#[test]
+fn a_strip_with_a_full_height_stack_skips_the_cover() {
+    let cfg: Config = (
+        MainOptions {
+            slide_window_pictures: Some(true),
+            animation_speed: Some(14.0),
+            stack_layout: Some(crate::config::StackLayout::FullHeight),
+            swipe_gesture_fingers: Some(3),
+            ..MainOptions::default()
+        },
+        vec![],
+    )
+        .into();
+    let (mut harness, log) = harness(cfg);
+    harness.run(vec![
+        focus(Direction::Last),
+        Event::Command {
+            command: Command::Window(Operation::Stack(crate::commands::Side::West)),
+        },
+        // Activate the top window (window 2) in the full-height stack, then move away.
+        focus(Direction::North),
+        focus(Direction::First),
+    ]);
+    harness.advance(SETTLE);
+    take_pictures(&mut harness, &log);
+
+    let before = log.borrow().shown.len();
+    send(&mut harness, focus(Direction::East));
+    harness.advance(ONE_FRAME);
+    assert!(
+        !covered(harness.world()) && log.borrow().shown.len() == before,
+        "a strip with a full-height stack must fall back to live animation instead of showing a cover"
+    );
+    harness.advance(SETTLE);
+    assert_eq!(log.borrow().shown.len(), before);
+}
+
 /// Marks the strip changed without changing its layout, as some systems do
 /// when they take it mutably.
 fn touch_strip(harness: &mut TestHarness) {

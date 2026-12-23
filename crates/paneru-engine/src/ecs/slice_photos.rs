@@ -1128,6 +1128,7 @@ struct NextToCross<'w, 's> {
     displays: Query<'w, 's, (Entity, &'static Display)>,
     window_manager: Res<'w, WindowManager>,
     history: Res<'w, FocusHistory>,
+    config: Res<'w, Config>,
 }
 
 impl NextToCross<'_, '_> {
@@ -1170,7 +1171,7 @@ impl NextToCross<'_, '_> {
             let columns = strip
                 .columns()
                 .filter_map(|column| {
-                    let windows = shown_in(strip, column, &self.history)
+                    let windows = shown_in(strip, column, &self.history, &self.config)
                         .into_iter()
                         .map(|entity| in_view.get(entity).ok())
                         .collect::<Option<Vec<_>>>()?;

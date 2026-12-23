@@ -679,19 +679,32 @@ pub(crate) enum FocusSource {
     Other,
 }
 
-/// A first, last, or numbered column jump lands on the window last focused in
-/// that column, not on the column top.
+/// A first, last, numbered column jump, or horizontal step into a full-height
+/// stack lands on the window last focused in that column rather than on the
+/// column top.
 fn active_focus_candidate(
     direction: &Direction,
     focused_entity: Entity,
     active_strip: &LayoutStrip,
     workspaces: &Query<(&LayoutStrip, Entity, Option<&NativeFullscreenMarker>)>,
     focus_history: &FocusHistory,
+    config: &Config,
 ) -> Option<Entity> {
     let column_jump = match direction {
         Direction::First => active_strip.first().ok(),
         Direction::Last => active_strip.last().ok(),
         Direction::Nth(index) => active_strip.get(*index).ok(),
+        Direction::West if active_strip.contains(focused_entity) => active_strip
+            .index_of(focused_entity)
+            .ok()
+            .and_then(|idx| idx.checked_sub(1))
+            .and_then(|idx| active_strip.get(idx).ok())
+            .filter(|col| active_strip.column_is_full_height_stack(col, config)),
+        Direction::East if active_strip.contains(focused_entity) => active_strip
+            .index_of(focused_entity)
+            .ok()
+            .and_then(|idx| active_strip.get(idx + 1).ok())
+            .filter(|col| active_strip.column_is_full_height_stack(col, config)),
         Direction::North | Direction::South | Direction::West | Direction::East => None,
     }
     .map(|column| focus_history.last_focused_in(&column));
@@ -734,6 +747,7 @@ struct MoveFocusEnv<'w, 's> {
     >,
     window_manager: Res<'w, WindowManager>,
     focus_history: Res<'w, FocusHistory>,
+    config: Res<'w, Config>,
     display_requests: MessageWriter<'w, DisplayFocusRequest>,
 }
 
@@ -887,6 +901,7 @@ fn command_move_focus(
         active_strip,
         &env.workspaces,
         &env.focus_history,
+        &env.config,
     ) {
         focus_with_verification(
             entity,

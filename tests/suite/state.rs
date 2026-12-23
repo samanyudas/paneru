@@ -1432,3 +1432,55 @@ fn test_query_state_includes_minimized_tiled_and_floating_windows() {
         "minimized windows must never appear in on_screen(), got {on_screen_ids:?}"
     );
 }
+
+#[test]
+fn test_query_state_reports_column_active_from_focus_history() {
+    use crate::commands::{Command, Direction, Operation, Side};
+    use crate::tests::harness::TestHarness;
+
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.settle();
+
+    // Stack window 1 onto column 0 (windows [0, 1]) while window 2 remains in column 1,
+    // leaving window 1 (row 1) as the last-focused window of column 0, then move east to column 1.
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(Side::West)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+    ]);
+    harness.settle();
+
+    let state = extract_query_state(harness.world()).expect("query state extraction");
+    assert_eq!(state.active.focused_window_id, Some(2));
+    let windows = &state.virtual_workspaces[0].windows;
+    let column_active = |id| {
+        windows
+            .iter()
+            .find(|w| w.window_id == id)
+            .unwrap_or_else(|| panic!("window {id} missing"))
+            .column_active
+    };
+
+    assert_eq!(
+        column_active(0),
+        Some(false),
+        "inactive top row of unfocused stack must report column_active = false"
+    );
+    assert_eq!(
+        column_active(1),
+        Some(true),
+        "last-focused row of unfocused stack must report column_active = true"
+    );
+    assert_eq!(
+        column_active(2),
+        Some(true),
+        "focused single-window column must report column_active = true"
+    );
+}

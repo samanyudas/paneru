@@ -61,7 +61,7 @@ pub(crate) use self::keymap::{format_modifiers, prime_virtual_keymap, resolve_ch
 pub use self::schema::{
     AutoCenter, DisplayLayoutPolicy, DisplayTarget, FocusOnClose, InitialWindowWidth,
     InitialWindowWidthMode, Keybinding, MainOptions, MaximizedWindowSide, MissingWindowBehavior,
-    RestoreOptions, StackLimit, WindowParams, default_preset_column_widths,
+    RestoreOptions, StackLayout, StackLimit, WindowParams, default_preset_column_widths,
     default_preset_stack_heights,
 };
 use self::schema::{InnerConfig, sanitize_presets};
@@ -724,9 +724,14 @@ impl Config {
     }
 
     /// How many windows one stack holds, before capping at what fits on a
-    /// display (see `effective_stack_limit`).
+    /// display in split mode (see `effective_stack_limit`).
     pub fn stack_limit(&self) -> StackLimit {
         self.inner().options.stack_limit.unwrap_or_default()
+    }
+
+    /// How windows in a multi-window stack share their column's vertical space.
+    pub fn stack_layout(&self) -> StackLayout {
+        self.inner().options.stack_layout.unwrap_or_default()
     }
 
     /// Which side of its stack a stacked window opens on when it is maximized.

@@ -2287,7 +2287,7 @@ fn give_away_focus_for_departing(
         return true;
     }
 
-    if active_strip.is_tabbed_display(entity)
+    if active_strip.is_full_height_stack(entity, svc.config)
         && let Some(sibling) = active_strip.tab_display_sibling(entity).filter(|sibling| {
             !departing.contains(sibling)
                 && !is_app_hidden(*sibling)

@@ -432,6 +432,9 @@ pub(super) fn resize_window_vertical(
     };
 
     let strip = active_display.active_strip();
+    if strip.is_full_height_stack(entity, &config) {
+        return;
+    }
     let Some(Column::Stack(items)) = strip
         .index_of(entity)
         .ok()
@@ -607,6 +610,9 @@ pub(super) fn equalize_column(
 
     let (_, entity) = *current_focus;
     let active_strip = active_display.active_strip();
+    if active_strip.is_full_height_stack(entity, &config) {
+        return;
+    }
     let Ok(column) = active_strip
         .index_of(entity)
         .and_then(|index| active_strip.get(index))

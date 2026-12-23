@@ -9,6 +9,7 @@ use bevy::prelude::*;
 use crate::assert_focused;
 use crate::assert_window_size;
 use crate::commands::{Command, Direction, Operation, Side};
+use crate::config::Config;
 use crate::ecs::layout::LayoutStrip;
 use crate::events::Event;
 
@@ -243,4 +244,229 @@ fn test_toggle_tabbed_display_noop_does_not_flash_a_message() {
 fn window_exists(world: &mut World, id: i32) -> bool {
     let mut query = world.query::<&crate::manager::Window>();
     query.iter(world).any(|window| window.id() == id)
+}
+
+/// Stacks `count` east neighbors into the initial column one by one.
+fn push_stack_west(commands: &mut Vec<Event>, count: usize) {
+    for _ in 0..count {
+        commands.extend([
+            Event::Command {
+                command: Command::Window(Operation::Focus(Direction::East)),
+            },
+            Event::Command {
+                command: Command::Window(Operation::Stack(Side::West)),
+            },
+        ]);
+    }
+}
+
+#[test]
+fn test_full_height_stack_layout_stacks_two_three_and_five_windows_at_full_height() {
+    let config =
+        Config::try_from("[options]\nstack_layout = \"full_height\"\nstack_limit = \"fit\"\n")
+            .expect("full_height config should parse");
+    let expected_height = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+
+    let mut commands = vec![Event::MenuOpened { window_id: 0 }];
+    push_stack_west(&mut commands, 1);
+    let after_two = commands.len() - 1;
+    push_stack_west(&mut commands, 1);
+    let after_three = commands.len() - 1;
+    push_stack_west(&mut commands, 2);
+    let after_five = commands.len() - 1;
+    commands.extend([
+        Event::Command {
+            command: Command::Window(Operation::Equalize),
+        },
+        Event::Command {
+            command: Command::Window(Operation::ResizeVerticalStep(
+                crate::commands::ResizeDirection::Shrink,
+            )),
+        },
+    ]);
+    let after_noop_resize = commands.len() - 1;
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(6)
+        .on_iteration(after_two, move |world, _state| {
+            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, expected_height);
+            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, expected_height);
+        })
+        .on_iteration(after_three, move |world, _state| {
+            for id in 0..3 {
+                assert_window_size!(world, id, TEST_WINDOW_WIDTH, expected_height);
+            }
+        })
+        .on_iteration(after_five, move |world, _state| {
+            for id in 0..5 {
+                assert_window_size!(world, id, TEST_WINDOW_WIDTH, expected_height);
+            }
+            let mut query = world.query::<&LayoutStrip>();
+            let strip = query.single(world).expect("active strip");
+            assert_eq!(
+                strip.len(),
+                2,
+                "windows 0..5 share col 0; window 5 is col 1"
+            );
+        })
+        .on_iteration(after_noop_resize, move |world, _state| {
+            for id in 0..5 {
+                assert_window_size!(world, id, TEST_WINDOW_WIDTH, expected_height);
+            }
+        })
+        .run(commands);
+}
+
+#[test]
+fn test_full_height_stack_layout_navigation_focus_id_and_close_sibling() {
+    let config =
+        Config::try_from("[options]\nstack_layout = \"full_height\"\nstack_limit = \"fit\"\n")
+            .expect("full_height config should parse");
+
+    let mut commands = vec![Event::MenuOpened { window_id: 0 }];
+    push_stack_west(&mut commands, 4);
+    commands.extend([
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::North)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::North)),
+        },
+    ]);
+    let after_vertical_cycle = commands.len() - 1;
+    // Move East to window 5 (separate column), then West back: must return to window 2.
+    commands.extend([
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::West)),
+        },
+    ]);
+    let after_horizontal_roundtrip = commands.len() - 1;
+    // Direct FocusId (used by Miri dock picker and vertical dock scroll), then close it.
+    commands.push(Event::Command {
+        command: Command::Window(Operation::FocusId(4)),
+    });
+    let after_focus_id = commands.len() - 1;
+    commands.push(Event::Command {
+        command: Command::PrintState,
+    });
+    commands.push(Event::Command {
+        command: Command::PrintState,
+    });
+    let after_close = commands.len() - 1;
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(6)
+        .on_iteration(after_vertical_cycle, |world, _state| {
+            assert_focused!(world, 2);
+        })
+        .on_iteration(after_horizontal_roundtrip, |world, _state| {
+            assert_focused!(world, 2);
+        })
+        .on_iteration(after_focus_id, |world, state| {
+            assert_focused!(world, 4);
+            state.os_close_window(4);
+        })
+        .on_iteration(after_close, |world, _state| {
+            assert!(!window_exists(world, 4));
+            assert_focused!(world, 3);
+        })
+        .run(commands);
+}
+
+#[test]
+fn test_full_height_stack_layout_respects_numeric_stack_limit_without_height_cap() {
+    // Default test display height is 768 (fit count = 3 in split mode).
+    // With stack_layout = "full_height" and stack_limit = 5, 5 windows must stack
+    // into one column, and a 6th must remain in its own column.
+    let config = Config::try_from("[options]\nstack_layout = \"full_height\"\nstack_limit = 5\n")
+        .expect("config should parse");
+    let mut commands = vec![Event::MenuOpened { window_id: 0 }];
+    for _ in 0..5 {
+        commands.extend([
+            Event::Command {
+                command: Command::Window(Operation::Focus(Direction::East)),
+            },
+            Event::Command {
+                command: Command::Window(Operation::Stack(Side::West)),
+            },
+        ]);
+    }
+    let last = commands.len() - 1;
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(6)
+        .on_iteration(last, |world, _state| {
+            let mut query = world.query::<&LayoutStrip>();
+            let strip = query.single(world).expect("active strip");
+            assert_eq!(strip.len(), 2, "first 5 windows stack; 6th stays separate");
+            let col0 = strip.get(0).expect("column 0");
+            assert_eq!(col0.window_iter().count(), 5);
+        })
+        .run(commands);
+}
+
+#[test]
+fn test_stack_layout_config_reload_switches_between_full_height_and_split() {
+    let expected_height = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+    let mut commands = vec![Event::MenuOpened { window_id: 0 }];
+    stack_first_three(&mut commands);
+    let after_split_stack = commands.len() - 1;
+    // Extra ticks after each config reload so relayout_on_stack_layout_change + layout_strip_changed run.
+    commands.push(Event::Command {
+        command: Command::PrintState,
+    });
+    commands.push(Event::Command {
+        command: Command::PrintState,
+    });
+    let after_full_height = commands.len() - 1;
+    commands.push(Event::Command {
+        command: Command::PrintState,
+    });
+    commands.push(Event::Command {
+        command: Command::PrintState,
+    });
+    let after_back_to_split = commands.len() - 1;
+
+    TestHarness::new()
+        .with_windows(4)
+        .on_iteration(after_split_stack, move |world, _state| {
+            let heights = [
+                window_height(world, 0),
+                window_height(world, 1),
+                window_height(world, 2),
+            ];
+            assert!(
+                heights.iter().all(|&h| h < expected_height),
+                "split mode starts with divided heights, got {heights:?}"
+            );
+            let next = Config::try_from("[options]\nstack_layout = \"full_height\"\n")
+                .expect("full_height config");
+            *world.resource_mut::<Config>() = next;
+        })
+        .on_iteration(after_full_height, move |world, _state| {
+            for id in 0..3 {
+                assert_window_size!(world, id, TEST_WINDOW_WIDTH, expected_height);
+            }
+            let next =
+                Config::try_from("[options]\nstack_layout = \"split\"\n").expect("split config");
+            *world.resource_mut::<Config>() = next;
+        })
+        .on_iteration(after_back_to_split, move |world, _state| {
+            let heights = [
+                window_height(world, 0),
+                window_height(world, 1),
+                window_height(world, 2),
+            ];
+            assert!(
+                heights.iter().all(|&h| h < expected_height),
+                "switching back to split must divide heights evenly, got {heights:?}"
+            );
+            assert_eq!(heights.iter().sum::<i32>(), expected_height);
+        })
+        .run(commands);
 }

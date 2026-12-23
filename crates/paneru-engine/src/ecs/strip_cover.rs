@@ -1010,11 +1010,13 @@ type CoverWindows<'w, 's> = Query<
 >;
 
 /// The tiled windows of `strip`.
-fn strip_windows(strip: &LayoutStrip, windows: &CoverWindows) -> Vec<StripWindow> {
+fn strip_windows(strip: &LayoutStrip, windows: &CoverWindows, config: &Config) -> Vec<StripWindow> {
     let tabbed = strip
         .columns()
         .flat_map(Column::window_iter)
-        .filter(|entity| strip.tab_group(*entity).is_some())
+        .filter(|entity| {
+            strip.tab_group(*entity).is_some() || strip.is_full_height_stack(*entity, config)
+        })
         .collect::<Vec<_>>();
     strip
         .all_windows()
@@ -1094,18 +1096,16 @@ fn cover_scene<'a>(
     display: &Display,
     area: IRect,
     at: IVec2,
-    windows: &CoverWindows,
-    floating: &Query<(&Window, &Unmanaged)>,
-    photos: &'a CoverPhotos,
+    env: &'a CoverMoveEnv,
 ) -> Result<CoverScene<'a>, &'static str> {
-    let row = strip_windows(strip, windows);
+    let row = strip_windows(strip, &env.windows, &env.config);
     if row.is_empty() {
         return Err("no windows");
     }
     if row.iter().any(|window| !window.at_rest) {
         return Err("a window moves");
     }
-    scene_of(row, display, area, at, floating, photos)
+    scene_of(row, display, area, at, &env.floating, &env.photos)
 }
 
 /// What a cover over `area` would show of the windows in `row`, each at its
@@ -1155,9 +1155,9 @@ fn scene_of<'a>(
 /// from the strip's origin. Two prints differ when a window joins, leaves,
 /// moves, or resizes in the layout, not when a system only touches the
 /// strip.
-fn layout_print(strip: &LayoutStrip, windows: &CoverWindows) -> u64 {
+fn layout_print(strip: &LayoutStrip, windows: &CoverWindows, config: &Config) -> u64 {
     let mut hasher = DefaultHasher::new();
-    for window in strip_windows(strip, windows) {
+    for window in strip_windows(strip, windows, config) {
         window.entity.to_bits().hash(&mut hasher);
         // Where it heads too: a resize on its way changes the layout before
         // the window's own size does.
@@ -1206,10 +1206,11 @@ fn note_hidden(
     windows: &CoverWindows,
     area: IRect,
     at: IVec2,
-    sliver: i32,
+    config: &Config,
 ) {
+    let sliver = config.sliver_width();
     let meets = |rect: IRect| !rect.intersect(area).is_empty();
-    for window in strip_windows(strip, windows) {
+    for window in strip_windows(strip, windows, config) {
         let lands = IRect::from_corners(window.frame.min + at, window.frame.max + at);
         let lands_side = horizontal_sliver_side(lands, area, sliver);
         let shows = windows.get(window.entity).is_ok_and(|(found, .., tucked)| {
@@ -1255,7 +1256,7 @@ fn remember_layouts(
     }
     layouts.0 = strips
         .iter()
-        .map(|(entity, strip)| (entity, layout_print(strip, &windows)))
+        .map(|(entity, strip)| (entity, layout_print(strip, &windows, &config)))
         .collect();
 }
 
@@ -1392,7 +1393,7 @@ fn turn_active_slide(
         &env.windows,
         slide.area,
         target,
-        env.config.sliver_width(),
+        &env.config,
     );
     let rest = slide.rest;
     *slide = start_slide(
@@ -1443,7 +1444,7 @@ fn active_slide_end_reason(
         Some("Mission Control")
     } else if turns_height {
         Some("vertical move")
-    } else if layout_print(ctx.strip, &env.windows) != slide.layout {
+    } else if layout_print(ctx.strip, &env.windows, &env.config) != slide.layout {
         Some("layout changed")
     } else {
         None
@@ -1488,7 +1489,7 @@ fn update_active_slide(
         && same_place
         && !env.is_dragging()
         && !env.mission_control.0
-        && layout_print(ctx.strip, &env.windows) == slide.layout;
+        && layout_print(ctx.strip, &env.windows, &env.config) == slide.layout;
     // Only a swipe with no strip move of its own this frame takes the
     // pictures over: a move goes to its turn or ends the cover.
     if keeps
@@ -1522,7 +1523,7 @@ fn update_active_slide(
             if same_place {
                 position.0 = slide.target;
                 spawn_snap_strip_guard(ctx.entity, commands);
-            } else if let Some(focused) = strip_windows(ctx.strip, &env.windows)
+            } else if let Some(focused) = strip_windows(ctx.strip, &env.windows, &env.config)
                 .iter()
                 .find(|window| window.focused)
             {
@@ -1561,7 +1562,7 @@ fn update_active_slide(
             &env.windows,
             area,
             target,
-            env.config.sliver_width(),
+            &env.config,
         );
         position.0 = slide.target;
         slide.rest = slide.target.x;
@@ -1607,7 +1608,9 @@ fn start_new_slide(
         Some("mission control")
     } else if target.y != position.y {
         Some("vertical move")
-    } else if env.layouts.0.get(&ctx.entity) != Some(&layout_print(ctx.strip, &env.windows)) {
+    } else if env.layouts.0.get(&ctx.entity)
+        != Some(&layout_print(ctx.strip, &env.windows, &env.config))
+    {
         // A layout that changed in this pass shows its windows where
         // they were, not where the pictures would put them.
         Some("layout changed")
@@ -1623,9 +1626,7 @@ fn start_new_slide(
         ctx.display,
         ctx.display.visible_bounds(ctx.dock),
         position,
-        &env.windows,
-        &env.floating,
-        &env.photos,
+        env,
     ) {
         Ok(scene) => scene,
         Err(reason) => {
@@ -1644,14 +1645,14 @@ fn start_new_slide(
         target,
         &env.config,
     );
-    slide.layout = layout_print(ctx.strip, &env.windows);
+    slide.layout = layout_print(ctx.strip, &env.windows, &env.config);
     note_hidden(
         &mut slide.hid,
         ctx.strip,
         &env.windows,
         area,
         target,
-        env.config.sliver_width(),
+        &env.config,
     );
     screen.slide(ctx.display.id(), &slide.path(), PATH_STEP);
     debug!(
@@ -1994,7 +1995,7 @@ fn handoff_swipe_to_slide(
         &env.windows,
         swipe.area,
         target,
-        env.config.sliver_width(),
+        &env.config,
     );
     // The real windows wait where the swipe found them until the
     // slide lands, not where the fingers last took the strip.
@@ -2047,7 +2048,7 @@ fn finish_or_abort_swipe(
         &env.windows,
         swipe.area,
         position.0,
-        env.config.sliver_width(),
+        &env.config,
     );
     entity_commands.insert(CoverSlide {
         display: swipe.display,
@@ -2110,7 +2111,7 @@ fn update_active_swipe(
         Some("drag")
     } else if env.mission_control.0 {
         Some("Mission Control")
-    } else if layout_print(ctx.strip, &env.windows) != swipe.layout {
+    } else if layout_print(ctx.strip, &env.windows, &env.config) != swipe.layout {
         Some("layout changed")
     } else if moved {
         Some("strip move")
@@ -2164,7 +2165,8 @@ fn start_new_swipe(
         || !ctx.shown_here
         || env.is_dragging()
         || env.mission_control.0
-        || env.layouts.0.get(&ctx.entity) != Some(&layout_print(ctx.strip, &env.windows))
+        || env.layouts.0.get(&ctx.entity)
+            != Some(&layout_print(ctx.strip, &env.windows, &env.config))
     {
         return;
     }
@@ -2173,9 +2175,7 @@ fn start_new_swipe(
         ctx.display,
         ctx.display.visible_bounds(ctx.dock),
         position,
-        &env.windows,
-        &env.floating,
-        &env.photos,
+        env,
     ) {
         Ok(scene) => scene,
         Err(reason) => {
@@ -2197,7 +2197,7 @@ fn start_new_swipe(
         &env.windows,
         area,
         position,
-        env.config.sliver_width(),
+        &env.config,
     );
     commands.entity(ctx.entity).insert(CoverSwipe {
         display: ctx.display.id(),
@@ -2208,7 +2208,7 @@ fn start_new_swipe(
         hid,
         // Where the strip was when the fingers moved it first.
         rest: scrolling.map_or(position.x, |scrolling| round_px(scrolling.origin)),
-        layout: layout_print(ctx.strip, &env.windows),
+        layout: layout_print(ctx.strip, &env.windows, &env.config),
     });
 }
 
@@ -2371,7 +2371,7 @@ fn refresh_cover_photos(
             Some((display, strip))
         })
         .collect::<Vec<_>>();
-    let Some(want) = next_picture(&rows, &env.windows, &env.photos, now) else {
+    let Some(want) = next_picture(&rows, &env.windows, &env.photos, &env.config, now) else {
         return;
     };
     env.photos.generation = env.photos.generation.wrapping_add(1);
@@ -2482,11 +2482,12 @@ fn next_picture(
     rows: &[(&Display, &LayoutStrip)],
     windows: &CoverWindows,
     photos: &CoverPhotos,
+    config: &Config,
     now: Duration,
 ) -> Option<Want> {
     let mut wanted = Vec::new();
     for (display, strip) in rows {
-        let row = strip_windows(strip, windows);
+        let row = strip_windows(strip, windows, config);
         let excluding = row.iter().map(|window| window.id).collect::<Vec<_>>();
         let desktop_subject = CoverSubject::Desktop(display.id());
         let display_size = display.physical_bounds().size();

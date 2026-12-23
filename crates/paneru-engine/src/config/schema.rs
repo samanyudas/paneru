@@ -330,9 +330,16 @@ pub struct MainOptions {
     pub new_window_width: Option<f64>,
 
     /// How many windows one stack holds: a whole number from 1, or `"fit"`
-    /// for as many as fit in the column at the minimum window height. A
-    /// number is capped at that same count. Default: 5.
+    /// for as many as fit in the column at the minimum window height (or no
+    /// limit when `stack_layout = "full_height"`). A number is capped at that
+    /// same count in `"split"` mode. Default: 5.
     pub stack_limit: Option<StackLimit>,
+
+    /// How windows in a multi-window stack share their column's vertical space:
+    /// `"split"` divides column height across stacked windows; `"full_height"`
+    /// gives every stacked window 100% column height with one window in front.
+    /// Default: split.
+    pub stack_layout: Option<StackLayout>,
 
     /// Which side of its stack a stacked window opens on, in a column of its
     /// own, when it is maximized: `"left"` or `"right"`. Default: right.
@@ -591,6 +598,18 @@ impl serde::Serialize for AutoCenter {
             Self::Always => serializer.serialize_bool(true),
         }
     }
+}
+
+/// How windows in a multi-window stack share their column's vertical space.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Serialize))]
+#[serde(rename_all = "snake_case")]
+pub enum StackLayout {
+    /// Stacked windows divide the column's height vertically.
+    #[default]
+    Split,
+    /// Every stacked window fills the column's full height, with one window in front.
+    FullHeight,
 }
 
 /// How many windows one stack holds.

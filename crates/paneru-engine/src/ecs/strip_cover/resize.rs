@@ -394,7 +394,7 @@ pub(super) fn remember_resting(
     resting.0 = strips
         .iter()
         .filter_map(|(entity, strip, position)| {
-            let row = strip_windows(strip, &windows);
+            let row = strip_windows(strip, &windows, &config);
             row.iter().all(|window| window.at_rest).then(|| {
                 let frames = row
                     .iter()
@@ -1009,7 +1009,7 @@ pub(super) fn cover_resizes(
         if maximize_target.is_some() {
             commands.entity(entity).remove::<MaximizeMorph>();
         }
-        let row = strip_windows(strip, &env.windows);
+        let row = strip_windows(strip, &env.windows, &env.config);
         if morph.is_none()
             && maximize_target.is_none()
             && row.iter().all(|window| window.resize.is_none())
@@ -1392,7 +1392,7 @@ pub(super) fn check_landing(check: LandingCheck<'_>, env: &LiftCoverEnv) -> Opti
     let sliver = env.config.sliver_width();
     let now = env.time.elapsed();
     let shown_frames = env.shown_frames.as_deref();
-    let row = strip_windows(check.strip, &env.windows);
+    let row = strip_windows(check.strip, &env.windows, &env.config);
     let in_place = row.iter().all(|window| window.at_rest)
         && shown_frames.is_none_or(|shown| {
             shows_committed(&row, &env.frames, check.area, check.hid, shown, sliver)

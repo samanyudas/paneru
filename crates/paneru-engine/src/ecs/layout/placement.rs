@@ -22,7 +22,7 @@ use super::{
     Column, ColumnSizing, ColumnWidthSource, FALLBACK_TOP_BAR_HEIGHT, LayoutStrip,
     StripSizingSource,
 };
-use crate::config::Config;
+use crate::config::{Config, StackLayout};
 use crate::ecs::drag::DragState;
 use crate::ecs::focus::PendingFocusLayout;
 use crate::ecs::params::Windows;
@@ -485,6 +485,7 @@ impl Plugin for LayoutEventsPlugin {
                     refresh_top_bars.run_if(top_bars_need_refresh),
                     layout_sizes_changed,
                     relayout_on_edge_padding_change,
+                    relayout_on_stack_layout_change,
                     relayout_on_viewport_move,
                     layout_strip_changed,
                     reshuffle_layout_strip,
@@ -817,6 +818,7 @@ struct LayoutPassSizing<'a, 'w1, 's1, 'w2, 's2, 'w3, 's3> {
     size_limits: &'a SizeLimits<'w2, 's2>,
     top_bars: &'a TopBarQueries<'w3, 's3>,
     measured: &'a RefCell<MeasuredTopBars>,
+    full_height_stacks: bool,
 }
 
 impl ColumnWidthSource for LayoutPassSizing<'_, '_, '_, '_, '_, '_, '_> {
@@ -878,6 +880,10 @@ impl StripSizingSource for LayoutPassSizing<'_, '_, '_, '_, '_, '_, '_> {
             Ok((_, None, true)) | Err(_) => FALLBACK_TOP_BAR_HEIGHT,
         }
     }
+
+    fn full_height_stacks(&self) -> bool {
+        self.full_height_stacks
+    }
 }
 
 #[instrument(level = Level::DEBUG, skip_all)]
@@ -898,6 +904,7 @@ pub(in crate::ecs) fn layout_strip_changed(
             size_limits: &size_limits,
             top_bars: &top_bars,
             measured: &measured,
+            full_height_stacks: config.stack_layout() == StackLayout::FullHeight,
         };
         for (mut layout_strip, child_of) in &mut changed_strips {
             if layout_strip.is_fullscreen() {
@@ -1003,6 +1010,30 @@ pub(super) fn relayout_on_edge_padding_change(
         &sizing,
         &mut commands,
     );
+}
+
+/// Lays every strip with stacks out again when `[options].stack_layout`
+/// changes, as a config reload can do. Switching back to `Split` marks each
+/// stack for an even split so full-height windows divide the column cleanly.
+pub(super) fn relayout_on_stack_layout_change(
+    config: Res<Config>,
+    mut last: Local<Option<StackLayout>>,
+    mut strips: Query<&mut LayoutStrip>,
+) {
+    let current = config.stack_layout();
+    let Some(previous) = last.replace(current).filter(|old| *old != current) else {
+        return;
+    };
+    for mut strip in &mut strips {
+        if strip.is_fullscreen() || !strip.has_stacks() {
+            continue;
+        }
+        if previous == StackLayout::FullHeight && current == StackLayout::Split {
+            strip.mark_stacks_even_split();
+        } else {
+            strip.set_changed();
+        }
+    }
 }
 
 /// Lays a display's strips out again when its usable area changed, such as

@@ -525,12 +525,13 @@ pub(crate) fn apply_width_ratios(
     if viewport.x <= 0 {
         return;
     }
+    let config = world.resource::<Config>().clone();
     let mut stacked = EntityHashSet::default();
     for strip in world.query::<&LayoutStrip>().iter(world) {
         for column in strip.columns() {
             if matches!(column, Column::Stack(items) if items.len() > 1) {
                 for entity in column.window_iter() {
-                    if !strip.is_tabbed_display(entity) {
+                    if !strip.is_full_height_stack(entity, &config) {
                         stacked.insert(entity);
                     }
                 }
