@@ -2309,7 +2309,7 @@ impl MockState {
     pub fn create_window_manager(&self) -> MockWindowManagerApi {
         let mut wm = MockWindowManagerApi::new();
 
-        wm.expect_dim_windows().returning(|_, _| ());
+        wm.expect_dim_windows().returning(|_| ());
         wm.expect_floating_overlay_window_ids().returning(Vec::new);
 
         let s = self.clone();
