@@ -35,6 +35,8 @@ pub const TEST_DISPLAY_ID: u32 = 1;
 pub const TEST_WORKSPACE_ID: u64 = 2;
 pub const TEST_DISPLAY_WIDTH: i32 = 1024;
 pub const TEST_DISPLAY_HEIGHT: i32 = 768;
+/// Points of a window macOS keeps above the bottom of its display.
+pub const TEST_BOTTOM_KEEP: i32 = 32;
 
 pub const EXT_DISPLAY_ID: u32 = 2;
 pub const EXT_WORKSPACE_ID: u64 = 20;
