@@ -286,7 +286,7 @@ fn register_update_systems(app: &mut bevy::app::App) {
                 .run_if(not(resource_exists::<Initializing>))
                 .run_if(on_timer(CLOSED_WINDOW_CHECK_FREQ)),
             systems::add_launched_process.run_if(on_timer(APP_OBSERVABILITY_CHECK_FREQ)),
-            systems::await_accessibility,
+            systems::await_accessibility.run_if(not(conflict::conflict_tripped)),
             systems::add_launched_application.run_if(on_timer(APP_OBSERVABILITY_CHECK_FREQ)),
             (
                 systems::add_existing_process,
@@ -295,9 +295,9 @@ fn register_update_systems(app: &mut bevy::app::App) {
                 .chain()
                 .run_if(resource_exists::<Initializing>),
             (
-                triggers::apply_window_defaults,
+                triggers::apply_window_defaults.run_if(not(conflict::conflict_tripped)),
                 systems::detect_tabbed_windows.run_if(native_tabs_enabled),
-                triggers::apply_window_positions,
+                triggers::apply_window_positions.run_if(not(conflict::conflict_tripped)),
             )
                 .chain()
                 .after(systems::add_launched_application)
@@ -323,9 +323,9 @@ fn register_update_systems(app: &mut bevy::app::App) {
                 .run_if(resource_exists::<LowPowerMode>)
                 .run_if(on_timer(LOW_POWER_MODE_CHECK)),
             restore::tick_restore_grace,
-            state::periodic_state_save.run_if(
-                on_message::<state::SaveSession>.or_eager(on_timer(Duration::from_mins(5))),
-            ),
+            state::periodic_state_save
+                .run_if(on_message::<state::SaveSession>.or_eager(on_timer(Duration::from_mins(5))))
+                .run_if(not(conflict::conflict_tripped)),
             state::cleanup_on_exit,
             script_state::periodic_script_state_save.run_if(on_timer(Duration::from_mins(5))),
             script_state::script_state_cleanup_on_exit,
@@ -345,11 +345,15 @@ fn register_post_update_systems(app: &mut bevy::app::App) {
             systems::finish_repositions,
             systems::finish_resizes,
             systems::finish_resize_motions,
-            systems::commit_window_frame.run_if(not(resource_exists::<Initializing>)),
+            systems::commit_window_frame
+                .run_if(not(resource_exists::<Initializing>))
+                .run_if(not(conflict::conflict_tripped)),
             systems::finish_covered_placements,
-            systems::verify_window_position.run_if(not(resource_exists::<Initializing>)),
-            triggers::window_resize_verifier,
-            triggers::settle_width_requests,
+            systems::verify_window_position
+                .run_if(not(resource_exists::<Initializing>))
+                .run_if(not(conflict::conflict_tripped)),
+            triggers::window_resize_verifier.run_if(not(conflict::conflict_tripped)),
+            triggers::settle_width_requests.run_if(not(conflict::conflict_tripped)),
         )
             .chain(),)
             .in_set(PostUpdateSet::Animate),
@@ -432,7 +436,9 @@ pub fn register_triggers(app: &mut bevy::app::App) {
             triggers::dispatch_application_messages.run_if(on_message::<Event>),
             (
                 triggers::confirm_space_departures.run_if(on_message::<Event>),
-                triggers::recover_window_handles,
+                triggers::recover_window_handles
+                    .after(systems::window_frame_update)
+                    .run_if(not(conflict::conflict_tripped)),
                 triggers::window_destroyed_trigger,
             )
                 .chain(),
@@ -1441,6 +1447,24 @@ pub(crate) fn rewatch_configs(
 /// `FlashMessageManager`, `MenuBarManager`, `NSScreen`, `NSWorkspace`,
 /// `CoreAnimation` `CATransaction`s) runs outside that pool and would otherwise
 /// push autoreleased objects into the root pool for the lifetime of the daemon.
+/// Resolves the process exit status after a tick. When `WindowConflictGuard`
+/// latched during the tick, conflict exit (`78`) governs even if an earlier
+/// message (such as permission revocation `77` or `AppExit::Success`) was
+/// queued first in the same frame, matching conflict cleanup.
+fn resolve_app_exit(app: &BevyApp) -> Option<bevy::app::AppExit> {
+    let exit = app.should_exit()?;
+    if app
+        .world()
+        .get_resource::<conflict::WindowConflictGuard>()
+        .is_some_and(conflict::WindowConflictGuard::is_tripped)
+    {
+        return Some(bevy::app::AppExit::from_code(
+            crate::manager::WINDOW_CONFLICT_EXIT_CODE,
+        ));
+    }
+    Some(exit)
+}
+
 fn autorelease_runner(mut app: BevyApp) -> bevy::app::AppExit {
     if app.plugins_state() != bevy::app::PluginsState::Cleaned {
         while app.plugins_state() == bevy::app::PluginsState::Adding {
@@ -1456,7 +1480,7 @@ fn autorelease_runner(mut app: BevyApp) -> bevy::app::AppExit {
         objc2::rc::autoreleasepool(|_| {
             app.update();
         });
-        if let Some(exit) = app.should_exit() {
+        if let Some(exit) = resolve_app_exit(&app) {
             return exit;
         }
     }
@@ -2160,6 +2184,49 @@ floating = false
         assert!(
             retained <= 2,
             "Messages<Event> must rotate every frame instead of leaking (retained {retained})"
+        );
+    }
+
+    #[test]
+    fn autorelease_runner_returns_conflict_exit_over_earlier_permission_exit() {
+        use super::{BevyApp, autorelease_runner, conflict};
+        use bevy::app::AppExit;
+        use bevy::ecs::message::MessageWriter;
+        use bevy::math::IRect;
+
+        let mut app = BevyApp::new();
+        app.init_resource::<conflict::WindowConflictGuard>();
+        app.add_systems(
+            Update,
+            |mut guard: ResMut<conflict::WindowConflictGuard>, mut exit: MessageWriter<AppExit>| {
+                // Permission exit 77 arrives first in the same tick.
+                exit.write(AppExit::from_code(
+                    crate::manager::PERMISSION_REVOKED_EXIT_CODE,
+                ));
+                // Later in the same tick, the conflict guard trips and writes 78.
+                let entity = Entity::from_raw_u32(1).expect("non-zero entity");
+                let slot = IRect::new(0, 0, 500, 800);
+                let foreign = IRect::new(100, 0, 600, 800);
+                for step in 0..conflict::SINGLE_WINDOW_REVERSALS as u64 {
+                    guard.record_write(entity, slot);
+                    let tripped = guard.observe_frame_with_context(
+                        entity,
+                        1,
+                        foreign,
+                        Duration::from_millis(100 * (step + 1)),
+                        false,
+                    );
+                    if tripped {
+                        conflict::write_conflict_exit(&mut exit);
+                    }
+                }
+            },
+        );
+
+        let result = autorelease_runner(app);
+        assert_eq!(
+            result,
+            AppExit::from_code(crate::manager::WINDOW_CONFLICT_EXIT_CODE)
         );
     }
 }

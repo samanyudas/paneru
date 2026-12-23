@@ -463,6 +463,7 @@ fn check_window_conflict(
             macos_tile_hold,
         )
     {
+        env.window_manager.abort_window_writes(Duration::ZERO);
         write_conflict_exit(&mut env.exit);
         return true;
     }

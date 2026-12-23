@@ -31,7 +31,25 @@ pub struct ExitOverlays<'w> {
     overlay_mgr: Option<NonSendMut<'w, OverlayManager>>,
     drag_overlay: Option<NonSendMut<'w, DragOverlayHandle>>,
     covers: Option<NonSendMut<'w, crate::ecs::strip_cover::CoverScreenHandle>>,
+    conflict: Option<Res<'w, crate::ecs::conflict::WindowConflictGuard>>,
 }
+
+// `AxApp::finish()` restores `AXEnhancedUserInterface` via one AX write plus
+// an optional verification read on error, each bounded by
+// `AX_MESSAGING_TIMEOUT` (250 ms). Reserve bounded grace after retries stop
+// for both calls plus scheduling slack so responsive apps finish restoring
+// even if a blocked app exhausted the retry budget (total worst-case exit
+// cleanup 1.6 s, well under Miri's 3 s stop timeout).
+const FINISH_GRACE: Duration = crate::manager::app::AX_MESSAGING_TIMEOUT
+    .saturating_mul(2)
+    .saturating_add(Duration::from_millis(100));
+
+// Conflict shutdown cancels queued writes immediately and stops between AX
+// calls, so a writer needs at most one already-in-flight AX call plus an
+// optional offscreen staging unwind before `FINISH_GRACE` restores
+// `AXEnhancedUserInterface` (1.1 s worst case, well under Miri's 3 s timeout).
+const CONFLICT_FINISH_GRACE: Duration =
+    FINISH_GRACE.saturating_add(crate::manager::app::AX_MESSAGING_TIMEOUT.saturating_mul(2));
 
 /// Restores user-visible window state before Paneru shuts down: clears any
 /// brightness dim, removes the drag overlay and the dim/border overlay window,
@@ -47,85 +65,103 @@ pub fn cleanup_on_exit(
     mut overlays: ExitOverlays,
     mut dim_state: Option<ResMut<crate::ecs::focus::WindowDimState>>,
 ) {
-    for exit in exit_events.read() {
-        if let Some(ref mut platform) = overlays.platform {
-            platform.disable_input_tap();
-        }
-        if let Some(ref mut covers) = overlays.covers {
-            for display in covers.0.shown() {
-                covers.0.hide(display);
-            }
-        }
-        // First, because restoring windows below goes through slow
-        // accessibility calls, and a drag line or symbol must not stay on
-        // screen meanwhile.
-        if let Some(ref mut drag_overlay) = overlays.drag_overlay {
-            drag_overlay.0.remove();
-        }
-        let mut ids = all_windows
-            .iter()
-            .map(|(_, w, _, _)| w.id())
-            .collect::<Vec<_>>();
-        if let Some(ref mut dim_state) = dim_state {
-            for id in dim_state.extra_dimmed_ids() {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-            dim_state.clear_fades();
-        }
-        info!("exit cleanup: restoring {} window(s)", ids.len());
-        let reset: Vec<(WinID, f32)> = ids.into_iter().map(|id| (id, 0.0)).collect();
-        window_manager.dim_windows(&reset);
-
-        if let Some(ref mut overlay_mgr) = overlays.overlay_mgr {
-            overlay_mgr.remove_all();
-        }
-
-        if *exit == AppExit::from_code(WINDOW_CONFLICT_EXIT_CODE) {
-            info!("exit cleanup: external window conflict; skipping window placement");
-            continue;
-        }
-
-        if !window_manager.accessibility_trusted() {
-            info!("exit cleanup: Accessibility permission revoked; skipping window placement");
-            continue;
-        }
-
-        let display_bounds = displays.iter().map(Display::bounds).collect::<Vec<_>>();
-        let strip_display = |entity: Entity| {
-            strips
-                .iter()
-                .find(|(strip, _)| strip.contains(entity))
-                .and_then(|(_, child)| displays.get(child.parent()).ok())
-                .map(Display::bounds)
-        };
-        let mut targets = Vec::new();
-        for (entity, mut window, unmanaged, pre_launch) in &mut all_windows {
-            if unmanaged {
-                continue;
-            }
-            let home = strip_display(entity);
-            let candidates = home
-                .as_ref()
-                .map_or(display_bounds.as_slice(), std::slice::from_ref);
-            let Some(target) =
-                exit_frame(window.shown_frame(), pre_launch.map(|f| f.0), candidates)
-            else {
-                break;
-            };
-            info!(
-                "exit cleanup: window {} -> origin {:?}, size {:?}",
-                window.id(),
-                target.min,
-                target.size()
-            );
-            let target = window.margins().tracked(target);
-            window.place(target);
-            targets.push((window.id(), window.pid().ok(), target));
-        }
-        settle_exit_frames(&mut all_windows, &window_manager, targets);
+    let (saw_exit, saw_conflict) =
+        exit_events
+            .read()
+            .fold((false, false), |(_, conflict), exit| {
+                (
+                    true,
+                    conflict || *exit == AppExit::from_code(WINDOW_CONFLICT_EXIT_CODE),
+                )
+            });
+    if !saw_exit {
+        return;
     }
+    let is_conflict = overlays
+        .conflict
+        .as_deref()
+        .is_some_and(crate::ecs::conflict::WindowConflictGuard::is_tripped)
+        || saw_conflict;
+
+    if let Some(ref mut platform) = overlays.platform {
+        platform.disable_input_tap();
+    }
+    if let Some(ref mut covers) = overlays.covers {
+        for display in covers.0.shown() {
+            covers.0.hide(display);
+        }
+    }
+    // First, because restoring windows below goes through slow
+    // accessibility calls, and a drag line or symbol must not stay on
+    // screen meanwhile.
+    if let Some(ref mut drag_overlay) = overlays.drag_overlay {
+        drag_overlay.0.remove();
+    }
+    let mut ids = all_windows
+        .iter()
+        .map(|(_, w, _, _)| w.id())
+        .collect::<Vec<_>>();
+    if let Some(ref mut dim_state) = dim_state {
+        for id in dim_state.extra_dimmed_ids() {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        dim_state.clear_fades();
+    }
+    info!("exit cleanup: restoring {} window(s)", ids.len());
+    let reset: Vec<(WinID, f32)> = ids.into_iter().map(|id| (id, 0.0)).collect();
+    window_manager.dim_windows(&reset);
+
+    if let Some(ref mut overlay_mgr) = overlays.overlay_mgr {
+        overlay_mgr.remove_all();
+    }
+
+    if is_conflict {
+        info!("exit cleanup: external window conflict; skipping window placement");
+        if !window_manager.abort_window_writes(CONFLICT_FINISH_GRACE) {
+            warn!("exit cleanup: window writer cleanup timed out after conflict");
+        }
+        return;
+    }
+
+    if !window_manager.accessibility_trusted() {
+        info!("exit cleanup: Accessibility permission revoked; skipping window placement");
+        return;
+    }
+
+    let display_bounds = displays.iter().map(Display::bounds).collect::<Vec<_>>();
+    let strip_display = |entity: Entity| {
+        strips
+            .iter()
+            .find(|(strip, _)| strip.contains(entity))
+            .and_then(|(_, child)| displays.get(child.parent()).ok())
+            .map(Display::bounds)
+    };
+    let mut targets = Vec::new();
+    for (entity, mut window, unmanaged, pre_launch) in &mut all_windows {
+        if unmanaged {
+            continue;
+        }
+        let home = strip_display(entity);
+        let candidates = home
+            .as_ref()
+            .map_or(display_bounds.as_slice(), std::slice::from_ref);
+        let Some(target) = exit_frame(window.shown_frame(), pre_launch.map(|f| f.0), candidates)
+        else {
+            break;
+        };
+        info!(
+            "exit cleanup: window {} -> origin {:?}, size {:?}",
+            window.id(),
+            target.min,
+            target.size()
+        );
+        let target = window.margins().tracked(target);
+        window.place(target);
+        targets.push((window.id(), window.pid().ok(), target));
+    }
+    settle_exit_frames(&mut all_windows, &window_manager, targets);
 }
 
 /// Some apps, Chromium browsers among them, apply a frame only after the
@@ -146,15 +182,6 @@ fn settle_exit_frames(
     const ROUNDS: usize = 5;
     const WAIT: Duration = Duration::from_millis(60);
     const BUDGET: Duration = Duration::from_secs(1);
-    // `AxApp::finish()` restores `AXEnhancedUserInterface` via one AX write
-    // plus an optional verification read on error, each bounded by
-    // `AX_MESSAGING_TIMEOUT` (250 ms). Reserve bounded grace after retries
-    // stop for both calls plus scheduling slack so responsive apps finish
-    // restoring even if a blocked app exhausted the retry budget (total
-    // worst-case exit cleanup 1.6 s, well under Miri's 3 s stop timeout).
-    const FINISH_GRACE: Duration = crate::manager::app::AX_MESSAGING_TIMEOUT
-        .saturating_mul(2)
-        .saturating_add(Duration::from_millis(100));
 
     let start = Instant::now();
     let retry_deadline = start + BUDGET;

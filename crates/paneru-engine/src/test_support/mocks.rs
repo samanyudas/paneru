@@ -1598,6 +1598,11 @@ impl MockState {
         self.writers.flush(timeout)
     }
 
+    /// Discards queued writes and finishes active writer sinks within `timeout`.
+    pub fn abort_writes(&self, timeout: std::time::Duration) -> bool {
+        self.writers.abort_and_finish(timeout)
+    }
+
     /// Reads where the window server shows windows, which is where their
     /// apps last put them, unless it shows them late.
     pub fn shown_frames(&self) -> impl Fn(&[WinID]) -> Vec<(WinID, IRect)> + use<> {
@@ -2526,6 +2531,14 @@ impl MockState {
                 s.engine_waits.fetch_add(1, Ordering::Relaxed);
             }
             s.flush_writes(timeout)
+        });
+
+        let s = self.clone();
+        wm.expect_abort_window_writes().returning(move |timeout| {
+            if !timeout.is_zero() && !s.abort_writes(std::time::Duration::ZERO) {
+                s.engine_waits.fetch_add(1, Ordering::Relaxed);
+            }
+            s.abort_writes(timeout)
         });
 
         let s = self.clone();

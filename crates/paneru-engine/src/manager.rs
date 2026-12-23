@@ -204,6 +204,7 @@ pub trait WindowManagerApi: Send + Sync {
     /// Waits up to `timeout` for every window move and resize asked for so
     /// far to reach its app. Returns whether all of them did.
     fn flush_window_writes(&self, timeout: Duration) -> bool;
+    fn abort_window_writes(&self, timeout: Duration) -> bool;
 }
 
 #[derive(Deref, DerefMut, Resource)]
@@ -642,6 +643,10 @@ impl WindowManagerApi for WindowManagerOS {
 
     fn flush_window_writes(&self, timeout: Duration) -> bool {
         windows::flush_window_writes(timeout)
+    }
+
+    fn abort_window_writes(&self, timeout: Duration) -> bool {
+        windows::abort_window_writes(timeout)
     }
 
     fn all_window_ids(&self) -> Vec<WinID> {

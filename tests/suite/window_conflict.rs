@@ -218,3 +218,132 @@ fn external_move_and_resize_fight_also_trips_conflict_exit() {
         "move+resize tug-of-war across two windows must trip WindowConflictGuard"
     );
 }
+
+#[test]
+fn single_window_move_only_burst_yields_without_stopping_engine() {
+    let mut harness = TestHarness::new().with_windows(1).with_focused_window(0);
+    harness.advance(Duration::from_millis(200));
+
+    let slot = window_frame(harness.world(), 0);
+    let foreign = IRect::new(slot.min.x + 120, slot.min.y, slot.max.x + 120, slot.max.y);
+
+    // Per #489, a single window's same-display move-only burst gets at most
+    // `FOREIGN_MOVE_ANSWERS` (3) answers and then yields that window instead of
+    // shutting down the whole engine.
+    for _ in 0..6 {
+        harness
+            .mock_state
+            .update_window(0, |window| window.frame = foreign);
+        harness.run(vec![Event::WindowMoved { window_id: 0 }]);
+        harness.advance(Duration::from_millis(60));
+    }
+
+    assert!(
+        !harness
+            .world()
+            .resource::<WindowConflictGuard>()
+            .is_tripped(),
+        "single-window same-display move-only burst must yield per #489 instead of tripping exit 78"
+    );
+    assert!(harness.app.should_exit().is_none());
+}
+
+#[test]
+fn verify_position_placement_retries_do_not_trip_conflict_exit() {
+    let mut harness = TestHarness::new().with_windows(2).with_focused_window(0);
+    harness.advance(Duration::from_millis(200));
+
+    let e0 = find_window_entity(0, harness.world());
+    let e1 = find_window_entity(1, harness.world());
+    let old_0 = IRect::new(100, 20, 500, 768);
+    let old_1 = IRect::new(600, 20, 1000, 768);
+
+    // Simulate two slow apps still reporting their old origins across several
+    // VerifyWindowPosition retries without external WindowMoved fights.
+    harness
+        .world()
+        .entity_mut(e0)
+        .insert(crate::ecs::VerifyWindowPosition::default());
+    harness
+        .world()
+        .entity_mut(e1)
+        .insert(crate::ecs::VerifyWindowPosition::default());
+    for _ in 0..3 {
+        harness
+            .mock_state
+            .update_window(0, |window| window.frame = old_0);
+        harness
+            .mock_state
+            .update_window(1, |window| window.frame = old_1);
+        harness.advance(Duration::from_millis(40));
+    }
+
+    assert!(
+        !harness
+            .world()
+            .resource::<WindowConflictGuard>()
+            .is_tripped(),
+        "ordinary VerifyWindowPosition retries must not trip WindowConflictGuard"
+    );
+}
+
+#[test]
+fn mixed_success_and_conflict_exit_messages_skip_repositioning() {
+    let mut harness = TestHarness::new().with_windows(2).with_focused_window(0);
+    harness.advance(Duration::from_millis(200));
+
+    let competing_frame = IRect::new(TEST_DISPLAY_WIDTH - 10, 40, TEST_DISPLAY_WIDTH + 490, 740);
+    harness
+        .mock_state
+        .update_window(1, |window| window.frame = competing_frame);
+
+    let world = harness.world();
+    world.write_message(AppExit::Success);
+    world.write_message(AppExit::from_code(WINDOW_CONFLICT_EXIT_CODE));
+    world
+        .run_system_once(crate::ecs::systems::cleanup_on_exit)
+        .expect("running cleanup_on_exit");
+
+    let mut after = None;
+    harness
+        .mock_state
+        .update_window(1, |window| after = Some(window.frame));
+    assert_eq!(
+        after,
+        Some(competing_frame),
+        "conflict exit must govern cleanup even when an earlier AppExit::Success arrived in the same frame"
+    );
+}
+
+#[test]
+fn repeated_off_display_stranding_trips_conflict_exit() {
+    let mut harness = TestHarness::new().with_windows(1).with_focused_window(0);
+    harness.advance(Duration::from_millis(200));
+
+    let slot = window_frame(harness.world(), 0);
+    let size = slot.size();
+    let off_display = IRect::new(-2000, -2000, -2000 + size.x, -2000 + size.y);
+
+    for _ in 0..(crate::ecs::conflict::SINGLE_WINDOW_REVERSALS + 2) {
+        harness
+            .mock_state
+            .update_window(0, |window| window.frame = off_display);
+        harness.run(vec![Event::WindowMoved { window_id: 0 }]);
+        harness.advance(Duration::from_millis(100));
+        if harness
+            .world()
+            .resource::<WindowConflictGuard>()
+            .is_tripped()
+        {
+            break;
+        }
+    }
+
+    assert!(
+        harness
+            .world()
+            .resource::<WindowConflictGuard>()
+            .is_tripped(),
+        "repeated off-display stranding must record verifier writes and trip WindowConflictGuard"
+    );
+}

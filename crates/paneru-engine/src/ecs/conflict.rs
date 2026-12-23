@@ -40,9 +40,18 @@ const SIZE_ONLY_ORIGIN_TOLERANCE_PX: i32 = 8;
 pub const MULTI_WINDOW_MIN_WINDOWS: usize = 2;
 pub const MULTI_WINDOW_REVERSALS_EACH: usize = 2;
 
-/// Single-window tug-of-war: sustained back-and-forth reversals within
-/// [`CONFLICT_WINDOW`] even when only one window is open.
-pub const SINGLE_WINDOW_REVERSALS: usize = 8;
+/// Single-window tug-of-war: consecutive back-and-forth reversals on one window
+/// arriving within [`SINGLE_WINDOW_STREAK_GAP`] of each other. Set above the
+/// `#489` per-window yield cap (`FOREIGN_MOVE_ANSWERS` = 3 answers, up to 4
+/// move-only reversals) so same-display move-only bursts yield that window
+/// without stopping the engine, while unbounded single-window fights (such as
+/// repeated move+resize or off-display stranding) still trip exit `78`.
+pub const SINGLE_WINDOW_REVERSALS: usize = 6;
+
+/// Maximum gap between consecutive single-window reversals before the streak
+/// resets. Matches `FOREIGN_MOVE_FIGHT` (1 s) so independent manual snapping
+/// shortcuts spaced over a second apart never trip the guard.
+pub const SINGLE_WINDOW_STREAK_GAP: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug)]
 struct RecentWrite {
@@ -184,8 +193,24 @@ impl WindowConflictGuard {
         });
 
         let mut per_window: EntityHashMap<usize> = EntityHashMap::default();
+        let mut streaks: EntityHashMap<(Duration, usize)> = EntityHashMap::default();
+        let mut max_single_window_streak = 0usize;
         for sample in &self.samples {
             *per_window.entry(sample.entity).or_insert(0) += 1;
+            if !sample.macos_tile_hold {
+                let entry = streaks
+                    .entry(sample.entity)
+                    .and_modify(|(prev, count)| {
+                        if sample.at.saturating_sub(*prev) <= SINGLE_WINDOW_STREAK_GAP {
+                            *count += 1;
+                        } else {
+                            *count = 1;
+                        }
+                        *prev = sample.at;
+                    })
+                    .or_insert((sample.at, 1));
+                max_single_window_streak = max_single_window_streak.max(entry.1);
+            }
         }
 
         let repeated_windows = per_window
@@ -193,14 +218,9 @@ impl WindowConflictGuard {
             .filter(|count| **count >= MULTI_WINDOW_REVERSALS_EACH)
             .count();
         let total = self.samples.len();
-        let non_tile_hold_total = self
-            .samples
-            .iter()
-            .filter(|sample| !sample.macos_tile_hold)
-            .count();
 
         if repeated_windows >= MULTI_WINDOW_MIN_WINDOWS
-            || non_tile_hold_total >= SINGLE_WINDOW_REVERSALS
+            || max_single_window_streak >= SINGLE_WINDOW_REVERSALS
         {
             self.tripped = true;
             let mut window_ids: Vec<WinID> = self.samples.iter().map(|s| s.window_id).collect();
@@ -209,6 +229,7 @@ impl WindowConflictGuard {
             warn!(
                 total_reversals = total,
                 repeated_windows,
+                max_single_window_streak,
                 ?window_ids,
                 exit_code = WINDOW_CONFLICT_EXIT_CODE,
                 "external window conflict detected; stopping engine to yield control"
@@ -241,6 +262,12 @@ pub fn note_conflict_transitions(
     if suppress {
         conflict.suppress_until(time.elapsed() + TRANSITION_GRACE);
     }
+}
+
+/// Run condition that returns `true` once [`WindowConflictGuard`] has tripped.
+#[must_use]
+pub fn conflict_tripped(conflict: Option<Res<WindowConflictGuard>>) -> bool {
+    conflict.is_some_and(|guard| guard.is_tripped())
 }
 
 /// Writes the dedicated conflict exit status when the circuit breaker trips.
@@ -280,17 +307,16 @@ mod tests {
     }
 
     #[test]
-    fn single_pass_displacement_across_three_windows_does_not_trip_without_repeat() {
+    fn eight_window_one_shot_wave_does_not_trip() {
         let mut guard = WindowConflictGuard::default();
         let t1 = Duration::from_millis(250);
-        for i in 1..=3 {
+        for i in 1..=8 {
             let e = entity(i);
-            let x = i32::try_from(i).expect("small") * 300;
+            let id = i32::try_from(i).expect("small");
+            let x = id * 300;
             guard.record_write(e, IRect::new(x, 0, x + 300, 800));
+            assert!(!guard.observe_frame(e, id, IRect::new(x + 100, 0, x + 400, 800), t1));
         }
-        assert!(!guard.observe_frame(entity(1), 1, IRect::new(0, 0, 300, 800), t1));
-        assert!(!guard.observe_frame(entity(2), 2, IRect::new(100, 0, 400, 800), t1));
-        assert!(!guard.observe_frame(entity(3), 3, IRect::new(200, 0, 500, 800), t1));
         assert!(!guard.is_tripped());
     }
 
@@ -309,6 +335,21 @@ mod tests {
             assert_eq!(tripped, round + 1 == SINGLE_WINDOW_REVERSALS);
         }
         assert!(guard.is_tripped());
+    }
+
+    #[test]
+    fn spaced_single_window_snaps_over_one_second_apart_do_not_trip() {
+        let mut guard = WindowConflictGuard::default();
+        let a = entity(1);
+        let slot = IRect::new(0, 0, 500, 800);
+        let foreign = IRect::new(200, 0, 700, 800);
+
+        for round in 0..5u64 {
+            let t = Duration::from_millis(round * 1100 + 100);
+            guard.record_write(a, slot);
+            assert!(!guard.observe_frame(a, 10, foreign, t));
+        }
+        assert!(!guard.is_tripped());
     }
 
     #[test]
