@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use bevy::app::AppExit;
@@ -13,9 +14,9 @@ use tracing::{info, warn};
 use crate::ecs::drag::DragOverlayHandle;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{PreLaunchFrame, Unmanaged};
-use crate::manager::{Display, Window, WindowManager};
+use crate::manager::{Display, WINDOW_CONFLICT_EXIT_CODE, Window, WindowManager};
 use crate::overlay::OverlayManager;
-use crate::platform::{Pid, WinID};
+use crate::platform::{Pid, PlatformCallbacks, WinID};
 
 type ExitWindow = (
     Entity,
@@ -26,6 +27,7 @@ type ExitWindow = (
 
 #[derive(SystemParam)]
 pub struct ExitOverlays<'w> {
+    platform: Option<NonSendMut<'w, Pin<Box<PlatformCallbacks>>>>,
     overlay_mgr: Option<NonSendMut<'w, OverlayManager>>,
     drag_overlay: Option<NonSendMut<'w, DragOverlayHandle>>,
     covers: Option<NonSendMut<'w, crate::ecs::strip_cover::CoverScreenHandle>>,
@@ -45,7 +47,10 @@ pub fn cleanup_on_exit(
     mut overlays: ExitOverlays,
     mut dim_state: Option<ResMut<crate::ecs::focus::WindowDimState>>,
 ) {
-    for _ in exit_events.read() {
+    for exit in exit_events.read() {
+        if let Some(ref mut platform) = overlays.platform {
+            platform.disable_input_tap();
+        }
         if let Some(ref mut covers) = overlays.covers {
             for display in covers.0.shown() {
                 covers.0.hide(display);
@@ -75,6 +80,11 @@ pub fn cleanup_on_exit(
 
         if let Some(ref mut overlay_mgr) = overlays.overlay_mgr {
             overlay_mgr.remove_all();
+        }
+
+        if *exit == AppExit::from_code(WINDOW_CONFLICT_EXIT_CODE) {
+            info!("exit cleanup: external window conflict; skipping window placement");
+            continue;
         }
 
         if !window_manager.accessibility_trusted() {

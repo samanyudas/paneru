@@ -1,0 +1,376 @@
+use std::time::Duration;
+
+use bevy::app::AppExit;
+use bevy::ecs::entity::{Entity, EntityHashMap};
+use bevy::ecs::message::{MessageReader, MessageWriter};
+use bevy::ecs::resource::Resource;
+use bevy::ecs::system::{Res, ResMut};
+use bevy::math::IRect;
+use bevy::time::Time;
+use tracing::warn;
+
+use crate::events::Event;
+use crate::manager::WINDOW_CONFLICT_EXIT_CODE;
+use crate::platform::WinID;
+
+/// Rolling window over which write reversals accumulate toward a circuit break.
+/// Wide enough to span a `TILE_RESTORE_HOLD` (1 s) round-trip during move+resize fights.
+pub const CONFLICT_WINDOW: Duration = Duration::from_secs(4);
+
+/// Grace period after display reconfiguration, Space changes, or system wake,
+/// when macOS legitimately relocates windows across displays.
+pub const TRANSITION_GRACE: Duration = Duration::from_secs(2);
+
+/// Minimum origin displacement (points) that counts as an external move off
+/// the engine's written slot. Ignores sub-pixel rounding and minor jitter.
+pub const POS_CONFLICT_MIN_PX: i32 = 24;
+
+/// Minimum size displacement (points) that counts as a repeated resize fight.
+/// Chosen above typical terminal character-cell rounding.
+pub const SIZE_CONFLICT_MIN_PX: i32 = 48;
+
+/// Origin tolerance below which a mismatch is treated as size-only clamping
+/// (for example a window clamping to its minimum width or character grid).
+const SIZE_ONLY_ORIGIN_TOLERANCE_PX: i32 = 8;
+
+/// Multi-window tug-of-war: two distinct windows each reversed at least twice
+/// within [`CONFLICT_WINDOW`].
+pub const MULTI_WINDOW_MIN_WINDOWS: usize = 2;
+pub const MULTI_WINDOW_REVERSALS_EACH: usize = 2;
+
+/// Multi-window sweep: three distinct windows position-displaced off their
+/// written slots within [`CONFLICT_WINDOW`].
+pub const SWEEP_MIN_WINDOWS: usize = 3;
+
+/// Single-window tug-of-war: sustained back-and-forth reversals within
+/// [`CONFLICT_WINDOW`] even when only one window is open.
+pub const SINGLE_WINDOW_REVERSALS: usize = 8;
+
+#[derive(Clone, Copy, Debug)]
+struct RecentWrite {
+    target: IRect,
+    observed_mismatch: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ConflictSample {
+    entity: Entity,
+    window_id: WinID,
+    at: Duration,
+    pos_delta: i32,
+    macos_tile_hold: bool,
+}
+
+/// Circuit breaker that detects another process repeatedly overriding Miri's
+/// tiled window writes and yields cleanly instead of locking the desktop in a
+/// cross-process Accessibility loop.
+#[derive(Default, Resource, Debug)]
+pub struct WindowConflictGuard {
+    suppressed_until: Duration,
+    last_writes: EntityHashMap<RecentWrite>,
+    recent_mismatches: EntityHashMap<Duration>,
+    samples: Vec<ConflictSample>,
+    tripped: bool,
+}
+
+impl WindowConflictGuard {
+    /// Suppresses conflict detection until `until` and discards earlier writes
+    /// so post-transition frames are not compared against pre-transition slots.
+    pub fn suppress_until(&mut self, until: Duration) {
+        if until > self.suppressed_until {
+            self.suppressed_until = until;
+        }
+        self.last_writes.clear();
+        self.recent_mismatches.clear();
+        self.samples.clear();
+    }
+
+    #[must_use]
+    pub fn is_suppressed(&self, now: Duration) -> bool {
+        now < self.suppressed_until
+    }
+
+    #[must_use]
+    pub fn is_tripped(&self) -> bool {
+        self.tripped
+    }
+
+    /// Clears tracked write state for `entity` after user-driven drag/resize or
+    /// adopting an external frame so later observations do not compare against a stale slot.
+    pub fn clear_write(&mut self, entity: Entity) {
+        self.last_writes.remove(&entity);
+    }
+
+    /// Records a committed AX write to tiled `entity`.
+    pub fn record_write(&mut self, entity: Entity, target: IRect) {
+        if self.tripped {
+            return;
+        }
+        // Keep the map bounded even across long sessions with many closed windows.
+        if self.last_writes.len() >= 256 && !self.last_writes.contains_key(&entity) {
+            self.last_writes.clear();
+        }
+        self.last_writes.insert(
+            entity,
+            RecentWrite {
+                target,
+                observed_mismatch: false,
+            },
+        );
+    }
+
+    /// Evaluates a settled observed frame for tiled `entity` when no user
+    /// gesture, engine animation, or display transition is active.
+    ///
+    /// Returns `true` on the sample that trips the circuit breaker.
+    pub fn observe_frame(
+        &mut self,
+        entity: Entity,
+        window_id: WinID,
+        observed: IRect,
+        now: Duration,
+    ) -> bool {
+        self.observe_frame_with_context(entity, window_id, observed, now, false)
+    }
+
+    /// Variant of [`Self::observe_frame`] that records whether `observed`
+    /// arrived during a macOS native tile-restore hold on `entity`. Multi-window
+    /// conflicts still trip normally; single-window macOS tile-hold animations
+    /// do not trip the single-window threshold because `TilingRestore` bounds
+    /// them directly.
+    pub fn observe_frame_with_context(
+        &mut self,
+        entity: Entity,
+        window_id: WinID,
+        observed: IRect,
+        now: Duration,
+        macos_tile_hold: bool,
+    ) -> bool {
+        if self.tripped || self.is_suppressed(now) {
+            return false;
+        }
+        let Some(write) = self.last_writes.get_mut(&entity) else {
+            return false;
+        };
+        if write.observed_mismatch {
+            return false;
+        }
+
+        let pos_delta = (observed.min - write.target.min).abs().max_element();
+        let size_delta = (observed.size() - write.target.size()).abs().max_element();
+        if pos_delta < POS_CONFLICT_MIN_PX && size_delta < SIZE_CONFLICT_MIN_PX {
+            return false;
+        }
+
+        // Mark this write as already observed so duplicate AX notifications
+        // from one external move never inflate the reversal count.
+        write.observed_mismatch = true;
+
+        self.recent_mismatches
+            .retain(|_, &mut at| now.saturating_sub(at) <= CONFLICT_WINDOW);
+        let had_prior_mismatch = self.recent_mismatches.insert(entity, now).is_some();
+
+        // A first-time size-only clamp (origin unchanged, e.g. terminal grid
+        // rounding or minimum window width) is normal app behavior. Count it
+        // only if the window keeps disagreeing after a subsequent engine write.
+        if pos_delta <= SIZE_ONLY_ORIGIN_TOLERANCE_PX && !had_prior_mismatch {
+            return false;
+        }
+
+        self.samples
+            .retain(|sample| now.saturating_sub(sample.at) <= CONFLICT_WINDOW);
+        self.samples.push(ConflictSample {
+            entity,
+            window_id,
+            at: now,
+            pos_delta,
+            macos_tile_hold,
+        });
+
+        let mut per_window: EntityHashMap<(usize, bool)> = EntityHashMap::default();
+        for sample in &self.samples {
+            let entry = per_window.entry(sample.entity).or_insert((0, false));
+            entry.0 += 1;
+            entry.1 |= sample.pos_delta >= POS_CONFLICT_MIN_PX;
+        }
+
+        let repeated_windows = per_window
+            .values()
+            .filter(|(count, _)| *count >= MULTI_WINDOW_REVERSALS_EACH)
+            .count();
+        let displaced_windows = per_window
+            .values()
+            .filter(|(_, displaced)| *displaced)
+            .count();
+        let total = self.samples.len();
+        let non_tile_hold_total = self
+            .samples
+            .iter()
+            .filter(|sample| !sample.macos_tile_hold)
+            .count();
+
+        if repeated_windows >= MULTI_WINDOW_MIN_WINDOWS
+            || displaced_windows >= SWEEP_MIN_WINDOWS
+            || non_tile_hold_total >= SINGLE_WINDOW_REVERSALS
+        {
+            self.tripped = true;
+            let mut window_ids: Vec<WinID> = self.samples.iter().map(|s| s.window_id).collect();
+            window_ids.sort_unstable();
+            window_ids.dedup();
+            warn!(
+                total_reversals = total,
+                repeated_windows,
+                displaced_windows,
+                ?window_ids,
+                exit_code = WINDOW_CONFLICT_EXIT_CODE,
+                "external window conflict detected; stopping engine to yield control"
+            );
+            return true;
+        }
+
+        false
+    }
+}
+
+/// Suppresses window-conflict counting across macOS display changes, Space
+/// switches, and system wake events.
+pub fn note_conflict_transitions(
+    mut events: MessageReader<Event>,
+    mut conflict: ResMut<WindowConflictGuard>,
+    time: Res<Time>,
+) {
+    let suppress = events.read().any(|event| {
+        matches!(
+            event,
+            Event::DisplayAdded { .. }
+                | Event::DisplayRemoved { .. }
+                | Event::DisplayMoved { .. }
+                | Event::DisplayChanged
+                | Event::SpaceChanged
+                | Event::SystemWoke { .. }
+        )
+    });
+    if suppress {
+        conflict.suppress_until(time.elapsed() + TRANSITION_GRACE);
+    }
+}
+
+/// Writes the dedicated conflict exit status when the circuit breaker trips.
+pub fn write_conflict_exit(exit: &mut MessageWriter<AppExit>) {
+    exit.write(AppExit::from_code(WINDOW_CONFLICT_EXIT_CODE));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entity(index: u32) -> Entity {
+        Entity::from_raw_u32(index).expect("non-zero test entity")
+    }
+
+    #[test]
+    fn multi_window_repeated_reversals_trip_guard() {
+        let mut guard = WindowConflictGuard::default();
+        let a = entity(1);
+        let b = entity(2);
+        let slot_a = IRect::new(0, 0, 500, 800);
+        let slot_b = IRect::new(500, 0, 1000, 800);
+        let foreign_a = IRect::new(100, 0, 600, 800);
+        let foreign_b = IRect::new(600, 0, 1100, 800);
+
+        guard.record_write(a, slot_a);
+        guard.record_write(b, slot_b);
+        assert!(!guard.observe_frame(a, 10, foreign_a, Duration::from_millis(200)));
+        assert!(!guard.observe_frame(b, 20, foreign_b, Duration::from_millis(200)));
+
+        // Second round of writes + reversals across both windows trips.
+        guard.record_write(a, slot_a);
+        guard.record_write(b, slot_b);
+        assert!(!guard.observe_frame(a, 10, foreign_a, Duration::from_millis(400)));
+        assert!(guard.observe_frame(b, 20, foreign_b, Duration::from_millis(400)));
+        assert!(guard.is_tripped());
+    }
+
+    #[test]
+    fn three_window_position_sweep_trips_immediately() {
+        let mut guard = WindowConflictGuard::default();
+        let t1 = Duration::from_millis(250);
+        for i in 1..=3 {
+            let e = entity(i);
+            let x = i32::try_from(i).expect("small") * 300;
+            guard.record_write(e, IRect::new(x, 0, x + 300, 800));
+        }
+        assert!(!guard.observe_frame(entity(1), 1, IRect::new(0, 0, 300, 800), t1));
+        assert!(!guard.observe_frame(entity(2), 2, IRect::new(100, 0, 400, 800), t1));
+        assert!(guard.observe_frame(entity(3), 3, IRect::new(200, 0, 500, 800), t1));
+        assert!(guard.is_tripped());
+    }
+
+    #[test]
+    fn single_window_sustained_ping_pong_trips_at_threshold() {
+        let mut guard = WindowConflictGuard::default();
+        let a = entity(1);
+        let slot = IRect::new(0, 0, 500, 800);
+        let foreign = IRect::new(200, 0, 700, 800);
+
+        for round in 0..SINGLE_WINDOW_REVERSALS {
+            let t_write = Duration::from_millis(u64::try_from(round).expect("small") * 200);
+            let t_obs = t_write + Duration::from_millis(80);
+            guard.record_write(a, slot);
+            let tripped = guard.observe_frame(a, 10, foreign, t_obs);
+            assert_eq!(tripped, round + 1 == SINGLE_WINDOW_REVERSALS);
+        }
+        assert!(guard.is_tripped());
+    }
+
+    #[test]
+    fn duplicate_notifications_for_one_write_count_once() {
+        let mut guard = WindowConflictGuard::default();
+        let a = entity(1);
+        let slot = IRect::new(0, 0, 500, 800);
+        let foreign = IRect::new(200, 0, 700, 800);
+
+        guard.record_write(a, slot);
+        for i in 0..20 {
+            let t = Duration::from_millis(150 + i * 10);
+            assert!(!guard.observe_frame(a, 10, foreign, t));
+        }
+        assert!(!guard.is_tripped());
+    }
+
+    #[test]
+    fn first_time_size_only_clamp_across_multiple_windows_does_not_trip() {
+        let mut guard = WindowConflictGuard::default();
+        let t1 = Duration::from_millis(200);
+        for i in 1..=4 {
+            let e = entity(i);
+            let id = i32::try_from(i).expect("small");
+            let x = id * 400;
+            guard.record_write(e, IRect::new(x, 0, x + 400, 800));
+            // Origin unchanged; window clamped its width/height once.
+            assert!(!guard.observe_frame(e, id, IRect::new(x, 0, x + 520, 740), t1));
+        }
+        assert!(!guard.is_tripped());
+    }
+
+    #[test]
+    fn transition_grace_suppresses_and_clears_earlier_writes() {
+        let mut guard = WindowConflictGuard::default();
+        let t0 = Duration::from_millis(100);
+        for i in 1..=3 {
+            let e = entity(i);
+            guard.record_write(e, IRect::new(0, 0, 400, 800));
+        }
+        guard.suppress_until(t0 + TRANSITION_GRACE);
+        for i in 1..=3 {
+            let id = i32::try_from(i).expect("small");
+            assert!(!guard.observe_frame(
+                entity(i),
+                id,
+                IRect::new(300, 0, 700, 800),
+                t0 + Duration::from_millis(500),
+            ));
+        }
+        assert!(!guard.is_tripped());
+    }
+}

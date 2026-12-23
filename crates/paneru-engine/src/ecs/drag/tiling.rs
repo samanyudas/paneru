@@ -660,6 +660,17 @@ impl TilingRestore<'_, '_> {
         self.gesture.resizes(entity, self.time.elapsed())
     }
 
+    /// Whether `entity` is in an active macOS tile-restore hold and `frame`
+    /// matches a macOS native half/quarter/fill tile rectangle.
+    pub fn is_macos_tile_hold(&self, entity: Entity, frame: IRect, margins: Margins) -> bool {
+        self.presented
+            .get(entity)
+            .is_ok_and(|(.., start)| start.is_some_and(NativeResizeStart::restores_tile))
+            && self.displays.iter().any(|(display, dock)| {
+                is_macos_tile(margins.shown(frame), display.visible_bounds(dock))
+            })
+    }
+
     /// Whether a title-bar press or drag holds `entity`, itself or as a
     /// native tab of the window it holds. `strip` is the strip that holds
     /// `entity`.

@@ -46,6 +46,7 @@ use crate::manager::{
 use crate::overlay::{DragOverlay, FlashMessageManager, OverlayManager};
 use crate::platform::{Modifiers, PlatformCallbacks, WinID, WorkspaceId};
 
+pub mod conflict;
 pub mod display;
 mod display_homes;
 pub(crate) mod display_rules;
@@ -257,6 +258,9 @@ fn register_update_systems(app: &mut bevy::app::App) {
     app.add_systems(
         Update,
         (
+            conflict::note_conflict_transitions
+                .run_if(on_message::<Event>)
+                .before(systems::window_frame_update),
             systems::window_frame_update.run_if(
                 on_message::<Event>
                     .or_else(any_with_component::<crate::ecs::drag::NativeResizeStart>)
@@ -376,6 +380,7 @@ fn register_post_update_systems(app: &mut bevy::app::App) {
 /// * `app` - The Bevy application to register the systems with.
 pub fn register_systems(app: &mut bevy::app::App) {
     native_membership::register(app);
+    app.init_resource::<conflict::WindowConflictGuard>();
     app.init_resource::<pacing::SlideHolds>();
     app.init_resource::<systems::AnimationStep>();
     shared_edge::register(app);

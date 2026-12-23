@@ -1,11 +1,12 @@
 use std::task::Poll;
 use std::time::Duration;
 
+use bevy::app::AppExit;
 use bevy::ecs::change_detection::{DetectChanges, DetectChangesMut, Mut};
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
-use bevy::ecs::message::MessageReader;
+use bevy::ecs::message::{MessageReader, MessageWriter};
 use bevy::ecs::query::{Has, Or, With, Without};
 use bevy::ecs::system::{Commands, Query, Res, ResMut, SystemParam};
 use bevy::math::IRect;
@@ -13,6 +14,7 @@ use bevy::time::Time;
 use tracing::{Level, debug, instrument};
 
 use crate::config::Config;
+use crate::ecs::conflict::{WindowConflictGuard, write_conflict_exit};
 use crate::ecs::display::DisplayReconcileState;
 use crate::ecs::drag::{DragState, NativeFrame, NativeResizeStart, TilingRestore, tiled_in};
 use crate::ecs::layout::{Column, ColumnWidthSource, LayoutStrip, RestoreTo};
@@ -160,6 +162,8 @@ pub struct FrameUpdateEnv<'w, 's> {
     native: ResMut<'w, NativeMembership>,
     answers: Query<'w, 's, &'static mut ForeignMoveAnswers>,
     presented: Query<'w, 's, (&'static PresentedOrigin, Has<Slide>)>,
+    conflict: Option<ResMut<'w, WindowConflictGuard>>,
+    exit: MessageWriter<'w, AppExit>,
     time: Res<'w, Time>,
 }
 
@@ -197,12 +201,26 @@ pub fn window_frame_update(
     mut env: FrameUpdateEnv,
     mut commands: Commands,
 ) {
+    if env
+        .conflict
+        .as_deref()
+        .is_some_and(WindowConflictGuard::is_tripped)
+    {
+        return;
+    }
     let swiping = swipes.iter().any(|scrolling| scrolling.is_user_swiping);
     let (notified, fresh) =
         collect_notified_windows(swiping, &mut messages, &windows, &rechecks, &mut env.native);
 
     let mut refusals = RefusalBatch::default();
     for (entity, moved, resized) in notified {
+        if env
+            .conflict
+            .as_deref()
+            .is_some_and(WindowConflictGuard::is_tripped)
+        {
+            break;
+        }
         process_notified_window(
             entity,
             FrameChange { moved, resized },
@@ -340,15 +358,7 @@ fn process_notified_window(
     if window.write_pending()
         || (tiled && env.display_reconcile.is_settling() && !env.tiling.user_resizes(entity))
     {
-        if (change.moved || change.resized)
-            && let Ok(mut entity_commands) = commands.get_entity(entity)
-        {
-            entity_commands.try_insert(DeferredFrameRead {
-                moved: change.moved,
-                resized: change.resized,
-                asked: false,
-            });
-        }
+        defer_frame_read(entity, change, commands);
         return;
     }
     let queued_resize = refusals.queued_resize(entity);
@@ -367,6 +377,16 @@ fn process_notified_window(
     ) else {
         return;
     };
+    if check_window_conflict(
+        entity,
+        window.id(),
+        new_frame,
+        window.margins(),
+        tiled && !swiping && !repositioning && resize.is_none(),
+        env,
+    ) {
+        return;
+    }
     let engine = resize.is_some() || verifying || queued_resize.is_some();
     let managed = IRect::from_corners(position.0, position.0 + bounds.0);
     let outcome = if !tiled {
@@ -400,6 +420,53 @@ fn process_notified_window(
         strip_space,
     };
     apply_frame_outcome(outcome, obs, (windows, workspaces, refusals), env, commands);
+}
+
+fn defer_frame_read(entity: Entity, change: FrameChange, commands: &mut Commands) {
+    if (change.moved || change.resized)
+        && let Ok(mut entity_commands) = commands.get_entity(entity)
+    {
+        entity_commands.try_insert(DeferredFrameRead {
+            moved: change.moved,
+            resized: change.resized,
+            asked: false,
+        });
+    }
+}
+
+fn check_window_conflict(
+    entity: Entity,
+    window_id: crate::platform::WinID,
+    new_frame: IRect,
+    margins: crate::manager::Margins,
+    eligible: bool,
+    env: &mut FrameUpdateEnv,
+) -> bool {
+    let user_interacting = *env.drag != DragState::Idle
+        || env.window_manager.left_button_down()
+        || env.tiling.user_resizes(entity);
+    if user_interacting {
+        if let Some(ref mut conflict) = env.conflict {
+            conflict.clear_write(entity);
+        }
+        return false;
+    }
+    let macos_tile_hold = env.tiling.is_macos_tile_hold(entity, new_frame, margins);
+    if eligible
+        && !env.display_reconcile.is_settling()
+        && let Some(ref mut conflict) = env.conflict
+        && conflict.observe_frame_with_context(
+            entity,
+            window_id,
+            new_frame,
+            env.time.elapsed(),
+            macos_tile_hold,
+        )
+    {
+        write_conflict_exit(&mut env.exit);
+        return true;
+    }
+    false
 }
 
 fn poll_window_frame(
