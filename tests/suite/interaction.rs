@@ -3868,8 +3868,12 @@ fn deferred_focus_question_from_back_frame_does_not_overwrite_back_or_swallow_fr
     assert!(harness.mock_state.flush_writes(Duration::from_secs(2)));
     assert_focused!(harness.world(), 1);
     harness.mock_state.focus_window(3);
-    harness.advance(Duration::from_millis(200));
-    assert!(harness.mock_state.flush_writes(Duration::from_secs(2)));
+    // An app that answers late is asked twice: its answer to the front switch
+    // reports the focus again, which replaces the first question.
+    for _ in 0..2 {
+        harness.advance(Duration::from_millis(200));
+        assert!(harness.mock_state.flush_writes(Duration::from_secs(2)));
+    }
     harness.advance(Duration::from_millis(100));
     assert_focused!(harness.world(), 3);
 
