@@ -1525,17 +1525,11 @@ pub fn check_separate_spaces() -> bool {
     }
 }
 
-/// `ConfigHandler` is an implementation of `notify::EventHandler` that reloads the application configuration
-/// when the configuration file changes. It also dispatches a `ConfigRefresh` event.
+/// Sends every file system event of the watched configuration files on as a
+/// `ConfigRefresh` event. The engine decides which ones call for a reload.
 struct ConfigHandler(EventSender);
 
 impl notify::EventHandler for ConfigHandler {
-    /// Handles file system events for the configuration file. When the content changes, it reloads the configuration.
-    /// Specifically, it responds to `ModifyKind::Data(DataChange::Content)` events.
-    ///
-    /// # Arguments
-    ///
-    /// * `event` - The result of a file system event.
     fn handle_event(&mut self, event: notify::Result<notify::Event>) {
         if let Ok(event) = event {
             _ = self.0.send(Event::ConfigRefresh(event)).inspect_err(|err| {
