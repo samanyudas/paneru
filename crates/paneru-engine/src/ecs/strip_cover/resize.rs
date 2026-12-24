@@ -474,10 +474,17 @@ pub(super) fn drop_stale_stack_turns(
 
 /// The window each full-height stack of `strip` shows in front under its
 /// cover: those the stacks turned to `before`, which keep their rows while
-/// something else moves, and the one `turn` turns its stack to now.
-fn turned_stacks(strip: &LayoutStrip, before: &[Entity], turn: Option<&StackTurn>) -> Vec<Entity> {
+/// something else moves. A stack that turned goes on to the window `turn`
+/// turns it to now, or else to the one that has `focus`, however it got it.
+fn turned_stacks(
+    strip: &LayoutStrip,
+    before: &[Entity],
+    turn: Option<&StackTurn>,
+    focus: Option<Entity>,
+) -> Vec<Entity> {
     let column = |window| strip.index_of(window).ok();
-    let now = turn.map(|turn| turn.to);
+    let turned = |window: &Entity| before.iter().any(|&front| column(front) == column(*window));
+    let now = turn.map(|turn| turn.to).or_else(|| focus.filter(turned));
     before
         .iter()
         .copied()
@@ -1210,13 +1217,14 @@ pub(super) fn cover_resizes(
             continue;
         };
         let turns_layout = env.head_stack_layout(&mut row);
-        let turns_rows = turns_layout || maximize_target.is_some() || stack_turn.is_some();
+        let before = morph.as_ref().map_or(&[][..], |morph| &morph.turned_to);
         let turned_to = if turns_layout {
             Vec::new()
         } else {
-            let before = morph.as_ref().map_or(&[][..], |morph| &morph.turned_to);
-            turned_stacks(strip, before, stack_turn)
+            let focus = row.iter().find(|window| window.focused);
+            turned_stacks(strip, before, stack_turn, focus.map(|window| window.entity))
         };
+        let turns_rows = turns_layout || maximize_target.is_some() || turned_to != before;
         let row_step = display.visible_bounds(dock).height();
         let duration = if turns_layout {
             ease::layout_duration(&env.config).min(LONGEST_SLIDE)

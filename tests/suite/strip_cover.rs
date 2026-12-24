@@ -2465,6 +2465,32 @@ fn a_newer_focus_change_cancels_the_turn_of_a_stack() {
     }
 }
 
+/// A stack whose focus goes to another of its windows while it turns, as with
+/// the app's own shortcut, turns on to that window under the same cover.
+#[test]
+fn a_turning_stack_follows_the_focus_to_another_of_its_windows() {
+    let (mut harness, log) = three_in_one_stack();
+    let shown = log.borrow().shown.len();
+    let place = window_frame(harness.world(), 2);
+
+    send(&mut harness, focus(Direction::South));
+    harness.advance(ONE_FRAME * 3);
+    assert_focused!(harness.world(), 1);
+    let morphs = log.borrow().morphs.len();
+    harness.mock_state.raise_window(2);
+    harness.mock_state.focus_window(2);
+    harness.advance(ONE_FRAME * 3);
+    assert_focused!(harness.world(), 2);
+    assert_eq!(log.borrow().shown.len(), shown + 1, "the same cover");
+    assert_eq!(log.borrow().morphs.len(), morphs + 1, "the stack turns on");
+    let (from, to) = morph_of(&log, morphs, 2);
+    assert!(from.min.y > place.min.y, "from below: {from:?}");
+    assert_eq!(to, place);
+    harness.advance(Duration::from_millis(330));
+    assert!(!morphed(harness.world()), "it lands without a wait");
+    assert_focused!(harness.world(), 2);
+}
+
 /// The cover also waits for the window it shows in front of a stack once
 /// another column has the focus.
 #[test]
