@@ -153,6 +153,13 @@ fn toggle_focused_window_managed(env: &mut ManageWindowEnv, commands: &mut Comma
         );
         return;
     }
+    if window.is_full_screen() {
+        debug!(
+            "not toggling window {}: window is in native full screen",
+            window.id()
+        );
+        return;
+    }
     // The engine's focus lags behind macOS while a newly focused window is
     // not managed yet. Toggling then would float a window the user is not
     // looking at, so only the window macOS has focused is toggled.

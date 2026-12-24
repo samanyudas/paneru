@@ -599,6 +599,7 @@ fn live_spaces(world: &mut World) -> Vec<(WorkspaceId, Entity)> {
 }
 
 fn reconcile(world: &mut World) {
+    let mut found: Vec<Window> = Vec::new();
     world.resource_scope(|world, mut native: Mut<NativeMembership>| {
         let held = world.resource::<DragState>().held_window();
         if native.held.as_ref().map(|held| held.window) != held {
@@ -655,7 +656,14 @@ fn reconcile(world: &mut World) {
                 .windows_in_workspace(space)
             {
                 Ok(ids) => {
-                    let unresolved = discover_unresolved(world, &ids, &mut native.ignored, now);
+                    let fresh = discover_unresolved(world, &ids, &mut native.ignored, now);
+                    let unresolved = !fresh.is_empty();
+                    // A window on every Space is listed for each of them.
+                    for window in fresh {
+                        if !found.iter().any(|known| known.id() == window.id()) {
+                            found.push(window);
+                        }
+                    }
                     let held =
                         reconcile_space(world, &mut native, space, display, &ids, dirty.topology);
                     if unresolved {
@@ -674,18 +682,22 @@ fn reconcile(world: &mut World) {
             native.dirty.insert(space, dirty);
         }
     });
+    // A window's own observers use `NativeMembership`, which the world does
+    // not hold inside the scope.
+    if !found.is_empty() {
+        world.trigger(SpawnWindowTrigger(found));
+    }
 }
 
-/// Asks the apps for the listed windows the engine does not know, and spawns
+/// Asks the apps for the listed windows the engine does not know, and returns
 /// the ones they resolve. A closed window can come back only through its own
 /// app, so when every unknown window closed, only their apps are asked.
-/// Returns whether any spawned, so the space is read again once they exist.
 fn discover_unresolved(
     world: &mut World,
     ids: &[WinID],
     ignored: &mut HashMap<WinID, IgnoredWindow>,
     now: Duration,
-) -> bool {
+) -> Vec<Window> {
     let known: HashSet<_> = world
         .query::<&Window>()
         .iter(world)
@@ -702,7 +714,7 @@ fn discover_unresolved(
         })
         .collect();
     if unresolved.is_empty() {
-        return false;
+        return Vec::new();
     }
     let closed_apps: Option<HashSet<Entity>> = unresolved
         .iter()
@@ -743,14 +755,10 @@ fn discover_unresolved(
                 .is_none_or(|closed| !window.is_current_element(&closed.element))
         })
         .collect();
-    if fresh.is_empty() {
-        return false;
-    }
     for window in &fresh {
         ignored.remove(&window.id());
     }
-    world.trigger(SpawnWindowTrigger(fresh));
-    true
+    fresh
 }
 
 fn stripless(world: &mut World, member: Entity) -> bool {

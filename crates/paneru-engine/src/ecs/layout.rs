@@ -38,8 +38,8 @@ pub use self::placement::{
 };
 pub(crate) use self::placement::{
     DisplayViewports, RemovableStrips, anchored_origin, clamp_origin_to_viewport,
-    ensure_visible_in_strip, is_mostly_visible, origin_exposing, position_layout_strips,
-    shift_origin_after_left_removal, strip_content_range, strip_signature,
+    ensure_visible_in_strip, is_mostly_visible, origin_exposing, overlap_area,
+    position_layout_strips, shift_origin_after_left_removal, strip_content_range, strip_signature,
 };
 pub(super) use self::placement::{
     ExposeFocusedSurvivorAfterRemoval, StackLayoutMorphs, layout_strip_changed,

@@ -25,7 +25,8 @@ pub const TRANSITION_GRACE: Duration = Duration::from_secs(2);
 /// the engine's written slot. Ignores sub-pixel rounding and minor jitter.
 pub const POS_CONFLICT_MIN_PX: i32 = 24;
 
-/// Minimum size displacement (points) that counts as a repeated resize fight.
+/// Minimum size displacement (points) that counts as a resize fight when the
+/// window also moved a little.
 /// Chosen above typical terminal character-cell rounding.
 pub const SIZE_CONFLICT_MIN_PX: i32 = 48;
 
@@ -74,7 +75,6 @@ struct ConflictSample {
 pub struct WindowConflictGuard {
     suppressed_until: Duration,
     last_writes: EntityHashMap<RecentWrite>,
-    recent_mismatches: EntityHashMap<Duration>,
     samples: Vec<ConflictSample>,
     tripped: bool,
 }
@@ -87,7 +87,6 @@ impl WindowConflictGuard {
             self.suppressed_until = until;
         }
         self.last_writes.clear();
-        self.recent_mismatches.clear();
         self.samples.clear();
     }
 
@@ -168,20 +167,16 @@ impl WindowConflictGuard {
             return false;
         }
 
+        // A window that stays where it was put but takes another size limits
+        // its size, as terminals and windows with a minimum width do. It does
+        // so on every write, and the layout makes room for it.
+        if pos_delta <= SIZE_ONLY_ORIGIN_TOLERANCE_PX {
+            return false;
+        }
+
         // Mark this write as already observed so duplicate AX notifications
         // from one external move never inflate the reversal count.
         write.observed_mismatch = true;
-
-        self.recent_mismatches
-            .retain(|_, &mut at| now.saturating_sub(at) <= CONFLICT_WINDOW);
-        let had_prior_mismatch = self.recent_mismatches.insert(entity, now).is_some();
-
-        // A first-time size-only clamp (origin unchanged, e.g. terminal grid
-        // rounding or minimum window width) is normal app behavior. Count it
-        // only if the window keeps disagreeing after a subsequent engine write.
-        if pos_delta <= SIZE_ONLY_ORIGIN_TOLERANCE_PX && !had_prior_mismatch {
-            return false;
-        }
 
         self.samples
             .retain(|sample| now.saturating_sub(sample.at) <= CONFLICT_WINDOW);
@@ -368,18 +363,35 @@ mod tests {
     }
 
     #[test]
-    fn first_time_size_only_clamp_across_multiple_windows_does_not_trip() {
+    fn windows_that_limit_their_size_on_every_write_do_not_trip() {
         let mut guard = WindowConflictGuard::default();
-        let t1 = Duration::from_millis(200);
-        for i in 1..=4 {
-            let e = entity(i);
-            let id = i32::try_from(i).expect("small");
-            let x = id * 400;
-            guard.record_write(e, IRect::new(x, 0, x + 400, 800));
-            // Origin unchanged; window clamped its width/height once.
-            assert!(!guard.observe_frame(e, id, IRect::new(x, 0, x + 520, 740), t1));
+        for round in 1..=8u64 {
+            let at = Duration::from_millis(round * 200);
+            for i in 1..=4 {
+                let e = entity(i);
+                let id = i32::try_from(i).expect("small");
+                let x = id * 400;
+                guard.record_write(e, IRect::new(x, 0, x + 400, 800));
+                assert!(!guard.observe_frame(e, id, IRect::new(x, 0, x + 520, 740), at));
+            }
         }
         assert!(!guard.is_tripped());
+    }
+
+    #[test]
+    fn a_move_after_a_limited_size_still_counts() {
+        let mut guard = WindowConflictGuard::default();
+        let slot = |x| IRect::new(x, 0, x + 400, 800);
+        for round in 1..=2u64 {
+            let at = Duration::from_millis(round * 200);
+            for (i, x) in [(1, 0), (2, 400)] {
+                let id = i32::try_from(i).expect("small");
+                guard.record_write(entity(i), slot(x));
+                guard.observe_frame(entity(i), id, IRect::new(x, 0, x + 520, 800), at);
+                guard.observe_frame(entity(i), id, slot(x + 200), at);
+            }
+        }
+        assert!(guard.is_tripped());
     }
 
     #[test]
