@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -11,13 +12,14 @@ use bevy::ecs::query::{Has, Or, With, Without};
 use bevy::ecs::system::{Commands, Query, Res, ResMut, SystemParam};
 use bevy::math::IRect;
 use bevy::time::Time;
+use objc2_core_graphics::CGDirectDisplayID;
 use tracing::{Level, debug, instrument};
 
 use crate::config::Config;
 use crate::ecs::conflict::{WindowConflictGuard, write_conflict_exit};
 use crate::ecs::display::DisplayReconcileState;
 use crate::ecs::drag::{DragState, NativeFrame, NativeResizeStart, TilingRestore, tiled_in};
-use crate::ecs::layout::{Column, ColumnWidthSource, LayoutStrip, RestoreTo};
+use crate::ecs::layout::{Column, ColumnWidthSource, LayoutStrip, RestoreTo, overlap_area};
 use crate::ecs::maximize::{FloatingMaximized, FrameHold, MaximizeRefused};
 use crate::ecs::native_membership::{NativeMembership, NativeScope, stranded};
 use crate::ecs::refusal::{MemberSizing, RefusalAccess, RefusalBatch, RefusalContext};
@@ -65,7 +67,7 @@ type NativeFrameWindows<'w, 's> = Query<
 /// is read once the write has landed. Or its read is asked of the app's
 /// writer, and waits for the app's answer. The app may have changed the
 /// window since, and dropping the notification would lose that change.
-#[derive(Clone, Copy, Component, Debug, Default)]
+#[derive(Clone, Copy, Component, Debug, Default, PartialEq, Eq)]
 pub struct DeferredFrameRead {
     moved: bool,
     resized: bool,
@@ -213,6 +215,8 @@ pub fn window_frame_update(
         collect_notified_windows(swiping, &mut messages, &windows, &rechecks, &mut env.native);
 
     let mut refusals = RefusalBatch::default();
+    // Asked of the window server at most once for all windows.
+    let locked = OnceCell::new();
     for (entity, moved, resized) in notified {
         if env
             .conflict
@@ -225,7 +229,7 @@ pub fn window_frame_update(
             entity,
             FrameChange { moved, resized },
             swiping,
-            &fresh,
+            (&fresh, &locked),
             (&mut windows, &mut workspaces, &rechecks, &mut refusals),
             &mut env,
             &mut commands,
@@ -271,11 +275,12 @@ fn collect_notified_windows(
 
 fn recheck_state(
     entity: Entity,
-    tiled: bool,
-    hidden: bool,
+    (tiled, in_strip): (bool, bool),
+    unmanaged: Option<&Unmanaged>,
+    change: FrameChange,
     rechecks: &FrameRechecks,
     commands: &mut Commands,
-) -> (bool, bool) {
+) -> (FrameChange, bool, bool) {
     let (native_resize, deferred, asked) =
         rechecks
             .get(entity)
@@ -286,26 +291,49 @@ fn recheck_state(
                     deferred.is_some_and(|read| read.asked),
                 )
             });
+    // A tiled window whose Space just went away is in no strip until macOS
+    // says where it is now. It keeps its resize.
     if !tiled
+        && (in_strip || unmanaged.is_some())
         && native_resize
         && let Ok(mut entity_commands) = commands.get_entity(entity)
     {
         entity_commands.try_remove::<NativeResizeStart>();
     }
-    if hidden
-        && deferred
+    // A resize in progress when the window hid is read once it shows.
+    let hidden = matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden));
+    let change = FrameChange {
+        resized: change.resized || (hidden && native_resize),
+        ..change
+    };
+    (change, deferred, asked)
+}
+
+fn drop_deferred_read(entity: Entity, rechecks: &FrameRechecks, commands: &mut Commands) {
+    if rechecks
+        .get(entity)
+        .is_ok_and(|(_, _, deferred)| deferred.is_some())
         && let Ok(mut entity_commands) = commands.get_entity(entity)
     {
         entity_commands.try_remove::<DeferredFrameRead>();
     }
-    (deferred, asked)
+}
+
+fn placement_of(tiled: bool, unmanaged: Option<&Unmanaged>) -> WindowPlacement {
+    if tiled {
+        WindowPlacement::Tiled
+    } else if matches!(unmanaged, Some(Unmanaged::Floating)) {
+        WindowPlacement::Floating
+    } else {
+        WindowPlacement::Other
+    }
 }
 
 fn process_notified_window(
     entity: Entity,
     change: FrameChange,
     swiping: bool,
-    fresh: &[Entity],
+    (fresh, locked): (&[Entity], &OnceCell<bool>),
     (windows, workspaces, rechecks, refusals): (
         &mut NativeFrameWindows,
         &mut NativeWorkspaces,
@@ -318,13 +346,7 @@ fn process_notified_window(
     let Ok((_, mut window, position, bounds, unmanaged, resize, verifying, repositioning, _)) =
         windows.get_mut(entity)
     else {
-        if rechecks
-            .get(entity)
-            .is_ok_and(|(_, _, deferred)| deferred.is_some())
-            && let Ok(mut entity_commands) = commands.get_entity(entity)
-        {
-            entity_commands.try_remove::<DeferredFrameRead>();
-        }
+        drop_deferred_read(entity, rechecks, commands);
         return;
     };
     let strip = workspaces
@@ -334,16 +356,16 @@ fn process_notified_window(
     let tiled =
         unmanaged.is_none() && strip.is_some_and(|(_, strip, _, _)| tiled_in(strip, entity));
     let hidden = matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden));
-    let placement = if tiled {
-        WindowPlacement::Tiled
-    } else if matches!(unmanaged, Some(Unmanaged::Floating)) {
-        WindowPlacement::Floating
-    } else {
-        WindowPlacement::Other
-    };
-    let (deferred, asked) = recheck_state(entity, tiled, hidden, rechecks, commands);
+    let placement = placement_of(tiled, unmanaged);
+    let (change, deferred, asked) = recheck_state(
+        entity,
+        (tiled, strip.is_some()),
+        unmanaged,
+        change,
+        rechecks,
+        commands,
+    );
     if swiping
-        || hidden
         || !(change.moved
             || change.resized
             || asked
@@ -351,14 +373,18 @@ fn process_notified_window(
     {
         return;
     }
-    // The engine's own write is still on its way, or a display change is
-    // still settling before `reconcile_displays` reads the new bounds.
+    // The engine's own write is still on its way, a display change is
+    // still settling before `reconcile_displays` reads the new bounds, the
+    // screen is locked and no app answers a read, or the window is hidden or
+    // minimized and gets its place back when it shows.
     // A notification waits in `DeferredFrameRead` instead of being dropped
     // or evaluated against stale pre-reconcile display geometry.
-    if window.write_pending()
+    let unreadable = hidden || *locked.get_or_init(|| env.window_manager.screen_locked());
+    if unreadable
+        || window.write_pending()
         || (tiled && env.display_reconcile.is_settling() && !env.tiling.user_resizes(entity))
     {
-        defer_frame_read(entity, change, commands);
+        defer_frame_read(entity, change, unreadable, rechecks, commands);
         return;
     }
     let queued_resize = refusals.queued_resize(entity);
@@ -422,15 +448,32 @@ fn process_notified_window(
     apply_frame_outcome(outcome, obs, (windows, workspaces, refusals), env, commands);
 }
 
-fn defer_frame_read(entity: Entity, change: FrameChange, commands: &mut Commands) {
-    if (change.moved || change.resized)
-        && let Ok(mut entity_commands) = commands.get_entity(entity)
-    {
-        entity_commands.try_insert(DeferredFrameRead {
-            moved: change.moved,
-            resized: change.resized,
-            asked: false,
-        });
+/// Keeps a notification for later. While the window is `unreadable`, a read
+/// already asked for nothing but a tile restore ends, because an open question
+/// keeps the engine running frames.
+fn defer_frame_read(
+    entity: Entity,
+    change: FrameChange,
+    unreadable: bool,
+    rechecks: &FrameRechecks,
+    commands: &mut Commands,
+) {
+    if !change.moved && !change.resized {
+        if unreadable {
+            drop_deferred_read(entity, rechecks, commands);
+        }
+        return;
+    }
+    let read = DeferredFrameRead {
+        moved: change.moved,
+        resized: change.resized,
+        asked: false,
+    };
+    let kept = rechecks
+        .get(entity)
+        .is_ok_and(|(_, _, deferred)| deferred == Some(&read));
+    if !kept && let Ok(mut entity_commands) = commands.get_entity(entity) {
+        entity_commands.try_insert(read);
     }
 }
 
@@ -519,7 +562,9 @@ fn apply_frame_outcome(
     env: &mut FrameUpdateEnv,
     commands: &mut Commands,
 ) {
-    let only_moved = matches!(outcome, NativeFrame::Moved);
+    // While the engine sets the size, a new size is not the app's to keep, so
+    // only the move is left to answer.
+    let only_moved = matches!(outcome, NativeFrame::Moved) || obs.engine;
     let adopts_move = match outcome {
         NativeFrame::Deferred => false,
         NativeFrame::Restored(strip_x) => {
@@ -601,6 +646,20 @@ fn apply_frame_outcome(
     if adopts_move {
         adopt_window_move(obs, only_moved, windows, env, commands);
     }
+}
+
+/// The display that shows most of `frame`. macOS has a window on that one,
+/// even when the window's middle is off every display.
+fn showing_most_of(
+    frame: IRect,
+    displays: &Query<(&Display, Option<&DockPosition>)>,
+) -> Option<CGDirectDisplayID> {
+    displays
+        .iter()
+        .map(|(display, _)| (display.id(), overlap_area(display.bounds(), frame)))
+        .filter(|(_, area)| *area > 0)
+        .max_by_key(|(_, area)| *area)
+        .map(|(id, _)| id)
 }
 
 fn adopt_window_move(
@@ -693,7 +752,7 @@ fn adopt_window_move(
         only_moved
             && !env.drag.holds_window()
             && !env.window_manager.left_button_down()
-            && display_of(obs.new_frame).is_some_and(|to| {
+            && showing_most_of(obs.new_frame, &env.displays).is_some_and(|to| {
                 display_of(placed) == Some(to) && display_of(home) == Some(to) && shown(to)
             })
             && arrangement_read()

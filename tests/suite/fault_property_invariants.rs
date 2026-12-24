@@ -1,0 +1,1961 @@
+//! Random sequences in which apps and displays misbehave.
+//!
+//! The drivers in `property_invariants.rs` press Miri's own commands in a world
+//! that answers at once: one app, the second display on the right, and time to
+//! settle after every action. Most bugs that people report need the opposite.
+//! Here two apps stop answering, land moves late, move, resize and hide their
+//! windows, and enter full screen, while displays, the Dock and the lock screen
+//! change, often before the engine has handled the last action.
+//!
+//! In between, the layout only has to hold together. Once every app answers
+//! again, each window must be tracked once, on the display macOS has it on, at
+//! the frame the engine thinks it has, and within reach.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
+
+use bevy::math::{IRect, IVec2};
+use bevy::prelude::{ChildOf, Entity, Has, Or, With};
+
+use super::property_invariants::{SplitMix64, shrink_sequence};
+use super::*;
+use crate::commands::{Direction, MoveFocus, Operation, ResizeDirection, Side};
+use crate::config::{Config, MainOptions};
+use crate::ecs::conflict::{
+    CONFLICT_WINDOW, MULTI_WINDOW_MIN_WINDOWS, MULTI_WINDOW_REVERSALS_EACH,
+    SINGLE_WINDOW_REVERSALS, WindowConflictGuard,
+};
+use crate::ecs::layout::LayoutStrip;
+use crate::ecs::{
+    DockPosition, FocusedMarker, Position, RepositionMarker, Scrolling, SelectedVirtualMarker,
+    SpawnWindowTrigger, Unmanaged,
+};
+use crate::events::Event;
+use crate::manager::{Display, DockFrame, Size, Window};
+use crate::platform::{Pid, WinID, WorkspaceId};
+
+const BUILTIN: u32 = TEST_DISPLAY_ID;
+const EXTERNAL: u32 = EXT_DISPLAY_ID;
+const SECOND_APP: Pid = 7;
+const APPS: [Pid; 2] = [TEST_PROCESS_ID, SECOND_APP];
+const MAX_WINDOWS: usize = 9;
+
+/// Longer than the engine's longest rest between questions to a busy app.
+const RECOVERY: u64 = 35_000;
+
+/// Where the second display sits, seen from the built-in one.
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    Left,
+    Right,
+    Above,
+    Below,
+}
+
+impl Place {
+    fn bounds(self) -> IRect {
+        let (x, y) = match self {
+            Self::Left => (-EXT_DISPLAY_WIDTH, 0),
+            Self::Right => (TEST_DISPLAY_WIDTH, 0),
+            Self::Above => (0, -EXT_DISPLAY_HEIGHT),
+            Self::Below => (0, TEST_DISPLAY_HEIGHT),
+        };
+        IRect::new(x, y, x + EXT_DISPLAY_WIDTH, y + EXT_DISPLAY_HEIGHT)
+    }
+}
+
+fn builtin_bounds() -> IRect {
+    IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT)
+}
+
+/// How the world is when Miri starts.
+#[derive(Clone, Copy, Debug)]
+struct Start {
+    place: Place,
+    /// The second app already runs but does not answer yet.
+    second_app_busy: bool,
+}
+
+/// What macOS does with the desktops when the second display goes away. All
+/// three were recorded on a real Mac: see `reconnect.rs`.
+#[derive(Clone, Copy, Debug)]
+enum Merge {
+    Keeps,
+    DropsBuiltin,
+    DropsExternal,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Dock {
+    Hidden,
+    Bottom,
+    Left,
+    Right,
+}
+
+/// One thing that happens. A `usize` picks among the windows or apps it can
+/// happen to at that moment. An action that can happen to none is skipped.
+#[derive(Clone, Debug)]
+enum Act {
+    Press(Operation),
+    Click(usize),
+    Open(usize),
+    Close(usize),
+    Minimize(usize),
+    Restore(usize),
+    /// The app stops answering. Moves sent to it wait until it recovers.
+    StopAnswering(usize),
+    Recover(usize),
+    /// The app answers, but moves its window only at `LandMoves`.
+    DelayMoves(usize),
+    LandMoves(usize),
+    /// The window moves without Miri asking, to this share of a display.
+    MoveItself(usize, bool, i32, i32),
+    ResizeItself(usize, i32, i32),
+    RefuseNarrow(usize, i32),
+    Hide(usize),
+    Show(usize),
+    ChangeDock(Dock),
+    Lock,
+    Unlock,
+    EnterFullScreen(usize),
+    LeaveFullScreen(usize),
+    Unplug {
+        merge: Merge,
+        early_space_change: bool,
+    },
+    Replug,
+}
+
+/// Every kind of misbehavior the sequences must contain.
+const FAULTS: [&str; 20] = [
+    "display left",
+    "display right",
+    "display above",
+    "display below",
+    "app busy at start",
+    "app stops answering",
+    "app recovers",
+    "moves delayed",
+    "moves land late",
+    "window moves itself",
+    "window resizes itself",
+    "window refuses narrow",
+    "app hides",
+    "app shows",
+    "dock changes",
+    "screen locks",
+    "unplug",
+    "unplug with full screen",
+    "replug",
+    "action before the last one settled",
+];
+
+type Counts = BTreeMap<&'static str, usize>;
+
+/// An action and how long the world waits after it, in milliseconds.
+type Step = (Act, u64);
+
+const PAUSES: [u64; 6] = [0, 0, 40, 160, 600, SETTLED];
+const SETTLED: u64 = 3000;
+/// macOS animates a window into and out of full screen and the Dock, and takes
+/// no other action on it meanwhile.
+const ANIMATED: u64 = 600;
+/// macOS blanks every screen while a display comes or goes, so nobody clicks
+/// or presses anything meanwhile, and no other display comes or goes. Apps
+/// carry on.
+const SCREENS_DARK: u64 = 1000;
+/// Points of a window that macOS keeps above the bottom of its display.
+const BOTTOM_KEEP: i32 = 32;
+/// How long an app that answers takes to move its window, at the most.
+const MOVES_LAND: u64 = 1000;
+/// How long the engine takes to read where an app moved its window.
+const MOVE_READ: u64 = 100;
+/// How long the engine takes to accept a size that an app gave its window.
+const SIZE_READ: u64 = 1000;
+/// How long macOS takes to notice that a cable came out or went in.
+const CABLE_NOTICED: u64 = 100;
+
+/// What keeps an app from answering the engine.
+const LATE: [&str; 3] = ["app busy at start", "app stops answering", "screen locks"];
+/// The engine asks such an app for a frame once. It can miss the last frame,
+/// and then only knows it when the app reports its windows again. That is a
+/// known gap, so a run that ends well after such a report is counted here.
+const CAUGHT_UP: &str = "engine caught up at the next report";
+
+struct Mac {
+    harness: TestHarness,
+    place: Place,
+    plugged: bool,
+    locked: bool,
+    windows: Vec<WinID>,
+    /// The Space each window was in when the engine last heard about it.
+    reported_spaces: HashMap<WinID, WorkspaceId>,
+    /// The desktop each full-screen window left.
+    left_desktop: HashMap<WinID, WorkspaceId>,
+    /// Full-screen Spaces that belong on the second display.
+    external_full_screen: Vec<WorkspaceId>,
+    last_merge: Merge,
+    /// Windows that moved while their app could not say so.
+    unreported_moves: Vec<WinID>,
+    /// Windows that delay their next moves, and since when they hold one.
+    late: Vec<(WinID, Option<u64>)>,
+    /// When each app moved one of its windows by itself.
+    own_moves: Vec<(u64, WinID)>,
+    next_window: WinID,
+    next_space: WorkspaceId,
+    /// Time since the start, in milliseconds.
+    now: u64,
+    /// When the screens show a picture again after a display change.
+    screens_back: u64,
+    /// When the engine has read the frame an app last gave its window.
+    frame_read: u64,
+    /// The app that hid before the engine had read such a frame. The engine
+    /// reads it once the app shows.
+    unread_frame: Option<Pid>,
+    counts: Counts,
+}
+
+impl Mac {
+    fn start(start: Start) -> Self {
+        let config: Config = (
+            MainOptions {
+                animation_speed: Some(1000.0),
+                focus_follows_mouse: Some(false),
+                ..MainOptions::default()
+            },
+            vec![],
+        )
+            .into();
+        let mut harness = TestHarness::new()
+            .with_display(EXTERNAL, start.place.bounds(), vec![EXT_WORKSPACE_ID])
+            .with_config(config)
+            .with_app(SECOND_APP, "com.example.second", "SecondApp", |app| {
+                app.ax.busy = start.second_app_busy;
+            });
+        let state = harness.mock_state.clone();
+        state.set_display_metadata(BUILTIN, Some("FAULT-BUILTIN"), Some("Built-in"), true);
+        state.set_display_metadata(EXTERNAL, Some("FAULT-EXTERNAL"), Some("External"), false);
+        state.set_spaces_follow_frames(true);
+        state.set_spaces_follow_focus(true);
+        state.set_writes_are_reported(true);
+        state.lag_like_macos(TEST_PROCESS_ID);
+        for pid in APPS {
+            state.track_writes(pid);
+        }
+
+        let windows: Vec<WinID> = (0..6).collect();
+        for &id in &windows {
+            let app = APPS[usize::from(id % 2 == 1)];
+            let (space, bounds) = if id < 3 {
+                (TEST_WORKSPACE_ID, builtin_bounds())
+            } else {
+                (EXT_WORKSPACE_ID, start.place.bounds())
+            };
+            let min = bounds.min + IVec2::new(id % 3 * 200, TEST_MENUBAR_HEIGHT);
+            state.spawn_window(
+                app,
+                space,
+                id,
+                IRect::from_corners(min, min + IVec2::new(400, 600)),
+            );
+        }
+        harness.existed_at_launch(windows.iter().copied());
+
+        let mut mac = Self {
+            harness,
+            place: start.place,
+            plugged: true,
+            locked: false,
+            reported_spaces: HashMap::new(),
+            windows,
+            left_desktop: HashMap::new(),
+            external_full_screen: Vec::new(),
+            last_merge: Merge::Keeps,
+            unreported_moves: Vec::new(),
+            late: Vec::new(),
+            own_moves: Vec::new(),
+            next_window: 6,
+            next_space: 100,
+            now: 0,
+            screens_back: 0,
+            frame_read: 0,
+            unread_frame: None,
+            counts: Counts::new(),
+        };
+        for &id in &mac.windows {
+            mac.reported_spaces.insert(id, state.space_of(id));
+        }
+        mac.count(match start.place {
+            Place::Left => "display left",
+            Place::Right => "display right",
+            Place::Above => "display above",
+            Place::Below => "display below",
+        });
+        if start.second_app_busy {
+            mac.count("app busy at start");
+        }
+        mac.wait(2000);
+        state.focus_window(0);
+        mac.wait(1000);
+        mac
+    }
+
+    fn count(&mut self, what: &'static str) {
+        *self.counts.entry(what).or_default() += 1;
+    }
+
+    fn window<T>(&self, id: WinID, read: impl FnOnce(&mut MockWindowData) -> T) -> T {
+        let mut value = None;
+        self.harness
+            .mock_state
+            .update_window(id, |window| value = Some(read(window)));
+        value.expect("a window macOS has")
+    }
+
+    fn app<T>(&self, pid: Pid, read: impl FnOnce(&mut MockAppData) -> T) -> T {
+        let mut value = None;
+        self.harness
+            .mock_state
+            .update_app(pid, |app| value = Some(read(app)));
+        value.expect("a running app")
+    }
+
+    fn owner(&self, id: WinID) -> Pid {
+        self.window(id, |window| window.pid)
+    }
+
+    fn busy(&self, pid: Pid) -> bool {
+        self.app(pid, |app| app.ax.busy)
+    }
+
+    fn hidden(&self, pid: Pid) -> bool {
+        self.app(pid, |app| app.is_hidden)
+    }
+
+    fn full_screen(&self, id: WinID) -> bool {
+        self.window(id, |window| window.is_full_screen)
+    }
+
+    fn displays(&self) -> Vec<(u32, IRect)> {
+        let mut displays = vec![(BUILTIN, builtin_bounds())];
+        if self.plugged {
+            displays.push((EXTERNAL, self.place.bounds()));
+        }
+        displays
+    }
+
+    /// The display whose Spaces hold window `id`.
+    fn display_of(&self, id: WinID) -> Option<(u32, IRect)> {
+        let space = self.harness.mock_state.space_of(id);
+        self.displays()
+            .into_iter()
+            .find(|(display, _)| self.harness.mock_state.spaces_on(*display).contains(&space))
+    }
+
+    fn is_full_screen_space(&self, space: WorkspaceId) -> bool {
+        self.windows
+            .iter()
+            .any(|&id| self.full_screen(id) && self.harness.mock_state.space_of(id) == space)
+    }
+
+    fn desktop_of(&self, display: u32) -> WorkspaceId {
+        self.harness
+            .mock_state
+            .spaces_on(display)
+            .into_iter()
+            .find(|&space| !self.is_full_screen_space(space))
+            .expect("every display has a desktop")
+    }
+
+    /// The `pick`th window that `fits`.
+    fn choose(&self, pick: usize, fits: impl Fn(&Self, WinID) -> bool) -> Option<WinID> {
+        let fitting: Vec<WinID> = self
+            .windows
+            .iter()
+            .copied()
+            .filter(|&id| fits(self, id))
+            .collect();
+        (!fitting.is_empty()).then(|| fitting[pick % fitting.len()])
+    }
+
+    /// Enough of `frame` is on a display to grab it.
+    fn within_reach(&self, frame: IRect) -> bool {
+        self.displays().iter().any(|(_, bounds)| {
+            let shown = bounds.intersect(frame).size();
+            shown.x >= 32 && shown.y >= 32
+        })
+    }
+
+    /// The user can see the window, though maybe not in full.
+    fn on_screen(&self, id: WinID) -> bool {
+        !self.hidden(self.owner(id))
+            && !self.window(id, |window| window.minimized)
+            && self.display_of(id).is_some_and(|(display, _)| {
+                self.harness.mock_state.shown_space(display) == self.harness.mock_state.space_of(id)
+            })
+    }
+
+    /// The windows whose place in the layout is scrolled out of view, even if
+    /// their app has not moved them there yet.
+    fn parked(&mut self) -> HashSet<WinID> {
+        let displays = self.displays();
+        let world = self.harness.world();
+        world
+            .query::<(&Window, &Position)>()
+            .iter(world)
+            .filter(|(window, position)| {
+                let middle = position.0 + window.frame().size() / 2;
+                !displays.iter().any(|(_, bounds)| bounds.contains(middle))
+            })
+            .map(|(window, _)| window.id())
+            .collect()
+    }
+
+    fn send(&mut self, event: Event) {
+        self.harness.world().write_message(event);
+    }
+
+    /// Lets `ms` pass, telling the engine about windows that left a Space, as
+    /// the window server does even when their app does not answer.
+    fn wait(&mut self, ms: u64) {
+        let end = self.now + ms;
+        let first = self.now + ms.min(100);
+        while self.now < end {
+            let mut stop = if self.now < first { first } else { end };
+            if !self.late.is_empty() {
+                stop = stop.min(self.now + 100);
+            }
+            self.harness.advance(Duration::from_millis(stop - self.now));
+            self.now = stop;
+            self.report_left_spaces();
+            self.land_due_moves();
+            self.lift_hanging_windows();
+        }
+    }
+
+    /// Lifts each window that hangs below its display to where macOS holds it,
+    /// and reports the move. macOS does so after the write, so the engine
+    /// first believes that the window is where it asked for.
+    fn lift_hanging_windows(&mut self) {
+        for id in self.windows.clone() {
+            let Some((_, bounds)) = self.display_of(id) else {
+                continue;
+            };
+            let frame = self.window(id, |window| window.frame);
+            let lowest = bounds.max.y - BOTTOM_KEEP;
+            if frame.min.y > lowest
+                && !self.full_screen(id)
+                && !self.busy(self.owner(id))
+                && !self.window(id, |window| window.minimized)
+            {
+                self.count("macOS lifts a window");
+                self.harness
+                    .mock_state
+                    .os_move_window(id, frame.min.with_y(lowest));
+            }
+        }
+    }
+
+    /// Lands the moves of each window whose app held them long enough. An app
+    /// that hung meanwhile lands them once it answers.
+    fn land_due_moves(&mut self) {
+        for (id, held_since) in std::mem::take(&mut self.late) {
+            if !self.windows.contains(&id) {
+                continue;
+            }
+            let held_since = held_since.or_else(|| self.moves_wait(id).then_some(self.now));
+            let due = held_since.is_some_and(|since| self.now >= since + MOVES_LAND);
+            if due && !self.busy(self.owner(id)) {
+                self.count("moves land late");
+                self.land_moves(id);
+            } else {
+                self.late.push((id, held_since));
+            }
+        }
+    }
+
+    /// Lets the engine read the size an app last gave its window. A size it
+    /// could not read, because the app hung or the screen locked at that very
+    /// moment, stays unknown to it until the window changes again. That is a
+    /// known gap.
+    fn wait_for_read(&mut self) {
+        self.wait(self.frame_read.saturating_sub(self.now));
+    }
+
+    fn report_left_spaces(&mut self) {
+        for &id in &self.windows {
+            let space = self.harness.mock_state.space_of(id);
+            if self.reported_spaces.insert(id, space) != Some(space) {
+                self.harness.mock_state.os_repeat_space_destroy(id);
+            }
+        }
+    }
+
+    /// Puts window `id` in the Space of the display it now sits on.
+    fn follow_frame(&self, id: WinID) {
+        if self.full_screen(id) {
+            return;
+        }
+        let frame = self.window(id, |window| window.frame);
+        let space = self.harness.mock_state.space_of(id);
+        let most = self
+            .displays()
+            .into_iter()
+            .map(|(display, bounds)| {
+                let shown = bounds.intersect(frame).size();
+                (i64::from(shown.x) * i64::from(shown.y), display)
+            })
+            .max();
+        if let Some((1.., display)) = most
+            && !self.harness.mock_state.spaces_on(display).contains(&space)
+        {
+            let desktop = self.desktop_of(display);
+            self.window(id, |window| window.workspace_id = desktop);
+        }
+    }
+
+    /// Whether the engine moved window `id` and its app has yet to do so.
+    fn moves_wait(&self, id: WinID) -> bool {
+        self.window(id, |window| {
+            window
+                .late_writes
+                .as_ref()
+                .is_some_and(|writes| !writes.is_empty())
+        })
+    }
+
+    fn land_moves(&mut self, id: WinID) {
+        self.harness.mock_state.os_apply_late_writes(id);
+        self.late.retain(|(late, _)| *late != id);
+        self.follow_frame(id);
+    }
+
+    fn recover(&mut self, pid: Pid) {
+        self.app(pid, |app| app.ax.busy = false);
+        for id in self.windows.clone() {
+            if self.owner(id) == pid {
+                self.land_moves(id);
+                if self.unreported_moves.contains(&id) {
+                    self.send(Event::WindowMoved { window_id: id });
+                }
+            }
+        }
+        let moved = std::mem::take(&mut self.unreported_moves);
+        self.unreported_moves = moved
+            .into_iter()
+            .filter(|&id| self.windows.contains(&id) && self.owner(id) != pid)
+            .collect();
+    }
+
+    fn show(&mut self, pid: Pid) {
+        if self.unread_frame == Some(pid) {
+            self.unread_frame = None;
+            self.frame_read = self.now + SIZE_READ;
+        }
+        self.app(pid, |app| app.is_hidden = false);
+        self.send(Event::ApplicationVisible { pid });
+    }
+
+    /// Moves every window of `spaces` along with its Space to another display.
+    /// Its app reports that once it answers.
+    fn carry(&mut self, spaces: &[WorkspaceId], from: IRect, to: IRect) {
+        for id in self.windows.clone() {
+            if !spaces.contains(&self.harness.mock_state.space_of(id)) {
+                continue;
+            }
+            self.window(id, |window| {
+                if window.is_full_screen {
+                    window.frame = to;
+                    return;
+                }
+                let size = window.frame.size();
+                let usable =
+                    IRect::from_corners(to.min + IVec2::new(0, TEST_MENUBAR_HEIGHT), to.max);
+                let min = (window.frame.min + to.min - from.min)
+                    .clamp(usable.min, (usable.max - size).max(usable.min));
+                window.frame = IRect::from_corners(min, min + size);
+            });
+            if self.busy(self.owner(id)) {
+                self.unreported_moves.push(id);
+            } else {
+                self.send(Event::WindowMoved { window_id: id });
+            }
+        }
+    }
+
+    fn enter_full_screen(&mut self, id: WinID) {
+        let Some((display, bounds)) = self.focus_for_full_screen(id) else {
+            return;
+        };
+        let space = self.new_space();
+        self.left_desktop
+            .insert(id, self.harness.mock_state.space_of(id));
+        self.window(id, |window| {
+            window.workspace_id = space;
+            window.is_full_screen = true;
+            window.frame = bounds;
+            window.late_writes = None;
+        });
+        if display == EXTERNAL {
+            self.external_full_screen.push(space);
+        }
+        self.harness
+            .mock_state
+            .activate_workspace(display, space, true);
+        self.send(Event::SpaceChanged);
+        self.report_frame(id);
+        self.wait(ANIMATED);
+    }
+
+    fn leave_full_screen(&mut self, id: WinID) {
+        let Some((display, bounds)) = self.focus_for_full_screen(id) else {
+            return;
+        };
+        let space = self.harness.mock_state.space_of(id);
+        // The window goes back to the desktop it left, if that is still there.
+        let mut spaces = self.harness.mock_state.spaces_on(display);
+        let desktop = self
+            .left_desktop
+            .remove(&id)
+            .filter(|left| spaces.contains(left))
+            .unwrap_or_else(|| self.desktop_of(display));
+        self.window(id, |window| {
+            window.workspace_id = desktop;
+            window.is_full_screen = false;
+            let min = bounds.min + IVec2::new(0, TEST_MENUBAR_HEIGHT);
+            window.frame = IRect::from_corners(min, min + IVec2::new(400, 600));
+        });
+        spaces.retain(|&other| other != space && other != desktop);
+        spaces.insert(0, desktop);
+        self.harness.mock_state.add_display(display, bounds, spaces);
+        self.external_full_screen.retain(|&other| other != space);
+        self.send(Event::SpaceDestroyed { space_id: space });
+        self.send(Event::SpaceChanged);
+        self.report_frame(id);
+        self.wait(ANIMATED);
+    }
+
+    /// Brings window `id` to the front, as a person does before pressing its
+    /// full-screen button, unless something else took focus meanwhile.
+    fn focus_for_full_screen(&mut self, id: WinID) -> Option<(u32, IRect)> {
+        self.harness.mock_state.focus_window(id);
+        self.wait(ANIMATED);
+        let front = self.app(self.owner(id), |app| {
+            app.is_frontmost && app.focused_window_id == Some(id)
+        });
+        front.then(|| self.display_of(id)).flatten()
+    }
+
+    fn report_frame(&mut self, id: WinID) {
+        self.send(Event::WindowMoved { window_id: id });
+        self.send(Event::WindowResized { window_id: id });
+    }
+
+    fn new_space(&mut self) -> WorkspaceId {
+        self.next_space += 1;
+        self.next_space
+    }
+
+    fn move_windows(&self, from: WorkspaceId, to: WorkspaceId) {
+        for &id in &self.windows {
+            self.window(id, |window| {
+                if window.workspace_id == from {
+                    window.workspace_id = to;
+                }
+            });
+        }
+    }
+
+    fn unplug(&mut self, merge: Merge, early_space_change: bool) {
+        self.wait(CABLE_NOTICED);
+        let state = self.harness.mock_state.clone();
+        let external = state.spaces_on(EXTERNAL);
+        let builtin = state.spaces_on(BUILTIN);
+        let external_desktop = self.desktop_of(EXTERNAL);
+        let builtin_desktop = self.desktop_of(BUILTIN);
+        self.send(Event::DisplayConfigured {
+            display_id: EXTERNAL,
+        });
+        self.wait(20);
+        state.remove_display(EXTERNAL);
+        self.plugged = false;
+        self.last_merge = merge;
+        self.carry(&external, self.place.bounds(), builtin_bounds());
+        let (shown, dropped) = match merge {
+            Merge::Keeps => (external_desktop, None),
+            Merge::DropsBuiltin => (external_desktop, Some(builtin_desktop)),
+            Merge::DropsExternal => (builtin_desktop, Some(external_desktop)),
+        };
+        if let Some(dropped) = dropped {
+            self.move_windows(dropped, shown);
+            self.send(Event::SpaceDestroyed { space_id: dropped });
+        }
+        let mut spaces = vec![shown];
+        spaces.extend(
+            external
+                .into_iter()
+                .chain(builtin)
+                .filter(|&space| space != shown && Some(space) != dropped),
+        );
+        self.harness
+            .mock_state
+            .add_display(BUILTIN, builtin_bounds(), spaces);
+        if early_space_change {
+            self.send(Event::SpaceChanged);
+        }
+        self.send(Event::DisplayRemoved {
+            display_id: EXTERNAL,
+        });
+        self.focus_shown();
+    }
+
+    /// Moves focus to a window on screen, as macOS does when the focused one
+    /// ends up in a Space that is not shown.
+    fn focus_shown(&self) {
+        let focused = APPS.into_iter().find_map(|pid| {
+            self.app(pid, |app| app.is_frontmost.then_some(app.focused_window_id))
+                .flatten()
+        });
+        if focused.is_none_or(|id| !self.windows.contains(&id) || !self.on_screen(id))
+            && let Some(id) = self.choose(0, Self::on_screen)
+        {
+            self.harness.mock_state.focus_window(id);
+        }
+    }
+
+    fn replug(&mut self) {
+        self.wait(CABLE_NOTICED);
+        let state = self.harness.mock_state.clone();
+        let all = state.spaces_on(BUILTIN);
+        self.send(Event::DisplayConfigured {
+            display_id: EXTERNAL,
+        });
+        self.wait(20);
+        let new = self.new_space();
+        let (external, builtin) = match self.last_merge {
+            // The second display gets every Space that is left, and the
+            // built-in one a new empty Space.
+            Merge::Keeps | Merge::DropsBuiltin => (all, vec![new]),
+            // The second display gets its full-screen Spaces back, in front
+            // of a new empty Space.
+            Merge::DropsExternal => {
+                let (mut back, stay): (Vec<_>, Vec<_>) = all
+                    .into_iter()
+                    .partition(|space| self.external_full_screen.contains(space));
+                back.push(new);
+                (back, stay)
+            }
+        };
+        self.carry(&external, builtin_bounds(), self.place.bounds());
+        self.plugged = true;
+        self.harness
+            .mock_state
+            .add_display(EXTERNAL, self.place.bounds(), external);
+        self.harness
+            .mock_state
+            .add_display(BUILTIN, builtin_bounds(), builtin);
+        self.send(Event::SpaceCreated { space_id: new });
+        self.send(Event::DisplayAdded {
+            display_id: EXTERNAL,
+        });
+        self.wait(100);
+        self.harness.mock_state.os_activate_display(EXTERNAL);
+    }
+
+    fn act(&mut self, act: &Act) {
+        if matches!(
+            act,
+            Act::Press(_)
+                | Act::Click(_)
+                | Act::EnterFullScreen(_)
+                | Act::LeaveFullScreen(_)
+                | Act::Unplug { .. }
+                | Act::Replug
+        ) {
+            self.wait(self.screens_back.saturating_sub(self.now));
+        }
+        match *act {
+            Act::Press(ref operation) => self.press(operation),
+            Act::Click(pick) => self.click(pick),
+            Act::Open(pick) => self.open(pick),
+            Act::Close(pick) => self.close(pick),
+            Act::Minimize(pick) => self.minimize(pick),
+            Act::Restore(pick) => self.restore(pick),
+            Act::StopAnswering(pick) => self.stop_answering(pick),
+            Act::Recover(pick) => self.recover_app(pick),
+            Act::DelayMoves(pick) => self.delay_moves(pick),
+            Act::LandMoves(pick) => self.land_late_moves(pick),
+            Act::MoveItself(pick, other_display, x, y) => {
+                self.move_itself(pick, other_display, x, y);
+            }
+            Act::ResizeItself(pick, width, height) => self.resize_itself(pick, width, height),
+            Act::RefuseNarrow(pick, width) => self.refuse_narrow(pick, width),
+            Act::Hide(pick) => self.hide(pick),
+            Act::Show(pick) => self.show_app(pick),
+            Act::ChangeDock(dock) => self.change_dock(dock),
+            Act::Lock => self.lock(),
+            Act::Unlock => self.unlock(),
+            Act::EnterFullScreen(pick) => self.press_full_screen(pick),
+            Act::LeaveFullScreen(pick) => self.press_leave_full_screen(pick),
+            Act::Unplug {
+                merge,
+                early_space_change,
+            } => self.pull_cable(merge, early_space_change),
+            Act::Replug => self.push_cable(),
+        }
+    }
+
+    fn press(&mut self, operation: &Operation) {
+        if !self.locked {
+            self.send(window_command(operation.clone()));
+        }
+    }
+
+    fn click(&mut self, pick: usize) {
+        let state = self.harness.mock_state.clone();
+        if !self.locked
+            && let Some(id) = self.choose(pick, Self::on_screen)
+        {
+            state.focus_window(id);
+        }
+    }
+
+    fn open(&mut self, pick: usize) {
+        let state = self.harness.mock_state.clone();
+        let pid = APPS[pick % APPS.len()];
+        if self.locked || self.busy(pid) || self.hidden(pid) || self.windows.len() >= MAX_WINDOWS {
+            return;
+        }
+        let displays = self.displays();
+        let active = state.active_display();
+        let (display, bounds) = displays
+            .into_iter()
+            .find(|(display, _)| *display == active)
+            .expect("the active display is plugged in");
+        let id = self.next_window;
+        self.next_window += 1;
+        let min = bounds.min + IVec2::new(60, 60);
+        let space = self.desktop_of(display);
+        if state.shown_space(display) != space {
+            return;
+        }
+        let window = state.spawn_window(
+            pid,
+            space,
+            id,
+            IRect::from_corners(min, min + IVec2::new(500, 500)),
+        );
+        self.windows.push(id);
+        self.reported_spaces.insert(id, space);
+        self.harness
+            .world()
+            .trigger(SpawnWindowTrigger(vec![window]));
+        state.focus_window(id);
+    }
+
+    fn close(&mut self, pick: usize) {
+        let state = self.harness.mock_state.clone();
+        if self.locked || self.windows.len() < 3 {
+            return;
+        }
+        if let Some(id) = self.choose(pick, |mac, id| {
+            mac.on_screen(id) && !mac.busy(mac.owner(id)) && !mac.full_screen(id)
+        }) {
+            self.windows.retain(|&other| other != id);
+            self.reported_spaces.remove(&id);
+            self.unreported_moves.retain(|&other| other != id);
+            state.os_close_window(id);
+        }
+    }
+
+    fn minimize(&mut self, pick: usize) {
+        let state = self.harness.mock_state.clone();
+        if let Some(id) = self.choose(pick, |mac, id| {
+            mac.on_screen(id) && !mac.busy(mac.owner(id)) && !mac.full_screen(id)
+        }) && !self.locked
+        {
+            state.os_minimize_window(id, true);
+            self.wait(ANIMATED);
+        }
+    }
+
+    fn restore(&mut self, pick: usize) {
+        let state = self.harness.mock_state.clone();
+        if let Some(id) = self.choose(pick, |mac, id| {
+            mac.window(id, |window| window.minimized)
+                && !mac.busy(mac.owner(id))
+                && !mac.hidden(mac.owner(id))
+        }) && !self.locked
+        {
+            state.os_minimize_window(id, false);
+            self.wait(ANIMATED);
+        }
+    }
+
+    fn stop_answering(&mut self, pick: usize) {
+        let pid = APPS[pick % APPS.len()];
+        if self.busy(pid) || self.locked || self.unread_frame == Some(pid) {
+            return;
+        }
+        self.count("app stops answering");
+        // The engine reads what the app reported before the hang.
+        self.wait(MOVE_READ);
+        self.wait_for_read();
+        self.app(pid, |app| app.ax.busy = true);
+        for &id in &self.windows {
+            self.window(id, |window| {
+                if window.pid == pid && !window.is_full_screen {
+                    window.late_writes.get_or_insert_default();
+                }
+            });
+        }
+    }
+
+    fn recover_app(&mut self, pick: usize) {
+        let pid = APPS[pick % APPS.len()];
+        if self.busy(pid) {
+            self.count("app recovers");
+            self.recover(pid);
+        }
+    }
+
+    fn delay_moves(&mut self, pick: usize) {
+        if let Some(id) = self.choose(pick, |mac, id| {
+            !mac.full_screen(id) && mac.window(id, |window| window.late_writes.is_none())
+        }) {
+            self.count("moves delayed");
+            self.window(id, |window| window.late_writes = Some(Vec::new()));
+            self.late.push((id, None));
+        }
+    }
+
+    fn land_late_moves(&mut self, pick: usize) {
+        if let Some(id) = self.choose(pick, |mac, id| {
+            !mac.busy(mac.owner(id)) && mac.moves_wait(id)
+        }) {
+            self.count("moves land late");
+            self.land_moves(id);
+        }
+    }
+
+    fn move_itself(&mut self, pick: usize, other_display: bool, x: i32, y: i32) {
+        let state = self.harness.mock_state.clone();
+        // A window parked past the edge stays where its app puts it
+        // (miri#489), so only one the user can see moves here.
+        self.wait(20);
+        let parked = self.parked();
+        let Some(id) = self.choose(pick, |mac, id| {
+            mac.on_screen(id) && !mac.full_screen(id) && !parked.contains(&id)
+        }) else {
+            return;
+        };
+        let displays = self.displays();
+        let here = self.display_of(id).map(|(display, _)| display);
+        let (display, bounds) = displays
+            .iter()
+            .copied()
+            .find(|(display, _)| (Some(*display) != here) == other_display)
+            .unwrap_or(displays[0]);
+        if state.shown_space(display) != self.desktop_of(display) {
+            return;
+        }
+        self.count("window moves itself");
+        self.own_moves.push((self.now, id));
+        // An app keeps the middle of its window on the display.
+        let size = self.window(id, |window| window.frame.size());
+        let origin =
+            bounds.min + IVec2::new(bounds.width() * x / 100, bounds.height() * y / 100) - size / 2;
+        let origin = origin.with_y(origin.y.max(bounds.min.y + TEST_MENUBAR_HEIGHT));
+        if self.busy(self.owner(id)) {
+            // The window server still drags the window, but its app
+            // reports the move only once it answers again.
+            self.window(id, |window| {
+                let size = window.frame.size();
+                window.frame = IRect::from_corners(origin, origin + size);
+            });
+            self.unreported_moves.push(id);
+        } else {
+            state.os_move_window(id, origin);
+            self.frame_read = self.frame_read.max(self.now + MOVE_READ);
+        }
+        self.follow_frame(id);
+        // The active display is the one with the window in front.
+        if other_display
+            && state.active_display() != display
+            && self.app(self.owner(id), |app| {
+                app.is_frontmost && app.focused_window_id == Some(id)
+            })
+        {
+            state.os_activate_display(display);
+        }
+    }
+
+    fn resize_itself(&mut self, pick: usize, width: i32, height: i32) {
+        let state = self.harness.mock_state.clone();
+        if let Some(id) = self.choose(pick, |mac, id| {
+            mac.on_screen(id) && !mac.busy(mac.owner(id)) && !mac.full_screen(id)
+        }) {
+            let min = self.window(id, |window| window.minimum_size);
+            let size = Size::new(width, height);
+            let size = min.map_or(size, |min| size.max(min));
+            // An app keeps its own window within reach.
+            let min = state.ax_frame(id).min;
+            if !self.within_reach(IRect::from_corners(min, min + size)) {
+                return;
+            }
+            self.count("window resizes itself");
+            self.frame_read = self.now + SIZE_READ;
+            state.os_resize_window(id, size);
+        }
+    }
+
+    fn refuse_narrow(&mut self, pick: usize, width: i32) {
+        let state = self.harness.mock_state.clone();
+        if let Some(id) = self.choose(pick, |mac, id| {
+            mac.on_screen(id) && !mac.busy(mac.owner(id)) && !mac.full_screen(id)
+        }) {
+            self.count("window refuses narrow");
+            let size = self.window(id, |window| {
+                window.minimum_size = Some(Size::new(width, 0));
+                window.frame.size()
+            });
+            if size.x < width {
+                self.frame_read = self.now + SIZE_READ;
+                state.os_resize_window(id, size.with_x(width));
+            }
+        }
+    }
+
+    fn hide(&mut self, pick: usize) {
+        let state = self.harness.mock_state.clone();
+        let pid = APPS[pick % APPS.len()];
+        let has_full_screen = self
+            .windows
+            .iter()
+            .any(|&id| self.owner(id) == pid && self.full_screen(id));
+        if self.locked || self.hidden(pid) || has_full_screen {
+            return;
+        }
+        self.count("app hides");
+        if self.frame_read > self.now {
+            self.unread_frame = Some(pid);
+        }
+        self.app(pid, |app| app.is_hidden = true);
+        self.send(Event::ApplicationHidden { pid });
+        if let Some(&next) = APPS.iter().find(|&&pid| !self.hidden(pid)) {
+            state.activate_app(next);
+        }
+    }
+
+    fn show_app(&mut self, pick: usize) {
+        let pid = APPS[pick % APPS.len()];
+        if !self.locked && self.hidden(pid) {
+            self.count("app shows");
+            self.show(pid);
+        }
+    }
+
+    fn change_dock(&mut self, dock: Dock) {
+        let state = self.harness.mock_state.clone();
+        self.count("dock changes");
+        let screen = builtin_bounds();
+        let (middle, depth) = (screen.center(), 70);
+        state.os_set_dock_frame(Some(match dock {
+            Dock::Hidden => DockFrame::AutoHidden,
+            Dock::Bottom => DockFrame::Shown(IRect::new(
+                middle.x - 250,
+                screen.max.y - depth,
+                middle.x + 250,
+                screen.max.y,
+            )),
+            Dock::Left => DockFrame::Shown(IRect::new(
+                screen.min.x,
+                middle.y - 250,
+                screen.min.x + depth,
+                middle.y + 250,
+            )),
+            Dock::Right => DockFrame::Shown(IRect::new(
+                screen.max.x - depth,
+                middle.y - 250,
+                screen.max.x,
+                middle.y + 250,
+            )),
+        }));
+        self.send(Event::DockDidChangePref { msg: String::new() });
+    }
+
+    fn lock(&mut self) {
+        let state = self.harness.mock_state.clone();
+        if !self.locked {
+            self.wait_for_read();
+            self.count("screen locks");
+            self.locked = true;
+            state.os_lock_screen(true);
+        }
+    }
+
+    fn unlock(&mut self) {
+        let state = self.harness.mock_state.clone();
+        self.locked = false;
+        state.os_lock_screen(false);
+    }
+
+    fn press_full_screen(&mut self, pick: usize) {
+        if let Some(id) = self.choose(pick, |mac, id| {
+            mac.on_screen(id) && !mac.busy(mac.owner(id)) && !mac.full_screen(id)
+        }) && !self.locked
+        {
+            self.enter_full_screen(id);
+        }
+    }
+
+    fn press_leave_full_screen(&mut self, pick: usize) {
+        if let Some(id) = self.choose(pick, |mac, id| {
+            mac.full_screen(id) && !mac.busy(mac.owner(id))
+        }) && !self.locked
+        {
+            self.leave_full_screen(id);
+        }
+    }
+
+    fn pull_cable(&mut self, merge: Merge, early_space_change: bool) {
+        if self.plugged {
+            self.count("unplug");
+            if self.windows.iter().any(|&id| self.full_screen(id)) {
+                self.count("unplug with full screen");
+            }
+            self.unplug(merge, early_space_change);
+            self.screens_back = self.now + SCREENS_DARK;
+        }
+    }
+
+    fn push_cable(&mut self) {
+        if !self.plugged {
+            self.count("replug");
+            self.replug();
+            self.screens_back = self.now + SCREENS_DARK;
+        }
+    }
+
+    /// Ends every fault, so that nothing excuses a wrong layout any more.
+    fn calm(&mut self) {
+        self.act(&Act::Unlock);
+        for pid in APPS {
+            if self.busy(pid) {
+                self.count("app recovers");
+            }
+            self.recover(pid);
+            if self.hidden(pid) {
+                self.show(pid);
+            }
+        }
+        self.wait(RECOVERY);
+        self.wait(SETTLED);
+    }
+
+    /// Whether apps moved their own windows as often as the guard takes for a
+    /// fight. Nothing else an app or macOS does may stop the engine: a window
+    /// that takes another size, or moves late, is no rival.
+    fn apps_fought(&self) -> bool {
+        self.own_moves.iter().any(|&(start, _)| {
+            let mut changes: HashMap<WinID, usize> = HashMap::new();
+            for &(at, id) in &self.own_moves {
+                if at >= start && Duration::from_millis(at - start) <= CONFLICT_WINDOW {
+                    *changes.entry(id).or_default() += 1;
+                }
+            }
+            let repeated = changes
+                .values()
+                .filter(|count| **count >= MULTI_WINDOW_REVERSALS_EACH)
+                .count();
+            repeated >= MULTI_WINDOW_MIN_WINDOWS
+                || changes
+                    .values()
+                    .any(|count| *count >= SINGLE_WINDOW_REVERSALS)
+        })
+    }
+
+    /// Whether the engine gave the windows up to another app that fights for
+    /// them. Nothing more happens then. An error when no app touched a window
+    /// that the engine places.
+    fn stopped(&mut self) -> Result<bool, String> {
+        let world = self.harness.world();
+        let stopped = world.resource::<WindowConflictGuard>().is_tripped();
+        if stopped && !self.apps_fought() {
+            return Err("the engine stopped for a fight over windows that no app started".into());
+        }
+        Ok(stopped)
+    }
+
+    /// What must hold once every fault ended.
+    fn check_end(&mut self) -> Result<(), String> {
+        if self.stopped()? {
+            return Ok(());
+        }
+        self.check_calm()?;
+        self.check_reach()
+    }
+
+    fn report_every_frame(&mut self) {
+        for id in self.windows.clone() {
+            self.report_frame(id);
+        }
+        self.wait(SETTLED);
+    }
+
+    /// What must hold whenever the engine has had time to settle, even while
+    /// an app is not answering.
+    fn check_structure(&mut self) -> Result<(), String> {
+        let world = self.harness.world();
+        let windows: HashMap<Entity, (WinID, bool)> = world
+            .query::<(Entity, &Window, Has<Unmanaged>)>()
+            .iter(world)
+            .map(|(entity, window, unmanaged)| (entity, (window.id(), unmanaged)))
+            .collect();
+        let focused = world
+            .query_filtered::<Entity, With<FocusedMarker>>()
+            .iter(world)
+            .count();
+        if focused > 1 {
+            return Err(format!("{focused} windows have focus"));
+        }
+        let mut seen = HashSet::new();
+        for strip in world.query::<&LayoutStrip>().iter(world) {
+            for column in strip.columns() {
+                if column.window_iter().next().is_none() {
+                    return Err(format!("Space {} has an empty column", strip.id()));
+                }
+            }
+            for entity in strip.all_windows() {
+                let Some((id, unmanaged)) = windows.get(&entity) else {
+                    return Err(format!("Space {} holds a closed window", strip.id()));
+                };
+                if *unmanaged {
+                    return Err(format!("window {id} is unmanaged but still tiled"));
+                }
+                if !seen.insert(entity) {
+                    return Err(format!("window {id} is tiled twice"));
+                }
+            }
+        }
+        for &id in &self.windows {
+            if self.full_screen(id)
+                && let Some((_, bounds)) = self.display_of(id)
+            {
+                let frame = self.harness.mock_state.ax_frame(id);
+                if frame != bounds {
+                    return Err(format!(
+                        "full-screen window {id} was moved to {frame:?} on {bounds:?}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the engine has each tiled window.
+    fn slots(&mut self) -> HashMap<Entity, Slot> {
+        let world = self.harness.world();
+        let displays: HashMap<Entity, (u32, IRect)> = world
+            .query::<(Entity, &Display, Option<&DockPosition>)>()
+            .iter(world)
+            .map(|(entity, display, dock)| (entity, (display.id(), display.visible_bounds(dock))))
+            .collect();
+        let mut slots = HashMap::new();
+        for (strip, parent, shown) in world
+            .query::<(&LayoutStrip, Option<&ChildOf>, Has<SelectedVirtualMarker>)>()
+            .iter(world)
+        {
+            let display = parent.and_then(|parent| displays.get(&parent.parent()));
+            for (index, column) in strip.columns().enumerate() {
+                for entity in column.window_iter() {
+                    slots.insert(entity, (strip.id(), display.copied(), shown, index));
+                }
+            }
+        }
+        slots
+    }
+
+    /// What must hold once every fault is over.
+    fn check_calm(&mut self) -> Result<(), String> {
+        self.check_structure()?;
+        let slots = self.slots();
+        let world = self.harness.world();
+        let stuck = world
+            .query_filtered::<Entity, Or<(With<Scrolling>, With<RepositionMarker>)>>()
+            .iter(world)
+            .count();
+        if stuck > 0 {
+            return Err(format!("{stuck} moves never finished"));
+        }
+        let mut tracked: HashMap<WinID, (Entity, IRect, Option<String>)> = HashMap::new();
+        for (entity, window, unmanaged) in world
+            .query::<(Entity, &Window, Option<&Unmanaged>)>()
+            .iter(world)
+        {
+            let entry = (
+                entity,
+                window.frame(),
+                unmanaged.map(|unmanaged| format!("{unmanaged:?}")),
+            );
+            if tracked.insert(window.id(), entry).is_some() {
+                return Err(format!("window {} is tracked twice", window.id()));
+            }
+        }
+
+        let mut shown_columns: Vec<ShownColumn> = Vec::new();
+        for &id in &self.windows {
+            let Some((entity, frame, unmanaged)) = tracked.remove(&id) else {
+                return Err(format!("window {id} is open but not tracked"));
+            };
+            let real = self.harness.mock_state.ax_frame(id);
+            if self.window(id, |window| window.minimized) {
+                if unmanaged.as_deref() != Some("Minimized") {
+                    return Err(format!("minimized window {id} is {unmanaged:?}"));
+                }
+                continue;
+            }
+            let space = self.harness.mock_state.space_of(id);
+            let Some((display, bounds)) = self.display_of(id) else {
+                return Err(format!("window {id} is in Space {space}, on no display"));
+            };
+            match unmanaged.as_deref() {
+                None => {}
+                Some("Floating") => {
+                    if !self.within_reach(real) {
+                        return Err(format!("floating window {id} is out of reach at {real:?}"));
+                    }
+                    continue;
+                }
+                Some(other) => return Err(format!("visible window {id} is {other}")),
+            }
+            let Some(&(strip, on, shown, column)) = slots.get(&entity) else {
+                return Err(format!("window {id} is managed but in no column"));
+            };
+            let Some((on, on_bounds)) = on else {
+                return Err(format!("window {id} is tiled on no display"));
+            };
+            // A window whose app keeps it taller than its display can show
+            // mostly on the display below, and macOS then has it there.
+            if (strip, on) != (space, display) && on_bounds.height() < real.height() {
+                continue;
+            }
+            if (strip, on) != (space, display) {
+                return Err(format!(
+                    "window {id} is tiled in Space {strip} on display {on}, \
+                     but macOS has it in Space {space} on display {display}"
+                ));
+            }
+            if self.full_screen(id) {
+                continue;
+            }
+            if frame != real {
+                return Err(format!(
+                    "window {id} is at {real:?}, but the engine thinks {frame:?}"
+                ));
+            }
+            if shown
+                && self.harness.mock_state.shown_space(display) == space
+                && real.min.x >= bounds.min.x
+                && real.max.x <= bounds.max.x
+            {
+                shown_columns.push((id, display, column, real));
+            }
+        }
+        if let Some(id) = tracked.keys().next() {
+            return Err(format!("window {id} is closed but still tracked"));
+        }
+        check_overlaps(&shown_columns)
+    }
+
+    fn floating(&mut self, id: WinID) -> bool {
+        let world = self.harness.world();
+        world
+            .query_filtered::<&Window, With<Unmanaged>>()
+            .iter(world)
+            .any(|window| window.id() == id)
+    }
+
+    /// Asks for each tiled window in turn, which must bring it into view.
+    fn check_reach(&mut self) -> Result<(), String> {
+        for id in self.windows.clone() {
+            if self.window(id, |window| window.minimized)
+                || self.full_screen(id)
+                || self.floating(id)
+            {
+                continue;
+            }
+            self.send(window_command(Operation::FocusId(id)));
+            self.wait(1000);
+            let world = self.harness.world();
+            let shown: Vec<IRect> = world
+                .query::<(&Display, Option<&DockPosition>)>()
+                .iter(world)
+                .map(|(display, dock)| display.visible_bounds(dock))
+                .collect();
+            let real = self.harness.mock_state.ax_frame(id);
+            if !shown.iter().any(|shown| shown.contains(real.center())) {
+                return Err(format!(
+                    "window {id} stays out of view at {real:?} when it gets focus"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The Space of a tiled window's strip, that strip's display with its visible
+/// bounds, whether the strip is shown, and the window's column.
+type Slot = (WorkspaceId, Option<(u32, IRect)>, bool, usize);
+
+/// A tiled window on a shown strip: its id, display, column and frame.
+type ShownColumn = (WinID, u32, usize, IRect);
+
+/// Windows of different columns stand side by side.
+fn check_overlaps(shown_columns: &[ShownColumn]) -> Result<(), String> {
+    for (index, (a, display, column, frame)) in shown_columns.iter().enumerate() {
+        for (b, other_display, other_column, other) in &shown_columns[index + 1..] {
+            if display == other_display
+                && column != other_column
+                && frame.intersect(*other).width() > 1
+            {
+                return Err(format!(
+                    "windows {a} at {frame:?} and {b} at {other:?} overlap"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run(start: Start, steps: &[Step]) -> (Option<String>, Counts) {
+    let mut mac = Mac::start(start);
+    for (index, (act, pause)) in steps.iter().enumerate() {
+        mac.act(act);
+        if *pause < SETTLED {
+            mac.count("action before the last one settled");
+        }
+        mac.wait(*pause);
+        let checked = match mac.stopped() {
+            Ok(true) => return (None, mac.counts),
+            Ok(false) if *pause == SETTLED => mac.check_structure(),
+            Ok(false) => Ok(()),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = checked {
+            let failure = format!("after step {index} ({act:?}): {err}");
+            return (Some(failure), mac.counts);
+        }
+    }
+    mac.calm();
+    let mut checked = mac.check_end();
+    if checked.is_err() && LATE.iter().any(|what| mac.counts.contains_key(what)) {
+        mac.report_every_frame();
+        checked = mac.check_end();
+        if checked.is_ok() {
+            mac.count(CAUGHT_UP);
+        }
+    }
+    let failure = checked
+        .err()
+        .map(|err| format!("after every fault ended: {err}"));
+    (failure, mac.counts)
+}
+
+fn random_act(rng: &mut SplitMix64) -> Act {
+    const DIRECTIONS: [Direction; 4] = [
+        Direction::North,
+        Direction::South,
+        Direction::West,
+        Direction::East,
+    ];
+    const SIDES: [Side; 2] = [Side::West, Side::East];
+    let pick = rng.usize(12);
+    match rng.usize(40) {
+        0 | 1 => Act::Press(Operation::Focus(rng.pick(&DIRECTIONS).clone())),
+        2 => Act::Press(Operation::Swap(rng.pick(&DIRECTIONS).clone())),
+        3 => Act::Press(Operation::Maximize),
+        4 => Act::Press(Operation::Stack(*rng.pick(&SIDES))),
+        5 => Act::Press(Operation::Unstack(*rng.pick(&SIDES))),
+        6 => Act::Press(Operation::Resize(if rng.bool() {
+            ResizeDirection::Grow
+        } else {
+            ResizeDirection::Shrink
+        })),
+        7 | 8 => Act::Press(Operation::ToNextDisplay(MoveFocus::Follow)),
+        9 => Act::Press(Operation::FocusDisplay(rng.pick(&DIRECTIONS).clone())),
+        10 => Act::Press(Operation::Manage),
+        11 | 12 => Act::Click(pick),
+        13 => Act::Open(pick),
+        14 => Act::Close(pick),
+        15 => Act::Minimize(pick),
+        16 => Act::Restore(pick),
+        17 | 18 => Act::StopAnswering(pick),
+        19 | 20 => Act::Recover(pick),
+        21 => Act::DelayMoves(pick),
+        22 | 23 => Act::LandMoves(pick),
+        24 | 25 => Act::MoveItself(pick, rng.bool(), rng.range_i32(5, 95), rng.range_i32(5, 95)),
+        26 => Act::ResizeItself(pick, rng.range_i32(200, 900), rng.range_i32(200, 700)),
+        27 => Act::RefuseNarrow(pick, rng.range_i32(300, 700)),
+        28 => Act::Hide(pick),
+        29 | 30 => Act::Show(pick),
+        31 => Act::ChangeDock(*rng.pick(&[Dock::Hidden, Dock::Bottom, Dock::Left, Dock::Right])),
+        32 => Act::Lock,
+        33 | 34 => Act::Unlock,
+        35 => Act::EnterFullScreen(pick),
+        36 => Act::LeaveFullScreen(pick),
+        37 | 38 => Act::Unplug {
+            merge: *rng.pick(&[Merge::Keeps, Merge::DropsBuiltin, Merge::DropsExternal]),
+            early_space_change: rng.bool(),
+        },
+        _ => Act::Replug,
+    }
+}
+
+/// The sequence that `seed` stands for.
+fn sequence(seed: u64) -> (Start, Vec<Step>) {
+    let mut rng = SplitMix64::new(0x4641_554C_5453 ^ seed);
+    let start = Start {
+        place: *rng.pick(&[Place::Left, Place::Right, Place::Above, Place::Below]),
+        second_app_busy: rng.usize(4) == 0,
+    };
+    let steps = (0..24)
+        .map(|_| (random_act(&mut rng), *rng.pick(&PAUSES)))
+        .collect();
+    (start, steps)
+}
+
+#[test]
+fn prop_ecs_misbehaving_apps_and_displays_leave_every_window_in_reach() {
+    let mut counts = Counts::new();
+    for seed in prop_seeds(24) {
+        let (start, steps) = sequence(seed);
+        let (failure, run_counts) = run(start, &steps);
+        if failure.is_some() {
+            let (minimal, reason) = shrink_sequence(&steps, |steps| run(start, steps).0);
+            panic!("seed {seed}: {reason}\nstart: {start:?}\nshortened steps: {minimal:#?}");
+        }
+        for (what, count) in run_counts {
+            *counts.entry(what).or_default() += count;
+        }
+    }
+    println!("faults: {counts:#?}");
+    let missing: Vec<_> = FAULTS
+        .into_iter()
+        .filter(|fault| !counts.contains_key(fault))
+        .collect();
+    assert!(missing.is_empty(), "no sequence contained {missing:?}");
+}
+
+/// The shortest sequences that broke the layout while one fix was turned off,
+/// each with what went wrong. The numbers mean something only to this driver:
+/// after a change to it, turn the fix off again and look for a new sequence.
+const CAUGHT: &[(&str, Start, &[Step])] = {
+    use Act::{
+        ChangeDock, Click, EnterFullScreen, Hide, LandMoves, LeaveFullScreen, Lock, Minimize,
+        MoveItself, Open, Press, Recover, RefuseNarrow, Replug, ResizeItself, Show, StopAnswering,
+        Unplug,
+    };
+    &[
+        (
+            "miri#754: an app that is busy at the start is never listed",
+            Start {
+                place: Place::Below,
+                second_app_busy: true,
+            },
+            &[(ResizeItself(6, 746, 606), 0)],
+        ),
+        (
+            "miri#657: a window that leaves full screen after an unplug is in no column",
+            Start {
+                place: Place::Below,
+                second_app_busy: false,
+            },
+            &[
+                (EnterFullScreen(11), 40),
+                (
+                    Unplug {
+                        merge: Merge::DropsExternal,
+                        early_space_change: false,
+                    },
+                    40,
+                ),
+                (LeaveFullScreen(6), 600),
+            ],
+        ),
+        (
+            "miri#377: a busy app loses a window that macOS moves to another Space",
+            Start {
+                place: Place::Above,
+                second_app_busy: false,
+            },
+            &[
+                (StopAnswering(0), 600),
+                (
+                    Unplug {
+                        merge: Merge::DropsBuiltin,
+                        early_space_change: true,
+                    },
+                    0,
+                ),
+                (Replug, 40),
+                (Press(Operation::Unstack(Side::West)), 40),
+            ],
+        ),
+        (
+            "miri#769: a floating window that was maximized covers its neighbours once tiled",
+            Start {
+                place: Place::Right,
+                second_app_busy: false,
+            },
+            &[
+                (Press(Operation::Manage), 0),
+                (Press(Operation::Maximize), 600),
+                (Press(Operation::Manage), 0),
+            ],
+        ),
+        (
+            "miri#770: a window that moves itself mostly off its display stays there",
+            Start {
+                place: Place::Below,
+                second_app_busy: false,
+            },
+            &[(Open(5), 160), (MoveItself(7, true, 94, 95), 3000)],
+        ),
+        (
+            "miri#771: the float shortcut tiles a full-screen window on the desktop",
+            Start {
+                place: Place::Right,
+                second_app_busy: false,
+            },
+            &[
+                (EnterFullScreen(4), 0),
+                (Press(Operation::Manage), 0),
+                (Click(8), 40),
+                (Press(Operation::ToNextDisplay(MoveFocus::Follow)), 0),
+            ],
+        ),
+        (
+            "miri#780: a full-screen window moves to the other display",
+            Start {
+                place: Place::Above,
+                second_app_busy: false,
+            },
+            &[
+                (EnterFullScreen(2), 3000),
+                (Press(Operation::ToNextDisplay(MoveFocus::Follow)), 0),
+            ],
+        ),
+        (
+            "a shown window joins a full-screen Space",
+            Start {
+                place: Place::Right,
+                second_app_busy: false,
+            },
+            &[
+                (Hide(1), 0),
+                (
+                    Unplug {
+                        merge: Merge::DropsBuiltin,
+                        early_space_change: true,
+                    },
+                    0,
+                ),
+                (EnterFullScreen(0), 40),
+            ],
+        ),
+        (
+            "the engine crashes when it finds a window while a display goes away",
+            Start {
+                place: Place::Above,
+                second_app_busy: true,
+            },
+            &[
+                (RefuseNarrow(5, 522), 600),
+                (
+                    Unplug {
+                        merge: Merge::DropsExternal,
+                        early_space_change: false,
+                    },
+                    0,
+                ),
+            ],
+        ),
+        (
+            "the engine misses the windows of an app that answers while the screen is locked",
+            Start {
+                place: Place::Right,
+                second_app_busy: true,
+            },
+            &[
+                (Lock, 600),
+                (Recover(3), 3000),
+                (MoveItself(2, true, 72, 62), 3000),
+                (LandMoves(11), 3000),
+                (Lock, 3000),
+            ],
+        ),
+        (
+            "a window that shows as the screen locks is in no column",
+            Start {
+                place: Place::Above,
+                second_app_busy: false,
+            },
+            &[(Hide(9), 160), (Show(9), 0), (Lock, 600)],
+        ),
+        (
+            "a move while the screen is locked is never read",
+            Start {
+                place: Place::Below,
+                second_app_busy: false,
+            },
+            &[(Lock, 40), (MoveItself(9, false, 43, 49), 40)],
+        ),
+        (
+            "a window that refuses the width it had before maximizing covers its neighbour",
+            Start {
+                place: Place::Right,
+                second_app_busy: true,
+            },
+            &[
+                (Press(Operation::Maximize), 40),
+                (Press(Operation::Maximize), 40),
+                (RefuseNarrow(0, 467), 160),
+                (Hide(6), 40),
+                (Press(Operation::Maximize), 600),
+            ],
+        ),
+        (
+            "a window that macOS moved while it was hidden goes back to its old Space",
+            Start {
+                place: Place::Above,
+                second_app_busy: true,
+            },
+            &[
+                (Hide(9), 160),
+                (Recover(5), 0),
+                (
+                    Unplug {
+                        merge: Merge::Keeps,
+                        early_space_change: true,
+                    },
+                    0,
+                ),
+                (Press(Operation::Swap(Direction::North)), 3000),
+            ],
+        ),
+        (
+            "a full-screen window of another display takes the wrong window out of its column",
+            Start {
+                place: Place::Below,
+                second_app_busy: false,
+            },
+            &[
+                (Press(Operation::ToNextDisplay(MoveFocus::Follow)), 600),
+                (Press(Operation::Manage), 0),
+                (EnterFullScreen(0), 3000),
+                (Click(7), 3000),
+                (Click(6), 160),
+            ],
+        ),
+        (
+            "a window that macOS moved to another Space late stays in the old one",
+            Start {
+                place: Place::Left,
+                second_app_busy: false,
+            },
+            &[
+                (StopAnswering(11), 40),
+                (Press(Operation::Stack(Side::East)), 40),
+                (Hide(1), 0),
+                (
+                    Unplug {
+                        merge: Merge::Keeps,
+                        early_space_change: true,
+                    },
+                    0,
+                ),
+                (Replug, 3000),
+            ],
+        ),
+        (
+            "a window that grew before an unplug keeps a column that is too narrow",
+            Start {
+                place: Place::Below,
+                second_app_busy: false,
+            },
+            &[
+                (RefuseNarrow(6, 487), 40),
+                (
+                    Unplug {
+                        merge: Merge::DropsBuiltin,
+                        early_space_change: false,
+                    },
+                    600,
+                ),
+            ],
+        ),
+        (
+            "the engine gives up on a size it could not check while the screen was locked",
+            Start {
+                place: Place::Right,
+                second_app_busy: false,
+            },
+            &[
+                (RefuseNarrow(9, 331), 160),
+                (
+                    Unplug {
+                        merge: Merge::Keeps,
+                        early_space_change: false,
+                    },
+                    600,
+                ),
+                (Lock, 600),
+            ],
+        ),
+        (
+            "a move while the engine still checks the size is ignored",
+            Start {
+                place: Place::Below,
+                second_app_busy: false,
+            },
+            &[
+                (Lock, 160),
+                (
+                    Unplug {
+                        merge: Merge::DropsExternal,
+                        early_space_change: false,
+                    },
+                    0,
+                ),
+                (ChangeDock(Dock::Bottom), 3000),
+                (MoveItself(3, false, 68, 34), 0),
+                (Press(Operation::FocusDisplay(Direction::South)), 3000),
+            ],
+        ),
+        (
+            "the engine misses windows that it finds while no display is active",
+            Start {
+                place: Place::Above,
+                second_app_busy: true,
+            },
+            &[
+                (StopAnswering(4), 40),
+                (Recover(9), 600),
+                (
+                    Unplug {
+                        merge: Merge::DropsBuiltin,
+                        early_space_change: false,
+                    },
+                    3000,
+                ),
+            ],
+        ),
+        (
+            "the shown Space moves twice when a display comes back",
+            Start {
+                place: Place::Below,
+                second_app_busy: false,
+            },
+            &[
+                (
+                    Unplug {
+                        merge: Merge::Keeps,
+                        early_space_change: false,
+                    },
+                    160,
+                ),
+                (Hide(7), 40),
+                (Replug, 0),
+                (
+                    Unplug {
+                        merge: Merge::DropsExternal,
+                        early_space_change: true,
+                    },
+                    3000,
+                ),
+                (Replug, 0),
+            ],
+        ),
+        (
+            "a window that joins another strip at the same place stays parked",
+            Start {
+                place: Place::Below,
+                second_app_busy: true,
+            },
+            &[
+                (Press(Operation::Focus(Direction::East)), 40),
+                (Press(Operation::Maximize), 0),
+                (Lock, 0),
+                (Press(Operation::Resize(ResizeDirection::Grow)), 3000),
+                (MoveItself(1, false, 93, 89), 3000),
+            ],
+        ),
+        (
+            "a window that floats on the way to its place stays out of reach",
+            Start {
+                place: Place::Left,
+                second_app_busy: false,
+            },
+            &[
+                (StopAnswering(8), 3000),
+                (
+                    Unplug {
+                        merge: Merge::DropsBuiltin,
+                        early_space_change: false,
+                    },
+                    3000,
+                ),
+                (Open(11), 0),
+                (Replug, 40),
+                (Press(Operation::Manage), 40),
+            ],
+        ),
+        (
+            "a window minimized while it gets focus floats",
+            Start {
+                place: Place::Right,
+                second_app_busy: false,
+            },
+            &[
+                (Press(Operation::ToNextDisplay(MoveFocus::Follow)), 40),
+                (Press(Operation::Focus(Direction::West)), 0),
+                (LandMoves(8), 40),
+                (Click(0), 0),
+                (ResizeItself(2, 477, 212), 40),
+                (Minimize(2), 160),
+                (Click(5), 0),
+            ],
+        ),
+        (
+            "macOS lifts a tucked window, and the engine stops for a rival",
+            Start {
+                place: Place::Right,
+                second_app_busy: false,
+            },
+            &[(Open(8), 160), (Press(Operation::Maximize), 40)],
+        ),
+        (
+            "miri#779: a window refuses a width twice, and the engine stops for a rival",
+            Start {
+                place: Place::Above,
+                second_app_busy: false,
+            },
+            &[
+                (RefuseNarrow(11, 552), 40),
+                (Press(Operation::ToNextDisplay(MoveFocus::Follow)), 600),
+                (MoveItself(5, false, 43, 15), 160),
+            ],
+        ),
+    ]
+};
+
+#[test]
+fn sequences_that_once_broke_the_layout_stay_fixed() {
+    for &(what, start, steps) in CAUGHT {
+        let (failure, counts) = run(start, steps);
+        assert_eq!(failure, None, "{what}");
+        assert!(!counts.contains_key(CAUGHT_UP), "{what}");
+    }
+}

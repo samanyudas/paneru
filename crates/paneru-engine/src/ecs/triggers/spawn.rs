@@ -68,7 +68,8 @@ pub(in crate::ecs) struct SpawnResources<'w> {
 /// * `trigger` - The Bevy event trigger containing the new windows.
 /// * `windows` - A query for all windows.
 /// * `apps` - A query for all applications.
-/// * `active_display` - A query for the active display.
+/// * `displays` - A query for every display, which can hold no active one for
+///   an update when the active display goes away.
 /// * `resources` - Startup/restore state resources.
 /// * `commands` - Bevy commands to manage components and trigger events.
 #[instrument(level = Level::DEBUG, skip_all)]
@@ -76,11 +77,14 @@ pub(in crate::ecs) fn spawn_window_trigger(
     mut trigger: On<SpawnWindowTrigger>,
     windows: Query<&Window>,
     mut apps: Query<(Entity, &mut Application)>,
-    active_display: ActiveDisplay,
+    displays: Query<(&Display, Has<ActiveDisplayMarker>)>,
     resources: SpawnResources,
     mut commands: Commands,
 ) {
     let new_windows = &mut trigger.event_mut().0;
+    let Some((display, _)) = displays.iter().max_by_key(|(_, active)| *active) else {
+        return;
+    };
 
     while let Some(mut window) = new_windows.pop() {
         let window_id = window.id();
@@ -124,7 +128,7 @@ pub(in crate::ecs) fn spawn_window_trigger(
         let position = Position(frame.min);
         let bounds = Bounds(frame.size());
         let width_ratio =
-            WidthRatio(f64::from(frame.width()) / f64::from(active_display.bounds().width()));
+            WidthRatio(f64::from(frame.width()) / f64::from(display.bounds().width()));
         let layout_position = LayoutPosition::default();
 
         let title = window.title().unwrap_or_default();

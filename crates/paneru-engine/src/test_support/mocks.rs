@@ -29,6 +29,10 @@ pub struct MockAppWrites {
     /// like `WindowOS`'s, instead of landing before each call returns.
     /// Takes effect for windows created after it is set.
     pub queued: bool,
+    /// The app's windows remember the frame the engine last asked for, like
+    /// `WindowOS`'s, but writes still land before each call returns, so a
+    /// run repeats exactly. Takes effect for windows created after it is set.
+    pub tracked: bool,
     /// Reads of the app's window frames and focused window wait while its
     /// writes are held, as a busy app answers neither. A read that would
     /// wait on the engine's thread fails the test.
@@ -373,10 +377,78 @@ struct MockStateInner {
     /// shows the window's Space there, as macOS does when an app activates
     /// with a window in a hidden Space.
     spaces_follow_focus: bool,
+    /// Every write that changes a frame is followed by the app's own report
+    /// of the change, as Accessibility sends it. Off, writes are silent.
+    writes_are_reported: bool,
     /// Windows the window server still shows at these frames, whatever their
     /// apps have taken since.
     shown_late: HashMap<WinID, IRect>,
     sink_finishes: HashMap<Pid, usize>,
+}
+
+impl MockStateInner {
+    /// Where macOS puts window `id` when it is moved to `origin`. A window that
+    /// would leave every display stops with 40 points of its width and 32 of
+    /// its height still showing, as measured on macOS 27.0.
+    fn kept_on_a_display(&self, id: WinID, origin: Origin) -> Origin {
+        let Some(size) = self.windows.get(&id).map(|w| w.frame.size()) else {
+            return origin;
+        };
+        let frame = IRect::from_corners(origin, origin + size);
+        if !self.spaces_follow_frames || self.display_showing_most_of(frame).is_some() {
+            return origin;
+        }
+        let show = Size::new(40, 32);
+        self.displays
+            .values()
+            .map(|display| {
+                let bounds = display.bounds;
+                origin.clamp(bounds.min - size + show, bounds.max - show)
+            })
+            .min_by_key(|kept| kept.distance_squared(origin))
+            .unwrap_or(origin)
+    }
+
+    /// The display that shows the largest part of `frame`, which is the one
+    /// macOS files a window under, even when only an edge of it shows.
+    fn display_showing_most_of(&self, frame: IRect) -> Option<u32> {
+        // A window that opened without a size still lies on a display.
+        let frame = IRect::from_corners(frame.min, frame.max.max(frame.min + 1));
+        self.displays
+            .iter()
+            .map(|(id, display)| {
+                let shown = display.bounds.intersect(frame).size();
+                (i64::from(shown.x) * i64::from(shown.y), *id)
+            })
+            .filter(|(area, _)| *area > 0)
+            .max()
+            .map(|(_, id)| id)
+    }
+
+    /// Shows window `id`'s Space on its display and makes that display active,
+    /// as macOS does when an app activates. See [`Self::spaces_follow_focus`].
+    fn show_focused_space(&mut self, id: WinID) {
+        if self.spaces_follow_focus
+            && let Some(space) = self.windows.get(&id).map(|win| win.workspace_id)
+            && let Some(display) = self
+                .displays
+                .values_mut()
+                .find(|display| display.workspaces.contains(&space))
+        {
+            let switched = display.workspaces.first() != Some(&space);
+            display.workspaces.retain(|&other| other != space);
+            display.workspaces.insert(0, space);
+            let id = display.id;
+            let moved = self.active_display_id != id;
+            self.active_display_id = id;
+            if moved {
+                self.event_queue.push_back(Event::DisplayChanged);
+            }
+            if switched {
+                self.event_queue.push_back(Event::SpaceChanged);
+            }
+        }
+    }
 }
 
 /// The window on top at `point`: raised windows first, then the lowest ID.
@@ -565,6 +637,10 @@ fn mock_resize(inner: &RwLock<MockStateInner>, id: WinID, ax_generation: u32, si
         .filter(|w| w.ax_generation == ax_generation)
     {
         w.resize_writes += 1;
+        // macOS accepts a size for a full-screen window and changes nothing.
+        if w.is_full_screen {
+            return;
+        }
         if let Some(late) = &mut w.late_writes {
             late.push(LateWrite::Size(size));
             return;
@@ -579,19 +655,31 @@ fn mock_resize(inner: &RwLock<MockStateInner>, id: WinID, ax_generation: u32, si
             w.late_resizes.push(size);
             return;
         }
+        let before = w.frame;
         w.frame.max = w.frame.min + w.accepted_size(size);
+        if w.frame != before && inner.writes_are_reported {
+            inner
+                .event_queue
+                .push_back(Event::WindowResized { window_id: id });
+        }
     }
+    file_by_frame(&mut inner, id);
 }
 
 /// Applies a position write to window `id`, as its app would.
 fn mock_reposition(inner: &RwLock<MockStateInner>, id: WinID, ax_generation: u32, origin: Origin) {
     let mut inner = inner.force_write();
+    let origin = inner.kept_on_a_display(id, origin);
     if let Some(w) = inner
         .windows
         .get_mut(&id)
         .filter(|w| w.ax_generation == ax_generation)
     {
         w.position_writes += 1;
+        // macOS refuses to move a full-screen window.
+        if w.is_full_screen {
+            return;
+        }
         if let Some(late) = &mut w.late_writes {
             late.push(LateWrite::Position(origin));
             return;
@@ -600,25 +688,46 @@ fn mock_reposition(inner: &RwLock<MockStateInner>, id: WinID, ax_generation: u32
             w.dropped_positions -= 1;
             return;
         }
-        let size = w.frame.size();
+        let (before, size) = (w.frame, w.frame.size());
         w.frame.min = origin;
         w.frame.max = origin + size;
+        if w.frame != before && inner.writes_are_reported {
+            inner
+                .event_queue
+                .push_back(Event::WindowMoved { window_id: id });
+        }
     }
+    file_by_frame(&mut inner, id);
+}
+
+/// Puts window `id` in a Space of the display that shows most of it, when
+/// [`MockState::set_spaces_follow_frames`] asked for that.
+fn file_by_frame(inner: &mut MockStateInner, id: WinID) {
     if !inner.spaces_follow_frames {
         return;
     }
-    let Some((center, space)) = inner
+    // A full-screen window is alone in its Space and stays there.
+    let Some((frame, space)) = inner
         .windows
         .get(&id)
-        .map(|w| (w.frame.center(), w.workspace_id))
+        .filter(|w| !w.is_full_screen)
+        .map(|w| (w.frame, w.workspace_id))
     else {
         return;
     };
     let current = inner
-        .displays
-        .values()
-        .find(|display| display.bounds.contains(center) && !display.workspaces.contains(&space))
-        .and_then(|display| display.workspaces.first().copied());
+        .display_showing_most_of(frame)
+        .and_then(|display| inner.displays.get(&display))
+        .filter(|display| !display.workspaces.contains(&space))
+        .and_then(|display| {
+            // A native full-screen Space takes no other window.
+            display.workspaces.iter().copied().find(|space| {
+                !inner
+                    .windows
+                    .values()
+                    .any(|w| w.is_full_screen && w.workspace_id == *space)
+            })
+        });
     if let (Some(current), Some(w)) = (current, inner.windows.get_mut(&id)) {
         w.workspace_id = current;
     }
@@ -631,11 +740,17 @@ fn mock_read_frame(
     ax_generation: u32,
 ) -> crate::errors::Result<IRect> {
     let mut inner = inner.force_write();
-    let window = inner
-        .windows
+    if inner.os.screen_locked {
+        return Err(Error::InvalidWindow);
+    }
+    let MockStateInner { windows, apps, .. } = &mut *inner;
+    let window = windows
         .get_mut(&id)
         .filter(|w| w.ax_generation == ax_generation)
         .ok_or(Error::InvalidWindow)?;
+    if apps.get(&window.pid).is_some_and(|app| app.ax.busy) {
+        return Err(Error::CannotComplete(format!("window {id} frame")));
+    }
     if window.frame_read_failures > 0 {
         window.frame_read_failures -= 1;
         return Err(Error::InvalidWindow);
@@ -689,6 +804,7 @@ impl MockState {
             pending_raises: Vec::new(),
             spaces_follow_frames: false,
             spaces_follow_focus: false,
+            writes_are_reported: false,
             shown_late: HashMap::new(),
             sink_finishes: HashMap::new(),
         }));
@@ -891,6 +1007,12 @@ impl MockState {
         self.inner.force_write().spaces_follow_focus = follow;
     }
 
+    /// Makes apps report the frame changes that writes cause.
+    /// See [`MockStateInner::writes_are_reported`].
+    pub fn set_writes_are_reported(&self, reported: bool) {
+        self.inner.force_write().writes_are_reported = reported;
+    }
+
     fn show_latest_raise(&self) {
         let latest = self.inner.force_write().pending_raises.pop();
         if let Some(id) = latest {
@@ -953,26 +1075,7 @@ impl MockState {
             inner.pending_activations.push(id);
             return;
         }
-        if inner.spaces_follow_focus
-            && let Some(space) = inner.windows.get(&id).map(|win| win.workspace_id)
-            && let Some(display) = inner
-                .displays
-                .values_mut()
-                .find(|display| display.workspaces.contains(&space))
-        {
-            let switched = display.workspaces.first() != Some(&space);
-            display.workspaces.retain(|&other| other != space);
-            display.workspaces.insert(0, space);
-            let id = display.id;
-            let moved = inner.active_display_id != id;
-            inner.active_display_id = id;
-            if moved {
-                inner.event_queue.push_back(Event::DisplayChanged);
-            }
-            if switched {
-                inner.event_queue.push_back(Event::SpaceChanged);
-            }
-        }
+        inner.show_focused_space(id);
         if let Some(win) = inner.windows.get(&id) {
             let pid = win.pid;
             if let Some(app) = inner.apps.get_mut(&pid) {
@@ -1129,6 +1232,7 @@ impl MockState {
             if let Some(app) = inner.apps.get_mut(&pid) {
                 app.focused_window_id = Some(id);
             }
+            inner.show_focused_space(id);
             inner.activated.push(id);
             inner
                 .event_queue
@@ -1193,7 +1297,10 @@ impl MockState {
             .filter(|late| !late.is_empty())
             .map(|late| late.remove(0));
         match write {
-            Some(LateWrite::Position(origin)) => self.os_move_window(id, origin),
+            Some(LateWrite::Position(origin)) => {
+                let origin = self.inner.force_read().kept_on_a_display(id, origin);
+                self.os_move_window(id, origin);
+            }
             Some(LateWrite::Size(size)) => {
                 let size = self.inner.force_read().windows[&id].accepted_size(size);
                 self.os_resize_window(id, size);
@@ -1498,6 +1605,12 @@ impl MockState {
         self.update_app(pid, |app| app.writes.queued = true);
     }
 
+    /// Makes `pid`'s windows created from now on remember the frame they were
+    /// asked for. See [`MockAppWrites::tracked`].
+    pub fn track_writes(&self, pid: Pid) {
+        self.update_app(pid, |app| app.writes.tracked = true);
+    }
+
     /// Makes each queued write to `pid`'s windows take `delay`.
     pub fn set_write_delay(&self, pid: Pid, delay: std::time::Duration) {
         self.update_app(pid, |app| app.write_delay = delay);
@@ -1650,6 +1763,11 @@ impl MockState {
         self.inner.force_read().displays[&id].workspaces[0]
     }
 
+    /// Every native Space of display `id`, the shown one first.
+    pub fn spaces_on(&self, id: u32) -> Vec<WorkspaceId> {
+        self.inner.force_read().displays[&id].workspaces.clone()
+    }
+
     /// The Space the window server has window `id` in.
     pub fn space_of(&self, id: WinID) -> WorkspaceId {
         self.inner.force_read().windows[&id].workspace_id
@@ -1724,12 +1842,13 @@ impl MockState {
 
     /// Frame and raise expectations for a window whose app gets its writes
     /// and raises through the engine's per-app writers, the way `WindowOS`
-    /// sends them.
-    fn expect_queued_writes(
+    /// sends them. Without a `queue` each write lands before the call returns.
+    fn expect_engine_writes(
         &self,
         mw: &mut MockWindowApi,
         id: WinID,
         pid: Pid,
+        queue: Option<Pid>,
         ax_generation: u32,
     ) {
         let writes = Arc::new(Mutex::new(
@@ -1743,41 +1862,41 @@ impl MockState {
         let w = writes.clone();
         let to = window.clone();
         mw.expect_resize()
-            .returning(move |size| lock(&w).resize(Some(pid), &to, size));
+            .returning(move |size| lock(&w).resize(queue, &to, size));
         let w = writes.clone();
         let to = window.clone();
         mw.expect_reposition()
-            .returning(move |origin| lock(&w).reposition(Some(pid), &to, origin));
+            .returning(move |origin| lock(&w).reposition(queue, &to, origin));
         let w = writes.clone();
         mw.expect_write_pending()
-            .returning(move || lock(&w).write_pending(Some(pid)));
+            .returning(move || lock(&w).write_pending(queue));
         let s = self.clone();
         let w = writes.clone();
         let to = window.clone();
         mw.expect_focus_with_raise().returning(move |_psn| {
             s.focus_window(id);
             if !s.inner.force_read().behavior.lags {
-                lock(&w).raise(Some(pid), to());
+                lock(&w).raise(queue, to());
             }
         });
         let w = writes.clone();
         let to = window.clone();
         mw.expect_place()
-            .returning(move |frame: IRect| lock(&w).place(Some(pid), &to, frame));
+            .returning(move |frame: IRect| lock(&w).place(queue, &to, frame));
         let w = writes.clone();
         mw.expect_place_moved_first()
             .returning(move |frame: IRect| {
-                lock(&w).place_moved_first(Some(pid), &window, frame);
+                lock(&w).place_moved_first(queue, &window, frame);
             });
         let s = self.clone();
         let w = writes.clone();
         mw.expect_update_frame().returning(move || {
             let margins = fill_margins(&s.inner, id);
             let mut writes = lock(&w);
-            if writes.write_pending(Some(pid)) {
+            if writes.write_pending(queue) {
                 s.engine_waits.fetch_add(1, Ordering::Relaxed);
             }
-            writes.update_frame(Some(pid), || {
+            writes.update_frame(queue, || {
                 s.read_waits(pid);
                 mock_read_frame(&s.inner, id, ax_generation).map(|frame| margins.tracked(frame))
             })
@@ -1787,7 +1906,7 @@ impl MockState {
         mw.expect_poll_frame().returning(move |fresh| {
             let margins = fill_margins(&s.inner, id);
             let s = s.clone();
-            lock(&w).poll_frame(Some(pid), fresh, move || {
+            lock(&w).poll_frame(queue, fresh, move || {
                 s.read_waits(pid);
                 mock_read_frame(&s.inner, id, ax_generation).map(|frame| margins.tracked(frame))
             })
@@ -1823,16 +1942,15 @@ impl MockState {
                 .ok_or(Error::InvalidWindow)
         });
 
-        let queued_pid = {
+        let engine_writes = {
             let inner = self.inner.force_read();
-            inner
-                .windows
-                .get(&id)
-                .map(|w| w.pid)
-                .filter(|pid| inner.apps.get(pid).is_some_and(|app| app.writes.queued))
+            inner.windows.get(&id).and_then(|w| {
+                let writes = &inner.apps.get(&w.pid)?.writes;
+                (writes.queued || writes.tracked).then(|| (w.pid, writes.queued.then_some(w.pid)))
+            })
         };
-        if let Some(pid) = queued_pid {
-            self.expect_queued_writes(&mut mw, id, pid, ax_generation);
+        if let Some((pid, queue)) = engine_writes {
+            self.expect_engine_writes(&mut mw, id, pid, queue, ax_generation);
         } else {
             self.expect_inline_writes(&mut mw, id, ax_generation);
             let s = self.clone();

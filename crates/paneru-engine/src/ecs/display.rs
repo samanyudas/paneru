@@ -132,6 +132,21 @@ impl DisplayMoves<'_, '_> {
         )
     }
 
+    fn full_screen(&self, strip: Entity) -> bool {
+        self.strips
+            .get(strip)
+            .is_ok_and(|(_, strip, _, _, _)| strip.is_fullscreen())
+    }
+
+    /// Whether display `target`, which shows `strip`, shows a native
+    /// full-screen Space. That of a floating window has no strip.
+    fn shows_full_screen(&self, target: CGDirectDisplayID, strip: Option<Entity>) -> bool {
+        strip.map_or_else(
+            || self.window_manager.is_fullscreen_space(target),
+            |strip| self.full_screen(strip),
+        )
+    }
+
     pub(crate) fn viewport(&self, display_entity: Entity) -> Option<IRect> {
         let (_, display, dock, _) = self.displays.get(display_entity).ok()?;
         Some(display.actual_display_bounds(dock, &self.config))
@@ -148,8 +163,9 @@ impl DisplayMoves<'_, '_> {
     /// The window it leaves behind refits its strip.
     ///
     /// Returns `None`, changing nothing, when `entity` is in no strip, there
-    /// is no display `target`, the target strip is its own, or `placement`
-    /// names a column the target strip cannot fill.
+    /// is no display `target`, the target strip is its own, `placement`
+    /// names a column the target strip cannot fill, or a native full-screen
+    /// Space is on either side. Such a Space holds only its own window.
     pub fn move_to_display(
         &mut self,
         entity: Entity,
@@ -170,7 +186,10 @@ impl DisplayMoves<'_, '_> {
             .find(|(_, display, _, _)| display.id() == target)
             .map(|(display_entity, display, _, _)| (display_entity, display.bounds()))?;
         let strip = self.shown_strip(target);
-        if strip == Some(source) {
+        if strip == Some(source)
+            || self.full_screen(source)
+            || self.shows_full_screen(target, strip)
+        {
             return None;
         }
         let source_viewport = self.viewport(source_display)?;
@@ -263,8 +282,9 @@ impl DisplayMoves<'_, '_> {
     /// shows no strip. A stack needs a strip to stay a stack.
     ///
     /// Returns `None`, changing nothing, when `entity` is in no strip, there
-    /// is no display `target`, the target strip is its own, or the column is
-    /// a stack and the display shows no strip.
+    /// is no display `target`, the target strip is its own, the column is
+    /// a stack and the display shows no strip, or a native full-screen Space
+    /// is on either side.
     pub(crate) fn move_column_to_display(
         &mut self,
         entity: Entity,
@@ -290,7 +310,7 @@ impl DisplayMoves<'_, '_> {
             };
             return self.move_to_display(entity, target, placement, size, frame_of, commands);
         }
-        let strip = strip.filter(|strip| *strip != source)?;
+        let strip = strip.filter(|strip| *strip != source && !self.full_screen(*strip))?;
         let (target_display_entity, display_bounds) = self
             .displays
             .iter()
@@ -1101,7 +1121,8 @@ fn promote_strip_to_first(
         if let Some(mut pos) = world.get_mut::<Position>(strip_entity) {
             pos.0 = prev.origin;
         }
-    } else if let Some(display_entity) = parent
+    } else if world.get::<SelectedVirtualMarker>(strip_entity).is_none()
+        && let Some(display_entity) = parent
         && let Some(bounds) = world.get::<Display>(display_entity).map(Display::bounds)
         && let Some(mut pos) = world.get_mut::<Position>(strip_entity)
     {
@@ -1298,9 +1319,12 @@ fn refresh_strip_layout(
             .collect();
         crate::ecs::drag::tiling::supersede_native_resize_in_world(world, &stale);
         for entity in stale {
-            world
+            let unread = world
                 .entity_mut(entity)
-                .remove::<crate::ecs::systems::DeferredFrameRead>();
+                .take::<crate::ecs::systems::DeferredFrameRead>();
+            if unread.is_some() {
+                crate::ecs::drag::tiling::write_size_again(world, entity);
+            }
         }
     }
     if let Some(focused) = focused.filter(|focused| windows.contains(focused)) {

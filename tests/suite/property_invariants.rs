@@ -29,10 +29,10 @@ use crate::types::argv::parse_command;
 use super::*;
 
 #[derive(Clone)]
-struct SplitMix64(u64);
+pub(super) struct SplitMix64(u64);
 
 impl SplitMix64 {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Self(seed)
     }
 
@@ -44,29 +44,29 @@ impl SplitMix64 {
         z ^ (z >> 31)
     }
 
-    fn bool(&mut self) -> bool {
+    pub(super) fn bool(&mut self) -> bool {
         self.next_u64() & 1 == 1
     }
 
-    fn usize(&mut self, bound: usize) -> usize {
+    pub(super) fn usize(&mut self, bound: usize) -> usize {
         if bound == 0 {
             return 0;
         }
         usize::try_from(self.next_u64() % u64::try_from(bound).unwrap()).unwrap()
     }
 
-    fn range_i32(&mut self, lo: i32, hi: i32) -> i32 {
+    pub(super) fn range_i32(&mut self, lo: i32, hi: i32) -> i32 {
         let span = u64::try_from(i64::from(hi) - i64::from(lo) + 1).unwrap();
         lo + i32::try_from(self.next_u64() % span).unwrap()
     }
 
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+    pub(super) fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
         &items[self.usize(items.len())]
     }
 }
 
 /// Delta-shrinks a failing sequence of actions to a smaller failing subsequence.
-fn shrink_sequence<A: Clone>(
+pub(super) fn shrink_sequence<A: Clone>(
     initial: &[A],
     mut fails: impl FnMut(&[A]) -> Option<String>,
 ) -> (Vec<A>, String) {
