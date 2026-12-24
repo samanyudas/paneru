@@ -151,6 +151,10 @@ pub trait CoverScreen {
     /// Whether macOS lets the engine take pictures of other apps' windows.
     /// Never asks the user.
     fn may_photograph(&self) -> bool;
+    /// Whether a modifier key is held, as before a shortcut.
+    fn shortcut_held(&self) -> bool {
+        false
+    }
     /// Starts a picture of the whole of `window`, which shows `size` points,
     /// at the scale of `display`. It arrives as [`Event::CoverPhoto`].
     fn photograph_window(
@@ -2474,7 +2478,12 @@ fn refresh_cover_photos(
             Some((display, strip))
         })
         .collect::<Vec<_>>();
-    let Some(want) = next_picture(&rows, &env, under_cover.then_some(&resizing), now) else {
+    // A picture the window server takes just before a cover goes up can hold
+    // the cover up for 40 to 100 ms. A held key may be the start of a
+    // shortcut that puts one up, so a picture that is only getting old waits.
+    let routine = !screen.0.shortcut_held();
+    let resizing = under_cover.then_some(&resizing);
+    let Some(want) = next_picture(&rows, &env, resizing, routine, now) else {
         return;
     };
     env.photos.generation = env.photos.generation.wrapping_add(1);
@@ -2584,11 +2593,13 @@ struct Want {
 
 /// The picture the cover needs most. `under_cover`, only that of a window
 /// that gained or lost focus since its kept one counts, and none of the
-/// given windows, whose resize asks for its own.
+/// given windows, whose resize asks for its own. Without `routine`, a picture
+/// that is only getting old does not count.
 fn next_picture(
     rows: &[(&Display, &LayoutStrip)],
     env: &RefreshCoverEnv,
     under_cover: Option<&Vec<Entity>>,
+    routine: bool,
     now: Duration,
 ) -> Option<Want> {
     let (windows, photos) = (&env.windows, &*env.photos);
@@ -2608,7 +2619,7 @@ fn next_picture(
                 Some(kept)
                     if kept.size == display_size
                         && excluding.iter().all(|id| kept.excluding.contains(id))
-                        && now.saturating_sub(kept.taken) < DESKTOP_REFRESH => {}
+                        && (!routine || now.saturating_sub(kept.taken) < DESKTOP_REFRESH) => {}
                 kept => wanted.push(Want {
                     priority: if photos.timed_out.contains(&desktop_subject) {
                         5
@@ -2667,6 +2678,7 @@ fn next_picture(
                 // Its title changed since, so it shows another tab or
                 // document.
                 Some(_) if retitled => 1,
+                Some(_) if !routine => continue,
                 Some(_) if focused && age >= FOCUSED_REFRESH => 2,
                 Some(_) if age >= WINDOW_REFRESH => 4,
                 Some(_) => continue,
