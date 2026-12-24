@@ -826,8 +826,18 @@ fn west_panel() -> SlicePanel {
     }
 }
 
+/// Makes this process's first `CGEvent`, which can take several seconds.
+/// Made after a stamp was taken, it would let the tap's [`GIVE_UP`] pass.
+fn warm_up_events() {
+    static FIRST_EVENT: std::sync::Once = std::sync::Once::new();
+    FIRST_EVENT.call_once(|| {
+        let _ = CGEvent::new(None);
+    });
+}
+
 /// The mach ticks now, as the trackpad stamps the events it makes.
 fn ticks() -> u64 {
+    warm_up_events();
     // SAFETY: `mach_absolute_time` takes no arguments and is safe to call from any thread.
     unsafe { mach_absolute_time() }
 }
@@ -835,6 +845,7 @@ fn ticks() -> u64 {
 /// The nanoseconds since startup now, as the window server stamps the
 /// events software posts.
 fn uptime_nanos() -> u64 {
+    warm_up_events();
     let mut now = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
