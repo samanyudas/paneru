@@ -332,7 +332,7 @@ pub struct CoverPhotos {
     /// The fresh pictures a resize's cover asked for, apart from the
     /// background refresh so neither drops the other's answer.
     morph_asked: Vec<Asked>,
-    /// Morph replies received in this frame's `Events` pass, validated and
+    /// Morph replies received in this frame's `Focus` pass, validated and
     /// applied once `cover_resizes` resolves the frame's turns and aborts.
     morph_replies: Vec<MorphReply>,
     generation: u32,
@@ -719,13 +719,18 @@ pub fn register(app: &mut App) {
         .init_resource::<resize::RestingStrips>()
         .add_systems(
             Update,
-            (
-                reset_cover_config_epoch.run_if(resource_changed::<Config>),
-                keep_cover_photos.run_if(on_message::<Event>),
-            )
-                .chain()
+            reset_cover_config_epoch
+                .run_if(resource_changed::<Config>)
                 .in_set(UpdateSet::Events)
                 .after(crate::ecs::triggers::refresh_configuration_trigger),
+        )
+        .add_systems(
+            Update,
+            // A picture goes by the focus macOS reports in the same frame.
+            keep_cover_photos
+                .run_if(on_message::<Event>)
+                .in_set(UpdateSet::Focus)
+                .after(crate::ecs::triggers::window_focused_trigger),
         )
         .add_systems(
             Update,
@@ -1952,6 +1957,7 @@ fn lift_covers(
             strip,
             area: slide.area,
             hid: &slide.hid,
+            fronts: &[],
             deadline,
             settled,
         };

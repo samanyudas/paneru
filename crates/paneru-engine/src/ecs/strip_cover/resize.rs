@@ -453,19 +453,18 @@ pub(super) fn focus_stack_turns(turns: Query<(Entity, &StackTurn)>, mut commands
     }
 }
 
-/// Drops each [`StackTurn`] whose stack lost focus, or one of its two
-/// windows, since the key that asked for it: a newer choice of window stands.
+/// Drops each [`StackTurn`] whose window lost focus since the key that asked
+/// for it, or whose windows no longer share a stack: a newer choice stands.
 pub(super) fn drop_stale_stack_turns(
     turns: Query<(Entity, &LayoutStrip, &StackTurn)>,
-    focused: Query<Entity, With<FocusedMarker>>,
+    focused: Query<(), With<FocusedMarker>>,
     mut commands: Commands,
 ) {
     for (entity, strip, turn) in &turns {
         let column = |window| strip.index_of(window).ok();
-        let stack = column(turn.to);
-        let stands = stack.is_some()
-            && column(turn.from) == stack
-            && focused.iter().any(|window| column(window) == stack);
+        let stands = focused.contains(turn.from)
+            && column(turn.from).is_some()
+            && column(turn.from) == column(turn.to);
         if !stands {
             debug!("a turn of a stack in strip {entity} is stale");
             commands.entity(entity).remove::<StackTurn>();
@@ -723,7 +722,7 @@ fn turn_active_morph(
     let duration = ctx.duration;
     let entry = turn_entry(prev_frames, &shown, heading, rate, duration);
     // Drop any pending fresh-picture ask (and any reply that
-    // arrived in this frame's Events pass) whose window changed
+    // arrived in this frame's Focus pass) whose window changed
     // its target size on this turn.
     morph
         .refresh_ask
@@ -1596,6 +1595,9 @@ pub(super) struct LandingCheck<'a> {
     pub(super) strip: &'a LayoutStrip,
     pub(super) area: IRect,
     pub(super) hid: &'a [Entity],
+    /// The windows the cover shows in front of their full-height stacks,
+    /// besides the focused one.
+    pub(super) fronts: &'a [Entity],
     pub(super) deadline: Duration,
     pub(super) settled: u8,
 }
@@ -1614,10 +1616,11 @@ pub(super) fn check_landing(check: LandingCheck<'_>, env: &LiftCoverEnv) -> Opti
             shows_committed(&row, &env.frames, check.area, check.hid, shown, sliver)
         })
         // The windows of a full-height stack share one frame, so the cover
-        // waits for the focused one to show in front of the rest.
+        // waits for the one it shows, or that has focus, to be in front.
         && row
             .iter()
-            .filter(|window| window.focused && window.shares == Some(Shares::FullHeight))
+            .filter(|window| window.shares == Some(Shares::FullHeight))
+            .filter(|window| window.focused || check.fronts.contains(&window.entity))
             .all(|window| {
                 shows_in_front(
                     window.entity,
@@ -1672,6 +1675,7 @@ pub(super) fn lift_morphs(
             strip,
             area: morph.area,
             hid: &morph.hid,
+            fronts: &morph.turned_to,
             deadline,
             settled,
         };
@@ -1798,7 +1802,7 @@ pub(super) fn refresh_morph_pictures(
     }
 }
 
-/// Validates and applies morph capture replies staged in this frame's `Events`
+/// Validates and applies morph capture replies staged in this frame's `Focus`
 /// pass, after [`cover_resizes`] has resolved any turn or abort for this
 /// frame. Replies superseded by a turn or abort have already been discarded;
 /// valid replies update the cache (only when the window still exists and heads
