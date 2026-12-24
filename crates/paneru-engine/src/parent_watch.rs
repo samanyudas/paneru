@@ -13,6 +13,12 @@ use crate::events::{Event, EventSender};
 
 const PARENT_PID_VARIABLE: &str = "PANERU_PARENT_PID";
 
+/// Whether an app, such as Miri, started this daemon and shows its own setup.
+#[must_use]
+pub fn started_by_app() -> bool {
+    std::env::var_os(PARENT_PID_VARIABLE).is_some()
+}
+
 /// Sends `Event::Exit` when the process named by `PANERU_PARENT_PID` exits,
 /// so the normal exit cleanup runs. Does nothing when the variable is unset.
 pub fn exit_with_parent(sender: EventSender) {

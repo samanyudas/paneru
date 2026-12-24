@@ -252,8 +252,12 @@ fn run_main() -> Result<std::process::ExitCode> {
             .map_err(|err| errors::Error::Generic(format!("setting Ctrl-C handler: {err}")))?;
             parent_watch::exit_with_parent(sender.clone());
             CommandReader::new(sender.clone()).start()?;
-            if !check_ax_privilege() && !wait_for_accessibility(sender.clone(), &receiver) {
-                return Ok(std::process::ExitCode::SUCCESS);
+            if !check_ax_privilege()
+                && let Some(code) = exit_without_permission(parent_watch::started_by_app(), || {
+                    wait_for_accessibility(sender.clone(), &receiver)
+                })
+            {
+                return Ok(code);
             }
             if !wait_for_unlock(&receiver, screen_is_locked, Duration::from_millis(500)) {
                 return Ok(std::process::ExitCode::SUCCESS);
@@ -287,6 +291,26 @@ fn run_main() -> Result<std::process::ExitCode> {
         SubCmd::State { state } => client::run(ClientCommand::ScriptState(state.request()?))?,
     }
     Ok(std::process::ExitCode::SUCCESS)
+}
+
+/// Decides what a launch without Accessibility permission does: `Some` ends it
+/// with that code, and `None` goes on because the permission arrived.
+///
+/// An app that started the daemon asks for the permission itself. Paneru's own
+/// dialog would name the wrong app there, and the app would take the waiting
+/// daemon for a running one.
+fn exit_without_permission(
+    started_by_app: bool,
+    wait: impl FnOnce() -> bool,
+) -> Option<std::process::ExitCode> {
+    if started_by_app {
+        warn!(
+            "{} permission is missing. Exiting with status {PERMISSION_REVOKED_EXIT_CODE} so the app that started Paneru can ask for it.",
+            permission_pane_name()
+        );
+        return Some(std::process::ExitCode::from(PERMISSION_REVOKED_EXIT_CODE));
+    }
+    (!wait()).then_some(std::process::ExitCode::SUCCESS)
 }
 
 fn wait_for_accessibility(sender: EventSender, receiver: &Receiver<Event>) -> bool {
@@ -424,7 +448,7 @@ fn maybe_warn_deprecated_options_for_service(subcmd: &SubCmd) {
 mod exit_code_tests {
     use super::{
         PERMISSION_REVOKED_EXIT_CODE, Paneru, SubCmd, exit_code_from_app_exit,
-        handle_launch_setup_error,
+        exit_without_permission, handle_launch_setup_error,
     };
     use bevy::app::AppExit;
     use clap::Parser;
@@ -449,6 +473,23 @@ mod exit_code_tests {
         assert_ne!(
             exit_code_from_app_exit(AppExit::from_code(PERMISSION_REVOKED_EXIT_CODE)),
             ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn launch_without_permission_exits_77_under_an_app_and_waits_on_its_own() {
+        let mut waited = false;
+        let code = exit_without_permission(true, || {
+            waited = true;
+            true
+        });
+        assert_eq!(code, Some(ExitCode::from(PERMISSION_REVOKED_EXIT_CODE)));
+        assert!(!waited, "the app that started Paneru shows its own setup");
+
+        assert_eq!(exit_without_permission(false, || true), None);
+        assert_eq!(
+            exit_without_permission(false, || false),
+            Some(ExitCode::SUCCESS)
         );
     }
 
