@@ -42,7 +42,8 @@ pub(crate) use self::placement::{
     shift_origin_after_left_removal, strip_content_range, strip_signature,
 };
 pub(super) use self::placement::{
-    ExposeFocusedSurvivorAfterRemoval, layout_strip_changed, reshuffle_layout_strip,
+    ExposeFocusedSurvivorAfterRemoval, StackLayoutMorphs, layout_strip_changed,
+    reshuffle_layout_strip,
 };
 
 /// Read-only width-sizing inputs for measuring columns in a [`LayoutStrip`].

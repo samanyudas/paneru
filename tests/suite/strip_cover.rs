@@ -22,6 +22,7 @@ use crate::ecs::strip_cover::{
 use crate::events::Event;
 use crate::manager::Window;
 use crate::platform::WinID;
+use paneru_engine::assert_focused;
 
 const SETTLE: Duration = Duration::from_secs(2);
 const ONE_FRAME: Duration = Duration::from_millis(20);
@@ -2084,6 +2085,146 @@ fn a_strip_with_a_full_height_stack_skips_the_cover() {
     );
     harness.advance(SETTLE);
     assert_eq!(log.borrow().shown.len(), before);
+}
+
+fn stack_layout_config(layout: crate::config::StackLayout) -> Config {
+    (
+        MainOptions {
+            slide_window_pictures: Some(true),
+            animation_speed: Some(14.0),
+            stack_layout: Some(layout),
+            preset_column_widths: vec![0.5, 0.75, 1.0],
+            ..MainOptions::default()
+        },
+        vec![],
+    )
+        .into()
+}
+
+/// Windows 0 and 1 in one stack, with window 0, its top row, focused last,
+/// and a picture of each window.
+fn stack_with_its_top_in_front(layout: crate::config::StackLayout) -> (TestHarness, ScreenLog) {
+    let (mut harness, log) = harness(stack_layout_config(layout));
+    harness.run(vec![
+        focus(Direction::East),
+        Event::Command {
+            command: Command::Window(Operation::Stack(crate::commands::Side::West)),
+        },
+        focus(Direction::North),
+    ]);
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), 0);
+    take_pictures(&mut harness, &log);
+    (harness, log)
+}
+
+/// The windows on the last cover shown, back to front.
+fn drawn(log: &ScreenLog) -> Vec<WinID> {
+    let screen = log.borrow();
+    let pictures = screen.shown_digests.last().expect("a cover");
+    pictures.iter().map(|(id, _)| *id).collect()
+}
+
+/// A change of the stack layout moves each picture of a stack from its old
+/// row to its new frame in one morph, while each real window takes its new
+/// frame once, under the cover. (miri#777)
+#[test]
+fn a_stack_layout_change_morphs_the_pictures_and_moves_each_window_once() {
+    use crate::config::StackLayout::{FullHeight, Split};
+    let (mut harness, log) = stack_with_its_top_in_front(Split);
+    let rows = [0, 1].map(|id| window_frame(harness.world(), id));
+    assert!(rows[0].max.y <= rows[1].min.y, "two rows: {rows:?}");
+
+    let mut frames = rows;
+    for (count, layout) in [FullHeight, Split].into_iter().enumerate() {
+        *harness.world().resource_mut::<Config>() = stack_layout_config(layout);
+        harness.advance(ONE_FRAME);
+        assert!(morphed(harness.world()), "{layout:?} is under a cover");
+        assert_eq!(log.borrow().morphs.len(), count + 1, "one morph each");
+        assert_eq!(drawn(&log).last(), Some(&0), "the front window is on top");
+        let moves = [0, 1].map(|id| morph_of(&log, count, id));
+        assert_eq!(moves.map(|(from, _)| from), frames, "from where they rest");
+        let targets = moves.map(|(_, to)| to);
+        if layout == FullHeight {
+            assert_eq!(targets[0], targets[1], "both take the whole column");
+            assert_eq!(targets[0].height(), rows[0].height() + rows[1].height());
+        } else {
+            assert_eq!(targets, rows, "both return to their rows");
+        }
+        let paths = frames_of(&mut harness, &[0, 1]);
+        assert_eq!(paths[0], vec![targets[0]], "each window changes once");
+        assert_eq!(paths[1], vec![targets[1]]);
+        assert_eq!(log.borrow().hidden, count + 1, "the cover comes down");
+        frames = targets;
+        take_pictures(&mut harness, &log);
+    }
+}
+
+/// A stack layout change back while the pictures still move turns them from
+/// where they show, under the same cover.
+#[test]
+fn a_stack_layout_change_mid_morph_turns_the_pictures() {
+    use crate::config::StackLayout::{FullHeight, Split};
+    let (mut harness, log) = stack_with_its_top_in_front(Split);
+    let rows = [0, 1].map(|id| window_frame(harness.world(), id));
+
+    *harness.world().resource_mut::<Config>() = stack_layout_config(FullHeight);
+    harness.advance(ONE_FRAME);
+    log.borrow_mut().morph_share = Some(0.5);
+    harness.advance(ONE_FRAME);
+    let (_, full) = morph_of(&log, 0, 1);
+    *harness.world().resource_mut::<Config>() = stack_layout_config(Split);
+    harness.advance(ONE_FRAME);
+    log.borrow_mut().morph_share = None;
+
+    assert_eq!(log.borrow().shown.len(), 1, "the same cover");
+    assert_eq!(log.borrow().morphs.len(), 2, "the pictures turn");
+    let (from, to) = morph_of(&log, 1, 1);
+    assert!(
+        from.min.y > full.min.y && from.min.y < rows[1].min.y,
+        "from where it shows: {from:?}"
+    );
+    assert_eq!(to, rows[1]);
+    frames_of(&mut harness, &[0, 1]);
+    assert_eq!([0, 1].map(|id| window_frame(harness.world(), id)), rows);
+}
+
+/// Without pictures, a stack layout change eases the windows themselves.
+#[test]
+fn without_pictures_a_stack_layout_change_eases_the_windows() {
+    use crate::config::StackLayout::{FullHeight, Split};
+    let (mut harness, log) = stack_with_its_top_in_front(Split);
+    log.borrow_mut().denied = true;
+    harness.advance(Duration::from_secs(3));
+    let row = window_frame(harness.world(), 0);
+
+    *harness.world().resource_mut::<Config>() = stack_layout_config(FullHeight);
+    harness.advance(Duration::from_millis(60));
+    let midway = window_frame(harness.world(), 0);
+    harness.advance(SETTLE);
+    let full = window_frame(harness.world(), 0);
+    assert!(log.borrow().morphs.is_empty(), "no cover");
+    assert!(
+        midway.height() > row.height() && midway.height() < full.height(),
+        "{row:?} -> {midway:?} -> {full:?}"
+    );
+}
+
+/// A column resize of a full-height stack draws the window in front of the
+/// stack over the rest, though it is not its last row.
+#[test]
+fn a_resize_beside_a_full_height_stack_draws_its_front_window_on_top() {
+    use crate::types::commands::ResizeDirection;
+    let (mut harness, log) = stack_with_its_top_in_front(crate::config::StackLayout::FullHeight);
+    harness.run(vec![focus(Direction::East)]);
+    harness.advance(SETTLE);
+    take_pictures(&mut harness, &log);
+    send(&mut harness, resize(ResizeDirection::Grow));
+    harness.advance(ONE_FRAME);
+    assert!(morphed(harness.world()), "the resize is under a cover");
+    let order = drawn(&log);
+    let place = |id| order.iter().position(|drawn| *drawn == id);
+    assert!(place(0) > place(1), "back to front: {order:?}");
 }
 
 /// Marks the strip changed without changing its layout, as some systems do

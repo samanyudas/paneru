@@ -42,7 +42,7 @@ use tracing::debug;
 use crate::config::Config;
 use crate::ecs::display::shown_strip;
 use crate::ecs::drag::DragState;
-use crate::ecs::layout::{Column, LayoutStrip, ensure_visible_in_strip, position_layout_strips};
+use crate::ecs::layout::{LayoutStrip, ensure_visible_in_strip, position_layout_strips};
 use crate::ecs::scroll;
 use crate::ecs::shared_edge::EdgeSlice;
 use crate::ecs::slice_photos::{Photo, PhotoError};
@@ -975,6 +975,15 @@ fn apply_cover_reply(
     }
 }
 
+/// How a window shares one frame with others, only one of which shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shares {
+    /// It is a tab of a native tab group.
+    Tabs,
+    /// It is a row of a full-height stack.
+    FullHeight,
+}
+
 /// A tiled window of a strip, with the frame it shows from the strip's
 /// origin.
 struct StripWindow {
@@ -989,7 +998,7 @@ struct StripWindow {
     /// The widths the window was found to accept, if it refused one.
     limits: Option<WidthLimits>,
     at_rest: bool,
-    tabbed: bool,
+    shares: Option<Shares>,
     focused: bool,
 }
 
@@ -1011,13 +1020,6 @@ type CoverWindows<'w, 's> = Query<
 
 /// The tiled windows of `strip`.
 fn strip_windows(strip: &LayoutStrip, windows: &CoverWindows, config: &Config) -> Vec<StripWindow> {
-    let tabbed = strip
-        .columns()
-        .flat_map(Column::window_iter)
-        .filter(|entity| {
-            strip.tab_group(*entity).is_some() || strip.is_full_height_stack(*entity, config)
-        })
-        .collect::<Vec<_>>();
     strip
         .all_windows()
         .into_iter()
@@ -1041,7 +1043,11 @@ fn strip_windows(strip: &LayoutStrip, windows: &CoverWindows, config: &Config) -
                 resize: resize.map(|resize| resize.0),
                 limits: limits.copied(),
                 at_rest: !moving && resize.is_none() && !window.write_pending(),
-                tabbed: tabbed.contains(&entity),
+                shares: if strip.tab_group(entity).is_some() {
+                    Some(Shares::Tabs)
+                } else {
+                    (strip.is_full_height_stack(entity, config)).then_some(Shares::FullHeight)
+                },
                 focused,
             })
         })
@@ -1053,6 +1059,21 @@ impl StripWindow {
     /// width, and the layout eases its height on its own.
     fn resize_to(&self) -> Option<IVec2> {
         self.resize.map(|resize| self.size.with_x(resize.x))
+    }
+
+    /// Whether it is a tab of a native tab group, of which only the front one
+    /// can be photographed.
+    fn is_tab(&self) -> bool {
+        self.shares == Some(Shares::Tabs)
+    }
+
+    /// Heads to the whole size its resize asks for, height and all, for a
+    /// change the cover shows in both directions.
+    fn head_to_full_size(&mut self) {
+        if let Some(resize) = self.resize {
+            self.heading.max.y += resize.y - self.size.y;
+            self.size.y = resize.y;
+        }
     }
 
     /// Whether a resize on its way changes the window's height.
@@ -1105,20 +1126,27 @@ fn cover_scene<'a>(
     if row.iter().any(|window| !window.at_rest) {
         return Err("a window moves");
     }
-    scene_of(row, display, area, at, &env.floating, &env.photos)
+    if (row.iter()).any(|window| window.shares == Some(Shares::FullHeight)) {
+        // A focus move can bring another window of the stack to the front
+        // while the pictures slide.
+        return Err("a full-height stack");
+    }
+    scene_of(row, &[], display, area, at, &env.floating, &env.photos)
 }
 
 /// What a cover over `area` would show of the windows in `row`, each at its
-/// `frame` from the strip origin `at`.
+/// `frame` from the strip origin `at`. The windows of `fronts` come after the
+/// rest, over the windows of their stack.
 fn scene_of<'a>(
     mut row: Vec<StripWindow>,
+    fronts: &[Entity],
     display: &Display,
     area: IRect,
     at: IVec2,
     floating: &Query<(&Window, &Unmanaged)>,
     photos: &'a CoverPhotos,
 ) -> Result<CoverScene<'a>, &'static str> {
-    if row.iter().any(|window| window.tabbed) {
+    if row.iter().any(StripWindow::is_tab) {
         return Err("tabbed windows");
     }
     let floats_over = floating.iter().any(|(window, unmanaged)| {
@@ -1131,7 +1159,7 @@ fn scene_of<'a>(
     let desktop = photos
         .desktop(display.id(), display.physical_bounds().size(), &excluding)
         .ok_or("no desktop picture")?;
-    row.sort_by_key(|window| window.focused);
+    row.sort_by_key(|window| (window.focused, fronts.contains(&window.entity)));
     let pictures = row
         .iter()
         .map(|window| {
@@ -2517,7 +2545,10 @@ fn next_picture(
                 }),
             }
         }
-        for window in row.iter().filter(|window| window.at_rest && !window.tabbed) {
+        for window in row
+            .iter()
+            .filter(|window| window.at_rest && !window.is_tab())
+        {
             let subject = CoverSubject::Window(window.id);
             if photos
                 .blank_until

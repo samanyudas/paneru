@@ -15,6 +15,10 @@
 //! fresh picture of it, which replaces the old one while the frame still
 //! moves. Once the frames land and the windows rest at their new frames, the
 //! cover comes down at once, with no fade, over the real windows.
+//!
+//! A change of `[options].stack_layout` goes the same way: the rows of each
+//! stack grow to the column's height or shrink to their share of it, with
+//! the window in front of each stack drawn over the rest.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -40,7 +44,8 @@ use super::{
 };
 use crate::config::Config;
 use crate::ecs::drag::DragState;
-use crate::ecs::layout::LayoutStrip;
+use crate::ecs::focus::FocusHistory;
+use crate::ecs::layout::{LayoutStrip, StackLayoutMorphs};
 use crate::ecs::maximize::{MaximizeMorph, RefusingWidth};
 use crate::ecs::pacing::ShownFrames;
 use crate::ecs::shared_edge::EdgeSlice;
@@ -494,6 +499,8 @@ pub(super) struct CoverResizeEnv<'w, 's> {
     time: Res<'w, Time>,
     step: Res<'w, AnimationStep>,
     mission_control: Res<'w, MissionControlActive>,
+    history: Res<'w, FocusHistory>,
+    stack_morphs: Option<Res<'w, StackLayoutMorphs>>,
     started: ResMut<'w, StartedCovers>,
 }
 
@@ -502,6 +509,22 @@ impl CoverResizeEnv<'_, '_> {
         self.drag
             .as_ref()
             .is_some_and(|drag| drag.held_window().is_some())
+    }
+
+    /// Heads each window of `row` that a stack layout change resizes to its
+    /// whole new size. Returns whether there is any.
+    fn head_stack_layout(&self, row: &mut [StripWindow]) -> bool {
+        let Some(morphs) = self.stack_morphs.as_deref() else {
+            return false;
+        };
+        let mut any = false;
+        for window in row {
+            if window.resize.is_some() && morphs.eases(window.entity) {
+                window.head_to_full_size();
+                any = true;
+            }
+        }
+        any
     }
 }
 
@@ -513,6 +536,11 @@ struct MorphStripCtx<'a> {
     target: IVec2,
     row: Vec<StripWindow>,
     maximize_target: Option<Entity>,
+    /// Whether the change may move windows up or down, or change heights: a
+    /// maximize or a stack layout change does.
+    turns_rows: bool,
+    /// The window in front of each column.
+    fronts: Vec<Entity>,
     shown_here: bool,
     scrolling: bool,
     blocked_start: Option<&'static str>,
@@ -657,13 +685,13 @@ fn active_morph_end_reason(
         Some("Mission Control")
     } else if !same_windows || prev_frames.len() != heading.len() {
         Some("windows changed")
-    } else if ctx.row.iter().any(|window| window.tabbed) {
+    } else if ctx.row.iter().any(StripWindow::is_tab) {
         Some("tabbed windows")
-    } else if !maximize_morph && ctx.row.iter().any(StripWindow::turns_height) {
+    } else if !ctx.turns_rows && ctx.row.iter().any(StripWindow::turns_height) {
         Some("height changes")
     } else if ctx.row.iter().any(StripWindow::asks_refused_width) {
         Some("a width the window refused before")
-    } else if !maximize_morph
+    } else if !ctx.turns_rows
         && heading
             .iter()
             .zip(prev_frames)
@@ -785,7 +813,7 @@ fn prepare_new_morph_frames(
     if env.mission_control.0 {
         return Err(Some("Mission Control"));
     }
-    if !maximize_morph && ctx.row.iter().any(StripWindow::turns_height) {
+    if !ctx.turns_rows && ctx.row.iter().any(StripWindow::turns_height) {
         return Err(Some("height changes"));
     }
     if ctx.row.iter().any(StripWindow::asks_refused_width) {
@@ -834,7 +862,7 @@ fn prepare_new_morph_frames(
     if frames.iter().all(|frame| frame.from == frame.to) {
         return Err(None);
     }
-    if !maximize_morph && frames.iter().any(|frame| !same_rows(frame.from, frame.to)) {
+    if !ctx.turns_rows && frames.iter().any(|frame| !same_rows(frame.from, frame.to)) {
         return Err(Some("a window moves up or down"));
     }
     Ok(PreparedMorph {
@@ -877,12 +905,13 @@ fn start_new_morph(
             resize: window.resize,
             limits: window.limits,
             at_rest: true,
-            tabbed: window.tabbed,
+            shares: window.shares,
             focused: window.focused,
         })
         .collect();
     let scene = match scene_of(
         before,
+        &ctx.fronts,
         ctx.display,
         ctx.display.visible_bounds(ctx.dock),
         rest_origin,
@@ -1009,7 +1038,7 @@ pub(super) fn cover_resizes(
         if maximize_target.is_some() {
             commands.entity(entity).remove::<MaximizeMorph>();
         }
-        let row = strip_windows(strip, &env.windows, &env.config);
+        let mut row = strip_windows(strip, &env.windows, &env.config);
         if morph.is_none()
             && maximize_target.is_none()
             && row.iter().all(|window| window.resize.is_none())
@@ -1019,6 +1048,11 @@ pub(super) fn cover_resizes(
         let Ok((display, dock)) = displays.get(child.parent()) else {
             continue;
         };
+        let turns_rows = env.head_stack_layout(&mut row) || maximize_target.is_some();
+        let fronts = strip
+            .columns()
+            .filter_map(|column| env.history.last_focused_in(column))
+            .collect();
         let target = marker.as_ref().map_or(position.0, |marker| marker.0);
         let viewport = display.actual_display_bounds(dock, &env.config);
         let shown_here =
@@ -1038,6 +1072,8 @@ pub(super) fn cover_resizes(
             target,
             row,
             maximize_target,
+            turns_rows,
+            fronts,
             shown_here,
             scrolling,
             blocked_start,

@@ -829,6 +829,13 @@ pub(in crate::ecs) struct StackLayoutMorphs {
     active: EntityHashSet,
 }
 
+impl StackLayoutMorphs {
+    /// Whether a stack layout change resizes `entity` now.
+    pub(in crate::ecs) fn eases(&self, entity: Entity) -> bool {
+        self.active.contains(&entity)
+    }
+}
+
 #[derive(SystemParam)]
 pub(in crate::ecs) struct LayoutStripChangedEnv<'w, 's> {
     size_limits: SizeLimits<'w, 's>,
@@ -1682,8 +1689,8 @@ impl PositionWindowParams<'_, '_> {
         entity: Entity,
         resize: Option<&ResizeMarker>,
     ) -> Option<u32> {
-        let morphing = resize.is_some()
-            && (self.morphs.as_deref()).is_some_and(|morphs| morphs.active.contains(&entity));
+        let morphing =
+            resize.is_some() && (self.morphs.as_deref()).is_some_and(|morphs| morphs.eases(entity));
         if morphing {
             return Some(u32::MAX);
         }
