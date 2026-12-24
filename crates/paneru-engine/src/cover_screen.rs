@@ -9,7 +9,7 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread as _, MainThreadMarker};
 use objc2_app_kit::{NSColor, NSPanel};
 use objc2_core_foundation::{CFRetained, CFType, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGColor, CGColorSpace, CGColorSpaceModel, CGDirectDisplayID, CGImage};
+use objc2_core_graphics::{CGColor, CGColorSpace, CGColorSpaceModel, CGDirectDisplayID};
 use objc2_foundation::{NSArray, NSNumber, NSString};
 use objc2_quartz_core::{
     CAKeyframeAnimation, CALayer, CAMediaTiming as _, CATransaction, kCAAnimationDiscrete,
@@ -25,7 +25,7 @@ use crate::platform::cocoa_ui::{OverlayLevel, cocoa_frame, make_layer_panel, sca
 use crate::platform::slice_tap::{SlicePanel, set_cover_panel_ids};
 use crate::slice_screen::{
     CaptureOptions, CaptureTarget, WindowFilterCache, capture, fetch_shareable_content,
-    preflight_screen_capture_access,
+    preflight_screen_capture_access, share,
 };
 use crate::types::commands::Side;
 
@@ -265,9 +265,9 @@ impl Framed {
     /// the frame's picture, at its own size, with the photo's edge colour
     /// behind it for a frame that opens past it.
     fn swap_picture(&mut self, photo: &Photo, size: CGSize) {
-        let image: &CFType = &photo.image;
+        let image = photo.image.contents();
         self.drop_heading();
-        // SAFETY: `photo.image` is a live `CGImage`, which `CALayer::setContents`
+        // SAFETY: `Picture::contents` is live, and what `CALayer::setContents`
         // accepts as layer contents.
         unsafe { self.picture.setContents(Some(image.as_ref())) };
         self.picture_size = size;
@@ -293,7 +293,7 @@ impl Framed {
     /// shows on around it until the frame has closed over it.
     fn lay_heading(&self, photo: &Photo, size: CGSize, scale: f64) {
         self.drop_heading();
-        let image: &CFType = &photo.image;
+        let image = photo.image.contents();
         let over = CoverScreenOS::picture(
             image,
             CGRect::new(
@@ -440,7 +440,7 @@ fn edge_fill(photo: &Photo) -> Option<CFRetained<CGColor>> {
     if alpha <= 0.0 {
         return None;
     }
-    let space = CGImage::color_space(Some(&photo.image)).filter(|space| {
+    let space = photo.image.color_space().filter(|space| {
         CGColorSpace::model(Some(space)) == CGColorSpaceModel::RGB
             && CGColorSpace::number_of_components(Some(space)) == 3
     });
@@ -634,7 +634,7 @@ impl CoverScreenOS {
         let layer = CALayer::new();
         layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
         layer.setFrame(frame);
-        // SAFETY: callers pass a live `CGImage` (`Photo::image`), which
+        // SAFETY: callers pass live `Picture::contents`, which
         // `CALayer::setContents` accepts as layer contents.
         unsafe { layer.setContents(Some(image.as_ref())) };
         layer.setContentsScale(scale);
@@ -726,7 +726,7 @@ impl CoverScreenOS {
         if let Some(fill) = &fill {
             container.addSublayer(fill);
         }
-        let image: &CFType = &photo.image;
+        let image = photo.image.contents();
         let picture = Self::picture(
             image,
             CGRect::new(CGPoint::new(0.0, 0.0), frame.size),
@@ -812,7 +812,7 @@ impl CoverScreen for CoverScreenOS {
                 sample_edge_color: true,
             },
             || false,
-            move |result| reply.send(result),
+            move |result| reply.send(result.map(share)),
         );
     }
 
@@ -893,7 +893,7 @@ impl CoverScreen for CoverScreenOS {
                     sample_edge_color: false,
                 },
                 move |result| {
-                    reply.send_excluded(result, Some(matched.clone()));
+                    reply.send_excluded(result.map(share), Some(matched.clone()));
                 },
             );
         });
@@ -946,7 +946,7 @@ impl CoverScreen for CoverScreenOS {
         Self::close_over(&cover.window, &root);
         cover.open.clear();
         cover.headings.clear();
-        let desktop: &CFType = &scene.desktop.image;
+        let desktop = scene.desktop.image.contents();
         root.addSublayer(&Self::picture(
             desktop,
             Self::turned(scene.display_bounds, viewport),

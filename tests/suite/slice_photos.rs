@@ -10,9 +10,8 @@ use bevy::ecs::system::RunSystemOnce as _;
 use bevy::math::{IRect, IVec2};
 use bevy::prelude::{IntoScheduleConfigs as _, PostUpdate, ResMut, Resource, World};
 use bevy::time::{Time, TimeUpdateStrategy, Virtual};
-use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImage, CGImageAlphaInfo,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
 };
 
 use super::*;
@@ -270,7 +269,7 @@ fn close_four(harness: &mut TestHarness) {
 }
 
 /// A one-pixel image, standing in for a photo's pixels.
-fn pixel() -> CFRetained<CGImage> {
+fn pixel() -> crate::ecs::slice_photos::Picture {
     let space = CGColorSpace::new_device_rgb();
     // SAFETY: a null buffer asks Core Graphics to allocate its own.
     let context = unsafe {
@@ -285,7 +284,9 @@ fn pixel() -> CFRetained<CGImage> {
         )
     }
     .expect("a bitmap context");
-    CGBitmapContextCreateImage(Some(&context)).expect("an image")
+    CGBitmapContextCreateImage(Some(&context))
+        .expect("an image")
+        .into()
 }
 
 fn photo(digest: u64) -> Photo {

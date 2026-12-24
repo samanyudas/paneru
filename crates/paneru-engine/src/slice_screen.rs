@@ -13,13 +13,17 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread as _, MainThreadMarker};
 use objc2_app_kit::{NSColor, NSPanel, NSWindowOcclusionState};
-use objc2_core_foundation::{CFData, CFRetained, CFType, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBlendMode, CGColorSpace, CGColorSpaceModel, CGContext, CGDataProvider,
     CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGInterpolationQuality,
     CGPreflightScreenCaptureAccess,
 };
 use objc2_foundation::NSError;
+use objc2_io_surface::{
+    IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceColorSpace,
+    kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
+};
 use objc2_quartz_core::CATransaction;
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
@@ -28,7 +32,9 @@ use objc2_screen_capture_kit::{
 use tracing::debug;
 
 use crate::ecs::shared_edge::EdgeSlice;
-use crate::ecs::slice_photos::{Digest, Lookup, Photo, PhotoError, SliceScreen, Ticket};
+use crate::ecs::slice_photos::{
+    Digest, Lookup, Photo, PhotoError, Picture, SharedPicture, SliceScreen, Ticket,
+};
 use crate::events::{Event, EventSender};
 use crate::platform::WinID;
 use crate::platform::cocoa_ui::{OverlayLevel, cocoa_frame, make_layer_panel, scale_at};
@@ -823,8 +829,8 @@ impl SliceScreen for SliceScreenOS {
         let Some(layer) = panel.window.contentView().and_then(|view| view.layer()) else {
             return;
         };
-        let image: &CFType = &photo.image;
-        // SAFETY: `photo.image` is a live `CGImage`, which `CALayer::setContents`
+        let image = photo.image.contents();
+        // SAFETY: `Picture::contents` is live, and what `CALayer::setContents`
         // accepts as layer contents.
         unsafe { layer.setContents(Some(image.as_ref())) };
         panel.crop();
@@ -950,9 +956,92 @@ fn process_captured_image(
         .flatten();
     Ok(Photo {
         digest,
-        image,
+        image: Picture::Image(image),
         edge_color,
     })
+}
+
+/// `photo` in memory the window server shares, so a layer shows it at once,
+/// however large it is, or as it was if that memory cannot hold it.
+pub(crate) fn share(mut photo: Photo) -> Photo {
+    if let Picture::Image(image) = &photo.image
+        && let Some(shared) = shared_picture(image)
+    {
+        photo.image = Picture::Shared(shared);
+    }
+    photo
+}
+
+/// Copies `image` to memory the window server shares, in the image's own
+/// colour space, so it looks the same there. `None` for an image that 8 bits
+/// a colour cannot hold. Runs on the capture's queue: a picture of a whole
+/// display takes about 10 ms.
+fn shared_picture(image: &CGImage) -> Option<SharedPicture> {
+    let space = CGImage::color_space(Some(image)).filter(|space| {
+        CGColorSpace::model(Some(space)) == CGColorSpaceModel::RGB
+            && CGColorSpace::number_of_components(Some(space)) == 3
+    })?;
+    if CGImage::bits_per_component(Some(image)) != 8 {
+        return None;
+    }
+    let width = CGImage::width(Some(image));
+    let height = CGImage::height(Some(image));
+    // SAFETY: plain reads of constant property keys.
+    let keys = unsafe {
+        [
+            kIOSurfaceWidth,
+            kIOSurfaceHeight,
+            kIOSurfaceBytesPerElement,
+            kIOSurfacePixelFormat,
+        ]
+    };
+    let values = [
+        i64::try_from(width).ok()?,
+        i64::try_from(height).ok()?,
+        4,
+        i64::from(u32::from_be_bytes(*b"BGRA")),
+    ]
+    .map(CFNumber::new_i64);
+    let properties = CFDictionary::from_slices(&keys, &values.each_ref().map(|value| &**value));
+    // SAFETY: each key has a value of the type it asks for.
+    let surface = unsafe { IOSurfaceRef::new(properties.as_opaque()) }?;
+    let profile = CGColorSpace::property_list(&space)?;
+    // SAFETY: a colour space's property list is what this key takes.
+    unsafe { surface.set_value(kIOSurfaceColorSpace, &profile) };
+    let options = IOSurfaceLockOptions::empty();
+    // SAFETY: a null seed is allowed.
+    if unsafe { surface.lock(options, std::ptr::null_mut()) } != 0 {
+        return None;
+    }
+    let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+    // SAFETY: the surface holds `height` rows of `bytes_per_row` bytes, and
+    // stays locked until the context, its only writer, is gone.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            surface.base_address().as_ptr(),
+            width,
+            height,
+            8,
+            surface.bytes_per_row(),
+            Some(&space),
+            info,
+        )
+    };
+    if let Some(context) = &context {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a picture is no wider than a few displays"
+        )]
+        let whole = CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64));
+        CGContext::set_interpolation_quality(Some(context), CGInterpolationQuality::None);
+        CGContext::set_blend_mode(Some(context), CGBlendMode::Copy);
+        CGContext::draw_image(Some(context), whole, Some(image));
+    }
+    let drawn = context.is_some();
+    drop(context);
+    // SAFETY: a null seed is allowed.
+    unsafe { surface.unlock(options, std::ptr::null_mut()) };
+    drawn.then(|| SharedPicture::new(surface, space))
 }
 
 /// RGB color space suitable for creating an 8-bit `CGBitmapContext` matching
@@ -1300,8 +1389,9 @@ mod tests {
     use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
-        CGImageAlphaInfo, CGImageByteOrderInfo,
+        CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceDisplayP3,
     };
+    use objc2_io_surface::{IOSurfaceRef, kIOSurfaceColorSpace};
 
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1314,9 +1404,9 @@ mod tests {
         BACKGROUND_REFRESH_TTL, CaptureOptions, PREFLIGHT_DENIED_TTL, PREFLIGHT_GRANTED_TTL,
         PixelFormat, PreflightCache, RecentPhotoCache, SHAREABLE_CONTENT_TTL, ShareableCache,
         blank, coalesced_waiter, configuration, edge_color, pixels, process_captured_image,
-        sample_right_edge_color, sample_right_edge_color_fast,
+        sample_right_edge_color, sample_right_edge_color_fast, shared_picture,
     };
-    use crate::ecs::slice_photos::{Digest, PhotoError};
+    use crate::ecs::slice_photos::{Digest, PhotoError, Picture};
 
     /// A source rectangle makes `ScreenCaptureKit` leave out the part of a
     /// window off screen, so every photo of a tucked window, which shows 1
@@ -1374,6 +1464,65 @@ mod tests {
             data.as_deref()
                 .map_or(&[][..], |data| unsafe { data.as_bytes_unchecked() }),
         )
+    }
+
+    /// A picture in shared memory looks as the photo does: the same pixels,
+    /// the same way up, with some of them clear, in the same colour space.
+    #[test]
+    fn a_shared_picture_holds_the_pixels_and_the_colours_of_its_photo() {
+        // SAFETY: a plain read of a constant name.
+        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceDisplayP3 }));
+        let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+        // SAFETY: a null buffer asks Core Graphics to allocate a clear one.
+        let context = unsafe {
+            CGBitmapContextCreate(std::ptr::null_mut(), 65, 48, 8, 0, space.as_deref(), info)
+        }
+        .expect("a bitmap context");
+        for (corner, alpha) in [(0.0, 1.0), (24.0, 0.5)] {
+            CGContext::set_rgb_fill_color(Some(&context), 0.9, 0.3, 0.1, alpha);
+            CGContext::fill_rect(
+                Some(&context),
+                CGRect::new(CGPoint::new(corner, corner), CGSize::new(20.0, 10.0)),
+            );
+        }
+        let image = CGBitmapContextCreateImage(Some(&context)).expect("an image");
+
+        let picture = Picture::Shared(shared_picture(&image).expect("a shared picture"));
+        assert_eq!(picture.color_space(), CGImage::color_space(Some(&image)));
+        let surface = picture
+            .contents()
+            .downcast_ref::<IOSurfaceRef>()
+            .expect("a surface");
+        // SAFETY: a plain read of a constant key.
+        let profile = surface.value(unsafe { kIOSurfaceColorSpace });
+        assert_eq!(
+            profile.as_deref(),
+            CGColorSpace::property_list(space.as_deref().expect("a colour space")).as_deref()
+        );
+        let (width, height) = (surface.width(), surface.height());
+        assert_eq!((width, height), (65, 48));
+        let data = pixels(&image).expect("the photo's pixels");
+        let (wide, stride) = (
+            CGImage::bytes_per_row(Some(&image)),
+            surface.bytes_per_row(),
+        );
+        // SAFETY: a test image, and the rows of a surface, nothing writes to.
+        let (photo, shared) = unsafe {
+            (
+                data.as_bytes_unchecked(),
+                std::slice::from_raw_parts(
+                    surface.base_address().cast::<u8>().as_ptr(),
+                    stride * height,
+                ),
+            )
+        };
+        for row in 0..height {
+            assert_eq!(
+                photo[row * wide..][..width * 4],
+                shared[row * stride..][..width * 4],
+                "row {row}"
+            );
+        }
     }
 
     #[test]

@@ -6,9 +6,8 @@ use std::time::Duration;
 
 use bevy::math::{IRect, IVec2};
 use bevy::prelude::*;
-use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGDirectDisplayID, CGImage,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGDirectDisplayID,
     CGImageAlphaInfo,
 };
 
@@ -196,7 +195,7 @@ impl CoverScreen for RecordingScreen {
     }
 }
 
-fn pixel() -> CFRetained<CGImage> {
+fn pixel() -> crate::ecs::slice_photos::Picture {
     let space = CGColorSpace::new_device_rgb();
     // SAFETY: a null buffer asks Core Graphics to allocate its own.
     let context = unsafe {
@@ -211,7 +210,9 @@ fn pixel() -> CFRetained<CGImage> {
         )
     }
     .expect("a bitmap context");
-    CGBitmapContextCreateImage(Some(&context)).expect("an image")
+    CGBitmapContextCreateImage(Some(&context))
+        .expect("an image")
+        .into()
 }
 
 fn config(on: bool, animation_speed: Option<f64>) -> Config {

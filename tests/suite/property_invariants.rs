@@ -4292,7 +4292,7 @@ impl crate::ecs::strip_cover::CoverScreen for PropMorphScreen {
     fn forget(&mut self, _window: Option<crate::platform::WinID>) {}
 }
 
-fn prop_morph_pixel() -> objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage> {
+fn prop_morph_pixel() -> crate::ecs::slice_photos::Picture {
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
     };
@@ -4310,7 +4310,9 @@ fn prop_morph_pixel() -> objc2_core_foundation::CFRetained<objc2_core_graphics::
         )
     }
     .expect("1x1 CGContext for cover photo test");
-    CGBitmapContextCreateImage(Some(&context)).expect("1x1 CGImage for cover photo test")
+    CGBitmapContextCreateImage(Some(&context))
+        .expect("1x1 CGImage for cover photo test")
+        .into()
 }
 
 fn prop_cover_morph_config() -> Config {
