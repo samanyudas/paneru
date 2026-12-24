@@ -90,6 +90,9 @@ pub struct FocusHistory {
     window_recency: EntityHashMap<u64>,
     records: u64,
     visits: VisitHistory,
+    /// The window macOS last said has focus. The engine marks a window
+    /// focused as soon as it asks for the focus, before its app has it.
+    confirmed: Option<Entity>,
 }
 
 /// How many focus visits Back and Forward can step through.
@@ -261,6 +264,7 @@ impl FocusHistory {
         entity: Entity,
         unmanaged: Option<&Unmanaged>,
     ) {
+        self.confirmed = Some(entity);
         let slot = self.by_workspace.entry(workspace).or_default();
         match unmanaged {
             None => {
@@ -283,6 +287,11 @@ impl FocusHistory {
         self.by_workspace
             .get(&workspace)
             .and_then(|t| t.last_floating)
+    }
+
+    /// The window macOS last said has focus, if any.
+    pub fn confirmed(&self) -> Option<Entity> {
+        self.confirmed
     }
 
     /// When `entity` last had managed focus, if ever.

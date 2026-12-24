@@ -2051,44 +2051,54 @@ fn a_move_into_a_stack_is_covered() {
     );
 }
 
-/// With full-height stacks enabled, stacked members share one frame and an
-/// unfocused stack's active member may sit above its last row. The cover skips
-/// the strip so live windows animate instead of drawing an occluded member on top.
+/// A move beside a full-height stack slides pictures too, and the stack's
+/// front window is drawn over the ones that share its frame, whichever row it
+/// has.
 #[test]
-fn a_strip_with_a_full_height_stack_skips_the_cover() {
-    let cfg: Config = (
-        MainOptions {
-            slide_window_pictures: Some(true),
-            animation_speed: Some(14.0),
-            stack_layout: Some(crate::config::StackLayout::FullHeight),
-            swipe_gesture_fingers: Some(3),
-            ..MainOptions::default()
-        },
-        vec![],
-    )
-        .into();
-    let (mut harness, log) = harness(cfg);
-    harness.run(vec![
-        focus(Direction::Last),
-        Event::Command {
-            command: Command::Window(Operation::Stack(crate::commands::Side::West)),
-        },
-        // Activate the top window (window 2) in the full-height stack, then move away.
-        focus(Direction::North),
-        focus(Direction::First),
-    ]);
-    harness.advance(SETTLE);
-    take_pictures(&mut harness, &log);
+fn a_move_beside_a_full_height_stack_draws_its_front_window_on_top() {
+    use crate::config::StackLayout::FullHeight;
+    let (mut harness, log) = stack_with_its_top_in_front(FullHeight);
 
-    let before = log.borrow().shown.len();
-    send(&mut harness, focus(Direction::East));
-    harness.advance(ONE_FRAME);
-    assert!(
-        !covered(harness.world()) && log.borrow().shown.len() == before,
-        "a strip with a full-height stack must fall back to live animation instead of showing a cover"
-    );
-    harness.advance(SETTLE);
-    assert_eq!(log.borrow().shown.len(), before);
+    for direction in [Direction::East, Direction::West] {
+        let (shown, slides) = (log.borrow().shown.len(), log.borrow().slides.len());
+        send(&mut harness, focus(direction));
+        harness.advance(ONE_FRAME);
+        assert!(covered(harness.world()), "the move is under a cover");
+        assert_eq!(log.borrow().shown.len(), shown + 1);
+        assert_eq!(log.borrow().slides.len(), slides + 1);
+        let drawn = drawn(&log);
+        let depth = |id| drawn.iter().position(|&shown| shown == id);
+        assert!(depth(0) > depth(1), "window 0 is in front: {drawn:?}");
+        harness.advance(SETTLE);
+        take_pictures(&mut harness, &log);
+    }
+    assert_focused!(harness.world(), 0);
+}
+
+/// The window that a covered move focuses gets a fresh picture once macOS
+/// says it has focus, which shows on the cover while the pictures still move,
+/// and so does the window that lost it: an app draws its buttons and title
+/// for the focus it has.
+#[test]
+fn a_covered_focus_move_shows_each_window_with_the_focus_it_has() {
+    use crate::config::StackLayout::FullHeight;
+    let (mut harness, log) = stack_with_its_top_in_front(FullHeight);
+    let since = log.borrow().window_asks.len();
+
+    send(&mut harness, focus(Direction::South));
+    for (count, id) in [(1, 1), (2, 0)] {
+        harness.advance(ONE_FRAME * 2);
+        let asks = window_asks_since(&log, since);
+        assert_eq!(asks.len(), count, "one picture at a time: {asks:?}");
+        assert_eq!(asks[count - 1].0, id, "the focused window comes first");
+        answer(&mut harness, id, asks[count - 1].2);
+        harness.advance(ONE_FRAME);
+        assert!(morphed(harness.world()), "the pictures still move");
+        assert_eq!(log.borrow().replaced.len(), count);
+        assert_eq!(log.borrow().replaced[count - 1].0, id);
+    }
+    harness.advance(ONE_FRAME * 2);
+    assert_eq!(window_asks_since(&log, since).len(), 2, "and no other");
 }
 
 fn stack_layout_config(layout: crate::config::StackLayout) -> Config {

@@ -39,9 +39,9 @@ use tracing::debug;
 use super::{
     ASK_TIMEOUT, Access, Asked, CoverPhotos, CoverScreen, CoverScreenHandle, CoverSlide,
     CoverSubject, CoverSwipe, CoverWindows, LANDED_FRAMES, LANDING_TIMEOUT, LONGEST_SLIDE,
-    PATH_STEP, SHOWN_GRACE, SLIVER_TOLERANCE, ShownStrips, StartedCovers, StripWindow,
-    apply_cover_reply, close, cover_enabled, end_guard, has_access, is_horizontal_sliver, scene_of,
-    shows, strip_windows,
+    PATH_STEP, SHOWN_GRACE, SLIVER_TOLERANCE, Shares, ShownStrips, StartedCovers, StripWindow,
+    apply_cover_reply, close, column_fronts, cover_enabled, end_guard, has_access,
+    is_horizontal_sliver, scene_of, shows, strip_windows,
 };
 use crate::commands::{FocusSource, focus_with_verification};
 use crate::config::Config;
@@ -185,8 +185,7 @@ pub struct CoverMorph {
     /// The windows whose frames open onto the windows themselves, not onto
     /// pictures: while [`Stage::Waiting`], the ones waited for.
     open: Vec<WinID>,
-    /// The window that a full-height stack turns to, if one does. The cover
-    /// comes down once the window server shows it in front of its stack.
+    /// The window that a full-height stack turns to, if one does.
     turned_to: Option<Entity>,
     /// The snap guard that holds the real windows to their places.
     guard: Option<Entity>,
@@ -220,6 +219,18 @@ impl CoverMorph {
             || self
                 .pictured(entity)
                 .is_some_and(|size| target.x > size.x || target.y > size.y)
+    }
+
+    /// The windows whose picture on the cover is not yet, or not only, the
+    /// one their frame ends on: the morph asks for a fresh one itself.
+    pub(super) fn awaits_pictures(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.frames
+            .iter()
+            .filter(|frame| {
+                self.pictured(frame.entity) != Some(frame.to.size())
+                    || self.stale_title.contains(&frame.entity)
+            })
+            .map(|frame| frame.entity)
     }
 
     /// Each window whose frame needs a fresh picture on the cover (outgrown
@@ -1165,10 +1176,7 @@ pub(super) fn cover_resizes(
         } else {
             ease::duration(&env.config)
         };
-        let fronts = strip
-            .columns()
-            .filter_map(|column| env.history.last_focused_in(column))
-            .collect();
+        let fronts = column_fronts(strip, &env.history);
         let target = marker.as_ref().map_or(position.0, |marker| marker.0);
         let viewport = display.actual_display_bounds(dock, &env.config);
         let shown_here =
@@ -1537,8 +1545,6 @@ pub(super) struct LandingCheck<'a> {
     pub(super) strip: &'a LayoutStrip,
     pub(super) area: IRect,
     pub(super) hid: &'a [Entity],
-    /// The window that must show in front of its stack, if any.
-    pub(super) front: Option<Entity>,
     pub(super) deadline: Duration,
     pub(super) settled: u8,
 }
@@ -1556,9 +1562,19 @@ pub(super) fn check_landing(check: LandingCheck<'_>, env: &LiftCoverEnv) -> Opti
         && shown_frames.is_none_or(|shown| {
             shows_committed(&row, &env.frames, check.area, check.hid, shown, sliver)
         })
-        && check.front.is_none_or(|front| {
-            shows_in_front(front, check.strip, &env.windows, &env.window_manager)
-        });
+        // The windows of a full-height stack share one frame, so the cover
+        // waits for the focused one to show in front of the rest.
+        && row
+            .iter()
+            .filter(|window| window.focused && window.shares == Some(Shares::FullHeight))
+            .all(|window| {
+                shows_in_front(
+                    window.entity,
+                    check.strip,
+                    &env.windows,
+                    &env.window_manager,
+                )
+            });
     let settled = if in_place { check.settled + 1 } else { 0 };
     if settled < LANDED_FRAMES && now < check.deadline {
         return Some(settled);
@@ -1605,7 +1621,6 @@ pub(super) fn lift_morphs(
             strip,
             area: morph.area,
             hid: &morph.hid,
-            front: morph.turned_to,
             deadline,
             settled,
         };
@@ -1625,6 +1640,7 @@ pub(super) struct RefreshMorphEnv<'w, 's> {
     frames: Query<'w, 's, (&'static Window, &'static Position, &'static Bounds)>,
     shown_frames: Option<Res<'w, ShownFrames>>,
     photos: ResMut<'w, CoverPhotos>,
+    history: Res<'w, FocusHistory>,
     config: Res<'w, Config>,
     time: Res<'w, Time>,
     watching_morph: Local<'s, bool>,
@@ -1718,6 +1734,7 @@ pub(super) fn refresh_morph_pictures(
                 size: to.size(),
                 excluding: Vec::new(),
                 title_epoch,
+                focused: env.history.confirmed() == Some(entity),
             });
             morph.refresh_ask.retain(|&(e, ..)| e != entity);
             morph.refresh_ask.push((entity, to.size(), generation));
@@ -1814,6 +1831,7 @@ pub(super) fn apply_morph_replies(
             size: reply.size,
             excluding: Vec::new(),
             title_epoch: reply.title_epoch,
+            focused: reply.focused,
         };
         apply_cover_reply(
             &mut photos,
