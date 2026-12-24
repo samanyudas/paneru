@@ -3011,7 +3011,7 @@ fn a_stale_report_for_the_display_beside_a_parked_column_changes_nothing() {
     harness.advance(SETTLE);
     let parked = frame(harness.world(), 3);
     assert!(
-        parked.min.y >= TEST_DISPLAY_HEIGHT - 10 && parked.intersect(ext).is_empty(),
+        parked.min.y >= TEST_DISPLAY_HEIGHT - TEST_BOTTOM_KEEP && parked.intersect(ext).is_empty(),
         "window 3 tucks below its display, off the external display: {parked:?}"
     );
     let source = layout_on(harness.world(), TEST_WORKSPACE_ID);

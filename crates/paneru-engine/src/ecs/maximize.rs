@@ -52,7 +52,8 @@ use crate::ecs::state::SaveSession;
 use crate::ecs::systems::window_frame_update;
 use crate::ecs::{
     Bounds, DockPosition, FocusedMarker, Position, PostUpdateSet, PreUpdateSet, ResizeMarker,
-    SpawnCommandsExt as _, TopBarHeight, Unmanaged, UpdateSet, WidthAnchor, WidthRun,
+    SpawnCommandsExt as _, TopBarHeight, Unmanaged, UpdateSet, VerifyWindowSize, WidthAnchor,
+    WidthRun,
 };
 use crate::events::{Event, InputEvent, MouseButton};
 use crate::manager::{Display, Origin, Size, Window, WindowManager, origin_from};
@@ -836,6 +837,15 @@ fn hold_frames(
                 && let Ok(mut entity_commands) = commands.get_entity(entity)
             {
                 entity_commands.try_remove::<RefusingWidth>();
+            }
+            // Past the hold, an app that keeps refusing the frame its window
+            // returns to gets a column that fits it.
+            if ends
+                && maximized.is_none()
+                && strips.iter().any(|(_, strip, _)| strip.contains(entity))
+                && let Ok(mut entity_commands) = commands.get_entity(entity)
+            {
+                entity_commands.try_insert(VerifyWindowSize::default());
             }
             debug!(
                 "holding window {} at {target:?}, from {frame:?}",

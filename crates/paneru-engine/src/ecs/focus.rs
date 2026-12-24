@@ -870,8 +870,15 @@ fn detect_focus_rejection(
         };
         // Only treat as a rejection if the target window's application is
         // currently frontmost and reports a different window of the same app
-        // as focused.
-        if !app.is_frontmost() {
+        // as focused. A window that was minimized or hidden meanwhile did not
+        // refuse the focus.
+        let gone = env
+            .windows
+            .get_managed(target_entity)
+            .is_some_and(|(_, _, unmanaged)| {
+                matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden))
+            });
+        if gone || !app.is_frontmost() {
             end_focus_check(target_entity, &mut commands, &mut env.history, true);
             continue;
         }

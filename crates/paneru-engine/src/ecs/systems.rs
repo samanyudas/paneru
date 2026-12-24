@@ -694,21 +694,23 @@ type PendingObservationApplications<'w, 's> = Populated<
 pub(super) fn add_launched_application(
     app_query: FreshApplications,
     windows: Windows,
+    window_manager: Res<WindowManager>,
     config: Res<Config>,
     mut commands: Commands,
 ) {
     // TODO: maybe refactor this with add_existing_application_windows()
     let find_window = |window_id| windows.find(window_id);
+    // Every app lists no window while the screen is locked.
+    let screen_locked = window_manager.screen_locked();
 
     for (app, entity, has_children, awaiting, pending_observation) in app_query {
         let listed = app.window_list(&config);
+        let complete = listed.complete && !screen_locked;
         let mut create_windows = listed.windows;
         // Retain the non-existing windows, so they can be created.
         create_windows.retain(|window| find_window(window.id()).is_none());
 
-        if !listed.complete
-            && let Some(mut awaiting) = awaiting
-        {
+        if !complete && let Some(mut awaiting) = awaiting {
             if !create_windows.is_empty() {
                 debug!(
                     "spawn! (polling path found {} new windows for {entity})",
@@ -726,7 +728,7 @@ pub(super) fn add_launched_application(
             awaiting.missed();
             continue;
         }
-        if listed.complete
+        if complete
             && !pending_observation
             && awaiting.is_some()
             && let Ok(mut entity_commands) = commands.get_entity(entity)
@@ -736,16 +738,14 @@ pub(super) fn add_launched_application(
 
         // An app that did not answer for every window is listed again on the
         // next tick, until its launch timeout ends.
-        if !listed.complete {
+        if !complete {
             debug!(
                 "{} did not answer for every window; listing it again",
                 app.name()
             );
         }
         if !create_windows.is_empty() {
-            if listed.complete
-                && let Ok(mut entity_commands) = commands.get_entity(entity)
-            {
+            if complete && let Ok(mut entity_commands) = commands.get_entity(entity) {
                 entity_commands.try_remove::<FreshMarker>();
             }
             debug!(
@@ -753,7 +753,7 @@ pub(super) fn add_launched_application(
                 create_windows.len(),
             );
             commands.trigger(SpawnWindowTrigger(create_windows));
-        } else if has_children && listed.complete {
+        } else if has_children && complete {
             // Windows were already created via AXCreated notification path.
             // Remove FreshMarker so the Timeout gets cleaned up.
             debug!("removing FreshMarker from {entity}: windows already created via AXCreated");

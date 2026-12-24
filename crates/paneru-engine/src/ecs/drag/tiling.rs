@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use bevy::ecs::change_detection::DetectChangesMut;
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::lifecycle::Remove;
@@ -563,10 +564,19 @@ pub fn supersede_native_resize_in_world(world: &mut World, members: &[Entity]) {
         world.entity_mut(member).remove::<NativeResizeStart>();
         if let Some(size) = accepted_size
             && let Some(mut bounds) = world.get_mut::<Bounds>(member)
-            && bounds.0 != size
         {
             bounds.0 = size;
         }
+        write_size_again(world, member);
+    }
+}
+
+/// Writes the size the layout gives `member` once more and checks it, because
+/// the window may still show a size it gave itself, or keep that one.
+pub fn write_size_again(world: &mut World, member: Entity) {
+    if let Some(mut bounds) = world.get_mut::<Bounds>(member) {
+        bounds.set_changed();
+        world.entity_mut(member).insert(VerifyWindowSize::default());
     }
 }
 
@@ -811,11 +821,15 @@ impl TilingRestore<'_, '_> {
             };
             return Self::restore(obs.entity, slot, commands);
         }
-        if obs.engine() {
+        if obs.resize.is_some() {
             return NativeFrame::Ordinary;
         }
+        // Even while the engine still checks the size.
         if obs.frame.size() == obs.managed.size() {
             return NativeFrame::Moved;
+        }
+        if obs.verifying {
+            return NativeFrame::Ordinary;
         }
         let mut observing = NativeResizeStart::new(
             obs.origin,

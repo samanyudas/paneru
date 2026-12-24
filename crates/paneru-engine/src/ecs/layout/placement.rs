@@ -114,6 +114,7 @@ pub(crate) struct RemovableStrip {
     pub(crate) scrolling: Option<&'static mut Scrolling>,
     pub(crate) child_of: Option<&'static ChildOf>,
     pub(crate) active: Has<ActiveWorkspaceMarker>,
+    pub(crate) selected: Has<SelectedVirtualMarker>,
     pub(crate) has_previous_position: Has<PreviousStripPosition>,
     pub(crate) has_manual_offset: Has<ManualStripOffset>,
 }
@@ -934,9 +935,9 @@ pub(in crate::ecs) fn layout_strip_changed(
 
     for (entity, frame, viewport_width) in changed {
         if let Ok((_, mut bounds, mut layout_position, resize)) = windows.get_mut(entity) {
-            if layout_position.0 != frame.min {
-                layout_position.0 = frame.min;
-            }
+            // Marked as changed even at the same place, because a window that
+            // came from another strip still sits where that one had it.
+            layout_position.0 = frame.min;
             if resize.is_none()
                 && size_limits.get(entity).is_ok_and(|(_, _, _, o)| o)
                 && frame.width() <= viewport_width
@@ -1923,7 +1924,7 @@ pub(super) fn hidden_frame(
     frame
 }
 
-pub(super) fn overlap_area(a: IRect, b: IRect) -> i64 {
+pub(crate) fn overlap_area(a: IRect, b: IRect) -> i64 {
     let shared = a.intersect(b);
     if shared.is_empty() {
         0
@@ -2079,8 +2080,14 @@ pub(super) fn keep_on_own_display(
     }
 }
 
+/// Points of a window that macOS keeps above the bottom edge of its display.
+/// It lifts a window placed lower back up to this height.
+const MACOS_BOTTOM_KEEP: i32 = 32;
+
 /// `frame` tucked below the bottom edge of `own`, with `sliver` points of the
-/// window showing above that edge. It hangs past the first free bottom
+/// window showing above that edge, or [`MACOS_BOTTOM_KEEP`] when that is
+/// more: a lower tuck would not stay where the engine put it, which
+/// `WindowConflictGuard` reads as another app moving the window. It hangs past the first free bottom
 /// corner of `own` with 1 point showing, trying the side it hangs past
 /// first. A corner is free when no other display's full physical bounds
 /// (including its menu bar row) overlap the vertical band from the physical
@@ -2098,7 +2105,7 @@ pub(super) fn bottom_tuck(
     others: &[DisplayFootprint],
 ) -> Option<IRect> {
     let size = frame.size();
-    let y = own.max.y - sliver - margins.min.y;
+    let y = own.max.y - sliver.max(MACOS_BOTTOM_KEEP) - margins.min.y;
     let past_left = own.min.x - size.x + 1 + margins.max.x;
     let past_right = own.max.x - 1 - margins.min.x;
     let (corners, flush) = if frame.center().x < own.center().x {

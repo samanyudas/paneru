@@ -347,3 +347,71 @@ fn repeated_off_display_stranding_trips_conflict_exit() {
         "repeated off-display stranding must record verifier writes and trip WindowConflictGuard"
     );
 }
+
+/// Lifts each window hanging below its display to where macOS holds it, and
+/// reports the move, as the window server does.
+fn clamp_hanging_windows(harness: &TestHarness, count: i32, padding: i32) {
+    let highest = TEST_DISPLAY_HEIGHT - TEST_BOTTOM_KEEP - padding;
+    for id in 0..count {
+        let mut origin = None;
+        harness
+            .mock_state
+            .update_window(id, |window| origin = Some(window.frame.min));
+        let mut origin = origin.expect("window exists");
+        if origin.y > highest {
+            origin.y = highest;
+            harness.mock_state.os_move_window(id, origin);
+        }
+    }
+}
+
+/// Scrolling back and forth past a display edge shared with another display
+/// tucks the same windows again and again. No other app moves them, so the
+/// engine keeps running.
+#[test]
+fn scrolling_back_and_forth_past_a_shared_edge_does_not_trip_conflict_exit() {
+    const COUNT: i32 = 5;
+    const PADDING: i32 = 4;
+    let left = IRect::new(-EXT_DISPLAY_WIDTH, 0, 0, EXT_DISPLAY_HEIGHT);
+    let mut harness = TestHarness::new()
+        .with_display(EXT_DISPLAY_ID, left, vec![EXT_WORKSPACE_ID])
+        .with_windows(COUNT);
+    harness.mock_state.queue_writes(TEST_PROCESS_ID);
+    for id in 0..COUNT {
+        harness.mock_state.update_window(id, |window| {
+            window.horizontal_padding = PADDING;
+            window.vertical_padding = PADDING;
+        });
+    }
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_secs(3));
+
+    let mut tucks = 0;
+    for step in 0..8 {
+        let direction = if step % 2 == 0 {
+            Direction::Last
+        } else {
+            Direction::First
+        };
+        harness.run(vec![Event::Command {
+            command: Command::Window(Operation::Focus(direction)),
+        }]);
+        harness.advance(Duration::from_millis(200));
+        assert!(harness.mock_state.flush_writes(Duration::from_secs(5)));
+        clamp_hanging_windows(&harness, COUNT, PADDING);
+        harness.advance(Duration::from_millis(200));
+
+        let hanging = (0..COUNT)
+            .filter(|id| window_frame(harness.world(), *id).min.y > TEST_DISPLAY_HEIGHT / 2)
+            .count();
+        tucks += hanging;
+        assert!(
+            !harness
+                .world()
+                .resource::<WindowConflictGuard>()
+                .is_tripped(),
+            "step {step}: macOS holding tucked windows up is not another window manager"
+        );
+    }
+    assert!(tucks >= 4, "the scrolls tuck windows: {tucks}");
+}

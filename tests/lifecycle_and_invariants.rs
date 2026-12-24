@@ -11,6 +11,7 @@ mod tests {
 
     mod app_quit;
     mod arch_invariants;
+    mod fault_property_invariants;
     mod launch;
     mod perf_budget;
     mod property_invariants;

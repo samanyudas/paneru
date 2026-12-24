@@ -33,7 +33,7 @@ use crate::ecs::{
 };
 use crate::events::{DestroySource, Event};
 use crate::manager::{Display, Origin, Window, WindowManager};
-use crate::platform::WorkspaceId;
+use crate::platform::{WinID, WorkspaceId};
 use crate::util::round_px;
 
 pub struct WorkspaceEventsPlugin;
@@ -237,27 +237,25 @@ pub(crate) fn spawn_snap_strip_guard(strip: Entity, commands: &mut Commands) -> 
     commands.spawn((timeout, SnapStripMarker { strip })).id()
 }
 
+/// The window of `strip` that is in full screen. `listed` are the windows that
+/// macOS has in the full-screen Space.
 fn fullscreen_window_in_strip(
-    workspace_id: WorkspaceId,
+    listed: &[WinID],
     strip: &LayoutStrip,
     windows: &Windows,
-    window_manager: &WindowManager,
 ) -> Option<Entity> {
-    window_manager
-        .windows_in_workspace(workspace_id)
-        .ok()
-        .and_then(|window_ids| {
-            window_ids.into_iter().find_map(|window_id| {
-                windows
-                    .find_managed(window_id)
-                    .map(|(_, entity)| entity)
-                    .filter(|entity| strip.contains(*entity))
-            })
-        })
-        .or_else(|| {
-            windows.managed_iter().find_map(|(window, entity, _)| {
-                (strip.contains(entity) && window.is_full_screen()).then_some(entity)
-            })
+    // macOS names the window, which can also float, be in another strip, or
+    // not be managed at all.
+    if !listed.is_empty() {
+        return listed
+            .iter()
+            .filter_map(|window_id| windows.find(*window_id).map(|(_, entity)| entity))
+            .find(|entity| strip.contains(*entity));
+    }
+    windows
+        .managed_iter()
+        .find_map(|(window, entity, _)| {
+            (strip.contains(entity) && window.is_full_screen()).then_some(entity)
         })
         .or_else(|| {
             windows
@@ -344,9 +342,21 @@ fn workspace_change_handler(
     if insert_into.is_none()
         && let Some(old_space) = remove_from
         && window_manager.is_fullscreen_space(active_display.id())
-        && let Ok((mut old_strip, old_strip_entity, _, _)) = workspaces.get_mut(old_space)
-        && let Some(fullscreen_window) =
-            fullscreen_window_in_strip(workspace_id, &old_strip, &windows, &window_manager)
+        && let listed = window_manager
+            .windows_in_workspace(workspace_id)
+            .unwrap_or_default()
+        // The window can come from another display than the active strip's.
+        && let Some((old_strip, fullscreen_window)) = std::iter::once(old_space)
+            .chain(workspaces.iter().map(|(_, entity, _, _)| entity))
+            .find_map(|entity| {
+                let (strip, ..) = workspaces.get(entity).ok()?;
+                if strip.is_fullscreen() {
+                    return None;
+                }
+                fullscreen_window_in_strip(&listed, strip, &windows)
+                    .map(|window| (entity, window))
+            })
+        && let Ok((mut old_strip, old_strip_entity, _, _)) = workspaces.get_mut(old_strip)
         && let Ok(original_index) = old_strip.index_of(fullscreen_window)
     {
         debug!("workspace_change: space={workspace_id} fullscreen");
