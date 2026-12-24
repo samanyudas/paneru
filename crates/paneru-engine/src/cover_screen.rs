@@ -1,7 +1,9 @@
 //! The covers that slide pictures of a strip's windows during a strip move,
 //! and the `ScreenCaptureKit` pictures they show (miri#509).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use bevy::math::{IRect, IVec2};
 use objc2::rc::Retained;
@@ -9,7 +11,10 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread as _, MainThreadMarker};
 use objc2_app_kit::{NSColor, NSPanel};
 use objc2_core_foundation::{CFRetained, CFType, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGColor, CGColorSpace, CGColorSpaceModel, CGDirectDisplayID};
+use objc2_core_graphics::{
+    CGColor, CGColorSpace, CGColorSpaceModel, CGDirectDisplayID, CGEventFlags, CGEventSource,
+    CGEventSourceStateID,
+};
 use objc2_foundation::{NSArray, NSNumber, NSString};
 use objc2_quartz_core::{
     CAKeyframeAnimation, CALayer, CAMediaTiming as _, CATransaction, kCAAnimationDiscrete,
@@ -38,6 +43,14 @@ const SLIDE_KEY: &str = "slide";
 /// window corner radii so cropped edges stay rounded and fill tucks cleanly
 /// behind the right corner cutouts.
 const FRAME_RADIUS: f64 = 14.0;
+
+/// How long the window server takes to draw a cover that just went up. It
+/// runs an animation it is sent meanwhile, so its first part passes unseen.
+const FIRST_DRAW: Duration = Duration::from_millis(50);
+
+/// How long the pictures of a cover that is not drawn yet rest where they
+/// start: one frame of a 60 Hz display, which the first draw takes anyway.
+const REST: f64 = 1.0 / 60.0;
 
 /// The key of the fill opacity animation on a window's fill sublayer.
 const FILL_OPACITY_KEY: &str = "fill-opacity";
@@ -583,12 +596,42 @@ struct Cover {
     lead: Option<Lead>,
     /// Whether the cover is up.
     shown: bool,
+    /// When the cover last went up.
+    shown_at: Instant,
     /// The windows whose frames the next morph opens onto the windows
     /// themselves.
     open: Vec<WinID>,
     /// Pictures of windows at the size their frames head to, which the next
     /// morph shows from its start: each window, its size, and its picture.
     headings: Vec<(WinID, IVec2, Photo)>,
+}
+
+impl Cover {
+    /// `points`, one each `step` seconds, with a rest before them if the
+    /// window server is still drawing the cover.
+    fn rested<'a>(&self, points: &'a [f64], step: f64) -> Cow<'a, [f64]> {
+        if self.shown_at.elapsed() < FIRST_DRAW {
+            Cow::Owned(rest_first(points, step))
+        } else {
+            Cow::Borrowed(points)
+        }
+    }
+}
+
+/// `points`, one each `step` seconds, after [`REST`] at the first of them.
+fn rest_first(points: &[f64], step: f64) -> Vec<f64> {
+    let Some(first) = points.first() else {
+        return Vec::new();
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a rest is a few steps long"
+    )]
+    let steps = (REST / step).round() as usize;
+    std::iter::repeat_n(*first, steps)
+        .chain(points.iter().copied())
+        .collect()
 }
 
 impl CoverScreenOS {
@@ -790,6 +833,15 @@ impl CoverScreen for CoverScreenOS {
         preflight_screen_capture_access()
     }
 
+    fn shortcut_held(&self) -> bool {
+        CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState).intersects(
+            CGEventFlags::MaskControl
+                | CGEventFlags::MaskAlternate
+                | CGEventFlags::MaskCommand
+                | CGEventFlags::MaskShift,
+        )
+    }
+
     fn photograph_window(
         &mut self,
         window: WinID,
@@ -923,6 +975,7 @@ impl CoverScreen for CoverScreenOS {
                     laid: scene.strip,
                     lead: None,
                     shown: false,
+                    shown_at: Instant::now(),
                     open: Vec::new(),
                     headings: Vec::new(),
                 },
@@ -978,6 +1031,7 @@ impl CoverScreen for CoverScreenOS {
         cover.laid = scene.strip;
         cover.lead = None;
         cover.shown = true;
+        cover.shown_at = Instant::now();
         cover.window.orderFrontRegardless();
         CATransaction::flush();
         self.publish_panels();
@@ -996,6 +1050,7 @@ impl CoverScreen for CoverScreenOS {
             return;
         };
         let origin = f64::from(cover.viewport.min.x);
+        let path = cover.rested(path, step);
         let values = path.iter().map(|x| x - origin).collect::<Vec<_>>();
         #[expect(
             clippy::cast_precision_loss,
@@ -1038,6 +1093,7 @@ impl CoverScreen for CoverScreenOS {
         let Some(cover) = self.covers.get_mut(&display) else {
             return;
         };
+        let shares = &*cover.rested(shares, step);
         #[expect(
             clippy::cast_precision_loss,
             reason = "screen coordinates and counts fit well within floating-point precision"
@@ -1398,7 +1454,7 @@ mod tests {
 
     use super::{
         CoverScreenOS, Heading, fill_opacity_steps, fill_start, global_rect, live_panels,
-        mask_bands, mask_steps,
+        mask_bands, mask_steps, rest_first,
     };
 
     /// A press on a picture lands on its window at the same point in the
@@ -1538,6 +1594,27 @@ mod tests {
                 "at {time}: {width} vs {exact}"
             );
         }
+    }
+
+    #[test]
+    fn a_cover_not_drawn_yet_rests_one_frame_at_its_start() {
+        let step = 1.0 / 120.0;
+        assert_eq!(
+            rest_first(&[0.0, 0.5, 1.0], step),
+            [0.0, 0.0, 0.0, 0.5, 1.0],
+            "two steps of 1/120 s are one 60 Hz frame"
+        );
+        assert_eq!(rest_first(&[], step), [0.0; 0]);
+    }
+
+    #[test]
+    fn mask_steps_keep_a_resting_hole_still() {
+        let whole = CGSize::new(100.0, 100.0);
+        let (from, to) = (rect(10.0, 10.0, 50.0, 50.0), rect(10.0, 10.0, 80.0, 50.0));
+        let steps = mask_steps(whole, from, to, &[0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0].1, steps[2].1);
+        assert_eq!(steps[3].1, mask_bands(whole, to));
     }
 
     /// Steps that cross no edge keep their even key times.

@@ -32,6 +32,8 @@ const PATH_STEP: f64 = 1.0 / 120.0;
 #[derive(Default)]
 struct Screen {
     denied: bool,
+    /// Whether the user holds a modifier key.
+    held: bool,
     asked: Vec<(CoverSubject, u32)>,
     /// The strip origin and picture count of each cover shown.
     shown: Vec<(IVec2, usize)>,
@@ -76,6 +78,10 @@ struct RecordingScreen(ScreenLog);
 impl CoverScreen for RecordingScreen {
     fn may_photograph(&self) -> bool {
         !self.0.borrow().denied
+    }
+
+    fn shortcut_held(&self) -> bool {
+        self.0.borrow().held
     }
 
     fn photograph_window(
@@ -4298,6 +4304,42 @@ fn a_background_picture_in_the_frame_of_a_title_change_never_starts_a_cover() {
     assert!(
         !log.borrow().headed.contains(&(1, rest.size())),
         "the restore shows no picture from before the title changed"
+    );
+}
+
+/// A picture taken just before a cover goes up holds the cover up, and a held
+/// key is often the start of the shortcut that puts one up.
+#[test]
+fn a_held_key_puts_off_only_the_pictures_that_are_getting_old() {
+    let (mut harness, log) = harness(config(true, Some(14.0)));
+    take_pictures(&mut harness, &log);
+
+    log.borrow_mut().held = true;
+    let before = log.borrow().asked.len();
+    harness.advance(Duration::from_secs(30));
+    assert_eq!(
+        log.borrow().asked.len(),
+        before,
+        "no window or desktop is photographed again while the key is held"
+    );
+
+    send(&mut harness, focus(Direction::East));
+    harness.advance(Duration::from_secs(1));
+    assert!(
+        log.borrow().asked.len() > before,
+        "a window that gained focus still gets a picture that shows it"
+    );
+
+    let (mut harness, log) = self::harness(config(true, Some(14.0)));
+    take_pictures(&mut harness, &log);
+    log.borrow_mut().held = true;
+    harness.advance(Duration::from_secs(30));
+    let before = log.borrow().asked.len();
+    log.borrow_mut().held = false;
+    harness.advance(Duration::from_millis(200));
+    assert!(
+        log.borrow().asked.len() > before,
+        "the pictures are refreshed once the key is up"
     );
 }
 
