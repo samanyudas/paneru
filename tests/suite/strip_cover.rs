@@ -49,6 +49,8 @@ struct Screen {
     /// Each window's frame where its picture starts and where it heads, for
     /// each morph.
     morphs: Vec<Vec<(WinID, IRect, IRect)>>,
+    /// How many steps the path of each morph has.
+    morph_steps: Vec<usize>,
     /// How far along Core Animation shows the morph, if the test says.
     morph_share: Option<f64>,
     /// Each picture of a window asked for: the window, its size, and the
@@ -130,7 +132,9 @@ impl CoverScreen for RecordingScreen {
         _step: f64,
     ) {
         assert_eq!(shares.last(), Some(&1.0), "a morph ends where it heads");
-        self.0.borrow_mut().morphs.push(frames.to_vec());
+        let mut screen = self.0.borrow_mut();
+        screen.morphs.push(frames.to_vec());
+        screen.morph_steps.push(shares.len() - 1);
     }
 
     fn replace_picture(
@@ -2158,6 +2162,34 @@ fn a_stack_layout_change_morphs_the_pictures_and_moves_each_window_once() {
         frames = targets;
         take_pictures(&mut harness, &log);
     }
+}
+
+/// A stack layout change moves windows across most of the display's height, so
+/// it takes twice as long as a slide, in both directions. A column resize keeps the pace of a slide.
+#[test]
+fn a_stack_layout_change_glides_for_twice_as_long_as_a_resize() {
+    use crate::config::StackLayout::{FullHeight, Split};
+    use crate::types::commands::ResizeDirection;
+    let (mut harness, log) = stack_with_its_top_in_front(Split);
+    for layout in [FullHeight, Split] {
+        *harness.world().resource_mut::<Config>() = stack_layout_config(layout);
+        harness.advance(SETTLE);
+        take_pictures(&mut harness, &log);
+    }
+    harness.run(vec![Event::Command {
+        command: Command::Window(Operation::Resize(ResizeDirection::Grow)),
+    }]);
+    harness.advance(SETTLE);
+
+    let steps = log.borrow().morph_steps.clone();
+    let [full, split, resize] = steps[..] else {
+        panic!("two layout changes and a resize: {steps:?}");
+    };
+    assert_eq!(full, split, "the same pace both ways");
+    assert!(
+        full.abs_diff(2 * resize) <= 1,
+        "a layout change takes {full} steps, a resize {resize}"
+    );
 }
 
 /// A stack layout change back while the pictures still move turns them from

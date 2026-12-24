@@ -38,9 +38,10 @@ use tracing::debug;
 
 use super::{
     ASK_TIMEOUT, Access, Asked, CoverPhotos, CoverScreen, CoverScreenHandle, CoverSlide,
-    CoverSubject, CoverSwipe, CoverWindows, LANDED_FRAMES, LANDING_TIMEOUT, PATH_STEP, SHOWN_GRACE,
-    SLIVER_TOLERANCE, ShownStrips, StartedCovers, StripWindow, apply_cover_reply, close,
-    cover_enabled, end_guard, has_access, is_horizontal_sliver, scene_of, shows, strip_windows,
+    CoverSubject, CoverSwipe, CoverWindows, LANDED_FRAMES, LANDING_TIMEOUT, LONGEST_SLIDE,
+    PATH_STEP, SHOWN_GRACE, SLIVER_TOLERANCE, ShownStrips, StartedCovers, StripWindow,
+    apply_cover_reply, close, cover_enabled, end_guard, has_access, is_horizontal_sliver, scene_of,
+    shows, strip_windows,
 };
 use crate::config::Config;
 use crate::ecs::drag::DragState;
@@ -539,6 +540,8 @@ struct MorphStripCtx<'a> {
     /// Whether the change may move windows up or down, or change heights: a
     /// maximize or a stack layout change does.
     turns_rows: bool,
+    /// How long the pictures take to get there, in seconds.
+    duration: f64,
     /// The window in front of each column.
     fronts: Vec<Entity>,
     shown_here: bool,
@@ -564,7 +567,7 @@ fn turn_active_morph(
         .iter()
         .map(|frame| frame.at(share))
         .collect::<Vec<_>>();
-    let duration = ease::duration(&env.config);
+    let duration = ctx.duration;
     let entry = turn_entry(prev_frames, &shown, heading, rate, duration);
     // Drop any pending fresh-picture ask (and any reply that
     // arrived in this frame's Events pass) whose window changed
@@ -935,7 +938,7 @@ fn start_new_morph(
             env.photos.supersede(CoverSubject::Window(frame.id));
         }
     }
-    let duration = ease::duration(&env.config);
+    let duration = ctx.duration;
     let pictured = frames
         .iter()
         .map(|frame| (frame.entity, frame.from.size()))
@@ -1048,7 +1051,15 @@ pub(super) fn cover_resizes(
         let Ok((display, dock)) = displays.get(child.parent()) else {
             continue;
         };
-        let turns_rows = env.head_stack_layout(&mut row) || maximize_target.is_some();
+        let turns_layout = env.head_stack_layout(&mut row);
+        let turns_rows = turns_layout || maximize_target.is_some();
+        // Windows cross most of the display's height, so at a slide's pace
+        // each frame would jump too far to read as one motion.
+        let duration = if turns_layout {
+            ease::layout_duration(&env.config).min(LONGEST_SLIDE)
+        } else {
+            ease::duration(&env.config)
+        };
         let fronts = strip
             .columns()
             .filter_map(|column| env.history.last_focused_in(column))
@@ -1073,6 +1084,7 @@ pub(super) fn cover_resizes(
             row,
             maximize_target,
             turns_rows,
+            duration,
             fronts,
             shown_here,
             scrolling,
