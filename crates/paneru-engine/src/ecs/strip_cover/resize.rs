@@ -55,9 +55,9 @@ use crate::ecs::slice_photos::Photo;
 use crate::ecs::systems::AnimationStep;
 use crate::ecs::workspace::spawn_snap_strip_guard;
 use crate::ecs::{
-    ActiveWorkspaceMarker, Bounds, DockPosition, MissionControlActive, NativeFullscreenMarker,
-    PlacedUnderCover, Position, RepositionMarker, ResizeMarker, ResizeMotion, Scrolling,
-    SpawnCommandsExt as _, Unmanaged, ease,
+    ActiveWorkspaceMarker, Bounds, DockPosition, FocusedMarker, MissionControlActive,
+    NativeFullscreenMarker, PlacedUnderCover, Position, RepositionMarker, ResizeMarker,
+    ResizeMotion, Scrolling, SpawnCommandsExt as _, Unmanaged, ease,
 };
 use crate::manager::{Display, Window, WindowManager};
 use crate::platform::WinID;
@@ -185,8 +185,8 @@ pub struct CoverMorph {
     /// The windows whose frames open onto the windows themselves, not onto
     /// pictures: while [`Stage::Waiting`], the ones waited for.
     open: Vec<WinID>,
-    /// The window that a full-height stack turns to, if one does.
-    turned_to: Option<Entity>,
+    /// The window that each full-height stack turned to, under this cover.
+    turned_to: Vec<Entity>,
     /// The snap guard that holds the real windows to their places.
     guard: Option<Entity>,
 }
@@ -453,6 +453,40 @@ pub(super) fn focus_stack_turns(turns: Query<(Entity, &StackTurn)>, mut commands
     }
 }
 
+/// Drops each [`StackTurn`] whose stack lost focus, or one of its two
+/// windows, since the key that asked for it: a newer choice of window stands.
+pub(super) fn drop_stale_stack_turns(
+    turns: Query<(Entity, &LayoutStrip, &StackTurn)>,
+    focused: Query<Entity, With<FocusedMarker>>,
+    mut commands: Commands,
+) {
+    for (entity, strip, turn) in &turns {
+        let column = |window| strip.index_of(window).ok();
+        let stack = column(turn.to);
+        let stands = stack.is_some()
+            && column(turn.from) == stack
+            && focused.iter().any(|window| column(window) == stack);
+        if !stands {
+            debug!("a turn of a stack in strip {entity} is stale");
+            commands.entity(entity).remove::<StackTurn>();
+        }
+    }
+}
+
+/// The window each full-height stack of `strip` shows in front under its
+/// cover: those the stacks turned to `before`, which keep their rows while
+/// something else moves, and the one `turn` turns its stack to now.
+fn turned_stacks(strip: &LayoutStrip, before: &[Entity], turn: Option<&StackTurn>) -> Vec<Entity> {
+    let column = |window| strip.index_of(window).ok();
+    let now = turn.map(|turn| turn.to);
+    before
+        .iter()
+        .copied()
+        .filter(|&front| now.is_none_or(|now| column(front) != column(now)))
+        .chain(now)
+        .collect()
+}
+
 /// How far below its place each window of `front`'s stack in `strip` shows
 /// while the stack turns to `front`, with its rows `step` apart. Empty
 /// without a `front`.
@@ -493,7 +527,7 @@ fn shows_in_front(
         order.iter().position(|&shown| shown == id)
     };
     let Some(own) = depth(front) else {
-        return true;
+        return false;
     };
     stack_rows(strip, Some(front), 1)
         .into_iter()
@@ -631,10 +665,11 @@ struct MorphStripCtx<'a> {
     turns_rows: bool,
     /// How long the pictures take to get there, in seconds.
     duration: f64,
-    /// The window a full-height stack turns to, if one does, and how far
-    /// below its place each window of the stack shows before and after, as
-    /// [`stack_rows`] gives it.
-    turned_to: Option<Entity>,
+    /// The window each full-height stack turns to, or turned to under the
+    /// cover that is up, how far below its place each window of the stack
+    /// that turns now shows before, and each window of every such stack
+    /// after, as [`stack_rows`] gives it.
+    turned_to: Vec<Entity>,
     rows_before: Vec<(Entity, i32)>,
     rows_after: Vec<(Entity, i32)>,
     /// The window in front of each column.
@@ -668,9 +703,22 @@ fn turn_active_morph(
     // at the speed they have, and the real windows go at once.
     let (share, rate) = morph.progress();
     let at_rest = morph.stage != Stage::Moving || morph.elapsed >= morph.length();
+    // A stack that turns for the first time under this cover starts from its
+    // rows, as it does under a cover of its own.
+    let starts = !ctx
+        .rows_before
+        .iter()
+        .any(|(mate, _)| morph.turned_to.contains(mate));
     let shown = prev_frames
         .iter()
-        .map(|frame| frame.at(share))
+        .map(|frame| {
+            let shown = frame.at(share);
+            if starts {
+                in_row(shown, frame.entity, &ctx.rows_before)
+            } else {
+                shown
+            }
+        })
         .collect::<Vec<_>>();
     let duration = ctx.duration;
     let entry = turn_entry(prev_frames, &shown, heading, rate, duration);
@@ -728,7 +776,7 @@ fn turn_active_morph(
     } else {
         Vec::new()
     };
-    morph.turned_to = ctx.turned_to;
+    morph.turned_to.clone_from(&ctx.turned_to);
     morph.entry = entry;
     morph.elapsed = 0.0;
     morph.counted = 0.0;
@@ -1071,7 +1119,7 @@ fn start_new_morph(
         counted: 0.0,
         stage: Stage::Moving,
         open: Vec::new(),
-        turned_to: ctx.turned_to,
+        turned_to: ctx.turned_to.clone(),
         guard: None,
     };
     morph.note_hidden();
@@ -1164,12 +1212,12 @@ pub(super) fn cover_resizes(
         };
         let turns_layout = env.head_stack_layout(&mut row);
         let turns_rows = turns_layout || maximize_target.is_some() || stack_turn.is_some();
-        // A stack that turns keeps turning while something else moves its
-        // strip, but not once its windows change their rows.
-        let turned_to = stack_turn
-            .map(|turn| turn.to)
-            .or_else(|| morph.as_ref().and_then(|morph| morph.turned_to))
-            .filter(|_| !turns_layout);
+        let turned_to = if turns_layout {
+            Vec::new()
+        } else {
+            let before = morph.as_ref().map_or(&[][..], |morph| &morph.turned_to);
+            turned_stacks(strip, before, stack_turn)
+        };
         let row_step = display.visible_bounds(dock).height();
         let duration = if turns_layout {
             ease::layout_duration(&env.config).min(LONGEST_SLIDE)
@@ -1198,9 +1246,12 @@ pub(super) fn cover_resizes(
             maximize_target,
             turns_rows,
             duration,
-            turned_to,
             rows_before: stack_rows(strip, stack_turn.map(|turn| turn.from), row_step),
-            rows_after: stack_rows(strip, turned_to, row_step),
+            rows_after: turned_to
+                .iter()
+                .flat_map(|&to| stack_rows(strip, Some(to), row_step))
+                .collect(),
+            turned_to,
             fronts,
             shown_here,
             scrolling,

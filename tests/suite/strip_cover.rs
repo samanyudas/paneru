@@ -2101,6 +2101,34 @@ fn a_covered_focus_move_shows_each_window_with_the_focus_it_has() {
     assert_eq!(window_asks_since(&log, since).len(), 2, "and no other");
 }
 
+/// A picture that arrives once its window lost the focus it was asked for
+/// stays off the cover, and the cover gets one that shows the focus it has.
+#[test]
+fn a_picture_with_a_focus_its_window_lost_stays_off_the_cover() {
+    use crate::config::StackLayout::FullHeight;
+    let (mut harness, log) = stack_with_its_top_in_front(FullHeight);
+    let since = log.borrow().window_asks.len();
+
+    send(&mut harness, focus(Direction::South));
+    harness.advance(ONE_FRAME * 2);
+    let asks = window_asks_since(&log, since);
+    assert_eq!(asks.len(), 1, "window 1 has focus: {asks:?}");
+    send(&mut harness, focus(Direction::North));
+    harness.advance(ONE_FRAME * 2);
+    assert_focused!(harness.world(), 0);
+    answer(&mut harness, 1, asks[0].2);
+    harness.advance(ONE_FRAME);
+    assert!(morphed(harness.world()), "the pictures still move");
+    assert!(log.borrow().replaced.is_empty(), "window 1 lost focus");
+    harness.advance(ONE_FRAME);
+    let asks = window_asks_since(&log, since);
+    assert_eq!(
+        asks.last().map(|ask| ask.0),
+        Some(1),
+        "asked again: {asks:?}"
+    );
+}
+
 fn stack_layout_config(layout: crate::config::StackLayout) -> Config {
     (
         MainOptions {
@@ -2329,6 +2357,79 @@ fn the_cover_over_a_turned_stack_waits_for_the_next_window_in_front() {
     harness.advance(ONE_FRAME * 4);
     assert!(!morphed(harness.world()), "window 1 is in front");
     assert_eq!(log.borrow().hidden, 1);
+}
+
+/// Windows 0 and 1, and windows 2 and 3, in two stacks that show side by side,
+/// each with its top row in front and window 0 focused, and a picture of each.
+fn two_stacks_side_by_side() -> (TestHarness, ScreenLog) {
+    use crate::config::StackLayout::FullHeight;
+    let (mut harness, log) = harness_of(stack_layout_config(FullHeight), &[500; 4]);
+    let stack = || Event::Command {
+        command: Command::Window(Operation::Stack(crate::commands::Side::West)),
+    };
+    harness.run(vec![
+        focus(Direction::First),
+        focus(Direction::East),
+        stack(),
+        focus(Direction::East),
+        focus(Direction::East),
+        stack(),
+        focus(Direction::North),
+        focus(Direction::West),
+        focus(Direction::North),
+    ]);
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), 0);
+    take_pictures(&mut harness, &log);
+    (harness, log)
+}
+
+/// A second stack that turns under the cover of the first leaves the first
+/// turned, and slides its own next window in from its row.
+#[test]
+fn a_stack_stays_turned_while_the_one_beside_it_turns() {
+    let (mut harness, log) = two_stacks_side_by_side();
+    let shown = log.borrow().shown.len();
+    let morphs = log.borrow().morphs.len();
+    let place = [0, 2].map(|id| window_frame(harness.world(), id));
+
+    log.borrow_mut().morph_share = Some(0.5);
+    send(&mut harness, focus(Direction::South));
+    harness.advance(ONE_FRAME * 2);
+    send(&mut harness, focus(Direction::East));
+    harness.advance(ONE_FRAME * 2);
+    assert_focused!(harness.world(), 2);
+    send(&mut harness, focus(Direction::South));
+    harness.advance(ONE_FRAME * 2);
+    assert_focused!(harness.world(), 3);
+
+    assert_eq!(log.borrow().shown.len(), shown + 1, "one cover");
+    assert_eq!(log.borrow().morphs.len(), morphs + 2, "one morph a stack");
+    let (_, gone) = morph_of(&log, morphs + 1, 0);
+    let (_, front) = morph_of(&log, morphs + 1, 1);
+    assert_eq!(front, place[0]);
+    assert!(
+        gone.max.y <= place[0].min.y,
+        "window 0 stays gone: {gone:?}"
+    );
+    let (enters, entered) = morph_of(&log, morphs + 1, 3);
+    assert_eq!(entered, place[1]);
+    assert!(enters.min.y >= place[1].max.y, "from below: {enters:?}");
+}
+
+/// A focus change that comes after the key, in the same frame, stands: the
+/// stack does not turn, nor take the focus back.
+#[test]
+fn a_newer_focus_change_cancels_the_turn_of_a_stack() {
+    let (mut harness, log) = two_stacks_side_by_side();
+    let morphs = log.borrow().morphs.len();
+
+    harness.mock_state.set_focused_window(2);
+    send(&mut harness, focus(Direction::South));
+    send(&mut harness, Event::WindowFocused { window_id: 2 });
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), 2);
+    assert_eq!(log.borrow().morphs.len(), morphs, "no turn");
 }
 
 /// Without pictures, a focus move in a full-height stack shows its window at

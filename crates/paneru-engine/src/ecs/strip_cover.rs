@@ -737,6 +737,7 @@ pub fn register(app: &mut App) {
         .add_systems(
             Update,
             (
+                resize::drop_stale_stack_turns,
                 resize::cover_resizes,
                 resize::focus_stack_turns,
                 resize::start_waiting_morphs,
@@ -803,6 +804,7 @@ fn keep_cover_photos(
     mut photos: ResMut<CoverPhotos>,
     mut morphs: Query<&mut CoverMorph>,
     mut screen: Option<NonSendMut<CoverScreenHandle>>,
+    (history, windows): (Res<FocusHistory>, Query<&Window>),
     config: Res<Config>,
     time: Res<Time>,
 ) {
@@ -899,6 +901,24 @@ fn keep_cover_photos(
     if !allowed(&photos) {
         return;
     }
+    let confirmed = history.confirmed().and_then(|it| windows.get(it).ok());
+    let confirmed = confirmed.map(|window| window.id());
+    apply_background_replies(replies, &mut photos, screen.as_deref_mut(), confirmed, now);
+}
+
+/// A background picture that arrived, for the ask it answers, and the windows
+/// a desktop one leaves out.
+type BackgroundReply = (Asked, Result<Photo, PhotoError>, Option<Vec<WinID>>);
+
+/// Applies the background pictures of one batch of events, in the order they
+/// arrived, with macOS's focus on window `confirmed`.
+fn apply_background_replies(
+    replies: Vec<BackgroundReply>,
+    photos: &mut CoverPhotos,
+    mut screen: Option<&mut CoverScreenHandle>,
+    confirmed: Option<WinID>,
+    now: Duration,
+) {
     for (asked, result, excluded) in replies {
         // A picture of a window whose title changed since it was asked for
         // shows the old title, and neither it nor its failure counts. A
@@ -910,10 +930,10 @@ fn keep_cover_photos(
             continue;
         }
         if let (Some(screen), Ok(photo)) = (screen.as_deref_mut(), &result) {
-            show_on_covers(screen.0.as_mut(), &asked, photo);
+            show_on_covers(screen.0.as_mut(), &asked, photo, confirmed);
         }
         apply_cover_reply(
-            &mut photos,
+            photos,
             screen.as_deref_mut(),
             asked,
             &result,
@@ -925,8 +945,17 @@ fn keep_cover_photos(
 
 /// Shows `photo`, the picture of the window that `asked` asked for, on each
 /// cover that is up: the window gained or lost focus and looks another way.
-fn show_on_covers(screen: &mut dyn CoverScreen, asked: &Asked, photo: &Photo) {
-    if let CoverSubject::Window(id) = asked.subject {
+/// Focus that moved on since, to window `confirmed`, makes the picture stale:
+/// the cover keeps the one it shows until the refresh has another.
+fn show_on_covers(
+    screen: &mut dyn CoverScreen,
+    asked: &Asked,
+    photo: &Photo,
+    confirmed: Option<WinID>,
+) {
+    if let CoverSubject::Window(id) = asked.subject
+        && asked.focused == (confirmed == Some(id))
+    {
         for display in screen.shown() {
             screen.replace_picture(display, id, asked.size, photo);
         }
