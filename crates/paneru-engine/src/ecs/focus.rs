@@ -90,6 +90,9 @@ pub struct FocusHistory {
     window_recency: EntityHashMap<u64>,
     records: u64,
     visits: VisitHistory,
+    /// The window macOS last said has focus. The engine marks a window
+    /// focused as soon as it asks for the focus, before its app has it.
+    confirmed: Option<Entity>,
 }
 
 /// How many focus visits Back and Forward can step through.
@@ -261,6 +264,7 @@ impl FocusHistory {
         entity: Entity,
         unmanaged: Option<&Unmanaged>,
     ) {
+        self.confirmed = Some(entity);
         let slot = self.by_workspace.entry(workspace).or_default();
         match unmanaged {
             None => {
@@ -283,6 +287,11 @@ impl FocusHistory {
         self.by_workspace
             .get(&workspace)
             .and_then(|t| t.last_floating)
+    }
+
+    /// The window macOS last said has focus, if any.
+    pub fn confirmed(&self) -> Option<Entity> {
+        self.confirmed
     }
 
     /// When `entity` last had managed focus, if ever.
@@ -1880,6 +1889,7 @@ fn overlapping_stack_order(
 #[derive(SystemParam)]
 struct StackOrderEnv<'w, 's> {
     window_manager: Res<'w, WindowManager>,
+    config: Res<'w, Config>,
     retained: ResMut<'w, RetainedStackSelection>,
     wait: ResMut<'w, StackOrderWait>,
     time: Res<'w, Time>,
@@ -1969,8 +1979,8 @@ fn collect_stack_raises(
                 .filter(|entity| items.iter().any(|item| item.contains(*entity)))
                 .or_else(|| env.retained.front_in(items));
             let tops = items.iter().filter_map(StackItem::top).collect::<Vec<_>>();
-            let tabbed_display = tops.iter().any(|top| strip.is_tabbed_display(*top));
-            let order = (!tabbed_display && stack_overlaps(&tops, &frame))
+            let full_height = strip.column_is_full_height_stack(column, &env.config);
+            let order = (!full_height && stack_overlaps(&tops, &frame))
                 .then(|| overlapping_stack_order(items, front, shown));
             let waiting = !waited_long_enough
                 && inputs

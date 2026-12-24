@@ -15,6 +15,10 @@
 //! fresh picture of it, which replaces the old one while the frame still
 //! moves. Once the frames land and the windows rest at their new frames, the
 //! cover comes down at once, with no fade, over the real windows.
+//!
+//! A change of `[options].stack_layout` goes the same way: the rows of each
+//! stack grow to the column's height or shrink to their share of it, with
+//! the window in front of each stack drawn over the rest.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -34,13 +38,16 @@ use tracing::debug;
 
 use super::{
     ASK_TIMEOUT, Access, Asked, CoverPhotos, CoverScreen, CoverScreenHandle, CoverSlide,
-    CoverSubject, CoverSwipe, CoverWindows, LANDED_FRAMES, LANDING_TIMEOUT, PATH_STEP, SHOWN_GRACE,
-    SLIVER_TOLERANCE, ShownStrips, StartedCovers, StripWindow, apply_cover_reply, close,
-    cover_enabled, end_guard, has_access, is_horizontal_sliver, scene_of, shows, strip_windows,
+    CoverSubject, CoverSwipe, CoverWindows, LANDED_FRAMES, LANDING_TIMEOUT, LONGEST_SLIDE,
+    PATH_STEP, SHOWN_GRACE, SLIVER_TOLERANCE, Shares, ShownStrips, StartedCovers, StripWindow,
+    apply_cover_reply, close, column_fronts, cover_enabled, end_guard, has_access,
+    is_horizontal_sliver, scene_of, shows, strip_windows,
 };
+use crate::commands::{FocusSource, focus_with_verification};
 use crate::config::Config;
 use crate::ecs::drag::DragState;
-use crate::ecs::layout::LayoutStrip;
+use crate::ecs::focus::FocusHistory;
+use crate::ecs::layout::{LayoutStrip, StackLayoutMorphs};
 use crate::ecs::maximize::{MaximizeMorph, RefusingWidth};
 use crate::ecs::pacing::ShownFrames;
 use crate::ecs::shared_edge::EdgeSlice;
@@ -48,9 +55,9 @@ use crate::ecs::slice_photos::Photo;
 use crate::ecs::systems::AnimationStep;
 use crate::ecs::workspace::spawn_snap_strip_guard;
 use crate::ecs::{
-    ActiveWorkspaceMarker, Bounds, DockPosition, MissionControlActive, NativeFullscreenMarker,
-    PlacedUnderCover, Position, RepositionMarker, ResizeMarker, ResizeMotion, Scrolling, Unmanaged,
-    ease,
+    ActiveWorkspaceMarker, Bounds, DockPosition, FocusedMarker, MissionControlActive,
+    NativeFullscreenMarker, PlacedUnderCover, Position, RepositionMarker, ResizeMarker,
+    ResizeMotion, Scrolling, SpawnCommandsExt as _, Unmanaged, ease,
 };
 use crate::manager::{Display, Window, WindowManager};
 use crate::platform::WinID;
@@ -178,6 +185,8 @@ pub struct CoverMorph {
     /// The windows whose frames open onto the windows themselves, not onto
     /// pictures: while [`Stage::Waiting`], the ones waited for.
     open: Vec<WinID>,
+    /// The window that each full-height stack turned to, under this cover.
+    turned_to: Vec<Entity>,
     /// The snap guard that holds the real windows to their places.
     guard: Option<Entity>,
 }
@@ -210,6 +219,18 @@ impl CoverMorph {
             || self
                 .pictured(entity)
                 .is_some_and(|size| target.x > size.x || target.y > size.y)
+    }
+
+    /// The windows whose picture on the cover is not yet, or not only, the
+    /// one their frame ends on: the morph asks for a fresh one itself.
+    pub(super) fn awaits_pictures(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.frames
+            .iter()
+            .filter(|frame| {
+                self.pictured(frame.entity) != Some(frame.to.size())
+                    || self.stale_title.contains(&frame.entity)
+            })
+            .map(|frame| frame.entity)
     }
 
     /// Each window whose frame needs a fresh picture on the cover (outgrown
@@ -394,7 +415,7 @@ pub(super) fn remember_resting(
     resting.0 = strips
         .iter()
         .filter_map(|(entity, strip, position)| {
-            let row = strip_windows(strip, &windows);
+            let row = strip_windows(strip, &windows, &config);
             row.iter().all(|window| window.at_rest).then(|| {
                 let frames = row
                     .iter()
@@ -410,6 +431,114 @@ pub(super) fn remember_resting(
             })
         })
         .collect();
+}
+
+/// A focus move from one window of a full-height stack to another, on its
+/// strip until [`focus_stack_turns`] makes it. The pictures of the stack turn
+/// like a strip of rows, one display height apart, as a focus move between
+/// columns slides the columns.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StackTurn {
+    pub(crate) from: Entity,
+    pub(crate) to: Entity,
+}
+
+/// Makes the focus move of each [`StackTurn`], once the cover over it is up
+/// or was skipped: a window raised before then would show at once.
+pub(super) fn focus_stack_turns(turns: Query<(Entity, &StackTurn)>, mut commands: Commands) {
+    for (strip, &StackTurn { from, to }) in &turns {
+        commands.entity(strip).remove::<StackTurn>();
+        focus_with_verification(to, Some(from), None, FocusSource::Command, &mut commands);
+        commands.reshuffle_around(to);
+    }
+}
+
+/// Drops each [`StackTurn`] whose window lost focus since the key that asked
+/// for it, or whose windows no longer share a stack: a newer choice stands.
+pub(super) fn drop_stale_stack_turns(
+    turns: Query<(Entity, &LayoutStrip, &StackTurn)>,
+    focused: Query<(), With<FocusedMarker>>,
+    mut commands: Commands,
+) {
+    for (entity, strip, turn) in &turns {
+        let column = |window| strip.index_of(window).ok();
+        let stands = focused.contains(turn.from)
+            && column(turn.from).is_some()
+            && column(turn.from) == column(turn.to);
+        if !stands {
+            debug!("a turn of a stack in strip {entity} is stale");
+            commands.entity(entity).remove::<StackTurn>();
+        }
+    }
+}
+
+/// The window each full-height stack of `strip` shows in front under its
+/// cover: those the stacks turned to `before`, which keep their rows while
+/// something else moves. A stack that turned goes on to the window `turn`
+/// turns it to now, or else to the one that has `focus`, however it got it.
+fn turned_stacks(
+    strip: &LayoutStrip,
+    before: &[Entity],
+    turn: Option<&StackTurn>,
+    focus: Option<Entity>,
+) -> Vec<Entity> {
+    let column = |window| strip.index_of(window).ok();
+    let turned = |window: &Entity| before.iter().any(|&front| column(front) == column(*window));
+    let now = turn.map(|turn| turn.to).or_else(|| focus.filter(turned));
+    before
+        .iter()
+        .copied()
+        .filter(|&front| now.is_none_or(|now| column(front) != column(now)))
+        .chain(now)
+        .collect()
+}
+
+/// How far below its place each window of `front`'s stack in `strip` shows
+/// while the stack turns to `front`, with its rows `step` apart. Empty
+/// without a `front`.
+fn stack_rows(strip: &LayoutStrip, front: Option<Entity>, step: i32) -> Vec<(Entity, i32)> {
+    let Some((front, column)) = front.and_then(|front| {
+        let index = strip.index_of(front).ok()?;
+        Some((front, strip.get(index).ok()?))
+    }) else {
+        return Vec::new();
+    };
+    let mates = column.window_iter().collect::<Vec<_>>();
+    let row_of = |entity| {
+        mates
+            .iter()
+            .position(|&mate| mate == entity)
+            .and_then(|row| i32::try_from(row).ok())
+            .unwrap_or_default()
+    };
+    mates
+        .iter()
+        .map(|&mate| (mate, (row_of(mate) - row_of(front)) * step))
+        .collect()
+}
+
+/// Whether the window server shows `front` before every other window of its
+/// column in `strip`.
+fn shows_in_front(
+    front: Entity,
+    strip: &LayoutStrip,
+    windows: &CoverWindows,
+    window_manager: &WindowManager,
+) -> bool {
+    let Some(order) = window_manager.windows_on_screen() else {
+        return true;
+    };
+    let depth = |entity: Entity| {
+        let id = windows.get(entity).ok()?.0.id();
+        order.iter().position(|&shown| shown == id)
+    };
+    let Some(own) = depth(front) else {
+        return false;
+    };
+    stack_rows(strip, Some(front), 1)
+        .into_iter()
+        .filter(|&(mate, _)| mate != front)
+        .all(|(mate, _)| depth(mate).is_none_or(|mate| own < mate))
 }
 
 type MorphStrips<'w, 's> = Query<
@@ -428,16 +557,22 @@ type MorphStrips<'w, 's> = Query<
         Has<CoverSlide>,
         Has<CoverSwipe>,
         Option<&'static MaximizeMorph>,
+        Option<&'static StackTurn>,
     ),
     (With<LayoutStrip>, Without<Window>),
 >;
 
-/// Where each window of `row` heads, in global points, with the strip's
-/// origin at `origin`.
-fn headings(row: &[StripWindow], origin: IVec2) -> Vec<(Entity, WinID, IRect)> {
-    row.iter()
+/// Where the picture of each window of the strip heads, in global points,
+/// with the strip's origin at its target.
+fn headings(ctx: &MorphStripCtx<'_>) -> Vec<(Entity, WinID, IRect)> {
+    ctx.row
+        .iter()
         .map(|window| {
-            let to = IRect::from_corners(window.heading.min + origin, window.heading.max + origin);
+            let to = IRect::from_corners(
+                window.heading.min + ctx.target,
+                window.heading.max + ctx.target,
+            );
+            let to = in_row(to, window.entity, &ctx.rows_after);
             (window.entity, window.id, to)
         })
         .collect()
@@ -494,6 +629,8 @@ pub(super) struct CoverResizeEnv<'w, 's> {
     time: Res<'w, Time>,
     step: Res<'w, AnimationStep>,
     mission_control: Res<'w, MissionControlActive>,
+    history: Res<'w, FocusHistory>,
+    stack_morphs: Option<Res<'w, StackLayoutMorphs>>,
     started: ResMut<'w, StartedCovers>,
 }
 
@@ -502,6 +639,22 @@ impl CoverResizeEnv<'_, '_> {
         self.drag
             .as_ref()
             .is_some_and(|drag| drag.held_window().is_some())
+    }
+
+    /// Heads each window of `row` that a stack layout change resizes to its
+    /// whole new size. Returns whether there is any.
+    fn head_stack_layout(&self, row: &mut [StripWindow]) -> bool {
+        let Some(morphs) = self.stack_morphs.as_deref() else {
+            return false;
+        };
+        let mut any = false;
+        for window in row {
+            if window.resize.is_some() && morphs.eases(window.entity) {
+                window.head_to_full_size();
+                any = true;
+            }
+        }
+        any
     }
 }
 
@@ -513,9 +666,33 @@ struct MorphStripCtx<'a> {
     target: IVec2,
     row: Vec<StripWindow>,
     maximize_target: Option<Entity>,
+    /// Whether the change may move windows up or down, or change heights: a
+    /// maximize or a stack layout change does.
+    turns_rows: bool,
+    /// How long the pictures take to get there, in seconds.
+    duration: f64,
+    /// The window each full-height stack turns to, or turned to under the
+    /// cover that is up, how far below its place each window of the stack
+    /// that turns now shows before, and each window of every such stack
+    /// after, as [`stack_rows`] gives it.
+    turned_to: Vec<Entity>,
+    rows_before: Vec<(Entity, i32)>,
+    rows_after: Vec<(Entity, i32)>,
+    /// The window in front of each column.
+    fronts: Vec<Entity>,
     shown_here: bool,
     scrolling: bool,
     blocked_start: Option<&'static str>,
+}
+
+/// `frame` of window `entity`, as far down as `rows` puts it.
+fn in_row(frame: IRect, entity: Entity, rows: &[(Entity, i32)]) -> IRect {
+    let below = rows
+        .iter()
+        .find(|(mate, _)| *mate == entity)
+        .map_or(0, |&(_, below)| below);
+    let by = IVec2::new(0, below);
+    IRect::from_corners(frame.min + by, frame.max + by)
 }
 
 fn turn_active_morph(
@@ -532,14 +709,27 @@ fn turn_active_morph(
     // at the speed they have, and the real windows go at once.
     let (share, rate) = morph.progress();
     let at_rest = morph.stage != Stage::Moving || morph.elapsed >= morph.length();
+    // A stack that turns for the first time under this cover starts from its
+    // rows, as it does under a cover of its own.
+    let starts = !ctx
+        .rows_before
+        .iter()
+        .any(|(mate, _)| morph.turned_to.contains(mate));
     let shown = prev_frames
         .iter()
-        .map(|frame| frame.at(share))
+        .map(|frame| {
+            let shown = frame.at(share);
+            if starts {
+                in_row(shown, frame.entity, &ctx.rows_before)
+            } else {
+                shown
+            }
+        })
         .collect::<Vec<_>>();
-    let duration = ease::duration(&env.config);
+    let duration = ctx.duration;
     let entry = turn_entry(prev_frames, &shown, heading, rate, duration);
     // Drop any pending fresh-picture ask (and any reply that
-    // arrived in this frame's Events pass) whose window changed
+    // arrived in this frame's Focus pass) whose window changed
     // its target size on this turn.
     morph
         .refresh_ask
@@ -592,6 +782,7 @@ fn turn_active_morph(
     } else {
         Vec::new()
     };
+    morph.turned_to.clone_from(&ctx.turned_to);
     morph.entry = entry;
     morph.elapsed = 0.0;
     morph.counted = 0.0;
@@ -657,13 +848,13 @@ fn active_morph_end_reason(
         Some("Mission Control")
     } else if !same_windows || prev_frames.len() != heading.len() {
         Some("windows changed")
-    } else if ctx.row.iter().any(|window| window.tabbed) {
+    } else if ctx.row.iter().any(StripWindow::is_tab) {
         Some("tabbed windows")
-    } else if !maximize_morph && ctx.row.iter().any(StripWindow::turns_height) {
+    } else if !ctx.turns_rows && ctx.row.iter().any(StripWindow::turns_height) {
         Some("height changes")
     } else if ctx.row.iter().any(StripWindow::asks_refused_width) {
         Some("a width the window refused before")
-    } else if !maximize_morph
+    } else if !ctx.turns_rows
         && heading
             .iter()
             .zip(prev_frames)
@@ -698,7 +889,7 @@ fn update_active_morph(
             _ => morph.counted,
         };
     }
-    let heading = headings(&ctx.row, ctx.target);
+    let heading = headings(ctx);
     let prev_frames = heading
         .iter()
         .filter_map(|&(win_entity, ..)| {
@@ -785,7 +976,7 @@ fn prepare_new_morph_frames(
     if env.mission_control.0 {
         return Err(Some("Mission Control"));
     }
-    if !maximize_morph && ctx.row.iter().any(StripWindow::turns_height) {
+    if !ctx.turns_rows && ctx.row.iter().any(StripWindow::turns_height) {
         return Err(Some("height changes"));
     }
     if ctx.row.iter().any(StripWindow::asks_refused_width) {
@@ -820,21 +1011,25 @@ fn prepare_new_morph_frames(
     if !same_windows || matched_rest.len() != ctx.row.len() {
         return Err(Some("windows changed"));
     }
-    let heading = headings(&ctx.row, ctx.target);
+    let heading = headings(ctx);
     let frames = heading
         .iter()
         .zip(&matched_rest)
         .map(|(&(entity, id, to), frame)| Reframe {
             entity,
             id,
-            from: IRect::from_corners(frame.min + rest.origin, frame.max + rest.origin),
+            from: in_row(
+                IRect::from_corners(frame.min + rest.origin, frame.max + rest.origin),
+                entity,
+                &ctx.rows_before,
+            ),
             to,
         })
         .collect::<Vec<_>>();
     if frames.iter().all(|frame| frame.from == frame.to) {
         return Err(None);
     }
-    if !maximize_morph && frames.iter().any(|frame| !same_rows(frame.from, frame.to)) {
+    if !ctx.turns_rows && frames.iter().any(|frame| !same_rows(frame.from, frame.to)) {
         return Err(Some("a window moves up or down"));
     }
     Ok(PreparedMorph {
@@ -871,18 +1066,19 @@ fn start_new_morph(
         .map(|(window, frame)| StripWindow {
             id: window.id,
             entity: window.entity,
-            frame: *frame,
+            frame: in_row(*frame, window.entity, &ctx.rows_before),
             heading: window.heading,
             size: window.size,
             resize: window.resize,
             limits: window.limits,
             at_rest: true,
-            tabbed: window.tabbed,
+            shares: window.shares,
             focused: window.focused,
         })
         .collect();
     let scene = match scene_of(
         before,
+        &ctx.fronts,
         ctx.display,
         ctx.display.visible_bounds(ctx.dock),
         rest_origin,
@@ -906,7 +1102,7 @@ fn start_new_morph(
             env.photos.supersede(CoverSubject::Window(frame.id));
         }
     }
-    let duration = ease::duration(&env.config);
+    let duration = ctx.duration;
     let pictured = frames
         .iter()
         .map(|frame| (frame.entity, frame.from.size()))
@@ -929,6 +1125,7 @@ fn start_new_morph(
         counted: 0.0,
         stage: Stage::Moving,
         open: Vec::new(),
+        turned_to: ctx.turned_to.clone(),
         guard: None,
     };
     morph.note_hidden();
@@ -983,10 +1180,8 @@ pub(super) fn cover_resizes(
 ) {
     env.started.0.clear();
     let Some(mut screen) = screen else {
-        for (entity, .., maximize_morph) in &strips {
-            if maximize_morph.is_some() {
-                commands.entity(entity).remove::<MaximizeMorph>();
-            }
+        for (entity, ..) in &strips {
+            commands.entity(entity).remove::<MaximizeMorph>();
         }
         return;
     };
@@ -1003,15 +1198,17 @@ pub(super) fn cover_resizes(
         sliding,
         swiping,
         maximize_morph,
+        stack_turn,
     ) in &mut strips
     {
         let maximize_target = maximize_morph.map(|morph| morph.0);
         if maximize_target.is_some() {
             commands.entity(entity).remove::<MaximizeMorph>();
         }
-        let row = strip_windows(strip, &env.windows);
+        let mut row = strip_windows(strip, &env.windows, &env.config);
         if morph.is_none()
             && maximize_target.is_none()
+            && stack_turn.is_none()
             && row.iter().all(|window| window.resize.is_none())
         {
             continue;
@@ -1019,6 +1216,22 @@ pub(super) fn cover_resizes(
         let Ok((display, dock)) = displays.get(child.parent()) else {
             continue;
         };
+        let turns_layout = env.head_stack_layout(&mut row);
+        let before = morph.as_ref().map_or(&[][..], |morph| &morph.turned_to);
+        let turned_to = if turns_layout {
+            Vec::new()
+        } else {
+            let focus = row.iter().find(|window| window.focused);
+            turned_stacks(strip, before, stack_turn, focus.map(|window| window.entity))
+        };
+        let turns_rows = turns_layout || maximize_target.is_some() || turned_to != before;
+        let row_step = display.visible_bounds(dock).height();
+        let duration = if turns_layout {
+            ease::layout_duration(&env.config).min(LONGEST_SLIDE)
+        } else {
+            ease::duration(&env.config)
+        };
+        let fronts = column_fronts(strip, &env.history);
         let target = marker.as_ref().map_or(position.0, |marker| marker.0);
         let viewport = display.actual_display_bounds(dock, &env.config);
         let shown_here =
@@ -1038,6 +1251,15 @@ pub(super) fn cover_resizes(
             target,
             row,
             maximize_target,
+            turns_rows,
+            duration,
+            rows_before: stack_rows(strip, stack_turn.map(|turn| turn.from), row_step),
+            rows_after: turned_to
+                .iter()
+                .flat_map(|&to| stack_rows(strip, Some(to), row_step))
+                .collect(),
+            turned_to,
+            fronts,
             shown_here,
             scrolling,
             blocked_start,
@@ -1372,6 +1594,7 @@ pub(super) struct LiftCoverEnv<'w, 's> {
     shown_frames: Option<Res<'w, ShownFrames>>,
     config: Res<'w, Config>,
     time: Res<'w, Time>,
+    window_manager: Res<'w, WindowManager>,
 }
 
 pub(super) struct LandingCheck<'a> {
@@ -1380,6 +1603,9 @@ pub(super) struct LandingCheck<'a> {
     pub(super) strip: &'a LayoutStrip,
     pub(super) area: IRect,
     pub(super) hid: &'a [Entity],
+    /// The windows the cover shows in front of their full-height stacks,
+    /// besides the focused one.
+    pub(super) fronts: &'a [Entity],
     pub(super) deadline: Duration,
     pub(super) settled: u8,
 }
@@ -1392,11 +1618,25 @@ pub(super) fn check_landing(check: LandingCheck<'_>, env: &LiftCoverEnv) -> Opti
     let sliver = env.config.sliver_width();
     let now = env.time.elapsed();
     let shown_frames = env.shown_frames.as_deref();
-    let row = strip_windows(check.strip, &env.windows);
+    let row = strip_windows(check.strip, &env.windows, &env.config);
     let in_place = row.iter().all(|window| window.at_rest)
         && shown_frames.is_none_or(|shown| {
             shows_committed(&row, &env.frames, check.area, check.hid, shown, sliver)
-        });
+        })
+        // The windows of a full-height stack share one frame, so the cover
+        // waits for the one it shows, or that has focus, to be in front.
+        && row
+            .iter()
+            .filter(|window| window.shares == Some(Shares::FullHeight))
+            .filter(|window| window.focused || check.fronts.contains(&window.entity))
+            .all(|window| {
+                shows_in_front(
+                    window.entity,
+                    check.strip,
+                    &env.windows,
+                    &env.window_manager,
+                )
+            });
     let settled = if in_place { check.settled + 1 } else { 0 };
     if settled < LANDED_FRAMES && now < check.deadline {
         return Some(settled);
@@ -1443,6 +1683,7 @@ pub(super) fn lift_morphs(
             strip,
             area: morph.area,
             hid: &morph.hid,
+            fronts: &morph.turned_to,
             deadline,
             settled,
         };
@@ -1462,6 +1703,7 @@ pub(super) struct RefreshMorphEnv<'w, 's> {
     frames: Query<'w, 's, (&'static Window, &'static Position, &'static Bounds)>,
     shown_frames: Option<Res<'w, ShownFrames>>,
     photos: ResMut<'w, CoverPhotos>,
+    history: Res<'w, FocusHistory>,
     config: Res<'w, Config>,
     time: Res<'w, Time>,
     watching_morph: Local<'s, bool>,
@@ -1555,6 +1797,7 @@ pub(super) fn refresh_morph_pictures(
                 size: to.size(),
                 excluding: Vec::new(),
                 title_epoch,
+                focused: env.history.confirmed() == Some(entity),
             });
             morph.refresh_ask.retain(|&(e, ..)| e != entity);
             morph.refresh_ask.push((entity, to.size(), generation));
@@ -1567,7 +1810,7 @@ pub(super) fn refresh_morph_pictures(
     }
 }
 
-/// Validates and applies morph capture replies staged in this frame's `Events`
+/// Validates and applies morph capture replies staged in this frame's `Focus`
 /// pass, after [`cover_resizes`] has resolved any turn or abort for this
 /// frame. Replies superseded by a turn or abort have already been discarded;
 /// valid replies update the cache (only when the window still exists and heads
@@ -1651,6 +1894,7 @@ pub(super) fn apply_morph_replies(
             size: reply.size,
             excluding: Vec::new(),
             title_epoch: reply.title_epoch,
+            focused: reply.focused,
         };
         apply_cover_reply(
             &mut photos,

@@ -154,11 +154,17 @@ pub struct WindowState {
     /// Zero-based row of a tiled window within its column, top to bottom.
     /// Windows tabbed together share a row.
     pub row: Option<u32>,
-    /// Whether the window's stack is shown as tabs (`window tabbeddisplay`):
-    /// its windows share one frame, though each keeps its own row. Missing
-    /// from a daemon that predates it.
+    /// Whether the window's stack is shown as tabs (`window tabbeddisplay`) or
+    /// full-height (`stack_layout = "full_height"`): its windows share one
+    /// frame, though each keeps its own row. Missing from a daemon that
+    /// predates it.
     #[serde(default)]
     pub tabbed: bool,
+    /// Whether this window is the active (most recently focused) member of its
+    /// column according to Paneru's focus history. Missing from a daemon that
+    /// predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_active: Option<bool>,
     /// Whether the window automatically floats without a rule (`!resizable`,
     /// `above_ordinary`, or a Finder mounted disk image). Missing from a daemon
     /// that predates it.
@@ -339,6 +345,7 @@ mod tests {
                 column: Some(0),
                 row: Some(0),
                 tabbed: false,
+                column_active: None,
                 auto_floats: None,
                 manual_override: None,
             }],
@@ -398,6 +405,7 @@ mod tests {
             assert_eq!(window.subrole, None);
             assert!(!window.minimized);
             assert!(!window.tabbed);
+            assert_eq!(window.column_active, None);
             assert_eq!(window.auto_floats, None);
             assert_eq!(window.manual_override, None);
         }
@@ -428,6 +436,7 @@ mod tests {
             column: None,
             row: None,
             tabbed: false,
+            column_active: None,
             auto_floats: None,
             manual_override: None,
         };

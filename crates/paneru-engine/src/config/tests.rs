@@ -1014,6 +1014,25 @@ mod lua_setup_tests {
     }
 
     #[test]
+    fn setup_table_sets_stack_layout() {
+        let layout = |value: &str| {
+            config_from_source(&format!(
+                "return {{ options = {{ stack_layout = {value} }} }}"
+            ))
+            .stack_layout()
+        };
+        assert_eq!(layout("\"split\""), StackLayout::Split);
+        assert_eq!(layout("\"full_height\""), StackLayout::FullHeight);
+
+        let lua = Lua::new();
+        let invalid = lua
+            .load("return { options = { stack_layout = \"tabbed\" } }")
+            .eval()
+            .expect("lua chunk should evaluate");
+        assert!(config_from_lua(&lua, invalid).is_err());
+    }
+
+    #[test]
     fn setup_table_sets_auto_center_modes() {
         let mode = |value: &str| {
             config_from_source(&format!(
@@ -1519,4 +1538,42 @@ fn auto_center_wide_display_qualification_uses_two_to_one_aspect_ratio() {
     assert!(AutoCenter::Wide.applies_to(wide));
     assert!(AutoCenter::Always.applies_to(narrow));
     assert!(AutoCenter::Always.applies_to(wide));
+}
+
+#[test]
+fn toml_parses_stack_layout_and_effective_stack_limit() {
+    use crate::ecs::layout::effective_stack_limit;
+
+    let default_cfg = Config::default();
+    assert_eq!(default_cfg.stack_layout(), StackLayout::Split);
+    assert_eq!(effective_stack_limit(&default_cfg, 740), 3);
+
+    let split_fit =
+        Config::try_from("[options]\nstack_layout = \"split\"\nstack_limit = \"fit\"\n")
+            .expect("split fit config");
+    assert_eq!(split_fit.stack_layout(), StackLayout::Split);
+    assert_eq!(effective_stack_limit(&split_fit, 740), 3);
+
+    let full_count =
+        Config::try_from("[options]\nstack_layout = \"full_height\"\nstack_limit = 5\n")
+            .expect("full_height count config");
+    assert_eq!(full_count.stack_layout(), StackLayout::FullHeight);
+    assert_eq!(effective_stack_limit(&full_count, 740), 5);
+
+    let full_fit =
+        Config::try_from("[options]\nstack_layout = \"full_height\"\nstack_limit = \"fit\"\n")
+            .expect("full_height fit config");
+    assert_eq!(full_fit.stack_layout(), StackLayout::FullHeight);
+    assert_eq!(effective_stack_limit(&full_fit, 740), usize::MAX);
+
+    for invalid in [
+        "[options]\nstack_layout = \"tabbed\"\n",
+        "[options]\nstack_layout = true\n",
+        "[options]\nstack_layout = 1\n",
+    ] {
+        assert!(
+            Config::try_from(invalid).is_err(),
+            "expected invalid stack_layout config to fail: {invalid}"
+        );
+    }
 }

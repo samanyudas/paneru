@@ -23,8 +23,9 @@ use bevy::ecs::world::Mut;
 use bevy::math::{IRect, IVec2};
 use bevy::time::Time;
 use bevy::time::common_conditions::on_timer;
-use objc2_core_foundation::CFRetained;
-use objc2_core_graphics::CGImage;
+use objc2_core_foundation::{CFRetained, CFType};
+use objc2_core_graphics::{CGColorSpace, CGImage};
+use objc2_io_surface::IOSurfaceRef;
 use tracing::{debug, warn};
 
 use crate::config::Config;
@@ -130,10 +131,64 @@ pub fn register(app: &mut App) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Digest(pub u64);
 
+/// The pixels of a photo, as a layer shows them.
+#[derive(Clone, Debug)]
+pub enum Picture {
+    /// Core Animation copies the pixels as a layer first shows them, which
+    /// takes tens of milliseconds for a few windows that fill a display.
+    Image(CFRetained<CGImage>),
+    /// Memory the window server shares, which a layer shows with no copy.
+    Shared(SharedPicture),
+}
+
+/// A photo in memory the window server shares, and its colour space.
+#[derive(Clone, Debug)]
+pub struct SharedPicture {
+    surface: CFRetained<IOSurfaceRef>,
+    space: CFRetained<CGColorSpace>,
+}
+
+// SAFETY: a surface and a colour space may be retained, released and read on
+// any thread, and nothing writes to the surface once it is in here.
+unsafe impl Send for SharedPicture {}
+// SAFETY: as above.
+unsafe impl Sync for SharedPicture {}
+
+impl SharedPicture {
+    /// The picture in `surface`, whose pixels are in `space` and which
+    /// nothing writes to any more.
+    pub(crate) fn new(surface: CFRetained<IOSurfaceRef>, space: CFRetained<CGColorSpace>) -> Self {
+        Self { surface, space }
+    }
+}
+
+impl Picture {
+    /// What `CALayer::setContents` takes to show the picture.
+    pub(crate) fn contents(&self) -> &CFType {
+        match self {
+            Self::Image(image) => image,
+            Self::Shared(shared) => &shared.surface,
+        }
+    }
+
+    pub(crate) fn color_space(&self) -> Option<CFRetained<CGColorSpace>> {
+        match self {
+            Self::Image(image) => CGImage::color_space(Some(image)),
+            Self::Shared(shared) => Some(shared.space.clone()),
+        }
+    }
+}
+
+impl From<CFRetained<CGImage>> for Picture {
+    fn from(image: CFRetained<CGImage>) -> Self {
+        Self::Image(image)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Photo {
     pub digest: Digest,
-    pub image: CFRetained<CGImage>,
+    pub image: Picture,
     /// The colour of the photo's opaque surface near its right edge, as red,
     /// green, blue and alpha from 0 to 1 in the image's colour space. A
     /// resize's cover fills the strip it opens right of a picture with it.
@@ -1128,6 +1183,7 @@ struct NextToCross<'w, 's> {
     displays: Query<'w, 's, (Entity, &'static Display)>,
     window_manager: Res<'w, WindowManager>,
     history: Res<'w, FocusHistory>,
+    config: Res<'w, Config>,
 }
 
 impl NextToCross<'_, '_> {
@@ -1170,7 +1226,7 @@ impl NextToCross<'_, '_> {
             let columns = strip
                 .columns()
                 .filter_map(|column| {
-                    let windows = shown_in(strip, column, &self.history)
+                    let windows = shown_in(strip, column, &self.history, &self.config)
                         .into_iter()
                         .map(|entity| in_view.get(entity).ok())
                         .collect::<Option<Vec<_>>>()?;

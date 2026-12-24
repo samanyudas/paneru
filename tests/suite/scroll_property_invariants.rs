@@ -19,9 +19,8 @@ use std::time::Duration;
 use bevy::math::{IRect, IVec2};
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
-use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGDirectDisplayID, CGImage,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGDirectDisplayID,
     CGImageAlphaInfo,
 };
 
@@ -751,7 +750,7 @@ impl CoverScreen for PropSwipeScreen {
     fn forget(&mut self, _window: Option<WinID>) {}
 }
 
-fn prop_pixel_image() -> CFRetained<CGImage> {
+fn prop_pixel_image() -> crate::ecs::slice_photos::Picture {
     let space = CGColorSpace::new_device_rgb().expect("rgb color space");
     let mut pixel = [0x80_u8, 0x80, 0x80, 0xff];
     // SAFETY: `pixel` holds 4 bytes matching a 1x1 32-bit RGBA bitmap context.
@@ -767,7 +766,9 @@ fn prop_pixel_image() -> CFRetained<CGImage> {
         )
     }
     .expect("bitmap context");
-    CGBitmapContextCreateImage(Some(&context)).expect("cgimage")
+    CGBitmapContextCreateImage(Some(&context))
+        .expect("cgimage")
+        .into()
 }
 
 fn make_swipe_config(

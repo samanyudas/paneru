@@ -209,10 +209,11 @@ pub fn showing(
     slice_of: impl Fn(Entity) -> Option<EdgeSlice>,
     sliding: impl Fn(Entity) -> bool,
     history: &FocusHistory,
+    config: &Config,
 ) -> Vec<(Entity, EdgeSlice)> {
     let on_side = |column: &Column, side: Side| {
         uncovered(
-            back_to_front(strip, column, history)
+            back_to_front(strip, column, history, config)
                 .into_iter()
                 .filter_map(|entity| Some((entity, slice_of(entity)?)))
                 .filter(|(_, slice)| slice.side == side)
@@ -286,12 +287,17 @@ fn spans_height(front: &[IRect], back: IRect) -> bool {
 /// The windows `column` shows, ordered as the stack orders them on screen:
 /// each lower window in front of the one above, and in a tabbed stack the
 /// tab focused last in front of the rest.
-fn back_to_front(strip: &LayoutStrip, column: &Column, history: &FocusHistory) -> Vec<Entity> {
+fn back_to_front(
+    strip: &LayoutStrip,
+    column: &Column,
+    history: &FocusHistory,
+    config: &Config,
+) -> Vec<Entity> {
     let Column::Stack(items) = column else {
         return column.top().into_iter().collect();
     };
     let mut order = items.iter().filter_map(StackItem::top).collect::<Vec<_>>();
-    if order.iter().any(|top| strip.is_tabbed_display(*top))
+    if strip.column_is_full_height_stack(column, config)
         && let Some(front) = history
             .last_focused_in(column)
             .and_then(|focused| items.iter().find(|item| item.contains(focused)))
@@ -304,10 +310,16 @@ fn back_to_front(strip: &LayoutStrip, column: &Column, history: &FocusHistory) -
 }
 
 /// The windows of `column` that show on screen, back to front: each window
-/// of a stack, but only the front tab of a tabbed one, which hides the rest.
-pub fn shown_in(strip: &LayoutStrip, column: &Column, history: &FocusHistory) -> Vec<Entity> {
-    let order = back_to_front(strip, column, history);
-    if order.iter().any(|top| strip.is_tabbed_display(*top)) {
+/// of a stack, but only the front window of a full-height or tabbed stack,
+/// which hides the rest.
+pub fn shown_in(
+    strip: &LayoutStrip,
+    column: &Column,
+    history: &FocusHistory,
+    config: &Config,
+) -> Vec<Entity> {
+    let order = back_to_front(strip, column, history, config);
+    if strip.column_is_full_height_stack(column, config) {
         order.last().copied().into_iter().collect()
     } else {
         order
@@ -347,6 +359,7 @@ pub fn showing_edge_slices(
     windows: Query<(&Window, Option<&EdgeSlice>, Has<Slide>)>,
     window_manager: Res<WindowManager>,
     history: Res<FocusHistory>,
+    config: Res<Config>,
 ) -> Vec<(WinID, EdgeSlice)> {
     strips
         .iter()
@@ -368,6 +381,7 @@ pub fn showing_edge_slices(
                 },
                 |entity| windows.get(entity).is_ok_and(|(_, _, sliding)| sliding),
                 &history,
+                &config,
             )
         })
         .filter_map(|(entity, slice)| Some((windows.get(entity).ok()?.0.id(), slice)))

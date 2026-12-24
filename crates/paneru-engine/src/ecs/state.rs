@@ -617,6 +617,7 @@ pub struct QueryStateParams<'w, 's> {
     apps: Query<'w, 's, &'static Application>,
     window_manager: Res<'w, WindowManager>,
     config: Res<'w, Config>,
+    focus_history: Option<Res<'w, crate::ecs::focus::FocusHistory>>,
     overrides: Option<Res<'w, crate::ecs::tile_overrides::TileOverrides>>,
     manual_overrides: Query<'w, 's, &'static crate::ecs::ManualPlacementOverride>,
     previous_strips: Query<'w, 's, &'static crate::ecs::PreviousManagedStrip>,
@@ -836,6 +837,7 @@ fn build_query_window_state(
     params: &QueryStateParams,
     strip: &LayoutStrip,
     positions: &HashMap<Entity, (u32, u32)>,
+    active_in_columns: &bevy::ecs::entity::EntityHashSet,
     focused_entity: Option<Entity>,
     entity: Entity,
 ) -> Option<PaneruWindowState> {
@@ -885,10 +887,27 @@ fn build_query_window_state(
         }),
         column,
         row,
-        tabbed: strip.is_tabbed_display(entity),
+        tabbed: strip.is_full_height_stack(entity, &params.config),
+        column_active: column.map(|_| active_in_columns.contains(&entity)),
         auto_floats: Some(auto_floats),
         manual_override: Some(manual_override),
     })
+}
+
+fn active_in_columns(
+    strip: &LayoutStrip,
+    focused_entity: Option<Entity>,
+    focus_history: Option<&crate::ecs::focus::FocusHistory>,
+) -> bevy::ecs::entity::EntityHashSet {
+    strip
+        .columns()
+        .filter_map(|column| {
+            focused_entity
+                .filter(|entity| column.position_of(*entity).is_some())
+                .or_else(|| focus_history.and_then(|history| history.last_focused_in(column)))
+                .or_else(|| column.top())
+        })
+        .collect()
 }
 
 /// Builds the query/subscribe state document from the ECS world.
@@ -915,6 +934,8 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
     let minimized_by_strip = collect_minimized_by_strip(params);
     for (child, strip, active_workspace, selected_workspace) in &params.workspaces {
         let positions = strip_positions(strip);
+        let active_in_columns =
+            active_in_columns(strip, focused_entity, params.focus_history.as_deref());
         let query_space =
             active_workspace || selected_workspace && active_workspace_id != Some(strip.id());
         let floating = untracked_floating_in_space(
@@ -941,7 +962,14 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
             .chain(floating)
             .chain(minimized)
             .filter_map(|entity| {
-                build_query_window_state(params, strip, &positions, focused_entity, entity)
+                build_query_window_state(
+                    params,
+                    strip,
+                    &positions,
+                    &active_in_columns,
+                    focused_entity,
+                    entity,
+                )
             })
             .collect::<Vec<_>>();
 

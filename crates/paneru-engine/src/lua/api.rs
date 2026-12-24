@@ -602,7 +602,7 @@ fn install_script_state(
 }
 
 fn populate_main_options_behavior(lua: &Lua, config: &Config, options: &Table) -> mlua::Result<()> {
-    use crate::config::{MaximizedWindowSide, StackLimit, format_modifiers};
+    use crate::config::{MaximizedWindowSide, StackLayout, StackLimit, format_modifiers};
 
     options.set(
         "mouse_resize_modifier",
@@ -618,6 +618,11 @@ fn populate_main_options_behavior(lua: &Lua, config: &Config, options: &Table) -
         StackLimit::Fit => "fit".into_lua(lua)?,
     };
     options.set("stack_limit", stack_limit)?;
+    let stack_layout = match config.stack_layout() {
+        StackLayout::Split => "split",
+        StackLayout::FullHeight => "full_height",
+    };
+    options.set("stack_layout", stack_layout)?;
     let maximized_window_side = match config.maximized_window_side() {
         MaximizedWindowSide::Left => "left",
         MaximizedWindowSide::Right => "right",
@@ -699,6 +704,7 @@ fn main_options_to_lua(lua: &Lua, config: &Config) -> mlua::Result<Table> {
         window_resize_step: _,
         new_window_width: _,
         stack_limit: _,
+        stack_layout: _,
         maximized_window_side: _,
         focus_on_close: _,
         reap_empty_workspaces: _,

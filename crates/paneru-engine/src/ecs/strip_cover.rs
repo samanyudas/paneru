@@ -29,8 +29,8 @@ use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Added, Has, Or, With, Without};
 use bevy::ecs::resource::Resource;
-use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::{on_message, resource_changed};
+use bevy::ecs::schedule::{IntoScheduleConfigs as _, SystemCondition as _};
 use bevy::ecs::system::{Commands, NonSend, NonSendMut, Query, Res, ResMut, SystemParam};
 use bevy::ecs::world::Ref;
 use bevy::math::{IRect, IVec2};
@@ -42,7 +42,8 @@ use tracing::debug;
 use crate::config::Config;
 use crate::ecs::display::shown_strip;
 use crate::ecs::drag::DragState;
-use crate::ecs::layout::{Column, LayoutStrip, ensure_visible_in_strip, position_layout_strips};
+use crate::ecs::focus::FocusHistory;
+use crate::ecs::layout::{LayoutStrip, ensure_visible_in_strip, position_layout_strips};
 use crate::ecs::scroll;
 use crate::ecs::shared_edge::EdgeSlice;
 use crate::ecs::slice_photos::{Photo, PhotoError};
@@ -62,6 +63,7 @@ use crate::util::round_px;
 mod resize;
 
 pub use resize::CoverMorph;
+pub(crate) use resize::StackTurn;
 
 /// How long the cover stays up after the pictures land, at most, for windows
 /// whose apps are slow to take their places.
@@ -253,6 +255,9 @@ struct Kept {
     /// For a window, its title epoch when the picture was asked for: see
     /// [`CoverPhotos::title_epoch`]. 0 for a desktop.
     title_epoch: u64,
+    /// Whether the window had focus when the picture was asked for: its
+    /// buttons and title look another way without it.
+    focused: bool,
 }
 
 /// A picture on its way.
@@ -263,8 +268,10 @@ struct Asked {
     at: Duration,
     size: IVec2,
     excluding: Vec<WinID>,
-    /// For a window, its title epoch when it was asked for.
+    /// For a window, its title epoch when it was asked for, and whether it
+    /// had focus then.
     title_epoch: u64,
+    focused: bool,
 }
 
 /// Whether the engine may take pictures for the cover.
@@ -291,8 +298,10 @@ struct MorphReply {
     generation: u32,
     result: Result<Photo, PhotoError>,
     taken: Duration,
-    /// The window's title epoch when the picture was asked for.
+    /// The window's title epoch when the picture was asked for, and whether
+    /// it had focus then.
     title_epoch: u64,
+    focused: bool,
 }
 
 /// The pictures the engine keeps for the cover.
@@ -323,7 +332,7 @@ pub struct CoverPhotos {
     /// The fresh pictures a resize's cover asked for, apart from the
     /// background refresh so neither drops the other's answer.
     morph_asked: Vec<Asked>,
-    /// Morph replies received in this frame's `Events` pass, validated and
+    /// Morph replies received in this frame's `Focus` pass, validated and
     /// applied once `cover_resizes` resolves the frame's turns and aborts.
     morph_replies: Vec<MorphReply>,
     generation: u32,
@@ -710,13 +719,18 @@ pub fn register(app: &mut App) {
         .init_resource::<resize::RestingStrips>()
         .add_systems(
             Update,
-            (
-                reset_cover_config_epoch.run_if(resource_changed::<Config>),
-                keep_cover_photos.run_if(on_message::<Event>),
-            )
-                .chain()
+            reset_cover_config_epoch
+                .run_if(resource_changed::<Config>)
                 .in_set(UpdateSet::Events)
                 .after(crate::ecs::triggers::refresh_configuration_trigger),
+        )
+        .add_systems(
+            Update,
+            // A picture goes by the focus macOS reports in the same frame.
+            keep_cover_photos
+                .run_if(on_message::<Event>)
+                .in_set(UpdateSet::Focus)
+                .after(crate::ecs::triggers::window_focused_trigger),
         )
         .add_systems(
             Update,
@@ -728,7 +742,9 @@ pub fn register(app: &mut App) {
         .add_systems(
             Update,
             (
+                resize::drop_stale_stack_turns,
                 resize::cover_resizes,
+                resize::focus_stack_turns,
                 resize::start_waiting_morphs,
                 resize::apply_morph_replies,
                 cover_strip_moves,
@@ -748,7 +764,7 @@ pub fn register(app: &mut App) {
                 resize::refresh_morph_pictures,
                 drop_orphan_covers,
                 resize::remember_resting,
-                refresh_cover_photos.run_if(on_timer(REFRESH_TICK)),
+                refresh_cover_photos.run_if(on_timer(REFRESH_TICK).or_eager(under_cover)),
             )
                 .chain()
                 .in_set(PostUpdateSet::Animate)
@@ -758,7 +774,7 @@ pub fn register(app: &mut App) {
 
 /// Whether the cover may show at all: the switch is on and windows
 /// animate, no slower than [`LONGEST_SLIDE`].
-fn cover_enabled(config: &Config) -> bool {
+pub(crate) fn cover_enabled(config: &Config) -> bool {
     let duration = ease::duration(config);
     config.slide_window_pictures()
         && config.has_animation_speed()
@@ -793,6 +809,7 @@ fn keep_cover_photos(
     mut photos: ResMut<CoverPhotos>,
     mut morphs: Query<&mut CoverMorph>,
     mut screen: Option<NonSendMut<CoverScreenHandle>>,
+    (history, windows): (Res<FocusHistory>, Query<&Window>),
     config: Res<Config>,
     time: Res<Time>,
 ) {
@@ -882,12 +899,31 @@ fn keep_cover_photos(
                 result: result.clone(),
                 taken: now,
                 title_epoch: asked.title_epoch,
+                focused: asked.focused,
             });
         }
     }
     if !allowed(&photos) {
         return;
     }
+    let confirmed = history.confirmed().and_then(|it| windows.get(it).ok());
+    let confirmed = confirmed.map(|window| window.id());
+    apply_background_replies(replies, &mut photos, screen.as_deref_mut(), confirmed, now);
+}
+
+/// A background picture that arrived, for the ask it answers, and the windows
+/// a desktop one leaves out.
+type BackgroundReply = (Asked, Result<Photo, PhotoError>, Option<Vec<WinID>>);
+
+/// Applies the background pictures of one batch of events, in the order they
+/// arrived, with macOS's focus on window `confirmed`.
+fn apply_background_replies(
+    replies: Vec<BackgroundReply>,
+    photos: &mut CoverPhotos,
+    mut screen: Option<&mut CoverScreenHandle>,
+    confirmed: Option<WinID>,
+    now: Duration,
+) {
     for (asked, result, excluded) in replies {
         // A picture of a window whose title changed since it was asked for
         // shows the old title, and neither it nor its failure counts. A
@@ -898,14 +934,36 @@ fn keep_cover_photos(
         {
             continue;
         }
+        if let (Some(screen), Ok(photo)) = (screen.as_deref_mut(), &result) {
+            show_on_covers(screen.0.as_mut(), &asked, photo, confirmed);
+        }
         apply_cover_reply(
-            &mut photos,
+            photos,
             screen.as_deref_mut(),
             asked,
             &result,
             excluded.as_deref(),
             now,
         );
+    }
+}
+
+/// Shows `photo`, the picture of the window that `asked` asked for, on each
+/// cover that is up: the window gained or lost focus and looks another way.
+/// Focus that moved on since, to window `confirmed`, makes the picture stale:
+/// the cover keeps the one it shows until the refresh has another.
+fn show_on_covers(
+    screen: &mut dyn CoverScreen,
+    asked: &Asked,
+    photo: &Photo,
+    confirmed: Option<WinID>,
+) {
+    if let CoverSubject::Window(id) = asked.subject
+        && asked.focused == (confirmed == Some(id))
+    {
+        for display in screen.shown() {
+            screen.replace_picture(display, id, asked.size, photo);
+        }
     }
 }
 
@@ -930,6 +988,7 @@ fn apply_cover_reply(
                 taken: now,
                 excluding: excluded.map_or(asked.excluding, <[WinID]>::to_vec),
                 title_epoch: asked.title_epoch,
+                focused: asked.focused,
             };
             match subject {
                 CoverSubject::Window(id) => {
@@ -975,6 +1034,15 @@ fn apply_cover_reply(
     }
 }
 
+/// How a window shares one frame with others, only one of which shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shares {
+    /// It is a tab of a native tab group.
+    Tabs,
+    /// It is a row of a full-height stack.
+    FullHeight,
+}
+
 /// A tiled window of a strip, with the frame it shows from the strip's
 /// origin.
 struct StripWindow {
@@ -989,7 +1057,7 @@ struct StripWindow {
     /// The widths the window was found to accept, if it refused one.
     limits: Option<WidthLimits>,
     at_rest: bool,
-    tabbed: bool,
+    shares: Option<Shares>,
     focused: bool,
 }
 
@@ -1010,12 +1078,7 @@ type CoverWindows<'w, 's> = Query<
 >;
 
 /// The tiled windows of `strip`.
-fn strip_windows(strip: &LayoutStrip, windows: &CoverWindows) -> Vec<StripWindow> {
-    let tabbed = strip
-        .columns()
-        .flat_map(Column::window_iter)
-        .filter(|entity| strip.tab_group(*entity).is_some())
-        .collect::<Vec<_>>();
+fn strip_windows(strip: &LayoutStrip, windows: &CoverWindows, config: &Config) -> Vec<StripWindow> {
     strip
         .all_windows()
         .into_iter()
@@ -1039,7 +1102,11 @@ fn strip_windows(strip: &LayoutStrip, windows: &CoverWindows) -> Vec<StripWindow
                 resize: resize.map(|resize| resize.0),
                 limits: limits.copied(),
                 at_rest: !moving && resize.is_none() && !window.write_pending(),
-                tabbed: tabbed.contains(&entity),
+                shares: if strip.tab_group(entity).is_some() {
+                    Some(Shares::Tabs)
+                } else {
+                    (strip.is_full_height_stack(entity, config)).then_some(Shares::FullHeight)
+                },
                 focused,
             })
         })
@@ -1051,6 +1118,21 @@ impl StripWindow {
     /// width, and the layout eases its height on its own.
     fn resize_to(&self) -> Option<IVec2> {
         self.resize.map(|resize| self.size.with_x(resize.x))
+    }
+
+    /// Whether it is a tab of a native tab group, of which only the front one
+    /// can be photographed.
+    fn is_tab(&self) -> bool {
+        self.shares == Some(Shares::Tabs)
+    }
+
+    /// Heads to the whole size its resize asks for, height and all, for a
+    /// change the cover shows in both directions.
+    fn head_to_full_size(&mut self) {
+        if let Some(resize) = self.resize {
+            self.heading.max.y += resize.y - self.size.y;
+            self.size.y = resize.y;
+        }
     }
 
     /// Whether a resize on its way changes the window's height.
@@ -1094,31 +1176,41 @@ fn cover_scene<'a>(
     display: &Display,
     area: IRect,
     at: IVec2,
-    windows: &CoverWindows,
-    floating: &Query<(&Window, &Unmanaged)>,
-    photos: &'a CoverPhotos,
+    env: &'a CoverMoveEnv,
 ) -> Result<CoverScene<'a>, &'static str> {
-    let row = strip_windows(strip, windows);
+    let row = strip_windows(strip, &env.windows, &env.config);
     if row.is_empty() {
         return Err("no windows");
     }
     if row.iter().any(|window| !window.at_rest) {
         return Err("a window moves");
     }
-    scene_of(row, display, area, at, floating, photos)
+    let fronts = column_fronts(strip, &env.history);
+    scene_of(row, &fronts, display, area, at, &env.floating, &env.photos)
+}
+
+/// The window in front of each column of `strip`: the windows of a
+/// full-height stack share one frame, and only this one shows.
+fn column_fronts(strip: &LayoutStrip, history: &FocusHistory) -> Vec<Entity> {
+    strip
+        .columns()
+        .filter_map(|column| history.last_focused_in(column))
+        .collect()
 }
 
 /// What a cover over `area` would show of the windows in `row`, each at its
-/// `frame` from the strip origin `at`.
+/// `frame` from the strip origin `at`. The windows of `fronts` come after the
+/// rest, over the windows of their stack.
 fn scene_of<'a>(
     mut row: Vec<StripWindow>,
+    fronts: &[Entity],
     display: &Display,
     area: IRect,
     at: IVec2,
     floating: &Query<(&Window, &Unmanaged)>,
     photos: &'a CoverPhotos,
 ) -> Result<CoverScene<'a>, &'static str> {
-    if row.iter().any(|window| window.tabbed) {
+    if row.iter().any(StripWindow::is_tab) {
         return Err("tabbed windows");
     }
     let floats_over = floating.iter().any(|(window, unmanaged)| {
@@ -1131,7 +1223,7 @@ fn scene_of<'a>(
     let desktop = photos
         .desktop(display.id(), display.physical_bounds().size(), &excluding)
         .ok_or("no desktop picture")?;
-    row.sort_by_key(|window| window.focused);
+    row.sort_by_key(|window| (window.focused, fronts.contains(&window.entity)));
     let pictures = row
         .iter()
         .map(|window| {
@@ -1155,9 +1247,9 @@ fn scene_of<'a>(
 /// from the strip's origin. Two prints differ when a window joins, leaves,
 /// moves, or resizes in the layout, not when a system only touches the
 /// strip.
-fn layout_print(strip: &LayoutStrip, windows: &CoverWindows) -> u64 {
+fn layout_print(strip: &LayoutStrip, windows: &CoverWindows, config: &Config) -> u64 {
     let mut hasher = DefaultHasher::new();
-    for window in strip_windows(strip, windows) {
+    for window in strip_windows(strip, windows, config) {
         window.entity.to_bits().hash(&mut hasher);
         // Where it heads too: a resize on its way changes the layout before
         // the window's own size does.
@@ -1206,10 +1298,11 @@ fn note_hidden(
     windows: &CoverWindows,
     area: IRect,
     at: IVec2,
-    sliver: i32,
+    config: &Config,
 ) {
+    let sliver = config.sliver_width();
     let meets = |rect: IRect| !rect.intersect(area).is_empty();
-    for window in strip_windows(strip, windows) {
+    for window in strip_windows(strip, windows, config) {
         let lands = IRect::from_corners(window.frame.min + at, window.frame.max + at);
         let lands_side = horizontal_sliver_side(lands, area, sliver);
         let shows = windows.get(window.entity).is_ok_and(|(found, .., tucked)| {
@@ -1255,7 +1348,7 @@ fn remember_layouts(
     }
     layouts.0 = strips
         .iter()
-        .map(|(entity, strip)| (entity, layout_print(strip, &windows)))
+        .map(|(entity, strip)| (entity, layout_print(strip, &windows, &config)))
         .collect();
 }
 
@@ -1291,6 +1384,7 @@ pub(super) struct CoverMoveEnv<'w, 's> {
     windows: CoverWindows<'w, 's>,
     floating: Query<'w, 's, (&'static Window, &'static Unmanaged)>,
     photos: Res<'w, CoverPhotos>,
+    history: Res<'w, FocusHistory>,
     drag: Option<Res<'w, DragState>>,
     window_manager: Res<'w, WindowManager>,
     config: Res<'w, Config>,
@@ -1392,7 +1486,7 @@ fn turn_active_slide(
         &env.windows,
         slide.area,
         target,
-        env.config.sliver_width(),
+        &env.config,
     );
     let rest = slide.rest;
     *slide = start_slide(
@@ -1443,7 +1537,7 @@ fn active_slide_end_reason(
         Some("Mission Control")
     } else if turns_height {
         Some("vertical move")
-    } else if layout_print(ctx.strip, &env.windows) != slide.layout {
+    } else if layout_print(ctx.strip, &env.windows, &env.config) != slide.layout {
         Some("layout changed")
     } else {
         None
@@ -1488,7 +1582,7 @@ fn update_active_slide(
         && same_place
         && !env.is_dragging()
         && !env.mission_control.0
-        && layout_print(ctx.strip, &env.windows) == slide.layout;
+        && layout_print(ctx.strip, &env.windows, &env.config) == slide.layout;
     // Only a swipe with no strip move of its own this frame takes the
     // pictures over: a move goes to its turn or ends the cover.
     if keeps
@@ -1522,7 +1616,7 @@ fn update_active_slide(
             if same_place {
                 position.0 = slide.target;
                 spawn_snap_strip_guard(ctx.entity, commands);
-            } else if let Some(focused) = strip_windows(ctx.strip, &env.windows)
+            } else if let Some(focused) = strip_windows(ctx.strip, &env.windows, &env.config)
                 .iter()
                 .find(|window| window.focused)
             {
@@ -1561,7 +1655,7 @@ fn update_active_slide(
             &env.windows,
             area,
             target,
-            env.config.sliver_width(),
+            &env.config,
         );
         position.0 = slide.target;
         slide.rest = slide.target.x;
@@ -1607,7 +1701,9 @@ fn start_new_slide(
         Some("mission control")
     } else if target.y != position.y {
         Some("vertical move")
-    } else if env.layouts.0.get(&ctx.entity) != Some(&layout_print(ctx.strip, &env.windows)) {
+    } else if env.layouts.0.get(&ctx.entity)
+        != Some(&layout_print(ctx.strip, &env.windows, &env.config))
+    {
         // A layout that changed in this pass shows its windows where
         // they were, not where the pictures would put them.
         Some("layout changed")
@@ -1623,9 +1719,7 @@ fn start_new_slide(
         ctx.display,
         ctx.display.visible_bounds(ctx.dock),
         position,
-        &env.windows,
-        &env.floating,
-        &env.photos,
+        env,
     ) {
         Ok(scene) => scene,
         Err(reason) => {
@@ -1644,14 +1738,14 @@ fn start_new_slide(
         target,
         &env.config,
     );
-    slide.layout = layout_print(ctx.strip, &env.windows);
+    slide.layout = layout_print(ctx.strip, &env.windows, &env.config);
     note_hidden(
         &mut slide.hid,
         ctx.strip,
         &env.windows,
         area,
         target,
-        env.config.sliver_width(),
+        &env.config,
     );
     screen.slide(ctx.display.id(), &slide.path(), PATH_STEP);
     debug!(
@@ -1863,6 +1957,7 @@ fn lift_covers(
             strip,
             area: slide.area,
             hid: &slide.hid,
+            fronts: &[],
             deadline,
             settled,
         };
@@ -1994,7 +2089,7 @@ fn handoff_swipe_to_slide(
         &env.windows,
         swipe.area,
         target,
-        env.config.sliver_width(),
+        &env.config,
     );
     // The real windows wait where the swipe found them until the
     // slide lands, not where the fingers last took the strip.
@@ -2047,7 +2142,7 @@ fn finish_or_abort_swipe(
         &env.windows,
         swipe.area,
         position.0,
-        env.config.sliver_width(),
+        &env.config,
     );
     entity_commands.insert(CoverSlide {
         display: swipe.display,
@@ -2110,7 +2205,7 @@ fn update_active_swipe(
         Some("drag")
     } else if env.mission_control.0 {
         Some("Mission Control")
-    } else if layout_print(ctx.strip, &env.windows) != swipe.layout {
+    } else if layout_print(ctx.strip, &env.windows, &env.config) != swipe.layout {
         Some("layout changed")
     } else if moved {
         Some("strip move")
@@ -2164,7 +2259,8 @@ fn start_new_swipe(
         || !ctx.shown_here
         || env.is_dragging()
         || env.mission_control.0
-        || env.layouts.0.get(&ctx.entity) != Some(&layout_print(ctx.strip, &env.windows))
+        || env.layouts.0.get(&ctx.entity)
+            != Some(&layout_print(ctx.strip, &env.windows, &env.config))
     {
         return;
     }
@@ -2173,9 +2269,7 @@ fn start_new_swipe(
         ctx.display,
         ctx.display.visible_bounds(ctx.dock),
         position,
-        &env.windows,
-        &env.floating,
-        &env.photos,
+        env,
     ) {
         Ok(scene) => scene,
         Err(reason) => {
@@ -2197,7 +2291,7 @@ fn start_new_swipe(
         &env.windows,
         area,
         position,
-        env.config.sliver_width(),
+        &env.config,
     );
     commands.entity(ctx.entity).insert(CoverSwipe {
         display: ctx.display.id(),
@@ -2208,7 +2302,7 @@ fn start_new_swipe(
         hid,
         // Where the strip was when the fingers moved it first.
         rest: scrolling.map_or(position.x, |scrolling| round_px(scrolling.origin)),
-        layout: layout_print(ctx.strip, &env.windows),
+        layout: layout_print(ctx.strip, &env.windows, &env.config),
     });
 }
 
@@ -2288,6 +2382,11 @@ pub(super) fn cover_swipes(
 /// A strip under a cover, by a move or a swipe.
 pub type UnderCover = Or<(With<CoverSlide>, With<CoverSwipe>, With<CoverMorph>)>;
 
+/// Whether any strip is under a cover.
+fn under_cover(strips: Query<(), UnderCover>) -> bool {
+    !strips.is_empty()
+}
+
 /// Every strip under a cover that a move or a swipe put up.
 type MovingCovers<'w, 's> = Query<'w, 's, (), Or<(With<CoverSlide>, With<CoverSwipe>)>>;
 
@@ -2299,13 +2398,15 @@ struct RefreshCoverEnv<'w, 's> {
     displays: Query<'w, 's, &'static Display>,
     window_manager: Res<'w, WindowManager>,
     photos: ResMut<'w, CoverPhotos>,
+    history: Res<'w, FocusHistory>,
     config: Res<'w, Config>,
     time: Res<'w, Time>,
 }
 
 /// Asks for the next picture the cover needs, one at a time: a missing or
 /// outgrown one first, then the desktop, then the focused window, then the
-/// oldest.
+/// oldest. While a cover is up, it asks only for a picture of a window that
+/// gained or lost focus, which then shows on the cover.
 fn refresh_cover_photos(
     moves: MovingCovers,
     mut morphs: Query<&mut resize::CoverMorph>,
@@ -2339,10 +2440,12 @@ fn refresh_cover_photos(
         }
         return;
     }
-    if !moves.is_empty() || !morphs.is_empty() {
-        // A capture now would cost the slide frames.
-        return;
-    }
+    // Every other capture now would cost the slide frames.
+    let under_cover = !moves.is_empty() || !morphs.is_empty();
+    let resizing = morphs
+        .iter()
+        .flat_map(CoverMorph::awaits_pictures)
+        .collect::<Vec<_>>();
     if let Some(asked) = &env.photos.asked {
         if now.saturating_sub(asked.at) < ASK_TIMEOUT {
             return;
@@ -2371,7 +2474,7 @@ fn refresh_cover_photos(
             Some((display, strip))
         })
         .collect::<Vec<_>>();
-    let Some(want) = next_picture(&rows, &env.windows, &env.photos, now) else {
+    let Some(want) = next_picture(&rows, &env, under_cover.then_some(&resizing), now) else {
         return;
     };
     env.photos.generation = env.photos.generation.wrapping_add(1);
@@ -2400,6 +2503,7 @@ fn refresh_cover_photos(
         size: want.size,
         excluding: want.excluding,
         title_epoch,
+        focused: want.focused,
     });
 }
 
@@ -2475,25 +2579,30 @@ struct Want {
     size: IVec2,
     display: CGDirectDisplayID,
     excluding: Vec<WinID>,
+    focused: bool,
 }
 
-/// The picture the cover needs most.
+/// The picture the cover needs most. `under_cover`, only that of a window
+/// that gained or lost focus since its kept one counts, and none of the
+/// given windows, whose resize asks for its own.
 fn next_picture(
     rows: &[(&Display, &LayoutStrip)],
-    windows: &CoverWindows,
-    photos: &CoverPhotos,
+    env: &RefreshCoverEnv,
+    under_cover: Option<&Vec<Entity>>,
     now: Duration,
 ) -> Option<Want> {
+    let (windows, photos) = (&env.windows, &*env.photos);
     let mut wanted = Vec::new();
     for (display, strip) in rows {
-        let row = strip_windows(strip, windows);
+        let row = strip_windows(strip, windows, &env.config);
         let excluding = row.iter().map(|window| window.id).collect::<Vec<_>>();
         let desktop_subject = CoverSubject::Desktop(display.id());
         let display_size = display.physical_bounds().size();
-        if photos
-            .failed_until
-            .get(&desktop_subject)
-            .is_none_or(|until| now >= *until)
+        if under_cover.is_none()
+            && photos
+                .failed_until
+                .get(&desktop_subject)
+                .is_none_or(|until| now >= *until)
         {
             match photos.desktops.get(&display.id()) {
                 Some(kept)
@@ -2513,10 +2622,15 @@ fn next_picture(
                     size: display_size,
                     display: display.id(),
                     excluding: excluding.clone(),
+                    focused: false,
                 }),
             }
         }
-        for window in row.iter().filter(|window| window.at_rest && !window.tabbed) {
+        for window in row
+            .iter()
+            .filter(|window| window.at_rest && !window.is_tab())
+            .filter(|window| under_cover.is_none_or(|resizing| !resizing.contains(&window.entity)))
+        {
             let subject = CoverSubject::Window(window.id);
             if photos
                 .blank_until
@@ -2536,7 +2650,18 @@ fn next_picture(
             let kept = photos.windows.get(&window.id);
             let age = kept.map_or(Duration::MAX, |kept| now.saturating_sub(kept.taken));
             let retitled = kept.is_some_and(|kept| photos.is_retitled(window.id, kept));
+            // An app draws its buttons and title for the focus macOS gave
+            // it, which can come after the engine asked for it.
+            let confirmed = env.history.confirmed() == Some(window.entity);
             let priority = match kept {
+                Some(kept) if kept.focused != confirmed && close(kept.size, size) => {
+                    if confirmed {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                _ if under_cover.is_some() => continue,
                 None => 0,
                 Some(kept) if !close(kept.size, size) => 0,
                 // Its title changed since, so it shows another tab or
@@ -2558,6 +2683,7 @@ fn next_picture(
                 size,
                 display: display.id(),
                 excluding: Vec::new(),
+                focused: confirmed,
             });
         }
     }
