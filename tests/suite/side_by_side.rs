@@ -89,7 +89,7 @@ fn a_column_hidden_toward_a_display_beside_stays_off_it() {
     }
     let hidden = frame(harness.world(), 3);
     assert!(
-        hidden.min.y >= TEST_DISPLAY_HEIGHT - 10 && !hidden.intersect(OWN).is_empty(),
+        hidden.min.y >= TEST_DISPLAY_HEIGHT - TEST_BOTTOM_KEEP && !hidden.intersect(OWN).is_empty(),
         "window 3 shows its cue at the bottom of its display: {hidden:?}"
     );
     assert!(hidden.intersect(ext).is_empty(), "{hidden:?}");
@@ -112,7 +112,7 @@ fn a_column_skips_the_corner_under_a_shorter_display_beside_it() {
         "window 3 tucks 1 point past the free bottom-left corner instead of under ext: {hidden:?}"
     );
     assert!(
-        hidden.min.y >= TEST_DISPLAY_HEIGHT - 10,
+        hidden.min.y >= TEST_DISPLAY_HEIGHT - TEST_BOTTOM_KEEP,
         "window 3 hangs below its display: {hidden:?}"
     );
     let clamped_up = IRect::new(hidden.min.x, OWN.min.y, hidden.max.x, hidden.max.y);
@@ -142,7 +142,7 @@ fn a_column_goes_past_the_other_bottom_corner_when_a_display_sits_past_the_first
         "window 3 shows 1 point past the bottom-left corner: {hidden:?}"
     );
     assert!(
-        hidden.min.y >= TEST_DISPLAY_HEIGHT - 10,
+        hidden.min.y >= TEST_DISPLAY_HEIGHT - TEST_BOTTOM_KEEP,
         "window 3 hangs below its display: {hidden:?}"
     );
     assert!(
@@ -169,7 +169,7 @@ fn a_column_tucks_flush_when_displays_fill_both_bottom_corners() {
         "window 3 shows flush inside the right edge: {hidden:?}"
     );
     assert!(
-        hidden.min.y >= TEST_DISPLAY_HEIGHT - 10,
+        hidden.min.y >= TEST_DISPLAY_HEIGHT - TEST_BOTTOM_KEEP,
         "window 3 hangs below its display: {hidden:?}"
     );
     assert!(

@@ -1786,7 +1786,7 @@ fn a_hidden_maximized_window_stays_off_a_taller_display_beside() {
     };
     let hidden = os_frame(&harness, 2);
     assert!(
-        hidden.min.y >= TEST_DISPLAY_HEIGHT - 10,
+        hidden.min.y >= TEST_DISPLAY_HEIGHT - TEST_BOTTOM_KEEP,
         "window 2 tucks below its display: {hidden:?}"
     );
     assert!(

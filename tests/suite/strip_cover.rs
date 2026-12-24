@@ -4157,7 +4157,7 @@ fn a_clamped_bottom_tucked_window_lifts_before_the_time_limit() {
 
     let committed_0 = shown_window_frame(harness.world(), 0);
     assert!(
-        committed_0.min.y >= TEST_DISPLAY_HEIGHT - 20,
+        committed_0.min.y >= TEST_DISPLAY_HEIGHT - TEST_BOTTOM_KEEP,
         "window 0 committed to bottom tuck: {committed_0:?}"
     );
     let clamped_0 = IRect::from_corners(
