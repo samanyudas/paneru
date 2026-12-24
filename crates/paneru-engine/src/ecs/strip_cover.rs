@@ -62,6 +62,7 @@ use crate::util::round_px;
 mod resize;
 
 pub use resize::CoverMorph;
+pub(crate) use resize::StackTurn;
 
 /// How long the cover stays up after the pictures land, at most, for windows
 /// whose apps are slow to take their places.
@@ -729,6 +730,7 @@ pub fn register(app: &mut App) {
             Update,
             (
                 resize::cover_resizes,
+                resize::focus_stack_turns,
                 resize::start_waiting_morphs,
                 resize::apply_morph_replies,
                 cover_strip_moves,
@@ -758,7 +760,7 @@ pub fn register(app: &mut App) {
 
 /// Whether the cover may show at all: the switch is on and windows
 /// animate, no slower than [`LONGEST_SLIDE`].
-fn cover_enabled(config: &Config) -> bool {
+pub(crate) fn cover_enabled(config: &Config) -> bool {
     let duration = ease::duration(config);
     config.slide_window_pictures()
         && config.has_animation_speed()
@@ -1892,6 +1894,7 @@ fn lift_covers(
             strip,
             area: slide.area,
             hid: &slide.hid,
+            front: None,
             deadline,
             settled,
         };

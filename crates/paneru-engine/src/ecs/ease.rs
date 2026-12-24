@@ -103,14 +103,13 @@ pub fn duration_at(speed: f64) -> f64 {
     SPAN / omega * MIRI_SPEED / speed
 }
 
-/// How much longer than [`duration`] a stack layout change lasts. Its windows
-/// cross most of the display's height, several times as far as a slide moves
-/// a column, and a person changes the layout rarely.
-const LAYOUT_STRETCH: f64 = 2.0;
+/// How much longer than [`duration`] a stack layout change lasts: every
+/// window of a stack changes its size and its place at once, and a person
+/// changes the layout rarely.
+const LAYOUT_STRETCH: f64 = 1.4;
 
-/// How long a stack layout change lasts, in seconds: about 475 ms at Miri's
-/// `animation_speed` of 14, scaled with the speed as [`duration`] is. It
-/// follows the same spring at half its pace.
+/// How long a stack layout change lasts, in seconds: about 330 ms at Miri's
+/// `animation_speed` of 14, scaled with the speed as [`duration`] is.
 pub fn layout_duration(config: &Config) -> f64 {
     LAYOUT_STRETCH * duration(config)
 }

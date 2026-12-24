@@ -43,6 +43,7 @@ use super::{
     apply_cover_reply, close, cover_enabled, end_guard, has_access, is_horizontal_sliver, scene_of,
     shows, strip_windows,
 };
+use crate::commands::{FocusSource, focus_with_verification};
 use crate::config::Config;
 use crate::ecs::drag::DragState;
 use crate::ecs::focus::FocusHistory;
@@ -55,8 +56,8 @@ use crate::ecs::systems::AnimationStep;
 use crate::ecs::workspace::spawn_snap_strip_guard;
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, DockPosition, MissionControlActive, NativeFullscreenMarker,
-    PlacedUnderCover, Position, RepositionMarker, ResizeMarker, ResizeMotion, Scrolling, Unmanaged,
-    ease,
+    PlacedUnderCover, Position, RepositionMarker, ResizeMarker, ResizeMotion, Scrolling,
+    SpawnCommandsExt as _, Unmanaged, ease,
 };
 use crate::manager::{Display, Window, WindowManager};
 use crate::platform::WinID;
@@ -184,6 +185,9 @@ pub struct CoverMorph {
     /// The windows whose frames open onto the windows themselves, not onto
     /// pictures: while [`Stage::Waiting`], the ones waited for.
     open: Vec<WinID>,
+    /// The window that a full-height stack turns to, if one does. The cover
+    /// comes down once the window server shows it in front of its stack.
+    turned_to: Option<Entity>,
     /// The snap guard that holds the real windows to their places.
     guard: Option<Entity>,
 }
@@ -418,6 +422,74 @@ pub(super) fn remember_resting(
         .collect();
 }
 
+/// A focus move from one window of a full-height stack to another, on its
+/// strip until [`focus_stack_turns`] makes it. The pictures of the stack turn
+/// like a strip of rows, one display height apart, as a focus move between
+/// columns slides the columns.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StackTurn {
+    pub(crate) from: Entity,
+    pub(crate) to: Entity,
+}
+
+/// Makes the focus move of each [`StackTurn`], once the cover over it is up
+/// or was skipped: a window raised before then would show at once.
+pub(super) fn focus_stack_turns(turns: Query<(Entity, &StackTurn)>, mut commands: Commands) {
+    for (strip, &StackTurn { from, to }) in &turns {
+        commands.entity(strip).remove::<StackTurn>();
+        focus_with_verification(to, Some(from), None, FocusSource::Command, &mut commands);
+        commands.reshuffle_around(to);
+    }
+}
+
+/// How far below its place each window of `front`'s stack in `strip` shows
+/// while the stack turns to `front`, with its rows `step` apart. Empty
+/// without a `front`.
+fn stack_rows(strip: &LayoutStrip, front: Option<Entity>, step: i32) -> Vec<(Entity, i32)> {
+    let Some((front, column)) = front.and_then(|front| {
+        let index = strip.index_of(front).ok()?;
+        Some((front, strip.get(index).ok()?))
+    }) else {
+        return Vec::new();
+    };
+    let mates = column.window_iter().collect::<Vec<_>>();
+    let row_of = |entity| {
+        mates
+            .iter()
+            .position(|&mate| mate == entity)
+            .and_then(|row| i32::try_from(row).ok())
+            .unwrap_or_default()
+    };
+    mates
+        .iter()
+        .map(|&mate| (mate, (row_of(mate) - row_of(front)) * step))
+        .collect()
+}
+
+/// Whether the window server shows `front` before every other window of its
+/// column in `strip`.
+fn shows_in_front(
+    front: Entity,
+    strip: &LayoutStrip,
+    windows: &CoverWindows,
+    window_manager: &WindowManager,
+) -> bool {
+    let Some(order) = window_manager.windows_on_screen() else {
+        return true;
+    };
+    let depth = |entity: Entity| {
+        let id = windows.get(entity).ok()?.0.id();
+        order.iter().position(|&shown| shown == id)
+    };
+    let Some(own) = depth(front) else {
+        return true;
+    };
+    stack_rows(strip, Some(front), 1)
+        .into_iter()
+        .filter(|&(mate, _)| mate != front)
+        .all(|(mate, _)| depth(mate).is_none_or(|mate| own < mate))
+}
+
 type MorphStrips<'w, 's> = Query<
     'w,
     's,
@@ -434,16 +506,22 @@ type MorphStrips<'w, 's> = Query<
         Has<CoverSlide>,
         Has<CoverSwipe>,
         Option<&'static MaximizeMorph>,
+        Option<&'static StackTurn>,
     ),
     (With<LayoutStrip>, Without<Window>),
 >;
 
-/// Where each window of `row` heads, in global points, with the strip's
-/// origin at `origin`.
-fn headings(row: &[StripWindow], origin: IVec2) -> Vec<(Entity, WinID, IRect)> {
-    row.iter()
+/// Where the picture of each window of the strip heads, in global points,
+/// with the strip's origin at its target.
+fn headings(ctx: &MorphStripCtx<'_>) -> Vec<(Entity, WinID, IRect)> {
+    ctx.row
+        .iter()
         .map(|window| {
-            let to = IRect::from_corners(window.heading.min + origin, window.heading.max + origin);
+            let to = IRect::from_corners(
+                window.heading.min + ctx.target,
+                window.heading.max + ctx.target,
+            );
+            let to = in_row(to, window.entity, &ctx.rows_after);
             (window.entity, window.id, to)
         })
         .collect()
@@ -542,11 +620,27 @@ struct MorphStripCtx<'a> {
     turns_rows: bool,
     /// How long the pictures take to get there, in seconds.
     duration: f64,
+    /// The window a full-height stack turns to, if one does, and how far
+    /// below its place each window of the stack shows before and after, as
+    /// [`stack_rows`] gives it.
+    turned_to: Option<Entity>,
+    rows_before: Vec<(Entity, i32)>,
+    rows_after: Vec<(Entity, i32)>,
     /// The window in front of each column.
     fronts: Vec<Entity>,
     shown_here: bool,
     scrolling: bool,
     blocked_start: Option<&'static str>,
+}
+
+/// `frame` of window `entity`, as far down as `rows` puts it.
+fn in_row(frame: IRect, entity: Entity, rows: &[(Entity, i32)]) -> IRect {
+    let below = rows
+        .iter()
+        .find(|(mate, _)| *mate == entity)
+        .map_or(0, |&(_, below)| below);
+    let by = IVec2::new(0, below);
+    IRect::from_corners(frame.min + by, frame.max + by)
 }
 
 fn turn_active_morph(
@@ -623,6 +717,7 @@ fn turn_active_morph(
     } else {
         Vec::new()
     };
+    morph.turned_to = ctx.turned_to;
     morph.entry = entry;
     morph.elapsed = 0.0;
     morph.counted = 0.0;
@@ -729,7 +824,7 @@ fn update_active_morph(
             _ => morph.counted,
         };
     }
-    let heading = headings(&ctx.row, ctx.target);
+    let heading = headings(ctx);
     let prev_frames = heading
         .iter()
         .filter_map(|&(win_entity, ..)| {
@@ -851,14 +946,18 @@ fn prepare_new_morph_frames(
     if !same_windows || matched_rest.len() != ctx.row.len() {
         return Err(Some("windows changed"));
     }
-    let heading = headings(&ctx.row, ctx.target);
+    let heading = headings(ctx);
     let frames = heading
         .iter()
         .zip(&matched_rest)
         .map(|(&(entity, id, to), frame)| Reframe {
             entity,
             id,
-            from: IRect::from_corners(frame.min + rest.origin, frame.max + rest.origin),
+            from: in_row(
+                IRect::from_corners(frame.min + rest.origin, frame.max + rest.origin),
+                entity,
+                &ctx.rows_before,
+            ),
             to,
         })
         .collect::<Vec<_>>();
@@ -902,7 +1001,7 @@ fn start_new_morph(
         .map(|(window, frame)| StripWindow {
             id: window.id,
             entity: window.entity,
-            frame: *frame,
+            frame: in_row(*frame, window.entity, &ctx.rows_before),
             heading: window.heading,
             size: window.size,
             resize: window.resize,
@@ -961,6 +1060,7 @@ fn start_new_morph(
         counted: 0.0,
         stage: Stage::Moving,
         open: Vec::new(),
+        turned_to: ctx.turned_to,
         guard: None,
     };
     morph.note_hidden();
@@ -1015,10 +1115,8 @@ pub(super) fn cover_resizes(
 ) {
     env.started.0.clear();
     let Some(mut screen) = screen else {
-        for (entity, .., maximize_morph) in &strips {
-            if maximize_morph.is_some() {
-                commands.entity(entity).remove::<MaximizeMorph>();
-            }
+        for (entity, ..) in &strips {
+            commands.entity(entity).remove::<MaximizeMorph>();
         }
         return;
     };
@@ -1035,6 +1133,7 @@ pub(super) fn cover_resizes(
         sliding,
         swiping,
         maximize_morph,
+        stack_turn,
     ) in &mut strips
     {
         let maximize_target = maximize_morph.map(|morph| morph.0);
@@ -1044,6 +1143,7 @@ pub(super) fn cover_resizes(
         let mut row = strip_windows(strip, &env.windows, &env.config);
         if morph.is_none()
             && maximize_target.is_none()
+            && stack_turn.is_none()
             && row.iter().all(|window| window.resize.is_none())
         {
             continue;
@@ -1052,9 +1152,14 @@ pub(super) fn cover_resizes(
             continue;
         };
         let turns_layout = env.head_stack_layout(&mut row);
-        let turns_rows = turns_layout || maximize_target.is_some();
-        // Windows cross most of the display's height, so at a slide's pace
-        // each frame would jump too far to read as one motion.
+        let turns_rows = turns_layout || maximize_target.is_some() || stack_turn.is_some();
+        // A stack that turns keeps turning while something else moves its
+        // strip, but not once its windows change their rows.
+        let turned_to = stack_turn
+            .map(|turn| turn.to)
+            .or_else(|| morph.as_ref().and_then(|morph| morph.turned_to))
+            .filter(|_| !turns_layout);
+        let row_step = display.visible_bounds(dock).height();
         let duration = if turns_layout {
             ease::layout_duration(&env.config).min(LONGEST_SLIDE)
         } else {
@@ -1085,6 +1190,9 @@ pub(super) fn cover_resizes(
             maximize_target,
             turns_rows,
             duration,
+            turned_to,
+            rows_before: stack_rows(strip, stack_turn.map(|turn| turn.from), row_step),
+            rows_after: stack_rows(strip, turned_to, row_step),
             fronts,
             shown_here,
             scrolling,
@@ -1420,6 +1528,7 @@ pub(super) struct LiftCoverEnv<'w, 's> {
     shown_frames: Option<Res<'w, ShownFrames>>,
     config: Res<'w, Config>,
     time: Res<'w, Time>,
+    window_manager: Res<'w, WindowManager>,
 }
 
 pub(super) struct LandingCheck<'a> {
@@ -1428,6 +1537,8 @@ pub(super) struct LandingCheck<'a> {
     pub(super) strip: &'a LayoutStrip,
     pub(super) area: IRect,
     pub(super) hid: &'a [Entity],
+    /// The window that must show in front of its stack, if any.
+    pub(super) front: Option<Entity>,
     pub(super) deadline: Duration,
     pub(super) settled: u8,
 }
@@ -1444,6 +1555,9 @@ pub(super) fn check_landing(check: LandingCheck<'_>, env: &LiftCoverEnv) -> Opti
     let in_place = row.iter().all(|window| window.at_rest)
         && shown_frames.is_none_or(|shown| {
             shows_committed(&row, &env.frames, check.area, check.hid, shown, sliver)
+        })
+        && check.front.is_none_or(|front| {
+            shows_in_front(front, check.strip, &env.windows, &env.window_manager)
         });
     let settled = if in_place { check.settled + 1 } else { 0 };
     if settled < LANDED_FRAMES && now < check.deadline {
@@ -1491,6 +1605,7 @@ pub(super) fn lift_morphs(
             strip,
             area: morph.area,
             hid: &morph.hid,
+            front: morph.turned_to,
             deadline,
             settled,
         };

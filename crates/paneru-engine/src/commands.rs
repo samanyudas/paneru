@@ -39,6 +39,7 @@ use crate::ecs::focus::{FocusHistory, PageHapticRequest};
 use crate::ecs::layout::{Column, LayoutStrip, StackItem, strip_signature};
 use crate::ecs::params::{ActiveDisplay, ActiveDisplayMut, Windows};
 use crate::ecs::scroll::{PageFocusRequest, PageGestureState, PageInFlight};
+use crate::ecs::strip_cover::{StackTurn, cover_enabled};
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, FocusOnDeminimize, FocusedMarker,
     ManualStripOffset, NativeFullscreenMarker, Position, RaiseWindow, RepositionMarker,
@@ -357,7 +358,7 @@ fn is_focus_window_command(event: &Event) -> bool {
 fn collect_focus_candidates(
     windows: &Windows,
     apps: &Query<&Application>,
-    workspaces: &Query<&LayoutStrip>,
+    workspaces: &Query<(Entity, &LayoutStrip)>,
 ) -> Vec<FocusCandidate> {
     windows
         .iter()
@@ -367,7 +368,9 @@ fn collect_focus_candidates(
                 .and_then(|app| apps.get(app).ok())
                 .is_some_and(|app| app.is_hidden());
             let kind = match windows.get_managed(entity)?.2 {
-                None if workspaces.iter().any(|strip| strip.contains(entity)) => FocusKind::Tiled,
+                None if workspaces.iter().any(|(_, strip)| strip.contains(entity)) => {
+                    FocusKind::Tiled
+                }
                 Some(Unmanaged::Floating) if !is_hidden => FocusKind::Floating,
                 Some(Unmanaged::Minimized) if !is_hidden => FocusKind::Minimized,
                 _ => return None,
@@ -487,7 +490,8 @@ fn resolve_focus_batch(
 struct FocusWindowEnv<'w, 's> {
     windows: Windows<'w, 's>,
     apps: Query<'w, 's, &'static Application>,
-    workspaces: Query<'w, 's, &'static LayoutStrip>,
+    workspaces: Query<'w, 's, (Entity, &'static LayoutStrip)>,
+    config: Res<'w, Config>,
     pending_deminimize: Query<'w, 's, Entity, With<FocusOnDeminimize>>,
 }
 
@@ -563,9 +567,14 @@ fn command_focus_window(
         return;
     }
 
-    focus_with_verification(entity, focused, None, FocusSource::Command, &mut commands);
     if kind == FocusKind::Tiled {
-        commands.reshuffle_around(entity);
+        let strip = env
+            .workspaces
+            .iter()
+            .find(|(_, strip)| strip.contains(entity));
+        focus_tiled(entity, focused, None, strip, &env.config, &mut commands);
+    } else {
+        focus_with_verification(entity, focused, None, FocusSource::Command, &mut commands);
     }
 }
 
@@ -667,6 +676,50 @@ pub(crate) fn focus_with_verification(
         FocusSource::Command => commands.focus_entity_for_command(entity, true),
         FocusSource::Other => commands.focus_entity(entity, true),
     }
+}
+
+/// Moves focus `from` one window `to` another of the same full-height stack
+/// as a [`StackTurn`], if they share one and the picture cover can show it.
+fn turn_stack(
+    (from, to): (Entity, Entity),
+    (strip_entity, strip): (Entity, &LayoutStrip),
+    config: &Config,
+    commands: &mut Commands,
+) -> bool {
+    let column = |entity| strip.index_of(entity).ok();
+    let turns = from != to
+        && column(from).is_some()
+        && column(from) == column(to)
+        && strip.is_full_height_stack(to, config)
+        && cover_enabled(config);
+    if turns && let Ok(mut entity_commands) = commands.get_entity(strip_entity) {
+        entity_commands.try_insert(StackTurn { from, to });
+        return true;
+    }
+    false
+}
+
+/// Moves focus from `focused` to the tiled window `entity` of `strip` for a
+/// command, and brings it into view.
+fn focus_tiled(
+    entity: Entity,
+    focused: Option<Entity>,
+    paging: Option<&mut PageGestureState>,
+    strip: Option<(Entity, &LayoutStrip)>,
+    config: &Config,
+    commands: &mut Commands,
+) {
+    if paging.is_none()
+        && let (Some(from), Some(strip)) = (focused, strip)
+        && turn_stack((from, entity), strip, config, commands)
+    {
+        return;
+    }
+    focus_with_verification(entity, focused, paging, FocusSource::Command, commands);
+    // Explicitly reshuffle so the target window is brought into view.
+    // This avoids a race where focus-follows-mouse leaves skip_reshuffle
+    // set, causing the WindowFocused handler to skip the reshuffle.
+    commands.reshuffle_around(entity);
 }
 
 /// What asked for a focus change. Only a Miri command moves the pointer
@@ -903,17 +956,14 @@ fn command_move_focus(
         &env.focus_history,
         &env.config,
     ) {
-        focus_with_verification(
+        focus_tiled(
             entity,
             Some(focused_entity),
             is_page.then_some(&mut *paging.page_state),
-            FocusSource::Command,
+            Some((active_display.active_strip_entity(), active_strip)),
+            &env.config,
             &mut commands,
         );
-        // Explicitly reshuffle so the target window is brought into view.
-        // This avoids a race where focus-follows-mouse leaves skip_reshuffle
-        // set, causing the WindowFocused handler to skip the reshuffle.
-        commands.reshuffle_around(entity);
     }
 }
 
