@@ -65,6 +65,17 @@ fn double_click_title_bar_now(harness: &mut TestHarness, id: WinID) {
     harness.advance(Duration::from_millis(100));
 }
 
+/// Runs [`SETTLE`] with every queued write landing between frames. The app's
+/// writer runs in real time, so on a busy machine engine time would otherwise
+/// pass the writer by.
+fn settle_with_writes(harness: &mut TestHarness) {
+    const STEP: Duration = Duration::from_millis(20);
+    for _ in 0..SETTLE.as_millis() / STEP.as_millis() {
+        harness.advance(STEP);
+        assert!(harness.mock_state.flush_writes(Duration::from_secs(5)));
+    }
+}
+
 /// Three tiled windows, with window 1 clicked once so the strip has
 /// already moved to show it.
 fn three_windows() -> TestHarness {
@@ -667,16 +678,18 @@ fn a_dragged_maximized_window_restores_from_where_it_is() {
     let harness = TestHarness::new();
     harness.mock_state.queue_writes(TEST_PROCESS_ID);
     let mut harness = harness.with_windows(3);
-    harness.settle();
+    settle_with_writes(&mut harness);
     let point = title_bar(&harness, 1);
     harness.mock_state.simulate_click(point);
-    harness.advance(SETTLE);
+    settle_with_writes(&mut harness);
     let before = frames(&harness, &[0, 1, 2]);
-    double_click_title_bar(&mut harness, 1);
+    double_click_title_bar_now(&mut harness, 1);
+    settle_with_writes(&mut harness);
     harness.mock_state.os_move_window(1, Origin::new(200, 300));
-    harness.advance(SETTLE);
+    settle_with_writes(&mut harness);
 
-    double_click_title_bar(&mut harness, 1);
+    double_click_title_bar_now(&mut harness, 1);
+    settle_with_writes(&mut harness);
     assert_eq!(frames(&harness, &[0, 1, 2]), before);
 }
 
