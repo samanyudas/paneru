@@ -2032,6 +2032,78 @@ fn test_space_notification_for_dead_window_removes_it() {
     );
 }
 
+/// Regression for S3: if the cached `screen_locked()` still returns `false`
+/// from before sleep (because `Instant` pauses during sleep) when the periodic
+/// unordered-window sweep runs on wake, `cleanup_unordered_windows` must query
+/// `screen_locked_fresh()` before emitting `WindowDestroyed`.
+#[test]
+fn test_cleanup_unordered_windows_rechecks_screen_lock_fresh_before_removing_window() {
+    use crate::manager::{MockWindowManagerApi, WindowManager};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(Duration::from_millis(100));
+
+    harness.mock_state.os_vanish_window(1);
+
+    let mut wm = MockWindowManagerApi::new();
+    wm.expect_window_ordered_in().returning(|id| Ok(id != 1));
+    wm.expect_screen_locked().return_const(false);
+    wm.expect_screen_locked_fresh()
+        .times(1..)
+        .return_const(true);
+    wm.expect_present_displays().returning(Vec::new);
+    wm.expect_windows_on_screen().returning(|| Some(vec![0]));
+    harness
+        .app
+        .world_mut()
+        .insert_resource(WindowManager(Box::new(wm)));
+
+    harness.advance(Duration::from_millis(1100));
+
+    assert!(
+        window_exists(harness.app.world_mut(), 1),
+        "fresh screen-lock check must protect locked windows from removal when cached state is stale"
+    );
+}
+
+/// Regression for S3: `confirm_space_departures` must use `screen_locked_fresh()`
+/// so a stale cached `false` on wake does not confirm departure of a locked window.
+#[test]
+fn test_space_notification_rechecks_screen_lock_fresh_before_confirming_departure() {
+    use crate::manager::{MockWindowManagerApi, WindowManager};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(Duration::from_millis(100));
+
+    harness.mock_state.os_vanish_window(1);
+
+    let mut wm = MockWindowManagerApi::new();
+    wm.expect_window_ordered_in().returning(|id| Ok(id != 1));
+    wm.expect_screen_locked().return_const(false);
+    wm.expect_screen_locked_fresh()
+        .times(1..)
+        .return_const(true);
+    wm.expect_present_displays().returning(Vec::new);
+    harness
+        .app
+        .world_mut()
+        .insert_resource(WindowManager(Box::new(wm)));
+
+    harness
+        .app
+        .world_mut()
+        .write_message::<Event>(Event::WindowDestroyed {
+            window_id: 1,
+            source: DestroySource::SpaceNotification,
+        });
+    harness.advance(Duration::from_millis(60));
+
+    assert!(
+        window_exists(harness.app.world_mut(), 1),
+        "fresh screen-lock check must keep a locked window awaiting handle recovery"
+    );
+}
+
 /// Closing a floating window despawns it, which removes its `Unmanaged` marker.
 /// That removal must not put the dying window back into the layout strip.
 #[test]
