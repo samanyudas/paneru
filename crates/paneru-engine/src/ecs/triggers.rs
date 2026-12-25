@@ -1725,7 +1725,7 @@ pub(super) fn window_managed_trigger(
         .windows
         .get(entity)
         .is_some_and(|window| !window.is_alive())
-        && !env.window_manager.screen_locked()
+        && !env.window_manager.screen_locked_fresh()
     {
         // The marker was removed because the windows was destroyed. Every
         // window looks destroyed while the screen is locked.
@@ -1878,7 +1878,7 @@ pub(super) fn confirm_space_departures(
             debug!("Window {window_id} still present, this was SLS workspace change.");
             native.request(NativeScope::EverySpace);
             entity_commands.try_remove::<DepartureConfirmed>();
-        } else if window_manager.screen_locked()
+        } else if window_manager.screen_locked_fresh()
             || matches!(window_manager.window_ordered_in(*window_id), Ok(true))
         {
             debug!("Window {window_id} has a dead AX element; waiting for its handle.");
@@ -1934,6 +1934,10 @@ pub(super) fn recover_window_handles(
                 || (!window.write_pending() && window.update_frame().is_ok()));
 
         if !frame_ready && !deadline.0.is_finished() && !matches!(ordered_in, Ok(false)) {
+            continue;
+        }
+        if !handle_recovered && window_manager.screen_locked_fresh() {
+            deadline.0.reset();
             continue;
         }
         if let Ok(mut entity_commands) = commands.get_entity(entity) {

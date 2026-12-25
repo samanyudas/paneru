@@ -2466,6 +2466,10 @@ impl MockState {
             .returning(move || s.inner.force_read().os.screen_locked);
 
         let s = self.clone();
+        wm.expect_screen_locked_fresh()
+            .returning(move || s.inner.force_read().os.screen_locked);
+
+        let s = self.clone();
         wm.expect_accessibility_trusted()
             .returning(move || s.inner.force_read().os.accessibility_trusted);
 

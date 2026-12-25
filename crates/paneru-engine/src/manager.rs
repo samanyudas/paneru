@@ -171,6 +171,10 @@ pub trait WindowManagerApi: Send + Sync {
     /// Whether the screen is locked. While it is, every AX read from another
     /// process fails, so an AX answer is no evidence a window is gone.
     fn screen_locked(&self) -> bool;
+    /// Uncached screen-lock read that queries macOS directly and refreshes the
+    /// cache. Used before destructive window-removal decisions so a cached
+    /// `false` from before sleep cannot drop locked windows on wake.
+    fn screen_locked_fresh(&self) -> bool;
     /// Whether this process currently holds Accessibility permission.
     fn accessibility_trusted(&self) -> bool;
     /// The Dock as the Dock itself shows it, or `None` when it cannot be read,
@@ -539,6 +543,10 @@ impl WindowManagerApi for WindowManagerOS {
 
     fn screen_locked(&self) -> bool {
         cached_screen_is_locked()
+    }
+
+    fn screen_locked_fresh(&self) -> bool {
+        refresh_screen_is_locked()
     }
 
     fn accessibility_trusted(&self) -> bool {
@@ -1513,6 +1521,21 @@ fn cached_screen_is_locked_with(
     locked
 }
 
+fn refresh_screen_is_locked_with(
+    cache: &Mutex<Option<ScreenLockCacheEntry>>,
+    now: Instant,
+    query: impl FnOnce() -> bool,
+) -> bool {
+    let locked = query();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(ScreenLockCacheEntry {
+            locked,
+            checked_at: now,
+        });
+    }
+    locked
+}
+
 /// Cached `screen_is_locked` for the running engine, kept fresh by
 /// `WorkspaceObserver`'s lock/unlock notifications with a short fallback TTL.
 fn cached_screen_is_locked() -> bool {
@@ -1522,6 +1545,11 @@ fn cached_screen_is_locked() -> bool {
         SCREEN_LOCK_CACHE_TTL,
         screen_is_locked,
     )
+}
+
+/// Queries `screen_is_locked` directly and updates the cache.
+fn refresh_screen_is_locked() -> bool {
+    refresh_screen_is_locked_with(&SCREEN_LOCK_CACHE, Instant::now(), screen_is_locked)
 }
 
 /// Whether the login session's screen is locked. While it is, Accessibility
@@ -1583,6 +1611,33 @@ mod screen_lock_cache_tests {
             }
         ));
         assert_eq!(queries, 2);
+    }
+
+    #[test]
+    fn screen_lock_refresh_bypasses_and_updates_cached_entry() {
+        let cache = Mutex::new(None);
+        let t0 = Instant::now();
+
+        assert!(!cached_screen_is_locked_with(
+            &cache,
+            t0,
+            Duration::from_secs(2),
+            || false
+        ));
+
+        // Even within TTL (e.g. immediately after sleep when Instant paused),
+        // refresh queries macOS directly and overwrites the stale cached entry.
+        assert!(refresh_screen_is_locked_with(
+            &cache,
+            t0 + Duration::from_millis(500),
+            || true
+        ));
+        assert!(cached_screen_is_locked_with(
+            &cache,
+            t0 + Duration::from_millis(600),
+            Duration::from_secs(2),
+            || panic!("expected refreshed cache hit")
+        ));
     }
 }
 
