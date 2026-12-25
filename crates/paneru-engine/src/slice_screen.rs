@@ -116,15 +116,15 @@ static PREFLIGHT_CACHE: Mutex<PreflightCache> = Mutex::new(PreflightCache::new()
 
 /// Checks whether macOS allows screen capture, sharing a TTL-bounded cache
 /// between `SliceScreenOS` and `CoverScreenOS`.
-#[allow(
-    clippy::redundant_closure,
-    reason = "Rust 1.99 extern C-unwind fn does not implement FnOnce"
-)]
+fn query_screen_capture_access() -> bool {
+    CGPreflightScreenCaptureAccess()
+}
+
 pub(crate) fn preflight_screen_capture_access() -> bool {
     let mut cache = PREFLIGHT_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.check(Instant::now(), || CGPreflightScreenCaptureAccess())
+    cache.check(Instant::now(), query_screen_capture_access)
 }
 
 /// An immutable `SCShareableContent` snapshot shared across `SliceScreenOS`
