@@ -306,7 +306,8 @@ impl TryFrom<&Event> for LuaEvent {
             | E::SlicePhoto { .. }
             | E::CoverPhoto { .. }
             | E::SlicePress { .. }
-            | E::ScriptState { .. } => return Err(NotMarshallable),
+            | E::ScriptState { .. }
+            | E::CheatSheetHold { .. } => return Err(NotMarshallable),
         })
     }
 }
@@ -620,6 +621,17 @@ mod tests {
                 &lua,
                 &Event::Command {
                     command: crate::commands::Command::Lua(0),
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            event_to_lua(
+                &lua,
+                &Event::CheatSheetHold {
+                    visible: true,
+                    shift: false,
+                    command: false,
                 }
             )
             .is_none()

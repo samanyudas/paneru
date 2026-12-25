@@ -321,6 +321,14 @@ pub enum Event {
         request: ScriptStateRequest,
         respond_to: Reply,
     },
+
+    /// Emitted when holding Control+Option alone past the hold delay shows,
+    /// updates extra modifiers for, or hides the shortcut cheat sheet.
+    CheatSheetHold {
+        visible: bool,
+        shift: bool,
+        command: bool,
+    },
 }
 
 /// `EventSender` is a thin wrapper around a `std::sync::mpsc::Sender` for `Event`s.

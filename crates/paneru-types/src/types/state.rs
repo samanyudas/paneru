@@ -284,6 +284,13 @@ pub enum StateEvent {
     /// Display configuration changed. `display_id` is `null` for a global
     /// change Paneru cannot pin to one display.
     DisplayChanged { display_id: Option<u32> },
+    /// Emitted when holding Control+Option alone past the hold delay shows,
+    /// updates extra modifiers for, or hides the shortcut cheat sheet.
+    CheatSheetHold {
+        visible: bool,
+        shift: bool,
+        command: bool,
+    },
 }
 
 impl StateEvent {
@@ -362,6 +369,36 @@ mod tests {
             event,
             "clients must decode exactly what the daemon emits"
         );
+    }
+
+    #[test]
+    fn cheat_sheet_hold_round_trips_through_json_and_msgpack() {
+        for (visible, shift, command) in [
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+            (true, true, true),
+            (false, false, false),
+        ] {
+            let event = StateEvent::CheatSheetHold {
+                visible,
+                shift,
+                command,
+            };
+
+            let json = event.to_json().unwrap();
+            assert_eq!(json["event"], "cheat_sheet_hold");
+            assert_eq!(json["visible"], visible);
+            assert_eq!(json["shift"], shift);
+            assert_eq!(json["command"], command);
+
+            let bytes = MessagePack.encode(&event).unwrap();
+            assert_eq!(
+                MessagePack.decode::<StateEvent>(&bytes).unwrap(),
+                event,
+                "CheatSheetHold must round-trip cleanly over MessagePack"
+            );
+        }
     }
 
     /// A daemon from before `role`/`subrole` existed omits them; a newer client

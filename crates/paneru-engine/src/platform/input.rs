@@ -5,7 +5,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSEvent, NSEventType};
 use objc2_core_foundation::{
-    CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes,
+    CFAbsoluteTimeGetCurrent, CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopTimer,
+    CFRunLoopTimerContext, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation, CGEventTapOptions,
@@ -71,10 +72,12 @@ const VERTICAL_GESTURE_SCROLL_SUPPRESS: Duration = Duration::from_millis(1200);
 /// scroll events before allowing a fresh two-finger scroll through.
 const POST_SWIPE_SCROLL_GRACE: Duration = Duration::from_millis(120);
 
+mod cheat_sheet_hold;
 mod swipe;
 #[cfg(test)]
 mod tests;
 
+use self::cheat_sheet_hold::{CHEAT_SHEET_HOLD_DELAY, CheatSheetHoldTracker, HoldAction};
 use self::swipe::{SwipeAccumulator, SwipeMovement, SwipeSample, SwipeSampleOutcome, Touch};
 #[cfg(test)]
 use self::swipe::{SwipeAxis, SwipeState, physical_swipe_distance_cm};
@@ -171,6 +174,61 @@ impl Drop for EventTap {
     }
 }
 
+struct CheatSheetHoldTimer {
+    timer: CFRetained<CFRunLoopTimer>,
+}
+
+impl CheatSheetHoldTimer {
+    /// Schedules a one-shot timer on the main run loop.
+    ///
+    /// # Safety
+    ///
+    /// `handler` must stay pinned and alive until this `CheatSheetHoldTimer` is
+    /// dropped (which removes and invalidates the timer).
+    unsafe fn schedule(delay: Duration, handler: NonNull<InputHandler>) -> Option<Self> {
+        let main_loop = CFRunLoop::main()?;
+        let mut context = CFRunLoopTimerContext {
+            version: 0,
+            info: handler.as_ptr().cast(),
+            retain: None,
+            release: None,
+            copyDescription: None,
+        };
+        let fire_date = CFAbsoluteTimeGetCurrent() + delay.as_secs_f64();
+        // SAFETY: `context` is copied by `CFRunLoopTimerCreate`, the caller keeps
+        // `handler` pinned and alive until this `CheatSheetHoldTimer` drops, and
+        // `InputHandler::cheat_sheet_hold_timer_callback` matches `CFRunLoopTimerCallBack`.
+        let timer = unsafe {
+            CFRunLoopTimer::new(
+                None,
+                fire_date,
+                0.0,
+                0,
+                0,
+                Some(InputHandler::cheat_sheet_hold_timer_callback),
+                &raw mut context,
+            )
+        }?;
+        // SAFETY: `kCFRunLoopCommonModes` is an immutable Core Foundation constant.
+        CFRunLoop::add_timer(&main_loop, Some(&timer), unsafe { kCFRunLoopCommonModes });
+        Some(Self { timer })
+    }
+}
+
+impl Drop for CheatSheetHoldTimer {
+    fn drop(&mut self) {
+        if let Some(main_loop) = CFRunLoop::main() {
+            // SAFETY: `kCFRunLoopCommonModes` is an immutable Core Foundation constant.
+            CFRunLoop::remove_timer(&main_loop, Some(&self.timer), unsafe {
+                kCFRunLoopCommonModes
+            });
+        }
+        if self.timer.is_valid() {
+            CFRunLoopTimer::invalidate(&self.timer);
+        }
+    }
+}
+
 /// Maps a native `CGEvent` timestamp (Mach ticks for physical HID devices or
 /// nanoseconds for software-posted events, normalized via `slice_tap::made_at`)
 /// directly onto Rust's monotonic `Instant` clock via `slice_tap::uptime()`.
@@ -217,6 +275,13 @@ pub(super) struct InputHandler {
     slice_tap: SliceTap,
     /// Tracks finger motion since the last swipe sent to the ECS.
     swipe_accumulator: SwipeAccumulator<Retained<AnyObject>>,
+    /// Tracks clean Control+Option holds for the shortcut cheat sheet.
+    cheat_sheet_hold: CheatSheetHoldTracker,
+    /// Active one-shot hold timer while waiting for the 500 ms hold delay.
+    cheat_sheet_hold_timer: Option<CheatSheetHoldTimer>,
+    /// Stable pointer to this pinned handler while taps are installed, shared
+    /// with tap and one-shot timer callbacks.
+    pinned_self: Option<NonNull<InputHandler>>,
     taps: Option<[EventTap; 2]>,
     /// Timestamp of the last swipe gesture event. Scroll wheel events
     /// are suppressed for a short window after this to prevent the OS from
@@ -254,6 +319,9 @@ impl InputHandler {
             config,
             slice_tap: SliceTap::default(),
             swipe_accumulator: SwipeAccumulator::default(),
+            cheat_sheet_hold: CheatSheetHoldTracker::default(),
+            cheat_sheet_hold_timer: None,
+            pinned_self: None,
             taps: None,
             last_swipe_time: None,
             last_window_scroll: None,
@@ -301,7 +369,8 @@ impl InputHandler {
             | (1 << CGEventType::RightMouseDragged.0)
             | (1 << CGEventType::ScrollWheel.0)
             | (1 << NSEventType::Gesture.0)
-            | (1 << CGEventType::KeyDown.0);
+            | (1 << CGEventType::KeyDown.0)
+            | (1 << CGEventType::FlagsChanged.0);
 
         let this = NonNull::from(&mut *self);
         // AppleScript posts keys after HID. Handled HID keys are swallowed,
@@ -318,6 +387,7 @@ impl InputHandler {
             ]
         };
 
+        self.pinned_self = Some(this);
         for tap in self.taps.insert(taps) {
             // SAFETY: `kCFRunLoopCommonModes` is an immutable Core Foundation constant.
             CFRunLoop::add_source(&main_loop, Some(&tap.source), unsafe {
@@ -331,11 +401,125 @@ impl InputHandler {
         self.slice_tap.reset();
         double_click_tap::reset();
         self.clear_swipe_on_tap_reset();
+        self.reset_cheat_sheet_hold();
     }
 
     fn uninstall_tap(&mut self) {
         self.reset_tap_state();
         self.taps = None;
+        self.pinned_self = None;
+    }
+
+    unsafe extern "C-unwind" fn cheat_sheet_hold_timer_callback(
+        timer: *mut CFRunLoopTimer,
+        info: *mut c_void,
+    ) {
+        let Some(this) = NonNull::new(info).map(|this| {
+            // SAFETY: `info` points to the pinned `InputHandler` passed to
+            // `CheatSheetHoldTimer::schedule`, valid until `CheatSheetHoldTimer`
+            // drops (which removes and invalidates the timer) and accessed
+            // exclusively on the main run loop.
+            unsafe { this.cast::<InputHandler>().as_mut() }
+        }) else {
+            error!("Zero passed to cheat sheet hold timer callback.");
+            return;
+        };
+        this.on_cheat_sheet_hold_timer(timer);
+    }
+
+    fn on_cheat_sheet_hold_timer(&mut self, timer: *mut CFRunLoopTimer) {
+        let matches_armed = self
+            .cheat_sheet_hold_timer
+            .as_ref()
+            .is_some_and(|armed| std::ptr::eq(CFRetained::as_ptr(&armed.timer).as_ptr(), timer));
+        if !matches_armed {
+            return;
+        }
+        self.cheat_sheet_hold_timer = None;
+        let action = self.cheat_sheet_hold.on_timer_fired();
+        self.apply_cheat_sheet_hold_action(action);
+    }
+
+    fn arm_cheat_sheet_hold_timer(&mut self) {
+        self.cheat_sheet_hold_timer = None;
+        let Some(this) = self.pinned_self else {
+            let _ = self.cheat_sheet_hold.on_reset();
+            return;
+        };
+        // SAFETY: `this` is the pinned `InputHandler` installed in `install_tap`,
+        // kept alive until `uninstall_tap` / `Drop` drops `self.cheat_sheet_hold_timer`.
+        if let Some(timer) = unsafe { CheatSheetHoldTimer::schedule(CHEAT_SHEET_HOLD_DELAY, this) }
+        {
+            self.cheat_sheet_hold_timer = Some(timer);
+        } else {
+            warn!("unable to schedule cheat sheet hold timer");
+            let _ = self.cheat_sheet_hold.on_reset();
+        }
+    }
+
+    fn send_cheat_sheet_hold(&mut self, visible: bool, shift: bool, command: bool) {
+        let Some(events) = &self.events else {
+            return;
+        };
+        if let Err(err) = events.send(Event::CheatSheetHold {
+            visible,
+            shift,
+            command,
+        }) {
+            error!("error sending cheat sheet hold event: {err}");
+            self.events = None;
+            self.cheat_sheet_hold_timer = None;
+            let _ = self.cheat_sheet_hold.on_reset();
+        }
+    }
+
+    fn apply_cheat_sheet_hold_action(&mut self, action: HoldAction) {
+        match action {
+            HoldAction::None => {}
+            HoldAction::ArmTimer => self.arm_cheat_sheet_hold_timer(),
+            HoldAction::CancelTimer => {
+                self.cheat_sheet_hold_timer = None;
+            }
+            HoldAction::Emit {
+                visible,
+                shift,
+                command,
+            } => {
+                self.send_cheat_sheet_hold(visible, shift, command);
+            }
+        }
+    }
+
+    fn handle_flags_changed(&mut self, flags: CGEventFlags) {
+        if self.events.is_none() {
+            self.reset_cheat_sheet_hold();
+            return;
+        }
+        let action = self
+            .cheat_sheet_hold
+            .on_flags_changed(get_binding_modifiers(flags));
+        self.apply_cheat_sheet_hold_action(action);
+    }
+
+    fn interrupt_cheat_sheet_hold(&mut self, flags: CGEventFlags) {
+        let action = self
+            .cheat_sheet_hold
+            .on_interrupt(get_binding_modifiers(flags));
+        self.apply_cheat_sheet_hold_action(action);
+    }
+
+    fn handle_key_down(&mut self, event: &CGEvent, flags: CGEventFlags) -> bool {
+        self.interrupt_cheat_sheet_hold(flags);
+        let keycode = CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode);
+        let repeat =
+            CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventAutorepeat) != 0;
+        self.handle_keypress(keycode, flags, repeat)
+    }
+
+    fn reset_cheat_sheet_hold(&mut self) {
+        self.cheat_sheet_hold_timer = None;
+        let action = self.cheat_sheet_hold.on_reset();
+        self.apply_cheat_sheet_hold_action(action);
     }
 
     /// Releases the event taps without sending another exit event, used when
@@ -515,8 +699,22 @@ impl InputHandler {
             return false;
         }
 
+        if event_type == CGEventType::FlagsChanged {
+            self.handle_flags_changed(CGEvent::flags(Some(event)));
+            return false;
+        }
+
         if double_click_tap::is_replayed(event) {
             return false;
+        }
+
+        let flags = CGEvent::flags(Some(event));
+        if matches!(
+            event_type,
+            CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::ScrollWheel
+        ) && !slice_tap::is_posted(event)
+        {
+            self.interrupt_cheat_sheet_hold(flags);
         }
 
         if let Some(mouse) = Mouse::of(event_type)
@@ -535,7 +733,6 @@ impl InputHandler {
             double_click_tap::TapAction::HoldForEngine(token) => Some(token),
         };
 
-        let flags = CGEvent::flags(Some(event));
         let modifiers = get_modifiers(flags);
 
         let result = match event_type {
@@ -558,15 +755,11 @@ impl InputHandler {
                     hold,
                 })
             }
-            CGEventType::LeftMouseUp | CGEventType::RightMouseUp => {
-                let point = CGEvent::location(Some(event));
-                let button = mouse_button(event_type);
-                events.send(Event::MouseUp {
-                    point,
-                    modifiers,
-                    button,
-                })
-            }
+            CGEventType::LeftMouseUp | CGEventType::RightMouseUp => events.send(Event::MouseUp {
+                point: CGEvent::location(Some(event)),
+                modifiers,
+                button: mouse_button(event_type),
+            }),
             CGEventType::LeftMouseDragged | CGEventType::RightMouseDragged => {
                 let (point, delta_y, timestamp) = read_motion_fields(event);
                 events.send(Event::MouseDragged {
@@ -586,30 +779,17 @@ impl InputHandler {
                     modifiers,
                 })
             }
-            CGEventType::KeyDown => {
-                let keycode =
-                    CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode);
-                let repeat = CGEvent::integer_value_field(
-                    Some(event),
-                    CGEventField::KeyboardEventAutorepeat,
-                ) != 0;
-                // handle_keypress can intercept the event, so it may return true.
-                return self.handle_keypress(keycode, flags, repeat);
-            }
-            CGEventType::ScrollWheel => {
-                return self.handle_scroll_wheel(event);
-            }
-            // Returns directly: handle_swipe returns bool (intercept flag)
-            // rather than Result like the other arms.
-            _ => {
-                return self.handle_swipe(event);
-            }
+            // KeyDown, ScrollWheel, and swipe return their own intercept flag directly.
+            CGEventType::KeyDown => return self.handle_key_down(event, flags),
+            CGEventType::ScrollWheel => return self.handle_scroll_wheel(event),
+            _ => return self.handle_swipe(event, flags),
         };
         if let Err(err) = result {
             error!("error sending event: {err}");
             // The socket is dead, so no use trying to send to it.
             // Trigger cleanup destructor, unregistering the handler.
             self.events = None;
+            self.reset_cheat_sheet_hold();
         }
         // Intercept only when the title-bar double-click gate is holding this
         // press for `maximize::double_click_toggle`; otherwise fall through.
@@ -764,10 +944,30 @@ impl InputHandler {
         was_active
     }
 
+    fn has_active_gesture_touch(event: &CGEvent) -> bool {
+        const NS_EVENT_PHASE_ENDED: usize = 1 << 3; // 8
+        const NS_EVENT_PHASE_CANCELLED: usize = 1 << 4; // 16
+
+        objc2::rc::autoreleasepool(|_| {
+            let Some(ns_event) = NSEvent::eventWithCGEvent(event) else {
+                return false;
+            };
+            if ns_event.r#type() != NSEventType::Gesture {
+                return false;
+            }
+            let phase = ns_event.phase();
+            if phase.0 & (NS_EVENT_PHASE_ENDED | NS_EVENT_PHASE_CANCELLED) != 0 {
+                return false;
+            }
+            let touch_batch = Touch::sample(&ns_event.allTouches());
+            !touch_batch.active.is_empty()
+        })
+    }
+
     /// Handles swipe gesture events. Routes to horizontal `Swipe` or vertical
     /// `VerticalSwipe` based on coordinated multi-finger arming. Returns true
     /// to intercept the event once the gesture has committed.
-    fn handle_swipe(&mut self, event: &CGEvent) -> bool {
+    fn handle_swipe(&mut self, event: &CGEvent, flags: CGEventFlags) -> bool {
         const NS_EVENT_PHASE_ENDED: usize = 1 << 3; // 8
         const NS_EVENT_PHASE_CANCELLED: usize = 1 << 4; // 16
 
@@ -776,6 +976,12 @@ impl InputHandler {
             // No valid gesture is configured, so cancel any stale active swipe
             // and leave native macOS gestures alone.
             self.cancel_disabled_swipe(now);
+            let modifiers = get_binding_modifiers(flags);
+            if self.cheat_sheet_hold.should_interrupt_for(modifiers)
+                && Self::has_active_gesture_touch(event)
+            {
+                self.interrupt_cheat_sheet_hold(flags);
+            }
             return false;
         };
         if !self
@@ -813,6 +1019,9 @@ impl InputHandler {
             // ended) is NOT an empty intermediate frame and must end the swipe.
             if touch_batch.raw_count == 0 {
                 return false;
+            }
+            if !touch_batch.active.is_empty() {
+                self.interrupt_cheat_sheet_hold(flags);
             }
 
             if touch_batch.active.len() < configured_fingers {
