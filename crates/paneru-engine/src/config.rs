@@ -1015,14 +1015,22 @@ impl Default for Config {
     }
 }
 
-impl TryFrom<&str> for Config {
-    type Error = crate::errors::Error;
+impl std::str::FromStr for Config {
+    type Err = crate::errors::Error;
 
-    fn try_from(input: &str) -> std::result::Result<Self, Self::Error> {
+    fn from_str(input: &str) -> std::result::Result<Self, Self::Err> {
         Ok(Config {
             inner: Arc::new(ArcSwap::from_pointee(InnerConfig::new(input)?)),
             reload_generation: Arc::new(AtomicU64::new(0)),
         })
+    }
+}
+
+impl TryFrom<&str> for Config {
+    type Error = crate::errors::Error;
+
+    fn try_from(input: &str) -> std::result::Result<Self, Self::Error> {
+        input.parse()
     }
 }
 
