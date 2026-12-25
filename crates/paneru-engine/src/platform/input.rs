@@ -9,8 +9,8 @@ use objc2_core_foundation::{
     CFRunLoopTimerContext, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventTapLocation, CGEventTapOptions,
-    CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventSource, CGEventSourceStateID,
+    CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 use scopeguard::ScopeGuard;
 use std::ffi::c_void;
@@ -367,6 +367,7 @@ impl InputHandler {
             | (1 << CGEventType::RightMouseDown.0)
             | (1 << CGEventType::RightMouseUp.0)
             | (1 << CGEventType::RightMouseDragged.0)
+            | (1 << CGEventType::OtherMouseDown.0)
             | (1 << CGEventType::ScrollWheel.0)
             | (1 << NSEventType::Gesture.0)
             | (1 << CGEventType::KeyDown.0)
@@ -436,7 +437,14 @@ impl InputHandler {
             return;
         }
         self.cheat_sheet_hold_timer = None;
-        let action = self.cheat_sheet_hold.on_timer_fired();
+        let live_mods = get_binding_modifiers(CGEventSource::flags_state(
+            CGEventSourceStateID::HIDSystemState,
+        ));
+        let action = if CheatSheetHoldTracker::is_exact_ctrl_alt(live_mods) {
+            self.cheat_sheet_hold.on_timer_fired()
+        } else {
+            self.cheat_sheet_hold.on_flags_changed(live_mods)
+        };
         self.apply_cheat_sheet_hold_action(action);
     }
 
@@ -704,16 +712,17 @@ impl InputHandler {
             return false;
         }
 
+        if event_type == CGEventType::OtherMouseDown {
+            self.interrupt_cheat_sheet_hold(CGEvent::flags(Some(event)));
+            return false;
+        }
+
         if double_click_tap::is_replayed(event) {
             return false;
         }
 
         let flags = CGEvent::flags(Some(event));
-        if matches!(
-            event_type,
-            CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::ScrollWheel
-        ) && !slice_tap::is_posted(event)
-        {
+        if should_interrupt_hold_on_pointer(event_type, event) {
             self.interrupt_cheat_sheet_hold(flags);
         }
 
@@ -944,26 +953,6 @@ impl InputHandler {
         was_active
     }
 
-    fn has_active_gesture_touch(event: &CGEvent) -> bool {
-        const NS_EVENT_PHASE_ENDED: usize = 1 << 3; // 8
-        const NS_EVENT_PHASE_CANCELLED: usize = 1 << 4; // 16
-
-        objc2::rc::autoreleasepool(|_| {
-            let Some(ns_event) = NSEvent::eventWithCGEvent(event) else {
-                return false;
-            };
-            if ns_event.r#type() != NSEventType::Gesture {
-                return false;
-            }
-            let phase = ns_event.phase();
-            if phase.0 & (NS_EVENT_PHASE_ENDED | NS_EVENT_PHASE_CANCELLED) != 0 {
-                return false;
-            }
-            let touch_batch = Touch::sample(&ns_event.allTouches());
-            !touch_batch.active.is_empty()
-        })
-    }
-
     /// Handles swipe gesture events. Routes to horizontal `Swipe` or vertical
     /// `VerticalSwipe` based on coordinated multi-finger arming. Returns true
     /// to intercept the event once the gesture has committed.
@@ -976,12 +965,6 @@ impl InputHandler {
             // No valid gesture is configured, so cancel any stale active swipe
             // and leave native macOS gestures alone.
             self.cancel_disabled_swipe(now);
-            let modifiers = get_binding_modifiers(flags);
-            if self.cheat_sheet_hold.should_interrupt_for(modifiers)
-                && Self::has_active_gesture_touch(event)
-            {
-                self.interrupt_cheat_sheet_hold(flags);
-            }
             return false;
         };
         if !self
@@ -1020,14 +1003,16 @@ impl InputHandler {
             if touch_batch.raw_count == 0 {
                 return false;
             }
-            if !touch_batch.active.is_empty() {
-                self.interrupt_cheat_sheet_hold(flags);
-            }
 
             if touch_batch.active.len() < configured_fingers {
                 let was_active = self.finish_active_swipe(now);
                 return was_active && touch_batch.any_lifted;
             }
+
+            // Interrupt only for configured multi-finger gestures; two-finger
+            // scrolls are already covered by `ScrollWheel`, and a single
+            // resting/moving finger must not cancel a Control+Option hold.
+            self.interrupt_cheat_sheet_hold(flags);
 
             let any_began = touch_batch.active.iter().any(|finger| finger.began);
             let any_lifted = touch_batch.any_lifted;
@@ -1212,6 +1197,24 @@ impl InputHandler {
                     .ok()
             })
             .is_some()
+    }
+}
+
+/// Whether a pointer or scroll event should interrupt an active Control+Option
+/// hold. Coasting momentum scroll ticks (`momentum_phase != 0`) and synthetic
+/// slice-tap replays are excluded so inertia after a scroll does not cancel a
+/// fresh hold.
+fn should_interrupt_hold_on_pointer(event_type: CGEventType, event: &CGEvent) -> bool {
+    match event_type {
+        CGEventType::LeftMouseDown | CGEventType::RightMouseDown => !slice_tap::is_posted(event),
+        CGEventType::ScrollWheel => {
+            !slice_tap::is_posted(event)
+                && CGEvent::integer_value_field(
+                    Some(event),
+                    CGEventField::ScrollWheelEventMomentumPhase,
+                ) == 0
+        }
+        _ => false,
     }
 }
 

@@ -10,6 +10,11 @@ pub(super) const CHEAT_SHEET_HOLD_DELAY: Duration = Duration::from_millis(500);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct CheatSheetHoldTracker {
     state: State,
+    /// Last Control/Option state observed from `FlagsChanged`, used in `Idle`
+    /// so synthetic interrupts carrying modifier flags cannot strand the
+    /// tracker when no physical modifier is held.
+    last_ctrl: bool,
+    last_alt: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,17 +43,13 @@ pub(super) enum HoldAction {
 }
 
 impl CheatSheetHoldTracker {
-    /// Whether an interrupt carrying `modifiers` can change state or emit an
-    /// action, allowing callers to skip expensive inspection when idle.
+    /// Whether `modifiers` holds Control+Option with neither Shift nor Command.
     #[must_use]
-    pub(super) fn should_interrupt_for(self, modifiers: Modifiers) -> bool {
-        let ctrl = modifiers.intersects(Modifiers::CTRL);
-        let alt = modifiers.intersects(Modifiers::ALT);
-        match self.state {
-            State::Idle => ctrl || alt,
-            State::Pending | State::Visible { .. } => true,
-            State::CancelledUntilRelease => false,
-        }
+    pub(super) fn is_exact_ctrl_alt(modifiers: Modifiers) -> bool {
+        modifiers.intersects(Modifiers::CTRL)
+            && modifiers.intersects(Modifiers::ALT)
+            && !modifiers.intersects(Modifiers::SHIFT)
+            && !modifiers.intersects(Modifiers::CMD)
     }
 
     /// Processes a modifier-flag change.
@@ -58,6 +59,8 @@ impl CheatSheetHoldTracker {
         let alt = modifiers.intersects(Modifiers::ALT);
         let shift = modifiers.intersects(Modifiers::SHIFT);
         let cmd = modifiers.intersects(Modifiers::CMD);
+        self.last_ctrl = ctrl;
+        self.last_alt = alt;
 
         match self.state {
             State::Idle => {
@@ -152,7 +155,7 @@ impl CheatSheetHoldTracker {
 
         match self.state {
             State::Idle => {
-                if ctrl || alt {
+                if self.last_ctrl || self.last_alt {
                     self.state = State::CancelledUntilRelease;
                 }
                 HoldAction::None
@@ -176,6 +179,8 @@ impl CheatSheetHoldTracker {
     /// Resets tracker state on tap disable, re-arm, or teardown.
     #[must_use]
     pub(super) fn on_reset(&mut self) -> HoldAction {
+        self.last_ctrl = false;
+        self.last_alt = false;
         let prev = std::mem::replace(&mut self.state, State::Idle);
         match prev {
             State::Pending => HoldAction::CancelTimer,

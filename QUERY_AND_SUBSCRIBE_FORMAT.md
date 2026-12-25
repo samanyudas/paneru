@@ -225,6 +225,14 @@ Emitted when display configuration changes. `display_id` can be `null` when the
 event is a global display-change notification and Paneru cannot resolve an
 active display id.
 
+```json
+{"event":"cheat_sheet_hold","visible":true,"shift":false,"command":false}
+```
+
+Emitted when holding Control+Option alone past the 500 ms hold delay shows,
+updates extra modifiers (`shift`, `command`) for, or hides the shortcut cheat
+sheet.
+
 ## Virtual Workspace Commands
 
 Absolute virtual workspace selection is addressed as a window command:
