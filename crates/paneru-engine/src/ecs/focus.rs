@@ -1258,6 +1258,8 @@ impl WindowDimState {
 #[derive(SystemParam)]
 struct DimmingEnv<'w, 's> {
     events: MessageReader<'w, 's, Event>,
+    focused_added: Query<'w, 's, (), Added<FocusedMarker>>,
+    focused_removed: RemovedComponents<'w, 's, FocusedMarker>,
     confirmed_focus: Option<Res<'w, ConfirmedTrackedFocus>>,
     unconfirmed_fallback: Option<ResMut<'w, UnconfirmedFallbackFocus>>,
     window_manager: Res<'w, WindowManager>,
@@ -1378,6 +1380,7 @@ fn step_window_brightness(
 fn update_dim_focus_tracking(
     windows: &Query<(&Window, Option<&Unmanaged>, Has<FocusedMarker>)>,
     env: &mut DimmingEnv,
+    focus_events: &[WinID],
 ) -> (Option<WinID>, bool) {
     env.live_ids.clear();
     env.live_ids
@@ -1402,10 +1405,8 @@ fn update_dim_focus_tracking(
             .retain(|id, _| live_ids.contains(id) || state.extra_applied.contains_key(id));
     }
 
-    for event in env.events.read() {
-        if let Event::WindowFocused { window_id } = *event
-            && !env.live_ids.contains(&window_id)
-        {
+    for &window_id in focus_events {
+        if !env.live_ids.contains(&window_id) {
             env.state.untracked_focused = Some(window_id);
         }
     }
@@ -1506,7 +1507,37 @@ fn sync_window_dimming(
     });
     let step = env.animation_step.as_deref().copied().unwrap_or_default();
 
-    let (focused_id, focus_changed) = update_dim_focus_tracking(&windows, &mut env);
+    let mut focus_events = Vec::new();
+    for event in env.events.read() {
+        if let Event::WindowFocused { window_id } = *event {
+            focus_events.push(window_id);
+        }
+    }
+    let focus_marker_changed =
+        !env.focused_added.is_empty() || env.focused_removed.read().next().is_some();
+
+    let dimming_clean_and_off = active_ratio.is_none()
+        && env.state.did_startup_reset
+        && env.state.applied.is_empty()
+        && env.state.extra_applied.is_empty()
+        && env.state.fades.is_empty();
+
+    if dimming_clean_and_off {
+        let confirmed_gen = env.confirmed_focus.as_deref().map_or(0, |c| c.0);
+        let has_fallback = env
+            .unconfirmed_fallback
+            .as_deref()
+            .is_some_and(|f| f.0.is_some());
+        if focus_events.is_empty()
+            && !focus_marker_changed
+            && confirmed_gen == env.state.last_confirmed_generation
+            && !has_fallback
+        {
+            return;
+        }
+    }
+
+    let (focused_id, focus_changed) = update_dim_focus_tracking(&windows, &mut env, &focus_events);
 
     if !env.state.did_startup_reset {
         env.state.did_startup_reset = true;

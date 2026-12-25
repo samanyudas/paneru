@@ -217,28 +217,45 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+fn is_client_subcmd(subcmd: &SubCmd) -> bool {
+    matches!(
+        subcmd,
+        SubCmd::ShowMenu
+            | SubCmd::SendCmd { .. }
+            | SubCmd::Query { .. }
+            | SubCmd::Subscribe { .. }
+            | SubCmd::State { .. }
+    )
+}
+
 fn run_main() -> Result<std::process::ExitCode> {
     if std::env::args().nth(1).as_deref() == Some("miri-ax-probe") {
         miri_ax_probe::run()?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
-    tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-        .with(
-            fmt::layer()
-                .with_level(true)
-                .with_line_number(true)
-                .with_file(true)
-                .with_target(true)
-                .with_thread_ids(false)
-                .with_writer(std::io::stderr)
-                .compact(),
-        )
-        .init();
+
+    let subcmd = Paneru::parse().subcmd.unwrap_or_default();
+
+    // Pure client subcommands emit JSON or send one Mach message and exit;
+    // skip tracing subscriber initialization unless RUST_LOG is requested.
+    if !is_client_subcmd(&subcmd) || std::env::var_os("RUST_LOG").is_some() {
+        tracing_subscriber::registry()
+            .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+            .with(
+                fmt::layer()
+                    .with_level(true)
+                    .with_line_number(true)
+                    .with_file(true)
+                    .with_target(true)
+                    .with_thread_ids(false)
+                    .with_writer(std::io::stderr)
+                    .compact(),
+            )
+            .init();
+    }
 
     let service = || service::Service::try_new(service::ID);
 
-    let subcmd = Paneru::parse().subcmd.unwrap_or_default();
     maybe_warn_deprecated_options_for_service(&subcmd);
 
     match subcmd {

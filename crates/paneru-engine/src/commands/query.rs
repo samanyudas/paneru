@@ -1,12 +1,13 @@
 use bevy::app::{App, PostUpdate, PreUpdate};
 use bevy::ecs::entity::Entity;
 use bevy::ecs::message::MessageReader;
-use bevy::ecs::query::Added;
+use bevy::ecs::query::{Added, Or, With};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs;
 use bevy::ecs::system::{Query, Res, ResMut};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::warn;
 
 use super::{Command, Operation};
@@ -15,10 +16,17 @@ use crate::ecs::state::{
     PaneruActiveState, PaneruQueryState, PaneruVirtualWorkspaceState, PaneruWindowState,
     QueryStateParams, StateEvent,
 };
-use crate::ecs::{ActiveWorkspaceMarker, FocusedMarker, Unmanaged};
+use crate::ecs::{
+    ActiveWorkspaceMarker, FocusedMarker, RepositionMarker, ResizeMarker, Scrolling, Unmanaged,
+};
 use crate::events::Event;
 use crate::platform::WinID;
 use crate::types::wire::{self, Response};
+
+/// Minimum spacing between geometry-only `OnScreenChanged` broadcasts while
+/// windows are actively animating or scrolling. First motion broadcasts at
+/// 0 ms, and the final settled frame flushes as soon as motion ends.
+const ON_SCREEN_MOTION_COALESCE: Duration = Duration::from_millis(80);
 
 #[derive(Default, Resource)]
 struct StateSubscribers {
@@ -32,6 +40,8 @@ struct StateBroadcastCache {
     virtual_workspaces: Option<Vec<PaneruVirtualWorkspaceState>>,
     on_screen: Option<Vec<PaneruWindowState>>,
     titles: BTreeMap<WinID, String>,
+    last_on_screen_sent: Option<Instant>,
+    pending_on_screen_flush: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -177,6 +187,41 @@ impl StateBroadcastIntent {
     fn is_empty(&self) -> bool {
         !self.requires_state() && self.title_changes.is_empty() && self.display_changes.is_empty()
     }
+
+    fn is_on_screen_only(&self) -> bool {
+        self.on_screen_changed
+            && !self.signals.virtual_workspace_changed
+            && !self.signals.windows_changed
+            && !self.signals.window_focused
+            && !self.active_display_changed
+            && self.title_changes.is_empty()
+            && self.display_changes.is_empty()
+    }
+}
+
+/// Decides whether a geometry-only `OnScreenChanged` broadcast can wait while
+/// windows are still in motion, and promotes any deferred flush once the
+/// cooldown expires or motion settles.
+fn apply_on_screen_motion_coalesce(
+    intent: &mut StateBroadcastIntent,
+    cache: &mut StateBroadcastCache,
+    moving: bool,
+    now: Instant,
+) -> bool {
+    let cooldown_elapsed = cache
+        .last_on_screen_sent
+        .is_none_or(|last| now.saturating_duration_since(last) >= ON_SCREEN_MOTION_COALESCE);
+
+    if cache.pending_on_screen_flush && (!moving || cooldown_elapsed) {
+        intent.on_screen_changed = true;
+    }
+
+    if intent.is_on_screen_only() && moving && !cooldown_elapsed {
+        cache.pending_on_screen_flush = true;
+        return true;
+    }
+
+    false
 }
 
 pub(super) fn register_query_commands(app: &mut App) {
@@ -346,12 +391,16 @@ fn collect_state_broadcast_events_for_intent(
     outgoing
 }
 
+type ActiveMotion<'w, 's> =
+    Query<'w, 's, (), Or<(With<RepositionMarker>, With<ResizeMarker>, With<Scrolling>)>>;
+
 fn state_event_broadcast_handler(
     mut messages: MessageReader<Event>,
     mut subscribers: ResMut<StateSubscribers>,
     mut cache: ResMut<StateBroadcastCache>,
     focused_changes: Query<Entity, Added<FocusedMarker>>,
     active_workspace_changes: Query<Entity, Added<ActiveWorkspaceMarker>>,
+    active_motion: ActiveMotion,
     state: QueryStateParams,
 ) {
     let events = messages.read().collect::<Vec<_>>();
@@ -374,7 +423,12 @@ fn state_event_broadcast_handler(
         }),
         window_focused: !focused_changes.is_empty(),
     };
-    let intent = StateBroadcastIntent::from_events(events, signals);
+    let mut intent = StateBroadcastIntent::from_events(events, signals);
+    let now = Instant::now();
+    let moving = !active_motion.is_empty();
+    if apply_on_screen_motion_coalesce(&mut intent, &mut cache, moving, now) {
+        return;
+    }
     if intent.is_empty() {
         return;
     }
@@ -391,6 +445,16 @@ fn state_event_broadcast_handler(
                 .and_then(|(window, _)| window.title().ok())
         },
     );
+
+    if intent.on_screen_changed {
+        cache.pending_on_screen_flush = false;
+        if outgoing
+            .iter()
+            .any(|event| matches!(event, StateEvent::OnScreenChanged { .. }))
+        {
+            cache.last_on_screen_sent = Some(now);
+        }
+    }
 
     if outgoing.is_empty() {
         return;
@@ -729,5 +793,61 @@ mod tests {
             assert!(stack_intent.signals.windows_changed);
             assert!(stack_intent.on_screen_changed);
         }
+    }
+
+    #[test]
+    fn test_on_screen_motion_coalesce_emits_first_defers_mid_motion_and_flushes_on_settle() {
+        let mut cache = StateBroadcastCache::default();
+        let t0 = Instant::now();
+
+        // First move during active motion runs immediately (0 ms peek latency).
+        let mut first = StateBroadcastIntent {
+            on_screen_changed: true,
+            ..StateBroadcastIntent::default()
+        };
+        assert!(!apply_on_screen_motion_coalesce(
+            &mut first, &mut cache, true, t0
+        ));
+        cache.last_on_screen_sent = Some(t0);
+
+        // Subsequent geometry-only move within coalesce window is deferred.
+        let mut mid = StateBroadcastIntent {
+            on_screen_changed: true,
+            ..StateBroadcastIntent::default()
+        };
+        assert!(apply_on_screen_motion_coalesce(
+            &mut mid,
+            &mut cache,
+            true,
+            t0 + Duration::from_millis(16),
+        ));
+        assert!(cache.pending_on_screen_flush);
+
+        // Focus event during cooldown is never suppressed.
+        let mut focus = StateBroadcastIntent {
+            signals: StateBroadcastSignals {
+                window_focused: true,
+                ..StateBroadcastSignals::default()
+            },
+            on_screen_changed: true,
+            ..StateBroadcastIntent::default()
+        };
+        assert!(!apply_on_screen_motion_coalesce(
+            &mut focus,
+            &mut cache,
+            true,
+            t0 + Duration::from_millis(24),
+        ));
+
+        // Once motion settles, pending flush promotes an empty intent immediately.
+        cache.pending_on_screen_flush = true;
+        let mut settled = StateBroadcastIntent::default();
+        assert!(!apply_on_screen_motion_coalesce(
+            &mut settled,
+            &mut cache,
+            false,
+            t0 + Duration::from_millis(32),
+        ));
+        assert!(settled.on_screen_changed);
     }
 }

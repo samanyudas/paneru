@@ -149,12 +149,17 @@ pub enum ClientCommand {
     Subscribe,
 }
 
-/// Renders a query answer as the JSON its kind has always produced.
+/// Renders a query answer as the JSON its kind has always produced, writing
+/// directly via `serde_json::to_string` without building an intermediate
+/// `serde_json::Value` tree.
 fn render(payload: &QueryPayload) -> Result<String> {
-    payload
-        .to_json()
-        .map(|value| value.to_string())
-        .map_err(|err| Error::Generic(err.to_string()))
+    let rendered = match payload {
+        QueryPayload::State(state) => serde_json::to_string(state),
+        QueryPayload::VirtualWorkspaces(rows) => serde_json::to_string(rows),
+        QueryPayload::Active(active) => serde_json::to_string(active),
+        QueryPayload::OnScreen(windows) => serde_json::to_string(windows),
+    };
+    rendered.map_err(|err| Error::Generic(err.to_string()))
 }
 
 /// The daemon answered something this request never asks for.
@@ -162,5 +167,79 @@ fn unexpected(response: &Response) -> Error {
     match response {
         Response::Error(message) => Error::Generic(message.clone()),
         other => Error::Generic(format!("unexpected response: {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::state::{
+        ActiveState, Frame, QueryState, VirtualWorkspaceState, WindowPresence, WindowState,
+    };
+
+    #[test]
+    fn render_matches_query_payload_to_json() {
+        let active = ActiveState {
+            display_id: Some(1),
+            native_workspace_id: Some(10),
+            virtual_workspace_number: Some(1),
+            focused_window_id: Some(42),
+            focused_bundle_id: Some("com.example.app".to_string()),
+            focused_app_name: Some("Example".to_string()),
+            focused_window_title: Some("Main".to_string()),
+        };
+        let window = WindowState {
+            window_id: 42,
+            bundle_id: "com.example.app".to_string(),
+            app_name: "Example".to_string(),
+            title: "Main".to_string(),
+            role: Some("AXWindow".to_string()),
+            subrole: Some("AXStandardWindow".to_string()),
+            presence: WindowPresence {
+                focused: true,
+                visible: true,
+            },
+            floating: false,
+            minimized: false,
+            display_id: Some(1),
+            frame: Some(Frame {
+                x: 0,
+                y: 25,
+                width: 800,
+                height: 600,
+            }),
+            column: Some(0),
+            row: Some(0),
+            tabbed: false,
+            column_active: Some(true),
+            auto_floats: None,
+            manual_override: None,
+        };
+        let ws = VirtualWorkspaceState {
+            number: 1,
+            native_workspace_id: 10,
+            active: true,
+            shown: true,
+            windows: vec![window.clone()],
+        };
+        let state = QueryState {
+            version: 1,
+            timestamp: 123,
+            active: active.clone(),
+            virtual_workspaces: vec![ws.clone()],
+        };
+
+        for payload in [
+            QueryPayload::State(Box::new(state)),
+            QueryPayload::VirtualWorkspaces(vec![ws]),
+            QueryPayload::Active(Box::new(active)),
+            QueryPayload::OnScreen(vec![window]),
+        ] {
+            let direct: serde_json::Value =
+                serde_json::from_str(&render(&payload).expect("renders directly"))
+                    .expect("valid JSON");
+            let via_value = payload.to_json().expect("serializes to value");
+            assert_eq!(direct, via_value);
+        }
     }
 }
