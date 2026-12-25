@@ -1783,7 +1783,7 @@ fn cover_strip_moves(
         let target = marker.as_ref().map(|marker| marker.0);
         let fresh = marker.as_ref().is_some_and(DetectChanges::is_changed);
         // A strip under a resize's cover moves with that cover.
-        if morphing || slide.is_none() && !fresh {
+        if morphing || slide.is_none() && (!fresh || !cover_enabled(&env.config)) {
             continue;
         }
         let Ok((display, dock)) = displays.get(child.parent()) else {

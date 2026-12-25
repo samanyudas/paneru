@@ -83,10 +83,31 @@ define_class!(
 
         #[unsafe(method(didWake:))]
         fn system_woke(&self, notification: &NSObject) {
+            crate::manager::invalidate_screen_lock_cache();
             let msg = Event::SystemWoke {
                 msg: format!("WorkspaceObserver: {notification:?}"),
             };
             _ = self.ivars().events.send(msg);
+        }
+
+        #[unsafe(method(didLockScreen:))]
+        fn screen_locked(&self, _: &NSNotification) {
+            crate::manager::set_screen_locked_hint(true);
+        }
+
+        #[unsafe(method(didUnlockScreen:))]
+        fn screen_unlocked(&self, _: &NSNotification) {
+            crate::manager::set_screen_locked_hint(false);
+        }
+
+        #[unsafe(method(sessionDidResignActive:))]
+        fn session_resigned_active(&self, _: &NSNotification) {
+            crate::manager::invalidate_screen_lock_cache();
+        }
+
+        #[unsafe(method(sessionDidBecomeActive:))]
+        fn session_became_active(&self, _: &NSNotification) {
+            crate::manager::invalidate_screen_lock_cache();
         }
 
         #[unsafe(method(didChangeMenuBarHiding:))]
@@ -230,6 +251,14 @@ impl WorkspaceObserver {
                     "NSWorkspaceDidUnhideApplicationNotification",
                 ),
                 (sel!(didWake:), "NSWorkspaceDidWakeNotification"),
+                (
+                    sel!(sessionDidResignActive:),
+                    "NSWorkspaceSessionDidResignActiveNotification",
+                ),
+                (
+                    sel!(sessionDidBecomeActive:),
+                    "NSWorkspaceSessionDidBecomeActiveNotification",
+                ),
             ],
         );
 
@@ -245,6 +274,8 @@ impl WorkspaceObserver {
                     "AppleInterfaceThemeChangedNotification",
                 ),
                 (sel!(didChangeDockPref:), "com.apple.dock.prefchanged"),
+                (sel!(didLockScreen:), "com.apple.screenIsLocked"),
+                (sel!(didUnlockScreen:), "com.apple.screenIsUnlocked"),
             ],
         );
 

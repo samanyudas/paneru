@@ -620,6 +620,7 @@ fn snap(
 pub(super) struct CoverResizeEnv<'w, 's> {
     shown_strips: ShownStrips<'w, 's>,
     windows: CoverWindows<'w, 's>,
+    resizes: Query<'w, 's, (), With<ResizeMarker>>,
     floating: Query<'w, 's, (&'static Window, &'static Unmanaged)>,
     photos: ResMut<'w, CoverPhotos>,
     resting: Res<'w, RestingStrips>,
@@ -1205,12 +1206,12 @@ pub(super) fn cover_resizes(
         if maximize_target.is_some() {
             commands.entity(entity).remove::<MaximizeMorph>();
         }
+        let idle = morph.is_none() && maximize_target.is_none() && stack_turn.is_none();
+        if idle && (env.resizes.is_empty() || !cover_enabled(&env.config)) {
+            continue;
+        }
         let mut row = strip_windows(strip, &env.windows, &env.config);
-        if morph.is_none()
-            && maximize_target.is_none()
-            && stack_turn.is_none()
-            && row.iter().all(|window| window.resize.is_none())
-        {
+        if idle && row.iter().all(|window| window.resize.is_none()) {
             continue;
         }
         let Ok((display, dock)) = displays.get(child.parent()) else {

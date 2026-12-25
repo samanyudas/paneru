@@ -47,6 +47,17 @@ use crate::manager::{Display, Window, WindowManager};
 use crate::platform::WinID;
 use crate::types::commands::Side;
 
+/// Whether `present_slices` has anything to show or tear down. Skipping the
+/// piped `showing_edge_slices` query while `SliceAccess` is off and no panels
+/// or caches remain avoids per-frame `SkyLight` space lookups when shared edge
+/// slices are disabled.
+fn slices_presentable(access: Res<SliceAccess>, slices: Res<Slices>) -> bool {
+    *access == SliceAccess::On
+        || !slices.showing.is_empty()
+        || !slices.kept.is_empty()
+        || !slices.renewing.is_empty()
+}
+
 /// How often shown slices are scheduled for refresh and permission checks.
 /// Live [`SliceScreenOS`](crate::slice_screen::SliceScreenOS) captures may
 /// serve a cached photo within its background TTL while keeping this cadence.
@@ -112,9 +123,10 @@ pub fn register(app: &mut App) {
                 update_access.run_if(slice_config_reloaded.or_eager(on_timer(REFRESH))),
                 receive_photos,
                 show_kept_when_late,
-                showing_edge_slices
-                    .pipe(present_slices)
-                    .run_if(showing_may_change.or_eager(resource_changed::<SliceAccess>)),
+                showing_edge_slices.pipe(present_slices).run_if(
+                    slices_presentable
+                        .and_then(showing_may_change.or_eager(resource_changed::<SliceAccess>)),
+                ),
                 refresh_slices.run_if(on_timer(REFRESH)),
                 start_queued_photos,
             )

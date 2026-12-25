@@ -18,12 +18,13 @@ use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGDirectDisplayID, CGDisplayBounds,
     CGDisplayCopyDisplayMode, CGDisplayIsBuiltin, CGDisplayMode, CGEventSource,
     CGEventSourceStateID, CGGetActiveDisplayList, CGMouseButton,
-    CGRectMakeWithDictionaryRepresentation, CGSessionCopyCurrentDictionary,
-    CGWarpMouseCursorPosition, CGWindowLevelForKey, CGWindowLevelKey, CGWindowListCopyWindowInfo,
-    CGWindowListCreateDescriptionFromArray, CGWindowListOption, kCGNullWindowID, kCGWindowBounds,
-    kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID,
+    CGRectMakeWithDictionaryRepresentation, CGWarpMouseCursorPosition, CGWindowLevelForKey,
+    CGWindowLevelKey, CGWindowListCopyWindowInfo, CGWindowListCreateDescriptionFromArray,
+    CGWindowListOption, kCGNullWindowID, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber,
+    kCGWindowOwnerPID,
 };
 use objc2_foundation::NSBundle;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -214,6 +215,7 @@ pub struct WindowManagerOS {
     main_cid: ConnID,
     event_sender: EventSender,
     resolver: app::WindowResolver,
+    display_uuids: Mutex<HashMap<CGDirectDisplayID, String>>,
 }
 
 impl WindowManagerOS {
@@ -228,7 +230,21 @@ impl WindowManagerOS {
             main_cid,
             event_sender,
             resolver,
+            display_uuids: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn cached_display_uuid(&self, display_id: CGDirectDisplayID) -> Result<CFRetained<CFString>> {
+        if let Ok(cache) = self.display_uuids.lock()
+            && let Some(uuid) = cache.get(&display_id)
+        {
+            return Ok(CFString::from_str(uuid));
+        }
+        let uuid = Display::uuid_from_id(display_id)?;
+        if let Ok(mut cache) = self.display_uuids.lock() {
+            cache.insert(display_id, uuid.to_string());
+        }
+        Ok(uuid)
     }
 
     fn display_space_list(&self, uuid: &CFString) -> Result<Vec<WorkspaceId>> {
@@ -353,7 +369,8 @@ impl WindowManagerApi for WindowManagerOS {
             CGGetActiveDisplayList(count, displays.as_mut_ptr(), &raw mut count);
             displays.set_len(usize::try_from(count).unwrap_or(0).min(len));
         }
-        displays
+        let mut fresh_uuids = HashMap::with_capacity(displays.len());
+        let resolved: Vec<_> = displays
             .into_iter()
             .filter_map(|id| {
                 let bounds = CGDisplayBounds(id);
@@ -363,14 +380,20 @@ impl WindowManagerApi for WindowManagerOS {
                 unsafe { SLSGetDisplayMenubarHeight(id, &raw mut menubar_height) };
                 debug!("menubar height: {menubar_height}");
                 let uuid = Display::uuid_from_id(id).ok()?;
+                let uuid_str = uuid.to_string();
                 let workspaces = self.display_space_list(uuid.as_ref()).ok()?;
+                fresh_uuids.insert(id, uuid_str.clone());
                 let display = Display::new(id, irect_from(bounds), menubar_height.cast_signed())
-                    .with_uuid(Some(uuid.to_string()))
+                    .with_uuid(Some(uuid_str))
                     .with_builtin(CGDisplayIsBuiltin(id))
                     .with_backing_scale(display_backing_scale(id));
                 Some((display, workspaces))
             })
-            .collect()
+            .collect();
+        if let Ok(mut cache) = self.display_uuids.lock() {
+            *cache = fresh_uuids;
+        }
+        resolved
     }
 
     #[instrument(level = Level::TRACE, skip_all, ret)]
@@ -380,7 +403,7 @@ impl WindowManagerApi for WindowManagerOS {
     }
 
     fn active_display_space(&self, display_id: CGDirectDisplayID) -> Result<WorkspaceId> {
-        Display::uuid_from_id(display_id).map(|uuid| {
+        self.cached_display_uuid(display_id).map(|uuid| {
             // SAFETY: `self.main_cid` is a valid SkyLight connection ID and `uuid` is a live
             // retained `CFString`.
             unsafe { SLSManagedDisplayGetCurrentSpace(self.main_cid, &raw const *uuid) }
@@ -515,16 +538,7 @@ impl WindowManagerApi for WindowManagerOS {
     }
 
     fn screen_locked(&self) -> bool {
-        let Some(session) = CGSessionCopyCurrentDictionary() else {
-            return false;
-        };
-        // SAFETY: `CGSessionCopyCurrentDictionary` returns a `CFDictionary` with `CFString` keys
-        // and Core Foundation (`CFType`) values.
-        let session = unsafe { session.cast_unchecked::<CFString, CFType>() };
-        session
-            .get(&CFString::from_static_str("CGSSessionScreenIsLocked"))
-            .and_then(|locked| locked.downcast::<CFBoolean>().ok())
-            .is_some_and(|locked| locked.as_bool())
+        cached_screen_is_locked()
     }
 
     fn accessibility_trusted(&self) -> bool {
@@ -1446,6 +1460,70 @@ pub fn check_ax_privilege() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
+/// Maximum age of a cached screen-lock reading before falling back to a fresh
+/// `CGSessionCopyCurrentDictionary` query. Distributed lock/unlock notifications
+/// update the cache immediately, so this only bounds recovery if a notification
+/// is ever missed.
+const SCREEN_LOCK_CACHE_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug)]
+struct ScreenLockCacheEntry {
+    locked: bool,
+    checked_at: Instant,
+}
+
+static SCREEN_LOCK_CACHE: Mutex<Option<ScreenLockCacheEntry>> = Mutex::new(None);
+
+/// Updates the process-wide screen-lock cache from a macOS lock/unlock notification.
+pub(crate) fn set_screen_locked_hint(locked: bool) {
+    if let Ok(mut cache) = SCREEN_LOCK_CACHE.lock() {
+        *cache = Some(ScreenLockCacheEntry {
+            locked,
+            checked_at: Instant::now(),
+        });
+    }
+}
+
+/// Drops the cached screen-lock reading so the next check queries macOS directly.
+pub(crate) fn invalidate_screen_lock_cache() {
+    if let Ok(mut cache) = SCREEN_LOCK_CACHE.lock() {
+        *cache = None;
+    }
+}
+
+fn cached_screen_is_locked_with(
+    cache: &Mutex<Option<ScreenLockCacheEntry>>,
+    now: Instant,
+    ttl: Duration,
+    query: impl FnOnce() -> bool,
+) -> bool {
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = *guard
+        && now.saturating_duration_since(entry.checked_at) < ttl
+    {
+        return entry.locked;
+    }
+    let locked = query();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(ScreenLockCacheEntry {
+            locked,
+            checked_at: now,
+        });
+    }
+    locked
+}
+
+/// Cached `screen_is_locked` for the running engine, kept fresh by
+/// `WorkspaceObserver`'s lock/unlock notifications with a short fallback TTL.
+fn cached_screen_is_locked() -> bool {
+    cached_screen_is_locked_with(
+        &SCREEN_LOCK_CACHE,
+        Instant::now(),
+        SCREEN_LOCK_CACHE_TTL,
+        screen_is_locked,
+    )
+}
+
 /// Whether the login session's screen is locked. While it is, Accessibility
 /// answers for no application's windows, so a scan then finds none.
 pub fn screen_is_locked() -> bool {
@@ -1459,6 +1537,53 @@ pub fn screen_is_locked() -> bool {
         .get(&CFString::from_static_str("CGSSessionScreenIsLocked"))
         .and_then(|value| value.downcast_ref::<CFBoolean>().map(CFBoolean::value))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod screen_lock_cache_tests {
+    use super::*;
+
+    #[test]
+    fn screen_lock_cache_reuses_fresh_entry_and_refreshes_after_ttl() {
+        let cache = Mutex::new(None);
+        let t0 = Instant::now();
+        let mut queries = 0;
+
+        assert!(!cached_screen_is_locked_with(
+            &cache,
+            t0,
+            Duration::from_secs(2),
+            || {
+                queries += 1;
+                false
+            }
+        ));
+        assert_eq!(queries, 1);
+
+        // Within TTL: does not re-query WindowServer.
+        assert!(!cached_screen_is_locked_with(
+            &cache,
+            t0 + Duration::from_millis(500),
+            Duration::from_secs(2),
+            || {
+                queries += 1;
+                true
+            }
+        ));
+        assert_eq!(queries, 1);
+
+        // Past TTL: refreshes from WindowServer.
+        assert!(cached_screen_is_locked_with(
+            &cache,
+            t0 + Duration::from_secs(2),
+            Duration::from_secs(2),
+            || {
+                queries += 1;
+                true
+            }
+        ));
+        assert_eq!(queries, 2);
+    }
 }
 
 /// Requests Accessibility privileges once through the native macOS prompt.

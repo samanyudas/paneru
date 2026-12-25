@@ -8,7 +8,7 @@ use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::RemovedComponents;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Added, Changed, Has, With};
-use bevy::ecs::schedule::IntoScheduleConfigs as _;
+use bevy::ecs::schedule::{IntoScheduleConfigs as _, SystemCondition as _};
 use bevy::ecs::system::{In, IntoSystem as _, Local, Populated, Query, Res};
 use bevy::math::{IRect, IVec2};
 use bevy::time::Time;
@@ -31,7 +31,7 @@ pub fn register(app: &mut App) {
         showing_edge_slices
             .pipe(log_showing_edge_slices)
             .in_set(PostUpdateSet::Ui)
-            .run_if(showing_may_change),
+            .run_if((|| tracing::enabled!(tracing::Level::DEBUG)).and_then(showing_may_change)),
     );
 }
 
@@ -354,6 +354,7 @@ fn uncovered(back_to_front: Vec<(Entity, EdgeSlice)>) -> Vec<(Entity, EdgeSlice)
 /// The slices that show on every display now, from the strip each display
 /// shows, each strip's back to front.
 pub fn showing_edge_slices(
+    any_slice: Query<(), With<EdgeSlice>>,
     strips: Query<(&LayoutStrip, &ChildOf), With<SelectedVirtualMarker>>,
     displays: Query<&Display>,
     windows: Query<(&Window, Option<&EdgeSlice>, Has<Slide>)>,
@@ -361,14 +362,28 @@ pub fn showing_edge_slices(
     history: Res<FocusHistory>,
     config: Res<Config>,
 ) -> Vec<(WinID, EdgeSlice)> {
+    if any_slice.is_empty() {
+        return Vec::new();
+    }
+    let mut active_spaces: Vec<(Entity, Option<crate::platform::WorkspaceId>)> = Vec::new();
     strips
         .iter()
         .filter(|(strip, child_of)| {
-            displays.get(child_of.parent()).is_ok_and(|display| {
-                window_manager
-                    .active_display_space(display.id())
-                    .is_ok_and(|space| space == strip.id())
-            })
+            let display_entity = child_of.parent();
+            let space = if let Some((_, cached)) = active_spaces
+                .iter()
+                .find(|(entity, _)| *entity == display_entity)
+            {
+                *cached
+            } else {
+                let looked_up = displays
+                    .get(display_entity)
+                    .ok()
+                    .and_then(|display| window_manager.active_display_space(display.id()).ok());
+                active_spaces.push((display_entity, looked_up));
+                looked_up
+            };
+            space == Some(strip.id())
         })
         .flat_map(|(strip, _)| {
             showing(
