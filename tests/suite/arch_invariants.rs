@@ -995,15 +995,13 @@ fn check_production_allows(
         let lints = &attr.lints;
         match attr.kind {
             AllowKind::Inner => {
-                let allowed = if attr.cfg_condition.is_none() && !lints.is_empty() {
-                    inner_allowlist.get(rel).is_some_and(|allowed_lints| {
+                let allowed = attr.cfg_condition.is_none()
+                    && !lints.is_empty()
+                    && inner_allowlist.get(rel).is_some_and(|allowed_lints| {
                         lints
                             .iter()
                             .all(|lint| allowed_lints.contains(&lint.as_str()))
-                    })
-                } else {
-                    false
-                };
+                    });
                 if !allowed {
                     let cond_note = attr
                         .cfg_condition
