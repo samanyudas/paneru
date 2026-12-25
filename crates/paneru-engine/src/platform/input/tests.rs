@@ -1626,3 +1626,601 @@ fn prop_swipe_accumulator_invariants() {
         }
     }
 }
+
+mod cheat_sheet_hold_tests {
+    use super::*;
+
+    const CTRL_ALT: Modifiers = Modifiers::CTRL.union(Modifiers::ALT);
+
+    #[test]
+    fn hold_delay_is_500_ms() {
+        assert_eq!(CHEAT_SHEET_HOLD_DELAY, Duration::from_millis(500));
+    }
+
+    #[test]
+    fn ordinary_modifiers_and_non_target_combos_stay_idle() {
+        let mut tracker = CheatSheetHoldTracker::default();
+        for mods in [
+            Modifiers::empty(),
+            Modifiers::LCTRL,
+            Modifiers::RCTRL,
+            Modifiers::LALT,
+            Modifiers::RALT,
+            Modifiers::LSHIFT,
+            Modifiers::LCMD,
+            Modifiers::FN,
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Modifiers::ALT | Modifiers::CMD,
+            CTRL_ALT | Modifiers::SHIFT,
+            CTRL_ALT | Modifiers::CMD,
+            CTRL_ALT | Modifiers::SHIFT | Modifiers::CMD,
+        ] {
+            assert_eq!(tracker.on_flags_changed(mods), HoldAction::None);
+            assert_eq!(tracker.on_timer_fired(), HoldAction::None);
+        }
+    }
+
+    #[test]
+    fn clean_ctrl_option_hold_arms_shows_updates_modifiers_and_hides() {
+        let mut tracker = CheatSheetHoldTracker::default();
+
+        // Press Ctrl, then Option -> arms timer.
+        assert_eq!(tracker.on_flags_changed(Modifiers::LCTRL), HoldAction::None);
+        assert_eq!(
+            tracker.on_flags_changed(Modifiers::LCTRL | Modifiers::LALT),
+            HoldAction::ArmTimer
+        );
+
+        // Duplicate FlagsChanged while Pending does not re-arm or cancel.
+        assert_eq!(
+            tracker.on_flags_changed(Modifiers::LCTRL | Modifiers::RCTRL | Modifiers::LALT),
+            HoldAction::None
+        );
+        assert_eq!(
+            tracker.on_flags_changed(Modifiers::RCTRL | Modifiers::RALT | Modifiers::FN),
+            HoldAction::None
+        );
+
+        // Timer fires -> visible with no extra modifiers.
+        assert_eq!(
+            tracker.on_timer_fired(),
+            HoldAction::Emit {
+                visible: true,
+                shift: false,
+                command: false,
+            }
+        );
+
+        // Duplicate FlagsChanged while Visible with unchanged extras emits nothing.
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::None);
+
+        // Adding Shift updates overlay; duplicate Shift emits nothing.
+        assert_eq!(
+            tracker.on_flags_changed(CTRL_ALT | Modifiers::LSHIFT),
+            HoldAction::Emit {
+                visible: true,
+                shift: true,
+                command: false,
+            }
+        );
+        assert_eq!(
+            tracker.on_flags_changed(CTRL_ALT | Modifiers::RSHIFT),
+            HoldAction::None
+        );
+
+        // Adding Command updates overlay.
+        assert_eq!(
+            tracker.on_flags_changed(CTRL_ALT | Modifiers::LSHIFT | Modifiers::LCMD),
+            HoldAction::Emit {
+                visible: true,
+                shift: true,
+                command: true,
+            }
+        );
+
+        // Releasing Shift leaves Command active.
+        assert_eq!(
+            tracker.on_flags_changed(CTRL_ALT | Modifiers::LCMD),
+            HoldAction::Emit {
+                visible: true,
+                shift: false,
+                command: true,
+            }
+        );
+
+        // Releasing Command returns to base Ctrl+Option view.
+        assert_eq!(
+            tracker.on_flags_changed(CTRL_ALT),
+            HoldAction::Emit {
+                visible: true,
+                shift: false,
+                command: false,
+            }
+        );
+
+        // Releasing Option while Ctrl remains held hides and waits for full release.
+        assert_eq!(
+            tracker.on_flags_changed(Modifiers::LCTRL),
+            HoldAction::Emit {
+                visible: false,
+                shift: false,
+                command: false,
+            }
+        );
+
+        // Re-pressing Option without releasing Ctrl first must NOT re-arm.
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::None);
+
+        // Releasing both returns to Idle; next clean hold arms again.
+        assert_eq!(
+            tracker.on_flags_changed(Modifiers::empty()),
+            HoldAction::None
+        );
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+    }
+
+    #[test]
+    fn releasing_both_modifiers_while_visible_hides_and_returns_to_idle() {
+        let mut tracker = CheatSheetHoldTracker::default();
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+        assert_eq!(
+            tracker.on_timer_fired(),
+            HoldAction::Emit {
+                visible: true,
+                shift: false,
+                command: false,
+            }
+        );
+
+        assert_eq!(
+            tracker.on_flags_changed(Modifiers::empty()),
+            HoldAction::Emit {
+                visible: false,
+                shift: false,
+                command: false,
+            }
+        );
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+    }
+
+    #[test]
+    fn extra_modifier_before_delay_cancels_until_both_released() {
+        for extra in [Modifiers::SHIFT, Modifiers::CMD] {
+            let mut tracker = CheatSheetHoldTracker::default();
+            assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+            assert_eq!(
+                tracker.on_flags_changed(CTRL_ALT | extra),
+                HoldAction::CancelTimer
+            );
+            // Stale timer callback does nothing.
+            assert_eq!(tracker.on_timer_fired(), HoldAction::None);
+            // Dropping extra modifier while still holding Ctrl+Option must not re-arm.
+            assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::None);
+            // Dropping only one of Ctrl/Option still waits.
+            assert_eq!(tracker.on_flags_changed(Modifiers::CTRL), HoldAction::None);
+            assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::None);
+            // Dropping both returns to Idle.
+            assert_eq!(
+                tracker.on_flags_changed(Modifiers::empty()),
+                HoldAction::None
+            );
+            assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+        }
+    }
+
+    #[test]
+    fn lifting_modifiers_before_delay_cancels_timer() {
+        // Lifting one key enters CancelledUntilRelease.
+        let mut tracker = CheatSheetHoldTracker::default();
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+        assert_eq!(
+            tracker.on_flags_changed(Modifiers::ALT),
+            HoldAction::CancelTimer
+        );
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::None);
+        assert_eq!(
+            tracker.on_flags_changed(Modifiers::empty()),
+            HoldAction::None
+        );
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+
+        // Lifting both keys simultaneously returns directly to Idle.
+        assert_eq!(
+            tracker.on_flags_changed(Modifiers::empty()),
+            HoldAction::CancelTimer
+        );
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+    }
+
+    #[test]
+    fn interrupt_in_pending_and_visible_states_cancels_or_hides() {
+        let mut tracker = CheatSheetHoldTracker::default();
+
+        // Interrupt while Idle with no Ctrl/Alt stays Idle.
+        assert_eq!(tracker.on_interrupt(Modifiers::empty()), HoldAction::None);
+        assert_eq!(tracker.on_interrupt(Modifiers::SHIFT), HoldAction::None);
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+
+        // Quick shortcut while Pending cancels timer and blocks re-arm until release.
+        assert_eq!(tracker.on_interrupt(CTRL_ALT), HoldAction::CancelTimer);
+        assert_eq!(tracker.on_timer_fired(), HoldAction::None);
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::None);
+        assert_eq!(
+            tracker.on_flags_changed(Modifiers::empty()),
+            HoldAction::None
+        );
+
+        // Interrupt while Pending with neither Ctrl nor Alt returns directly to Idle.
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+        assert_eq!(
+            tracker.on_interrupt(Modifiers::empty()),
+            HoldAction::CancelTimer
+        );
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+
+        // Show overlay, then press a bound shortcut -> hides and blocks re-arm.
+        assert_eq!(
+            tracker.on_timer_fired(),
+            HoldAction::Emit {
+                visible: true,
+                shift: false,
+                command: false,
+            }
+        );
+        assert_eq!(
+            tracker.on_interrupt(CTRL_ALT),
+            HoldAction::Emit {
+                visible: false,
+                shift: false,
+                command: false,
+            }
+        );
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::None);
+        assert_eq!(
+            tracker.on_flags_changed(Modifiers::empty()),
+            HoldAction::None
+        );
+
+        // Show overlay, then interrupt with neither Ctrl nor Alt -> hides to Idle.
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+        assert_eq!(
+            tracker.on_timer_fired(),
+            HoldAction::Emit {
+                visible: true,
+                shift: false,
+                command: false,
+            }
+        );
+        assert_eq!(
+            tracker.on_interrupt(Modifiers::empty()),
+            HoldAction::Emit {
+                visible: false,
+                shift: false,
+                command: false,
+            }
+        );
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+    }
+
+    #[test]
+    fn interrupt_while_idle_with_tracked_ctrl_or_alt_blocks_hold_until_release() {
+        for held in [
+            Modifiers::CTRL,
+            Modifiers::ALT,
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Modifiers::ALT | Modifiers::CMD,
+            CTRL_ALT | Modifiers::SHIFT,
+        ] {
+            let mut tracker = CheatSheetHoldTracker::default();
+            assert_eq!(tracker.on_flags_changed(held), HoldAction::None);
+            assert_eq!(tracker.on_interrupt(held), HoldAction::None);
+            assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::None);
+            assert_eq!(
+                tracker.on_flags_changed(Modifiers::empty()),
+                HoldAction::None
+            );
+            assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+        }
+    }
+
+    #[test]
+    fn synthetic_interrupt_in_idle_without_prior_flags_changed_does_not_strand_tracker() {
+        for synthetic_mods in [Modifiers::CTRL, Modifiers::ALT, CTRL_ALT] {
+            let mut tracker = CheatSheetHoldTracker::default();
+            // Synthetic AppleScript KeyDown carries modifier flags without any
+            // physical FlagsChanged preceding or following it.
+            assert_eq!(tracker.on_interrupt(synthetic_mods), HoldAction::None);
+            // The next real Control+Option hold must still arm immediately.
+            assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+        }
+    }
+
+    #[test]
+    fn reset_clears_every_state_cleanly() {
+        // Idle
+        let mut tracker = CheatSheetHoldTracker::default();
+        assert_eq!(tracker.on_reset(), HoldAction::None);
+
+        // Pending
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+        assert_eq!(tracker.on_reset(), HoldAction::CancelTimer);
+        assert_eq!(tracker.on_timer_fired(), HoldAction::None);
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+
+        // Visible
+        assert_eq!(
+            tracker.on_timer_fired(),
+            HoldAction::Emit {
+                visible: true,
+                shift: false,
+                command: false,
+            }
+        );
+        assert_eq!(
+            tracker.on_reset(),
+            HoldAction::Emit {
+                visible: false,
+                shift: false,
+                command: false,
+            }
+        );
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+
+        // CancelledUntilRelease
+        assert_eq!(tracker.on_interrupt(CTRL_ALT), HoldAction::CancelTimer);
+        assert_eq!(tracker.on_reset(), HoldAction::None);
+        assert_eq!(tracker.on_flags_changed(CTRL_ALT), HoldAction::ArmTimer);
+    }
+
+    #[test]
+    fn cg_event_group_flags_work_with_hold_tracker() {
+        let mut tracker = CheatSheetHoldTracker::default();
+        let ctrl_alt =
+            get_binding_modifiers(CGEventFlags::MaskControl | CGEventFlags::MaskAlternate);
+        let ctrl_alt_shift = get_binding_modifiers(
+            CGEventFlags::MaskControl | CGEventFlags::MaskAlternate | CGEventFlags::MaskShift,
+        );
+        let ctrl_alt_cmd = get_binding_modifiers(
+            CGEventFlags::MaskControl | CGEventFlags::MaskAlternate | CGEventFlags::MaskCommand,
+        );
+
+        assert!(CheatSheetHoldTracker::is_exact_ctrl_alt(ctrl_alt));
+        assert!(!CheatSheetHoldTracker::is_exact_ctrl_alt(ctrl_alt_shift));
+        assert!(!CheatSheetHoldTracker::is_exact_ctrl_alt(ctrl_alt_cmd));
+        assert!(!CheatSheetHoldTracker::is_exact_ctrl_alt(Modifiers::CTRL));
+
+        assert_eq!(tracker.on_flags_changed(ctrl_alt), HoldAction::ArmTimer);
+        assert_eq!(
+            tracker.on_timer_fired(),
+            HoldAction::Emit {
+                visible: true,
+                shift: false,
+                command: false,
+            }
+        );
+        assert_eq!(
+            tracker.on_flags_changed(ctrl_alt_shift),
+            HoldAction::Emit {
+                visible: true,
+                shift: true,
+                command: false,
+            }
+        );
+        assert_eq!(
+            tracker.on_flags_changed(ctrl_alt_cmd),
+            HoldAction::Emit {
+                visible: true,
+                shift: false,
+                command: true,
+            }
+        );
+        assert_eq!(
+            tracker.on_flags_changed(get_binding_modifiers(CGEventFlags::empty())),
+            HoldAction::Emit {
+                visible: false,
+                shift: false,
+                command: false,
+            }
+        );
+    }
+
+    #[test]
+    fn other_mouse_down_interrupts_without_swallowing_and_momentum_scroll_does_not() {
+        use objc2_core_foundation::CGPoint;
+        use objc2_core_graphics::{CGMouseButton, CGScrollEventUnit};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let (sender, receiver) = EventSender::new();
+        let config = Config::defaults().expect("default config should parse");
+        let trust =
+            crate::manager::AccessibilityTrust::for_test(Arc::new(AtomicBool::new(false)), || true);
+        let mut handler = InputHandler::new(sender, config, trust);
+
+        // Momentum scroll wheel tick must NOT interrupt a pending hold.
+        let momentum_scroll =
+            CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, -10, 0, 0)
+                .expect("in-memory scroll event");
+        CGEvent::set_integer_value_field(
+            Some(&momentum_scroll),
+            CGEventField::ScrollWheelEventMomentumPhase,
+            2,
+        );
+        assert!(!should_interrupt_hold_on_pointer(
+            CGEventType::ScrollWheel,
+            &momentum_scroll
+        ));
+
+        // Fresh (non-momentum) scroll wheel tick DOES interrupt.
+        let fresh_scroll =
+            CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, -10, 0, 0)
+                .expect("in-memory scroll event");
+        CGEvent::set_integer_value_field(
+            Some(&fresh_scroll),
+            CGEventField::ScrollWheelEventMomentumPhase,
+            0,
+        );
+        assert!(should_interrupt_hold_on_pointer(
+            CGEventType::ScrollWheel,
+            &fresh_scroll
+        ));
+
+        // OtherMouseDown hides a visible cheat sheet and returns false (never swallowed).
+        assert_eq!(
+            handler.cheat_sheet_hold.on_flags_changed(CTRL_ALT),
+            HoldAction::ArmTimer
+        );
+        assert_eq!(
+            handler.cheat_sheet_hold.on_timer_fired(),
+            HoldAction::Emit {
+                visible: true,
+                shift: false,
+                command: false,
+            }
+        );
+        let other_down = CGEvent::new_mouse_event(
+            None,
+            CGEventType::OtherMouseDown,
+            CGPoint::new(100.0, 100.0),
+            CGMouseButton::Center,
+        )
+        .expect("in-memory other mouse event");
+        CGEvent::set_flags(
+            Some(&other_down),
+            CGEventFlags::MaskControl | CGEventFlags::MaskAlternate,
+        );
+        assert!(!handler.input_handler(CGEventType::OtherMouseDown, &other_down));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::CheatSheetHold {
+                visible: false,
+                shift: false,
+                command: false,
+            })
+        ));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn reset_tap_state_emits_hide_when_cheat_sheet_is_visible() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let (sender, receiver) = EventSender::new();
+        let config = Config::defaults().expect("default config should parse");
+        let trust =
+            crate::manager::AccessibilityTrust::for_test(Arc::new(AtomicBool::new(false)), || true);
+        let mut handler = InputHandler::new(sender, config, trust);
+
+        assert_eq!(
+            handler.cheat_sheet_hold.on_flags_changed(CTRL_ALT),
+            HoldAction::ArmTimer
+        );
+        assert_eq!(
+            handler.cheat_sheet_hold.on_timer_fired(),
+            HoldAction::Emit {
+                visible: true,
+                shift: false,
+                command: false,
+            }
+        );
+
+        handler.reset_tap_state();
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::CheatSheetHold {
+                visible: false,
+                shift: false,
+                command: false,
+            })
+        ));
+        assert!(receiver.try_recv().is_err());
+
+        // A second reset while Idle emits nothing.
+        handler.reset_tap_state();
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn bound_chord_keypress_interrupts_pending_and_visible_cheat_sheet_hold() {
+        use crate::commands::{Reach, Side};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let (sender, receiver) = EventSender::new();
+        let config =
+            Config::try_from("[options]\n[bindings]\nwindow_focus_east = 'ctrl + alt - h'\n")
+                .expect("valid keyboard config");
+        let trust =
+            crate::manager::AccessibilityTrust::for_test(Arc::new(AtomicBool::new(false)), || true);
+        let mut handler = InputHandler::new(sender, config, trust);
+
+        let key_event =
+            CGEvent::new_keyboard_event(None, 4, true).expect("in-memory keyboard event");
+        let flags = CGEventFlags(0x00ac_0021);
+        CGEvent::set_flags(Some(&key_event), flags);
+
+        // Pending: bound chord swallows the key, dispatches the command, and
+        // cancels the hold without emitting CheatSheetHold.
+        assert_eq!(
+            handler.cheat_sheet_hold.on_flags_changed(CTRL_ALT),
+            HoldAction::ArmTimer
+        );
+        assert!(handler.input_handler(CGEventType::KeyDown, &key_event));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::Command {
+                command: Command::Window(Operation::FocusStep(Side::East, Reach::Display)),
+            })
+        ));
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(handler.cheat_sheet_hold.on_timer_fired(), HoldAction::None);
+        assert_eq!(
+            handler.cheat_sheet_hold.on_flags_changed(CTRL_ALT),
+            HoldAction::None
+        );
+
+        // Release both modifiers to return to Idle, then show the overlay.
+        assert_eq!(
+            handler
+                .cheat_sheet_hold
+                .on_flags_changed(Modifiers::empty()),
+            HoldAction::None
+        );
+        assert_eq!(
+            handler.cheat_sheet_hold.on_flags_changed(CTRL_ALT),
+            HoldAction::ArmTimer
+        );
+        assert_eq!(
+            handler.cheat_sheet_hold.on_timer_fired(),
+            HoldAction::Emit {
+                visible: true,
+                shift: false,
+                command: false,
+            }
+        );
+
+        // Visible: bound chord hides the overlay first, then dispatches the command.
+        assert!(handler.input_handler(CGEventType::KeyDown, &key_event));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::CheatSheetHold {
+                visible: false,
+                shift: false,
+                command: false,
+            })
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::Command {
+                command: Command::Window(Operation::FocusStep(Side::East, Reach::Display)),
+            })
+        ));
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(
+            handler.cheat_sheet_hold.on_flags_changed(CTRL_ALT),
+            HoldAction::None
+        );
+    }
+}

@@ -87,6 +87,13 @@ struct StateBroadcastSignals {
     window_focused: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CheatSheetHoldPayload {
+    visible: bool,
+    shift: bool,
+    command: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct StateBroadcastIntent {
     signals: StateBroadcastSignals,
@@ -94,6 +101,7 @@ struct StateBroadcastIntent {
     title_changes: BTreeSet<WinID>,
     display_changes: Vec<Option<u32>>,
     active_display_changed: bool,
+    cheat_sheet_holds: Vec<CheatSheetHoldPayload>,
 }
 
 impl StateBroadcastIntent {
@@ -162,6 +170,17 @@ impl StateBroadcastIntent {
                 Event::DisplayChanged => {
                     intent.active_display_changed = true;
                 }
+                Event::CheatSheetHold {
+                    visible,
+                    shift,
+                    command,
+                } => {
+                    intent.cheat_sheet_holds.push(CheatSheetHoldPayload {
+                        visible: *visible,
+                        shift: *shift,
+                        command: *command,
+                    });
+                }
                 _ => {}
             }
         }
@@ -185,7 +204,10 @@ impl StateBroadcastIntent {
     }
 
     fn is_empty(&self) -> bool {
-        !self.requires_state() && self.title_changes.is_empty() && self.display_changes.is_empty()
+        !self.requires_state()
+            && self.title_changes.is_empty()
+            && self.display_changes.is_empty()
+            && self.cheat_sheet_holds.is_empty()
     }
 
     fn is_on_screen_only(&self) -> bool {
@@ -196,6 +218,7 @@ impl StateBroadcastIntent {
             && !self.active_display_changed
             && self.title_changes.is_empty()
             && self.display_changes.is_empty()
+            && self.cheat_sheet_holds.is_empty()
     }
 }
 
@@ -321,6 +344,13 @@ fn collect_state_broadcast_events_for_intent(
         for display_id in display_changes {
             outgoing.push(StateEvent::DisplayChanged { display_id });
         }
+        for hold in &intent.cheat_sheet_holds {
+            outgoing.push(StateEvent::CheatSheetHold {
+                visible: hold.visible,
+                shift: hold.shift,
+                command: hold.command,
+            });
+        }
         return outgoing;
     };
 
@@ -386,6 +416,14 @@ fn collect_state_broadcast_events_for_intent(
 
     for display_id in display_changes {
         outgoing.push(StateEvent::DisplayChanged { display_id });
+    }
+
+    for hold in &intent.cheat_sheet_holds {
+        outgoing.push(StateEvent::CheatSheetHold {
+            visible: hold.visible,
+            shift: hold.shift,
+            command: hold.command,
+        });
     }
 
     outgoing
@@ -849,5 +887,99 @@ mod tests {
             t0 + Duration::from_millis(32),
         ));
         assert!(settled.on_screen_changed);
+    }
+
+    #[test]
+    fn test_cheat_sheet_hold_broadcasts_without_state_extraction_or_on_screen() {
+        let events = [
+            PaneruEvent::CheatSheetHold {
+                visible: true,
+                shift: false,
+                command: false,
+            },
+            PaneruEvent::CheatSheetHold {
+                visible: true,
+                shift: true,
+                command: false,
+            },
+            PaneruEvent::CheatSheetHold {
+                visible: false,
+                shift: false,
+                command: false,
+            },
+        ];
+
+        let intent =
+            StateBroadcastIntent::from_events(events.iter(), StateBroadcastSignals::default());
+        assert!(!intent.is_empty());
+        assert!(!intent.requires_state());
+        assert!(!intent.on_screen_changed);
+        assert!(!intent.is_on_screen_only());
+
+        let mut cache = StateBroadcastCache::default();
+        let outgoing =
+            collect_state_broadcast_events_for_intent(&intent, None, &mut cache, |_| None);
+        assert_eq!(
+            outgoing,
+            vec![
+                StateEvent::CheatSheetHold {
+                    visible: true,
+                    shift: false,
+                    command: false,
+                },
+                StateEvent::CheatSheetHold {
+                    visible: true,
+                    shift: true,
+                    command: false,
+                },
+                StateEvent::CheatSheetHold {
+                    visible: false,
+                    shift: false,
+                    command: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_cheat_sheet_hold_bypasses_motion_coalesce_and_forwards_with_state() {
+        let mut cache = StateBroadcastCache::default();
+        let t0 = Instant::now();
+        cache.last_on_screen_sent = Some(t0);
+
+        let events = [
+            PaneruEvent::WindowMoved { window_id: 1 },
+            PaneruEvent::CheatSheetHold {
+                visible: true,
+                shift: false,
+                command: true,
+            },
+        ];
+        let mut intent =
+            StateBroadcastIntent::from_events(events.iter(), StateBroadcastSignals::default());
+        assert!(!intent.is_on_screen_only());
+        assert!(
+            !apply_on_screen_motion_coalesce(
+                &mut intent,
+                &mut cache,
+                true,
+                t0 + Duration::from_millis(16),
+            ),
+            "CheatSheetHold must never be deferred by on-screen motion coalescing"
+        );
+
+        let state = query_state_with_active_window(1, "com.example.app", "term", 1, vec![1]);
+        let outgoing =
+            collect_state_broadcast_events_for_intent(&intent, Some(&state), &mut cache, |_| None);
+        assert_eq!(outgoing.len(), 2);
+        assert!(matches!(outgoing[0], StateEvent::OnScreenChanged { .. }));
+        assert_eq!(
+            outgoing[1],
+            StateEvent::CheatSheetHold {
+                visible: true,
+                shift: false,
+                command: true,
+            }
+        );
     }
 }

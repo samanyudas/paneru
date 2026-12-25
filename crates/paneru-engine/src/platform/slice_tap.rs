@@ -619,6 +619,12 @@ impl SliceTap {
     }
 }
 
+/// Returns `true` when `event` was posted back to macOS by [`post`].
+pub fn is_posted(event: &CGEvent) -> bool {
+    let data = CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUserData);
+    data & TAG_MASK == TAG
+}
+
 /// Posts press `id`, or its release, where a real mouse's events enter, so
 /// the window server sends it to the window under `point` and moves the
 /// pointer there.
