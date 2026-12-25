@@ -415,7 +415,7 @@ mod tests {
             /// Ample for any dispatch here; only reached if one is wedged.
             const TURNS: usize = 1000;
 
-            let mut future = Box::pin(future);
+            let mut future = std::pin::pin!(future);
             for _ in 0..TURNS {
                 if let Some(done) = block_on(poll_once(future.as_mut())) {
                     return done;
@@ -454,7 +454,7 @@ mod tests {
         ) -> T {
             const TURNS: usize = 2_000;
 
-            let mut future = Box::pin(future);
+            let mut future = std::pin::pin!(future);
             for _ in 0..TURNS {
                 if let Some(done) = block_on(poll_once(future.as_mut())) {
                     return done;
