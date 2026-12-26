@@ -1262,8 +1262,8 @@ fn test_unordered_window_releases_its_layout_space() {
     // Window 1 disappears silently from the OS (unordered on WindowServer and dead in AX).
     harness.mock_state.os_vanish_window(1);
 
-    // Step past the 1-second periodic CLOSED_WINDOW_CHECK_FREQ timer.
-    harness.advance(Duration::from_millis(1100));
+    // Step past the 5-second periodic UNORDERED_WINDOW_SWEEP_FREQ timer.
+    harness.advance(Duration::from_millis(5200));
 
     let mut query = harness.app.world_mut().query::<&crate::manager::Window>();
     assert!(
@@ -2051,6 +2051,9 @@ fn test_cleanup_unordered_windows_rechecks_screen_lock_fresh_before_removing_win
     wm.expect_screen_locked_fresh()
         .times(1..)
         .return_const(true);
+    wm.expect_displays_unsettled().return_const(false);
+    wm.expect_active_display_space()
+        .returning(|_| Ok(TEST_WORKSPACE_ID));
     wm.expect_present_displays().returning(Vec::new);
     wm.expect_windows_on_screen().returning(|| Some(vec![0]));
     harness
@@ -2058,7 +2061,7 @@ fn test_cleanup_unordered_windows_rechecks_screen_lock_fresh_before_removing_win
         .world_mut()
         .insert_resource(WindowManager(Box::new(wm)));
 
-    harness.advance(Duration::from_millis(1100));
+    harness.advance(Duration::from_millis(5200));
 
     assert!(
         window_exists(harness.app.world_mut(), 1),
@@ -2083,6 +2086,7 @@ fn test_space_notification_rechecks_screen_lock_fresh_before_confirming_departur
     wm.expect_screen_locked_fresh()
         .times(1..)
         .return_const(true);
+    wm.expect_displays_unsettled().return_const(false);
     wm.expect_present_displays().returning(Vec::new);
     harness
         .app
@@ -2498,6 +2502,180 @@ fn test_width_settlement_center_cancels_during_animation_and_grace() {
         assert_ne!(after_center, 274, "Center must replace the old anchor");
         assert_width_settlement_idle(&mut harness);
     }
+}
+
+fn delayed_middle_resize_harness() -> TestHarness {
+    let config: Config = (
+        MainOptions {
+            auto_center: Some(crate::config::AutoCenter::Off),
+            preset_column_widths: vec![0.25, 0.5, 0.75],
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(1));
+    harness.mock_state.update_window(1, |window| {
+        window.minimum_size = Some(crate::manager::Size::new(400, 0));
+    });
+    harness
+}
+
+/// When a slow app settles asynchronously to a different width without emitting
+/// `WindowResized`, and the strip moved during the grace period, settlement
+/// still reads back the settled width and updates column bounds and neighbor
+/// positions without recentering the strip back to the old anchor.
+#[test]
+fn test_width_settlement_reconciles_bounds_after_strip_moves_without_recentering() {
+    let mut harness = delayed_middle_resize_harness();
+    set_width(&mut harness, 0.25);
+    harness.advance(Duration::from_millis(200));
+
+    // Shift the strip during the settlement wait so its x differs from its settled target.
+    let moved_x = {
+        let world = harness.world();
+        let owner = find_window_entity(1, world);
+        assert!(
+            world
+                .get::<crate::ecs::PendingWidthSettlement>(owner)
+                .is_some(),
+            "test setup: window 1 should have PendingWidthSettlement while awaiting delayed resize"
+        );
+        let mut strip_pos = world
+            .query_filtered::<&mut crate::ecs::Position, With<LayoutStrip>>()
+            .single_mut(world)
+            .expect("one strip");
+        strip_pos.0.x -= 60;
+        strip_pos.0.x + TEST_WINDOW_WIDTH
+    };
+    harness.advance(Duration::from_millis(50));
+
+    // Slow app settles asynchronously to 320 px without emitting `WindowResized`.
+    harness.mock_state.update_window(1, |window| {
+        window.minimum_size = None;
+        window.frame.max.x = window.frame.min.x + 320;
+    });
+
+    // Advance past `LATE_RESIZE_GRACE` and the 1-second grace period.
+    harness.advance(Duration::from_secs(3));
+
+    let world = harness.world();
+    let owner = find_window_entity(1, world);
+    assert_eq!(
+        world.get::<crate::ecs::Bounds>(owner).expect("bounds").0.x,
+        320
+    );
+    assert_window_size!(world, 1, 320, 748);
+    assert_window_at!(world, 1, moved_x, TEST_MENUBAR_HEIGHT);
+    assert_window_at!(world, 2, moved_x + 320, TEST_MENUBAR_HEIGHT);
+    assert_width_settlement_idle(&mut harness);
+}
+
+/// Even when a user command (`Operation::Center`) ends `WidthRun` during the
+/// grace period, a slow app that settles asynchronously without emitting
+/// `WindowResized` still gets its column width and neighbor layout reconciled
+/// without being yanked back to the pre-Center anchor.
+#[test]
+fn test_width_settlement_reconciles_bounds_after_width_run_cancelled_without_recentering() {
+    let mut harness = delayed_middle_resize_harness();
+    set_width(&mut harness, 0.25);
+    harness.advance(Duration::from_millis(600));
+
+    let owner = find_window_entity(1, harness.world());
+    let center_x = 512
+        - harness
+            .world()
+            .get::<crate::ecs::Bounds>(owner)
+            .expect("bounds")
+            .0
+            .x
+            / 2;
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Window(Operation::Center),
+    });
+    harness.advance(Duration::from_millis(100));
+    assert!(
+        harness.world().get::<crate::ecs::WidthRun>(owner).is_none(),
+        "test setup: Center should end WidthRun"
+    );
+    assert_eq!(window_x(harness.world(), 1), center_x);
+
+    // Slow app settles asynchronously to 320 px without emitting `WindowResized`.
+    harness.mock_state.update_window(1, |window| {
+        window.minimum_size = None;
+        window.frame.max.x = window.frame.min.x + 320;
+    });
+
+    // Advance past the 1-second grace period.
+    harness.advance(Duration::from_secs(2));
+
+    let world = harness.world();
+    assert_eq!(
+        world.get::<crate::ecs::Bounds>(owner).expect("bounds").0.x,
+        320
+    );
+    assert_window_size!(world, 1, 320, 748);
+    assert_window_at!(world, 1, center_x, TEST_MENUBAR_HEIGHT);
+    assert_window_at!(world, 2, center_x + 320, TEST_MENUBAR_HEIGHT);
+    assert_width_settlement_idle(&mut harness);
+}
+
+/// When a focused window refuses a shrink width and `adopt_refused_size` shifts
+/// the strip via `EnsureVisibleMarker` to keep the wider window on screen, a
+/// later delayed settle during `Grace` still re-anchors the column to its run
+/// anchor instead of treating the engine's own visibility shift as user scroll.
+#[test]
+fn test_width_settlement_keeps_reanchoring_after_refusal_ensure_visible_shift() {
+    let config: Config = (
+        MainOptions {
+            auto_center: Some(crate::config::AutoCenter::Off),
+            preset_column_widths: vec![0.25, 0.5, 0.75],
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::Last)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(1));
+    assert_focused!(harness.world(), 2);
+
+    // Rightmost column refuses 0.25 (256 px) at 500 px so `adopt_refused_size`
+    // overflows the right viewport edge and triggers `EnsureVisibleMarker`.
+    harness.mock_state.update_window(2, |window| {
+        window.minimum_size = Some(crate::manager::Size::new(500, 0));
+    });
+    set_width(&mut harness, 0.25);
+    harness.advance(Duration::from_millis(700));
+
+    // App later settles asynchronously to 320 px during `Grace`.
+    harness.mock_state.update_window(2, |window| {
+        window.minimum_size = None;
+        window.frame.max.x = window.frame.min.x + 320;
+    });
+    harness.advance(Duration::from_secs(2));
+
+    let world = harness.world();
+    let owner = find_window_entity(2, world);
+    assert_eq!(
+        world.get::<crate::ecs::Bounds>(owner).expect("bounds").0.x,
+        320
+    );
+    assert_window_size!(world, 2, 320, 748);
+    assert_window_at!(world, 2, TEST_DISPLAY_WIDTH - 320, TEST_MENUBAR_HEIGHT);
+    assert_width_settlement_idle(&mut harness);
 }
 
 #[test]
@@ -4957,4 +5135,613 @@ fn dragging_the_left_edge_past_the_viewport_keeps_the_right_edge_anchored() {
         "lower stack row right edge must stay at {} instead of shifting left to {}",
         before_lower.max.x, after_lower.max.x
     );
+}
+
+/// A new window that opens floating and focused takes focus in Paneru, so
+/// `window_manage` acts on it, not on the window focused before it. macOS does
+/// not report the focus change here, as when the app was not tracked yet.
+#[test]
+fn test_new_floating_window_takes_focus() {
+    let mut params = WindowParams::new("^Window 1$", None);
+    params.floating = Some(true);
+    let config: Config = (MainOptions::default(), vec![params]).into();
+
+    let floating = |world: &mut World, id| {
+        let entity = find_window_entity(id, world);
+        matches!(
+            world.entity(entity).get::<crate::ecs::Unmanaged>(),
+            Some(crate::ecs::Unmanaged::Floating)
+        )
+    };
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(1)
+        .with_focused_window(0)
+        .on_iteration(0, |world, state| {
+            let frame = IRect::new(100, 100, 500, 400);
+            let window = state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
+            state.set_focused_window(1);
+            world.trigger(SpawnWindowTrigger(vec![window]));
+        })
+        .on_iteration(2, move |world, _state| {
+            assert!(floating(world, 1), "the rule floats window 1");
+        })
+        .on_iteration(4, move |world, _state| {
+            assert!(
+                !floating(world, 0),
+                "window_manage must not float the previously focused window"
+            );
+            assert!(
+                !floating(world, 1),
+                "window_manage must tile the new window"
+            );
+            assert_focused!(world, 1);
+        })
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
+            Event::Command {
+                command: Command::PrintState,
+            },
+            Event::Command {
+                command: Command::PrintState,
+            },
+            Event::Command {
+                command: Command::Window(Operation::Manage),
+            },
+            Event::Command {
+                command: Command::PrintState,
+            },
+        ]);
+}
+
+/// A new floating window with a `dont_focus` rule leaves focus where it was.
+#[test]
+fn test_new_floating_window_with_dont_focus_leaves_focus() {
+    let mut params = WindowParams::new("^Window 1$", None);
+    params.floating = Some(true);
+    params.dont_focus = Some(true);
+    let config: Config = (MainOptions::default(), vec![params]).into();
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(1)
+        .with_focused_window(0)
+        .on_iteration(0, |world, state| {
+            let frame = IRect::new(100, 100, 500, 400);
+            let window = state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
+            state.set_focused_window(1);
+            world.trigger(SpawnWindowTrigger(vec![window]));
+        })
+        .on_iteration(2, |world, _state| {
+            assert_focused!(world, 0);
+        })
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
+            Event::Command {
+                command: Command::PrintState,
+            },
+            Event::Command {
+                command: Command::PrintState,
+            },
+        ]);
+}
+
+/// Floats window `id` with the `float` event after a warm-up step, minimizes
+/// it, restores it, and checks that it floats outside the strip again.
+fn assert_floats_after_minimize_and_restore(harness: TestHarness, float: Event, id: i32) {
+    let print_state = || Event::Command {
+        command: Command::PrintState,
+    };
+    let commands = vec![
+        print_state(),
+        float,
+        print_state(),
+        print_state(),
+        print_state(),
+    ];
+
+    let in_strip = move |world: &mut World| {
+        let entity = find_window_entity(id, world);
+        let mut strips = world.query::<&LayoutStrip>();
+        strips.iter(world).any(|strip| strip.contains(entity))
+    };
+    let floating = move |world: &mut World| {
+        let entity = find_window_entity(id, world);
+        matches!(
+            world.entity(entity).get::<crate::ecs::Unmanaged>(),
+            Some(crate::ecs::Unmanaged::Floating)
+        )
+    };
+
+    harness
+        .on_iteration(2, move |world, state| {
+            assert!(floating(world) && !in_strip(world), "window {id} floats");
+            state.os_minimize_window(id, true);
+        })
+        .on_iteration(3, move |world, state| {
+            let entity = find_window_entity(id, world);
+            assert!(matches!(
+                world.entity(entity).get::<crate::ecs::Unmanaged>(),
+                Some(crate::ecs::Unmanaged::Minimized)
+            ));
+            state.os_minimize_window(id, false);
+        })
+        .on_iteration(4, move |world, _state| {
+            assert!(
+                !in_strip(world),
+                "the restored window must not take a column"
+            );
+            assert!(floating(world), "the restored window must float");
+        })
+        .run(commands);
+}
+
+/// A window a rule floats stays floating after it is minimized and restored.
+#[test]
+fn test_rule_floated_window_stays_floating_after_minimize_and_restore() {
+    let mut params = WindowParams::new("^Window 1$", None);
+    params.floating = Some(true);
+    let config: Config = (MainOptions::default(), vec![params]).into();
+    let harness = TestHarness::new().with_config(config).with_windows(2);
+    let print_state = Event::Command {
+        command: Command::PrintState,
+    };
+    assert_floats_after_minimize_and_restore(harness, print_state, 1);
+}
+
+/// A window the user floated with `window_manage` stays floating after it is
+/// minimized and restored.
+#[test]
+fn test_user_floated_window_stays_floating_after_minimize_and_restore() {
+    let float = Event::Command {
+        command: Command::Window(Operation::Manage),
+    };
+    assert_floats_after_minimize_and_restore(TestHarness::new().with_windows(2), float, 0);
+}
+
+/// A tiled window that is minimized and restored takes a column again.
+#[test]
+fn test_tiled_window_is_tiled_again_after_minimize_and_restore() {
+    let print_state = || Event::Command {
+        command: Command::PrintState,
+    };
+    let in_strip = |world: &mut World| {
+        let entity = find_window_entity(1, world);
+        let mut strips = world.query::<&LayoutStrip>();
+        strips.iter(world).any(|strip| strip.contains(entity))
+    };
+
+    TestHarness::new()
+        .with_windows(2)
+        .on_iteration(1, move |world, state| {
+            assert!(in_strip(world));
+            state.os_minimize_window(1, true);
+        })
+        .on_iteration(2, move |world, state| {
+            assert!(!in_strip(world), "a minimized window leaves the strip");
+            state.os_minimize_window(1, false);
+        })
+        .on_iteration(3, move |world, _state| {
+            assert!(in_strip(world), "the restored window takes a column again");
+            let entity = find_window_entity(1, world);
+            assert!(
+                world
+                    .entity(entity)
+                    .get::<crate::ecs::Unmanaged>()
+                    .is_none()
+            );
+        })
+        .run(vec![
+            print_state(),
+            print_state(),
+            print_state(),
+            print_state(),
+        ]);
+}
+
+/// A minimized floating window that another path, such as Lua or session
+/// restore, tiles must not keep the marker that floats it on restore.
+#[test]
+fn test_tiling_a_minimized_floating_window_clears_floats_when_restored() {
+    let print_state = || Event::Command {
+        command: Command::PrintState,
+    };
+    let float = Event::Command {
+        command: Command::Window(Operation::Manage),
+    };
+
+    TestHarness::new()
+        .with_windows(2)
+        .on_iteration(2, |_world, state| {
+            state.os_minimize_window(0, true);
+        })
+        .on_iteration(3, |world, _state| {
+            let entity = find_window_entity(0, world);
+            assert!(
+                world
+                    .entity(entity)
+                    .contains::<crate::ecs::FloatsWhenRestored>(),
+                "minimizing a floating window marks it to float on restore"
+            );
+            world.entity_mut(entity).remove::<crate::ecs::Unmanaged>();
+        })
+        .on_iteration(4, |world, _state| {
+            let entity = find_window_entity(0, world);
+            assert!(
+                !world
+                    .entity(entity)
+                    .contains::<crate::ecs::FloatsWhenRestored>(),
+                "a tiled window must not keep FloatsWhenRestored"
+            );
+        })
+        .run(vec![
+            print_state(),
+            float,
+            print_state(),
+            print_state(),
+            print_state(),
+        ]);
+}
+
+/// Even with a large `window_resize_step`, shrinking a stacked window still
+/// reaches `MIN_WINDOW_HEIGHT` rather than getting stranded at one step.
+#[test]
+fn test_window_vertical_step_shrink_reaches_minimum_height_with_large_step() {
+    const VIEWPORT_HEIGHT: i32 = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+    const MIN_HEIGHT: i32 = 200;
+
+    let config: Config = (
+        MainOptions {
+            window_resize_step: Some(0.5),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::First)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(Side::West)),
+        },
+        step(Operation::ResizeVerticalStep, ResizeDirection::Shrink),
+    ];
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(2)
+        .on_iteration(3, |world, _state| {
+            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT / 2);
+        })
+        .on_iteration(4, |world, _state| {
+            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, MIN_HEIGHT);
+            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT - MIN_HEIGHT);
+        })
+        .run(commands);
+}
+
+#[test]
+fn test_window_step_resize_pressed_again_while_refused_leaves_the_strip_in_place() {
+    let config: Config = (
+        MainOptions {
+            preset_column_widths: vec![0.25, 0.5, 0.75],
+            continuous_swipe: Some(true),
+            auto_center: Some(crate::config::AutoCenter::Off),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_window(0, |_| {})
+        .with_window(1, |window| {
+            window.minimum_size = Some(crate::manager::Size::new(400, 0));
+        })
+        .with_window(2, |_| {});
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+    ]);
+
+    harness.run(vec![step(Operation::ResizeStep, ResizeDirection::Shrink)]);
+    harness.advance(Duration::from_millis(300));
+    harness.run(vec![step(Operation::ResizeStep, ResizeDirection::Shrink)]);
+    harness.advance(Duration::from_secs(2));
+
+    let world = harness.world();
+    assert_window_size!(world, 1, 400, 748);
+    assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
+    assert_window_at!(world, 1, 400, TEST_MENUBAR_HEIGHT);
+    assert_window_at!(world, 2, 800, TEST_MENUBAR_HEIGHT);
+}
+
+/// Native fullscreen temporarily makes `AXSize` non-settable on macOS;
+/// discovering a fullscreen window must not classify it as `Unmanaged::Floating`.
+#[test]
+fn test_native_fullscreen_window_reporting_fixed_size_does_not_float() {
+    TestHarness::new()
+        .with_windows(1)
+        .with_focused_window(0)
+        .on_iteration(0, |world, state| {
+            let window = state.spawn_window(
+                TEST_PROCESS_ID,
+                TEST_WORKSPACE_ID,
+                1,
+                IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
+            );
+            state.update_window(1, |window| {
+                window.traits.fixed_size = true;
+                window.is_full_screen = true;
+            });
+            world.trigger(SpawnWindowTrigger(vec![window]));
+        })
+        .on_iteration(1, |world, _state| {
+            let entity = find_window_entity(1, world);
+            assert!(
+                world
+                    .entity(entity)
+                    .get::<crate::ecs::Unmanaged>()
+                    .is_none(),
+                "a native fullscreen window must not be floated when AXSize is unsettable"
+            );
+        })
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
+            Event::Command {
+                command: Command::PrintState,
+            },
+        ]);
+}
+
+/// Closing a floating window while Accessibility still reports `is_alive() == true`
+/// must not let `On<Remove<Unmanaged>>` re-insert the despawning entity as a
+/// phantom tile into the `LayoutStrip`.
+#[test]
+fn test_closing_floating_window_while_ax_still_reports_alive_leaves_no_phantom_in_strip() {
+    let commands = vec![
+        Event::Command {
+            command: Command::PrintState,
+        },
+        Event::WindowDestroyed {
+            window_id: 1,
+            source: DestroySource::Accessibility { element: None },
+        },
+        Event::Command {
+            command: Command::PrintState,
+        },
+    ];
+
+    let mut params = WindowParams::new("^Window 1$", None);
+    params.floating = Some(true);
+    let config: Config = (MainOptions::default(), vec![params]).into();
+
+    TestHarness::new()
+        .with_config(config)
+        .with_windows(3)
+        .on_iteration(2, |world, _state| {
+            assert!(!window_exists(world, 1), "closed window must be despawned");
+            let mut strips = world.query::<&LayoutStrip>();
+            let entities = strips
+                .iter(world)
+                .flat_map(LayoutStrip::all_windows)
+                .collect::<Vec<_>>();
+            for entity in entities {
+                assert!(
+                    world.get::<crate::manager::Window>(entity).is_some(),
+                    "strip holds despawned phantom entity {entity}"
+                );
+            }
+        })
+        .run(commands);
+}
+
+/// Terminating an application recursively despawns its child `Window` entities.
+/// When a child window was floating (`Unmanaged::Floating`) and AX still
+/// reports `is_alive() == true`, `On<Remove<Unmanaged>>` must not re-insert the
+/// despawning child into a `LayoutStrip`.
+#[test]
+fn test_terminating_app_with_floating_window_while_ax_still_reports_alive_leaves_no_phantom_in_strip()
+ {
+    let float_pid = TEST_PROCESS_ID + 1;
+    let float_psn = crate::platform::ProcessSerialNumber {
+        high: 0,
+        low: float_pid.cast_unsigned(),
+    };
+
+    let mut params = WindowParams::new("^FloatApp$", None);
+    params.floating = Some(true);
+    let config: Config = (MainOptions::default(), vec![params]).into();
+
+    let mut harness = TestHarness::new().with_config(config).with_windows(2);
+    harness
+        .mock_state
+        .spawn_app(float_pid, "com.test.float", "FloatApp");
+    let float_proc = harness.mock_state.create_process(float_pid);
+    let float_app = harness.mock_state.create_application(float_pid);
+    let float_win = harness.mock_state.spawn_window(
+        float_pid,
+        TEST_WORKSPACE_ID,
+        99,
+        IRect::new(50, 50, 450, 450),
+    );
+    harness
+        .mock_state
+        .update_window(99, |w| w.title = "FloatApp".to_string());
+    {
+        let world = harness.world();
+        let proc_entity = world.spawn(crate::ecs::BProcess(Box::new(float_proc))).id();
+        world.spawn((crate::ecs::ExistingMarker, ChildOf(proc_entity), float_app));
+        world.trigger(crate::ecs::SpawnWindowTrigger(vec![float_win]));
+    }
+
+    let commands = vec![
+        Event::Command {
+            command: Command::PrintState,
+        },
+        Event::ApplicationTerminated { psn: float_psn },
+        Event::Command {
+            command: Command::PrintState,
+        },
+    ];
+
+    harness
+        .on_iteration(0, |world, _state| {
+            let e99 = find_window_entity(99, world);
+            assert!(
+                matches!(
+                    world.get::<crate::ecs::Unmanaged>(e99),
+                    Some(crate::ecs::Unmanaged::Floating)
+                ),
+                "window 99 must start floating"
+            );
+        })
+        .on_iteration(2, |world, _state| {
+            assert!(
+                !window_exists(world, 99),
+                "terminated app's floating window must be despawned"
+            );
+            let mut strips = world.query::<&LayoutStrip>();
+            let entities = strips
+                .iter(world)
+                .flat_map(LayoutStrip::all_windows)
+                .collect::<Vec<_>>();
+            assert_eq!(entities.len(), 2, "only the 2 tiled windows must remain");
+            for entity in entities {
+                assert!(
+                    world.get::<crate::manager::Window>(entity).is_some(),
+                    "strip holds despawned phantom entity {entity}"
+                );
+            }
+        })
+        .run(commands);
+}
+
+/// The float key acts on the window the engine marks focused. When the user
+/// has switched to a window the engine does not manage, such as one from an
+/// accessory app, that mark still sits on the last managed window. Floating it
+/// would change a window the user is not looking at.
+#[test]
+fn test_float_ignores_window_macos_no_longer_focuses() {
+    const ACCESSORY: i32 = TEST_PROCESS_ID + 1;
+    let manage = || Event::Command {
+        command: Command::Window(Operation::Manage),
+    };
+    let commands = vec![
+        Event::Command {
+            command: Command::PrintState,
+        }, // 0
+        Event::Command {
+            command: Command::PrintState,
+        }, // 1
+        manage(), // 2
+        Event::Command {
+            command: Command::PrintState,
+        }, // 3
+        manage(), // 4
+    ];
+    let floating = |world: &mut World, id| {
+        let entity = find_window_entity(id, world);
+        world.get::<crate::ecs::Unmanaged>(entity).is_some()
+    };
+
+    TestHarness::new()
+        .with_windows(2)
+        .with_focused_window(0)
+        .on_iteration(0, |_world, state| {
+            state.spawn_app(ACCESSORY, "com.example.accessory", "Accessory");
+            let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+            state.spawn_window(ACCESSORY, TEST_WORKSPACE_ID, 9, frame);
+            state.update_app(TEST_PROCESS_ID, |app| app.is_frontmost = false);
+            state.focus_window(9);
+        })
+        .on_iteration(1, |world, _state| {
+            assert_focused!(world, 0);
+        })
+        .on_iteration(2, move |world, state| {
+            assert!(
+                !floating(world, 0),
+                "window 0 must stay tiled while macOS focuses another app"
+            );
+            state.update_app(ACCESSORY, |app| app.is_frontmost = false);
+            state.update_app(TEST_PROCESS_ID, |app| app.is_frontmost = true);
+            state.focus_window(0);
+        })
+        .on_iteration(4, move |world, _state| {
+            assert!(
+                floating(world, 0),
+                "window 0 must float once macOS focuses it again"
+            );
+        })
+        .run(commands);
+}
+
+/// An app too busy to answer the focused-window query must not block the
+/// float key, so only a different answer from macOS skips the toggle.
+#[test]
+fn test_float_proceeds_when_the_app_cannot_report_focus() {
+    let commands = vec![
+        Event::Command {
+            command: Command::PrintState,
+        }, // 0
+        Event::Command {
+            command: Command::Window(Operation::Manage),
+        }, // 1
+    ];
+
+    TestHarness::new()
+        .with_windows(2)
+        .with_focused_window(0)
+        .on_iteration(0, |_world, state| {
+            state.update_app(TEST_PROCESS_ID, |app| app.focused_window_id = None);
+        })
+        .on_iteration(1, |world, _state| {
+            let entity = find_window_entity(0, world);
+            assert!(
+                world.get::<crate::ecs::Unmanaged>(entity).is_some(),
+                "window 0 must float when its app cannot report focus"
+            );
+        })
+        .run(commands);
+}
+
+/// macOS can focus another window of the same app before its focus event
+/// reaches the engine. The float key must not float the window the user left.
+#[test]
+fn test_float_ignores_window_before_its_app_reports_new_focus() {
+    let commands = vec![
+        Event::Command {
+            command: Command::PrintState,
+        }, // 0
+        Event::Command {
+            command: Command::Window(Operation::Manage),
+        }, // 1
+    ];
+
+    TestHarness::new()
+        .with_windows(2)
+        .with_focused_window(0)
+        .on_iteration(0, |_world, state| {
+            state.set_focused_window(1);
+        })
+        .on_iteration(1, |world, _state| {
+            assert_focused!(world, 0);
+            for id in [0, 1] {
+                let entity = find_window_entity(id, world);
+                assert!(
+                    world.get::<crate::ecs::Unmanaged>(entity).is_none(),
+                    "window {id} must stay tiled"
+                );
+            }
+        })
+        .run(commands);
 }

@@ -387,6 +387,7 @@ fn is_paging_boundary_event(event: &Event) -> bool {
             | Event::MissionControlShowFrontWindows
             | Event::MissionControlShowDesktop
             | Event::SpaceChanged
+            | Event::SpaceCurrentChanged { .. }
             | Event::DisplayChanged
             | Event::DisplayRemoved { .. }
             | Event::ConfigRefresh(_)
@@ -1046,7 +1047,10 @@ fn land_unshown_strips(
     if !messages.read().any(|event| {
         matches!(
             event,
-            Event::SpaceChanged | Event::DisplayChanged | Event::DisplayRemoved { .. }
+            Event::SpaceChanged
+                | Event::SpaceCurrentChanged { .. }
+                | Event::DisplayChanged
+                | Event::DisplayRemoved { .. }
         )
     }) {
         return;
@@ -2477,5 +2481,12 @@ mod paging_tests {
         assert_eq!(ease.from, 0.0);
         assert_eq!(ease.start, 1.0);
         assert_eq!(ease.flick, None);
+    }
+
+    #[test]
+    fn space_current_changed_is_a_paging_boundary_event() {
+        assert!(is_paging_boundary_event(&Event::SpaceCurrentChanged {
+            space_id: 2,
+        }));
     }
 }

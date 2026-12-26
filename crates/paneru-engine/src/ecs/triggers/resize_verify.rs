@@ -5,7 +5,7 @@ use bevy::ecs::change_detection::{DetectChanges, Mut, Ref};
 use bevy::ecs::entity::Entity;
 use bevy::ecs::lifecycle::Remove;
 use bevy::ecs::observer::On;
-use bevy::ecs::query::{Has, Without};
+use bevy::ecs::query::{Has, With, Without};
 use bevy::ecs::system::{Commands, Populated, Query, Res, SystemParam};
 use bevy::math::IRect;
 use bevy::time::Time;
@@ -436,33 +436,105 @@ type SettledSize = (
     Without<VerifyWindowSize>,
 );
 
+#[derive(SystemParam)]
+pub(in crate::ecs) struct WidthSettlementEnv<'w, 's> {
+    ready: Query<'w, 's, (), SettledSize>,
+    strip_positions: Query<'w, 's, &'static Position, (With<LayoutStrip>, Without<Window>)>,
+    active_display: ActiveDisplay<'w, 's>,
+    config: Res<'w, Config>,
+    time: Res<'w, Time>,
+}
+
+fn advance_width_settlement(
+    entity: Entity,
+    request: &mut PendingWidthSettlement,
+    run: Option<&WidthRun>,
+    (focused, width, current_strip_x, now): (bool, i32, Option<i32>, Duration),
+    members: &[Entity],
+    verification: &mut SizeVerification,
+    commands: &mut Commands,
+) {
+    match &mut request.phase {
+        WidthSettlementPhase::InitialReadback => {
+            if fuzzy_equal(width, request.requested_width) == Ordering::Equal {
+                commands
+                    .entity(entity)
+                    .try_remove::<PendingWidthSettlement>();
+            } else {
+                request.phase = WidthSettlementPhase::Grace {
+                    deadline: now + Duration::from_secs(1),
+                    reads_remaining: 3,
+                };
+            }
+        }
+        WidthSettlementPhase::Grace {
+            deadline,
+            reads_remaining,
+        } => {
+            if now < *deadline {
+                return;
+            }
+            if !verification.read_column(members, commands) {
+                *reads_remaining -= 1;
+                if *reads_remaining == 0 {
+                    commands
+                        .entity(entity)
+                        .try_remove::<PendingWidthSettlement>();
+                }
+                return;
+            }
+            request.phase = WidthSettlementPhase::Reconciled;
+        }
+        WidthSettlementPhase::Reconciled => {
+            let stayed_in_place =
+                request.expected_strip_x.is_some() && current_strip_x == request.expected_strip_x;
+            commands
+                .entity(entity)
+                .try_remove::<PendingWidthSettlement>();
+            if fuzzy_equal(width, request.requested_width) == Ordering::Equal {
+                return;
+            }
+            let Some(run) = run.filter(|_| focused && stayed_in_place) else {
+                return;
+            };
+            let Some(frame) = verification.frame(entity) else {
+                return;
+            };
+            let origin = anchored_origin(
+                run.anchor,
+                frame,
+                frame.size().with_x(width),
+                request.viewport,
+            );
+            commands.reposition_entity(entity, origin);
+            commands.reshuffle_around(entity);
+        }
+    }
+}
+
 pub(in crate::ecs) fn settle_width_requests(
     mut requests: WidthSettlementRequests,
     mut verification: SizeVerification,
-    ready: Query<(), SettledSize>,
-    active_display: ActiveDisplay,
-    config: Res<Config>,
-    time: Res<Time>,
+    env: WidthSettlementEnv,
     mut commands: Commands,
 ) {
     for (entity, mut request, run, focused, unmanaged) in &mut requests {
-        let strip = active_display.active_strip();
+        let strip = env.active_display.active_strip();
         let column = strip
             .index_of(entity)
             .ok()
             .and_then(|idx| strip.get(idx).ok());
-        let (Some(run), Some(column)) = (run, column) else {
+        let Some(column) = column else {
             commands
                 .entity(entity)
                 .try_remove::<PendingWidthSettlement>();
             continue;
         };
         let members: Vec<_> = column.window_iter().collect();
-        if time.elapsed() >= request.expires
-            || !focused
+        if env.time.elapsed() >= request.expires
             || unmanaged
-            || request.strip != active_display.active_strip_entity()
-            || request.viewport != active_display.actual_bounds(&config)
+            || request.strip != env.active_display.active_strip_entity()
+            || request.viewport != env.active_display.actual_bounds(&env.config)
             || members
                 .iter()
                 .any(|member| !verification.windows.contains(*member))
@@ -472,18 +544,31 @@ pub(in crate::ecs) fn settle_width_requests(
                 .try_remove::<PendingWidthSettlement>();
             continue;
         }
+        // Wait for the strip's own resize reposition before recording its
+        // settled x, so any later strip shift during `VerifyWindowSize` or
+        // `Grace` suppresses re-anchoring while still reconciling bounds.
+        if !env.ready.contains(request.strip) {
+            continue;
+        }
+        let current_strip_x = env
+            .strip_positions
+            .get(request.strip)
+            .map(|pos| pos.0.x)
+            .ok();
+        if request.expected_strip_x.is_none() {
+            request.expected_strip_x = current_strip_x;
+        }
         // A member whose write is still on its way has not settled either:
         // reading it would wait on its app.
-        if !ready.contains(request.strip)
-            || members.iter().any(|member| {
-                !ready.contains(*member)
-                    || verification.windows.get_mut(*member).is_ok_and(
-                        |(window, position, bounds)| {
-                            position.is_changed() || bounds.is_changed() || window.write_pending()
-                        },
-                    )
-            })
-        {
+        if members.iter().any(|member| {
+            !env.ready.contains(*member)
+                || verification
+                    .windows
+                    .get_mut(*member)
+                    .is_ok_and(|(window, position, bounds)| {
+                        position.is_changed() || bounds.is_changed() || window.write_pending()
+                    })
+        }) {
             continue;
         }
         let Some(width) = column.width(&|member| verification.frame(member)) else {
@@ -492,56 +577,14 @@ pub(in crate::ecs) fn settle_width_requests(
                 .try_remove::<PendingWidthSettlement>();
             continue;
         };
-        match &mut request.phase {
-            WidthSettlementPhase::InitialReadback => {
-                if fuzzy_equal(width, request.requested_width) == Ordering::Equal {
-                    commands
-                        .entity(entity)
-                        .try_remove::<PendingWidthSettlement>();
-                } else {
-                    request.phase = WidthSettlementPhase::Grace {
-                        deadline: time.elapsed() + Duration::from_secs(1),
-                        reads_remaining: 3,
-                    };
-                }
-            }
-            WidthSettlementPhase::Grace {
-                deadline,
-                reads_remaining,
-            } => {
-                if time.elapsed() < *deadline {
-                    continue;
-                }
-                if !verification.read_column(&members, &mut commands) {
-                    *reads_remaining -= 1;
-                    if *reads_remaining == 0 {
-                        commands
-                            .entity(entity)
-                            .try_remove::<PendingWidthSettlement>();
-                    }
-                    continue;
-                }
-                request.phase = WidthSettlementPhase::Reconciled;
-            }
-            WidthSettlementPhase::Reconciled => {
-                commands
-                    .entity(entity)
-                    .try_remove::<PendingWidthSettlement>();
-                if fuzzy_equal(width, request.requested_width) == Ordering::Equal {
-                    continue;
-                }
-                let Some(frame) = verification.frame(entity) else {
-                    continue;
-                };
-                let origin = anchored_origin(
-                    run.anchor,
-                    frame,
-                    frame.size().with_x(width),
-                    request.viewport,
-                );
-                commands.reposition_entity(entity, origin);
-                commands.reshuffle_around(entity);
-            }
-        }
+        advance_width_settlement(
+            entity,
+            &mut request,
+            run,
+            (focused, width, current_strip_x, env.time.elapsed()),
+            &members,
+            &mut verification,
+            &mut commands,
+        );
     }
 }

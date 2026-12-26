@@ -14,8 +14,8 @@ use crate::ecs::maximize::restore_tiled;
 use crate::ecs::params::{ActiveDisplayMut, Windows};
 use crate::ecs::tile_overrides::TileOverrides;
 use crate::ecs::{
-    ActiveWorkspaceMarker, DockPosition, NativeFullscreenMarker, SpawnCommandsExt, Unmanaged,
-    WindowProperties,
+    ActiveWorkspaceMarker, DockPosition, NativeFullscreenMarker, PendingWidthSettlement,
+    ResizeMarker, SpawnCommandsExt, Unmanaged, WidthRun, WindowProperties,
 };
 use crate::events::Event;
 use crate::manager::{Application, Display};
@@ -160,17 +160,18 @@ fn toggle_focused_window_managed(env: &mut ManageWindowEnv, commands: &mut Comma
         );
         return;
     }
-    // The engine's focus lags behind macOS while a newly focused window is
-    // not managed yet. Toggling then would float a window the user is not
-    // looking at, so only the window macOS has focused is toggled.
+    // The focus mark stays on the last managed window while macOS focuses a
+    // window the engine does not manage. Only skip when the owning app is no
+    // longer frontmost or reports another window, so an app too busy to answer
+    // can still float its window.
     let app = env
         .windows
         .parent_of(entity)
         .and_then(|parent| env.apps.get(parent).ok());
-    let focused_by_macos = app.is_some_and(|app| {
-        app.is_frontmost() && app.focused_window_id().is_ok_and(|id| id == window.id())
+    let focused_elsewhere = app.is_some_and(|app| {
+        !app.is_frontmost() || app.focused_window_id().is_ok_and(|id| id != window.id())
     });
-    if !focused_by_macos {
+    if focused_elsewhere {
         debug!(
             "not toggling window {}: macOS has focused another window",
             window.id()
@@ -490,11 +491,23 @@ pub fn toggle_tabbed_display_handler(
         && unmanaged.is_none()
     {
         let strip = active_display.active_strip();
+        let members: Vec<bevy::ecs::entity::Entity> = strip
+            .index_of(entity)
+            .ok()
+            .and_then(|idx| strip.get(idx).ok())
+            .map(|col| col.window_iter().collect())
+            .unwrap_or_default();
         // `None` means the toggle wasn't applicable (not in a multi-window
         // Stack) — stay silent rather than reporting it the same way as a
         // real "turned tabs off", which previously made repeated presses on
         // a non-stacked window look like a stuck toggle.
         if let Some(now_tabbed) = strip.toggle_tabbed_display(entity) {
+            for member in members {
+                if let Ok(mut entity_commands) = commands.get_entity(member) {
+                    entity_commands
+                        .try_remove::<(ResizeMarker, WidthRun, PendingWidthSettlement)>();
+                }
+            }
             commands.reshuffle_around(entity);
             commands.flash_message(
                 if now_tabbed { "Tabs on" } else { "Tabs off" }.to_string(),

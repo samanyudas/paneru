@@ -1626,6 +1626,7 @@ fn test_regroup_stray_native_tabs_skips_os_queries_without_overlapping_columns()
     wm.expect_window_ordered_in().returning(|_| Ok(true));
     wm.expect_screen_locked().return_const(false);
     wm.expect_screen_locked_fresh().never();
+    wm.expect_displays_unsettled().never();
     wm.expect_present_displays().returning(Vec::new);
     harness
         .app
@@ -1634,6 +1635,129 @@ fn test_regroup_stray_native_tabs_skips_os_queries_without_overlapping_columns()
 
     // Advance past the 1-second CLOSED_WINDOW_CHECK_FREQ timer.
     harness.advance(Duration::from_millis(1100));
+}
+
+/// Separate off-screen columns of the same app and width are clamped onto the
+/// same edge sliver; if one is absent from `windows_on_screen` (for example on
+/// another macOS Space), `regroup_stray_native_tabs` must not fold them into a
+/// fake native tab group.
+#[test]
+fn test_regroup_stray_native_tabs_ignores_offscreen_sliver_overlap() {
+    use bevy::ecs::system::RunSystemOnce as _;
+
+    use crate::ecs::{Bounds, Position};
+    use crate::manager::{Origin, Size};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    for _ in 0..3 {
+        harness.app.update();
+    }
+
+    harness.mock_state.update_window(1, |window| {
+        window.visible = false;
+    });
+
+    let sliver = harness.app.world().resource::<Config>().sliver_width();
+    let right_sliver = Origin::new(TEST_DISPLAY_WIDTH - sliver, TEST_MENUBAR_HEIGHT);
+    let left_sliver = Origin::new(-TEST_WINDOW_WIDTH + sliver, TEST_MENUBAR_HEIGHT);
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+
+    for edge in [right_sliver, left_sliver] {
+        let world = harness.app.world_mut();
+        let w0 = find_window_entity(0, world);
+        let w1 = find_window_entity(1, world);
+        world.entity_mut(w0).insert((Position(edge), Bounds(size)));
+        world.entity_mut(w1).insert((Position(edge), Bounds(size)));
+
+        world
+            .run_system_once(crate::ecs::systems::regroup_stray_native_tabs)
+            .expect("the regrouping system runs");
+
+        let mut strips = world.query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>();
+        let strip = strips.single(world).expect("one active strip");
+        assert_eq!(
+            strip.len(),
+            2,
+            "off-screen sliver overlap at {edge:?} must not merge unrelated windows"
+        );
+        assert!(!strip.tabbed(w0));
+        assert!(!strip.tabbed(w1));
+    }
+}
+
+/// While a `SessionRestore` grace period is active, scheduled
+/// `regroup_stray_native_tabs` must wait before folding overlapping windows.
+#[test]
+fn test_regroup_stray_native_tabs_skips_during_session_restore() {
+    use std::time::Duration;
+
+    use crate::ecs::restore::SessionRestore;
+    use crate::ecs::state::PaneruState;
+    use crate::ecs::{Bounds, Position, RestoreWindowState};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(Duration::from_millis(100));
+
+    harness.mock_state.update_window(1, |window| {
+        window.visible = false;
+    });
+
+    let world = harness.app.world_mut();
+    let leader = find_window_entity(0, world);
+    let background = find_window_entity(1, world);
+    let position = world.get::<Position>(leader).expect("a position").clone();
+    assert_eq!(
+        world.get::<Bounds>(leader).map(|b| b.0),
+        world.get::<Bounds>(background).map(|b| b.0),
+        "test windows share bounds before overlapping"
+    );
+    // Avoid touching `Bounds`, which would trigger `position_layout_windows` to
+    // re-place column 1 next to column 0 before the periodic timer fires.
+    world.entity_mut(background).insert(position.clone());
+    world.insert_resource(PaneruState {
+        version: 2,
+        timestamp: 0,
+        active_display_id: None,
+        displays: Vec::new(),
+        workspaces: Vec::new(),
+    });
+    world.trigger(RestoreWindowState);
+    harness.app.update();
+    assert!(
+        harness.app.world().contains_resource::<SessionRestore>(),
+        "test setup: RestoreWindowState must install SessionRestore grace period"
+    );
+
+    // Advance past the 1-second CLOSED_WINDOW_CHECK_FREQ timer while SessionRestore is active.
+    harness.advance(Duration::from_millis(1200));
+    {
+        let world = harness.app.world_mut();
+        assert_eq!(
+            world.get::<Position>(background).map(|p| p.0),
+            Some(position.0),
+            "windows must still overlap so suppression is actually exercised"
+        );
+        let mut strips = world.query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>();
+        let strip = strips.single(world).expect("one active strip");
+        assert_eq!(
+            strip.len(),
+            2,
+            "regroup_stray_native_tabs must stay suppressed during SessionRestore"
+        );
+    }
+
+    // Once SessionRestore finishes, the next periodic check folds the genuine on-screen stray tab.
+    harness.advance(Duration::from_secs(3));
+    let world = harness.app.world_mut();
+    let mut strips = world.query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>();
+    let strip = strips.single(world).expect("one active strip");
+    assert_eq!(
+        strip.len(),
+        1,
+        "after SessionRestore ends, on-screen stray tab should be folded"
+    );
+    assert!(strip.tabbed(leader));
+    assert!(strip.tabbed(background));
 }
 
 /// Ghostty can drop a background tab from its accessibility list some time
@@ -4921,4 +5045,776 @@ fn focus_id_waits_for_deminimize_when_minimized_read_fails() {
     harness.mock_state.os_minimize_window(0, false);
     harness.settle();
     assert_focused!(harness.world(), 0);
+}
+
+/// Centering while the active strip is mid-vertical-slide must preserve the
+/// strip's target `y` from `RepositionMarker` instead of freezing it at its
+/// intermediate `Position.0.y`.
+#[test]
+fn test_center_mid_switch_keeps_strip_height() {
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(4.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let mut h = TestHarness::new().with_config(config).with_windows(3);
+    h.settle();
+
+    let (strip_entity, strip_x, strip_top) = {
+        let world = h.app.world_mut();
+        let mut q = world.query_filtered::<(Entity, &Position), With<ActiveWorkspaceMarker>>();
+        let (entity, pos) = q.single(world).expect("active strip");
+        (entity, pos.0.x, pos.0.y)
+    };
+    let top = {
+        let world = h.app.world_mut();
+        let mut q = world.query::<&Window>();
+        q.iter(world)
+            .find(|w| w.id() == 0)
+            .expect("window 0")
+            .frame()
+            .min
+            .y
+    };
+
+    // Displace the active strip and its windows downward with RepositionMarkers
+    // targeting `strip_top` / `top` so the strip is mid-vertical-slide when
+    // `Center` runs.
+    {
+        let world = h.app.world_mut();
+        let win_entities: Vec<(Entity, Origin)> = world
+            .query::<(Entity, &Position, &Window)>()
+            .iter(world)
+            .map(|(entity, pos, _)| (entity, pos.0))
+            .collect();
+        world.entity_mut(strip_entity).insert((
+            Position(Origin::new(strip_x, strip_top + 180)),
+            RepositionMarker(Origin::new(strip_x, strip_top)),
+        ));
+        for (entity, pos) in win_entities {
+            world.entity_mut(entity).insert((
+                Position(Origin::new(pos.x, top + 180)),
+                RepositionMarker(Origin::new(pos.x, top)),
+            ));
+        }
+    }
+    h.advance(Duration::from_millis(40));
+
+    let heights = |h: &mut TestHarness| -> Vec<(WinID, i32)> {
+        let world = h.app.world_mut();
+        let mut q = world.query::<&Window>();
+        q.iter(world).map(|w| (w.id(), w.frame().min.y)).collect()
+    };
+    for (id, y) in heights(&mut h) {
+        assert!(
+            y > top,
+            "test setup: window {id} must still be mid-slide before Center (y={y}, top={top})"
+        );
+    }
+
+    h.app.world_mut().write_message::<Event>(Event::Command {
+        command: Command::Window(Operation::Center),
+    });
+    h.advance(Duration::from_secs(2));
+
+    for (id, y) in heights(&mut h) {
+        assert_eq!(
+            y, top,
+            "window {id} must return to y={top} after Center, not stay stranded at {y}"
+        );
+    }
+
+    let focused_frame = {
+        let world = h.app.world_mut();
+        let mut q = world.query_filtered::<&Window, With<FocusedMarker>>();
+        q.single(world)
+            .expect("focused window should exist after centering")
+            .frame()
+    };
+    let expected_x = TEST_DISPLAY_WIDTH / 2 - focused_frame.width() / 2;
+    assert_eq!(
+        focused_frame.min.x, expected_x,
+        "focused window must end horizontally centered (got x={}, expected {expected_x})",
+        focused_frame.min.x
+    );
+}
+
+/// `window snap` must only move the strip sideways. If a stacked window is
+/// vertically displaced (e.g. nudged by macOS/the app), clamping its shorter
+/// frame into the viewport keeps that displaced y and drags the whole strip
+/// down unless `snap_strip_position` preserves the strip's target y.
+#[test]
+fn test_snap_keeps_strip_height_for_shorter_window() {
+    let config = Config::try_from(
+        "[options]\nauto_center = false\nanimation_speed = 10000.0\n\n[swipe]\ncontinuous = true\n\n[swipe.gesture]\nfingers_count = 3\ntarget = \"focused\"\n",
+    )
+    .expect("config parses");
+
+    let mut h = TestHarness::new().with_config(config).with_windows(4);
+    let settle = |h: &mut TestHarness, frames: usize| {
+        for _ in 0..frames {
+            h.app.update();
+            for e in h.mock_state.drain_events() {
+                h.app.world_mut().write_message::<Event>(e);
+            }
+        }
+    };
+    let send_op = |h: &mut TestHarness, op: Operation| {
+        h.app.world_mut().write_message::<Event>(Event::Command {
+            command: Command::Window(op),
+        });
+    };
+    let window_frame = |h: &mut TestHarness, id: WinID| {
+        let world = h.app.world_mut();
+        let mut q = world.query::<&Window>();
+        q.iter(world)
+            .find(|w| w.id() == id)
+            .expect("window should exist")
+            .frame()
+    };
+
+    settle(&mut h, 8);
+    let strip_top = {
+        let world = h.app.world_mut();
+        let mut q = world.query_filtered::<&Position, With<ActiveWorkspaceMarker>>();
+        q.single(world).expect("active strip").0.y
+    };
+    let top = window_frame(&mut h, 0).min.y;
+
+    // Stack windows 0 and 1, then focus the top window (id 0).
+    send_op(&mut h, Operation::Focus(Direction::East));
+    settle(&mut h, 8);
+    send_op(&mut h, Operation::Stack(Side::West));
+    settle(&mut h, 8);
+    send_op(&mut h, Operation::Focus(Direction::North));
+    settle(&mut h, 8);
+
+    // Shift the active strip left so the stacked column overhangs the left edge
+    // while window 0 remains focused.
+    {
+        let world = h.app.world_mut();
+        let mut q = world.query_filtered::<&mut Position, With<ActiveWorkspaceMarker>>();
+        q.single_mut(world).expect("active strip").0.x = -120;
+    }
+    settle(&mut h, 4);
+    assert_focused!(h.world(), 0);
+
+    let clipped = window_frame(&mut h, 0);
+    assert!(
+        clipped.min.x < 0,
+        "test setup: window 0 must overhang the left edge before Snap (x={})",
+        clipped.min.x
+    );
+
+    // Simulate a shorter stacked window displaced downward (e.g. nudged by
+    // macOS/the app) right before `Operation::Snap` runs.
+    let win0 = find_window_entity(0, h.world());
+    h.mock_state
+        .os_move_window(0, Origin::new(clipped.min.x, top + 100));
+    h.world()
+        .entity_mut(win0)
+        .insert(Position(Origin::new(clipped.min.x, top + 100)));
+    assert_eq!(
+        h.world().get::<Position>(win0).expect("win0 pos").0.y,
+        top + 100,
+        "test setup: window 0 must be vertically displaced before Snap"
+    );
+
+    // Snap must pull the strip back horizontally without lowering its y.
+    send_op(&mut h, Operation::Snap);
+    settle(&mut h, 10);
+
+    let strip_y = {
+        let world = h.app.world_mut();
+        let mut q = world.query_filtered::<&Position, With<ActiveWorkspaceMarker>>();
+        q.single(world).expect("active strip").0.y
+    };
+    assert_eq!(
+        strip_y, strip_top,
+        "strip must keep y={strip_top} after Snap, not drop to {strip_y}"
+    );
+    assert_eq!(
+        window_frame(&mut h, 0).min.x,
+        0,
+        "snapped window 0 must align with the left viewport edge"
+    );
+    assert_eq!(
+        window_frame(&mut h, 2).min.y,
+        top,
+        "sibling column must remain aligned at top={top}"
+    );
+}
+
+fn assert_window_moved_dedup_per_frame() {
+    use std::task::Poll;
+
+    use bevy::ecs::system::RunSystemOnce as _;
+
+    use crate::manager::{Margins, MockWindowApi, Window};
+
+    // Case 1: burst of `WindowMoved` events for a floating window calls
+    // `poll_frame()` once and updates its ECS `Position`.
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_millis(200));
+
+    let entity = find_window_entity(0, harness.world());
+    harness
+        .world()
+        .entity_mut(entity)
+        .insert(crate::ecs::Unmanaged::Floating);
+    harness.advance(Duration::from_millis(200));
+
+    let world = harness.world();
+    assert!(
+        world.get::<RepositionMarker>(entity).is_none(),
+        "test setup: window 0 must have finished initial positioning"
+    );
+    let moved_frame = IRect::new(123, 456, 123 + TEST_WINDOW_WIDTH, 456 + TEST_WINDOW_HEIGHT);
+
+    let mut mock_win = MockWindowApi::new();
+    mock_win.expect_id().return_const(0);
+    mock_win.expect_write_pending().return_const(false);
+    mock_win.expect_margins().return_const(Margins::default());
+    mock_win
+        .expect_poll_frame()
+        .times(1)
+        .returning(move |_| Poll::Ready(Ok(moved_frame)));
+    world
+        .entity_mut(entity)
+        .insert(Window::new(Box::new(mock_win)));
+
+    for _ in 0..4 {
+        world.write_message(Event::WindowMoved { window_id: 0 });
+    }
+    world
+        .run_system_once(crate::ecs::systems::window_frame_update)
+        .expect("running window_frame_update");
+
+    assert_eq!(
+        world.get::<Position>(entity).expect("window position").0,
+        moved_frame.min
+    );
+}
+
+fn assert_window_resized_dedup_per_frame() {
+    use std::task::Poll;
+
+    use bevy::ecs::system::RunSystemOnce as _;
+
+    use crate::ecs::Bounds;
+    use crate::manager::{Margins, MockWindowApi, Window};
+
+    // Case 2: burst of `WindowResized` events on the bottom window of a stack
+    // calls `poll_frame()` once and shrinks the window above by `diff` once.
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(Side::West)),
+        },
+    ]);
+    harness.advance(Duration::from_millis(500));
+
+    let world = harness.world();
+    let top_entity = find_window_entity(0, world);
+    let bottom_entity = find_window_entity(1, world);
+    assert!(
+        world
+            .query::<&LayoutStrip>()
+            .iter(world)
+            .any(|strip| strip.above(bottom_entity) == Some(top_entity)),
+        "test setup: window 1 must be stacked below window 0"
+    );
+    let top_height_before = world.get::<Bounds>(top_entity).expect("top bounds").0.y;
+    let bottom_pos = world.get::<Position>(bottom_entity).expect("bottom pos").0;
+    let bottom_bounds = world.get::<Bounds>(bottom_entity).expect("bottom bounds").0;
+
+    // Simulate the user grabbing the bottom window's top edge and dragging
+    // it up by 20 px.
+    harness.world().write_message(Event::MouseDown {
+        point: CGPoint {
+            x: f64::from(bottom_pos.x + bottom_bounds.x / 2),
+            y: f64::from(bottom_pos.y),
+        },
+        modifiers: Modifiers::empty(),
+        button: crate::events::MouseButton::Left,
+        window_id: Some(1),
+        clicks: 1,
+        hold: None,
+    });
+    harness.app.update();
+
+    let world = harness.world();
+    let diff = 20;
+    let resized_frame = IRect::from_corners(
+        Origin::new(bottom_pos.x, bottom_pos.y - diff),
+        Origin::new(
+            bottom_pos.x + bottom_bounds.x,
+            bottom_pos.y + bottom_bounds.y,
+        ),
+    );
+
+    let mut mock_win = MockWindowApi::new();
+    mock_win.expect_id().return_const(1);
+    mock_win.expect_write_pending().return_const(false);
+    mock_win.expect_margins().return_const(Margins::default());
+    mock_win
+        .expect_poll_frame()
+        .times(1)
+        .returning(move |_| Poll::Ready(Ok(resized_frame)));
+    world
+        .entity_mut(bottom_entity)
+        .insert(Window::new(Box::new(mock_win)));
+
+    for _ in 0..4 {
+        world.write_message(Event::WindowResized { window_id: 1 });
+    }
+    world
+        .run_system_once(crate::ecs::systems::window_frame_update)
+        .expect("running window_frame_update");
+
+    assert_eq!(
+        world.get::<Bounds>(bottom_entity).expect("bottom bounds").0,
+        resized_frame.size()
+    );
+    assert_eq!(
+        world.get::<Bounds>(top_entity).expect("top bounds").0.y,
+        top_height_before - diff,
+        "duplicate WindowResized events in one tick must adjust the above window only once"
+    );
+}
+
+/// Duplicate `WindowMoved` and `WindowResized` events for the same window in
+/// one tick must deduplicate so `poll_frame()` runs at most once per window
+/// per frame and top-edge stacked resize adjustments are not applied twice.
+#[test]
+fn test_window_moved_and_resized_dedup_per_frame() {
+    assert_window_moved_dedup_per_frame();
+    assert_window_resized_dedup_per_frame();
+}
+
+/// `front_switched_trigger` and `window_focused_trigger` must share a single
+/// focused-window AX read within the same frame, and a same-frame burst of
+/// `WindowFocused` events for the same app must deduplicate via `frame_app_focus`.
+#[test]
+fn test_window_focused_eliminates_duplicate_focused_window_id_reads() {
+    use crate::platform::ProcessSerialNumber;
+
+    // Case 1: `ApplicationFrontSwitched` + same-frame `WindowFocused` performs
+    // a single focused-window AX read across both systems.
+    {
+        let mut harness = TestHarness::new().with_windows(2);
+        harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+        harness.advance(Duration::from_millis(200));
+
+        let psn = ProcessSerialNumber {
+            high: 0,
+            low: TEST_PROCESS_ID.cast_unsigned(),
+        };
+        harness.mock_state.focus_window_unreported(1);
+        let reads_before = harness.mock_state.focused_window_id_reads(TEST_PROCESS_ID);
+
+        let world = harness.world();
+        world.write_message(Event::ApplicationFrontSwitched { psn });
+        world.write_message(Event::WindowFocused { window_id: 1 });
+        harness.app.update();
+
+        assert_focused!(harness.world(), 1);
+        assert_eq!(
+            harness.mock_state.focused_window_id_reads(TEST_PROCESS_ID) - reads_before,
+            1,
+            "same-frame ApplicationFrontSwitched + WindowFocused must issue only one AX focused-window read"
+        );
+    }
+
+    // Case 2: Multiple same-frame `WindowFocused` events for windows of the
+    // same app deduplicate their focused-window ID query via `frame_app_focus`.
+    {
+        let mut harness = TestHarness::new().with_windows(2);
+        harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+        harness.advance(Duration::from_millis(200));
+
+        harness.mock_state.focus_window_unreported(1);
+        let reads_before = harness.mock_state.focused_window_id_reads(TEST_PROCESS_ID);
+
+        let world = harness.world();
+        world.write_message(Event::WindowFocused { window_id: 0 });
+        world.write_message(Event::WindowFocused { window_id: 1 });
+        harness.app.update();
+
+        assert_focused!(harness.world(), 1);
+        assert_eq!(
+            harness.mock_state.focused_window_id_reads(TEST_PROCESS_ID) - reads_before,
+            1,
+            "multiple same-frame WindowFocused events for the same app must issue only one AX focused-window read"
+        );
+    }
+}
+
+/// AX move echoes can wake the event loop much faster than the display period.
+/// Rounded per-frame feedback used to leave reposition markers stuck forever.
+#[test]
+fn test_focus_animation_finishes_with_one_millisecond_event_intervals() {
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(16.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness
+        .app
+        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(1),
+        ));
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::Last)),
+    });
+    harness.app.update();
+    assert!(
+        harness
+            .world()
+            .query::<&RepositionMarker>()
+            .iter(harness.world())
+            .next()
+            .is_some()
+    );
+    for _ in 0..1000 {
+        harness.app.update();
+    }
+    let world = harness.world();
+    assert_eq!(world.query::<&RepositionMarker>().iter(world).count(), 0);
+    assert_focused!(world, 2);
+}
+
+#[test]
+fn reshuffle_enforces_edge_invariant_with_stale_entity_at_strip_end() {
+    use crate::ecs::{Bounds, LayoutPosition, ReshuffleAroundMarker};
+
+    let config: Config = (
+        MainOptions {
+            continuous_swipe: Some(false),
+            auto_center: Some(crate::config::AutoCenter::Off),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.advance(Duration::from_millis(40));
+
+    let middle = find_window_entity(1, harness.world());
+    let last_live = find_window_entity(2, harness.world());
+    let total_live_width = {
+        let world = harness.world();
+        let x = world
+            .get::<LayoutPosition>(last_live)
+            .expect("last live layout position")
+            .0
+            .x;
+        let width = world
+            .get::<Bounds>(last_live)
+            .expect("last live bounds")
+            .0
+            .x;
+        x + width
+    };
+    let expected_min_x = TEST_DISPLAY_WIDTH - total_live_width;
+
+    // Append a stale trailing entity and pull the strip further left than the
+    // right-edge invariant allows, leaving an empty gap on the right.
+    let stale = harness.world().spawn_empty().id();
+    harness.world().entity_mut(stale).despawn();
+    {
+        let world = harness.world();
+        let (strip_entity, mut strip, mut position) = world
+            .query_filtered::<(Entity, &mut LayoutStrip, &mut Position), With<ActiveWorkspaceMarker>>()
+            .single_mut(world)
+            .expect("active strip");
+        strip.append(stale);
+        position.0.x = expected_min_x - 120;
+        world.entity_mut(strip_entity).remove::<RepositionMarker>();
+        // Middle window is already fully on screen at this offset, so only the
+        // right-edge invariant pulls the strip back to `expected_min_x`.
+        world.entity_mut(middle).insert(ReshuffleAroundMarker);
+    }
+
+    harness.advance(Duration::from_millis(200));
+
+    let world = harness.world();
+    let strip_x = world
+        .query_filtered::<&Position, With<ActiveWorkspaceMarker>>()
+        .single(world)
+        .expect("active strip")
+        .0
+        .x;
+    assert_eq!(
+        strip_x, expected_min_x,
+        "reshuffle must enforce the right-edge invariant past a trailing stale entry"
+    );
+}
+
+/// Exit cleanup must leave a floating window where the user put it, while a
+/// tiled window parked off-screen still comes back onto a display.
+#[test]
+fn test_exit_cleanup_leaves_floating_windows_in_place() {
+    use bevy::app::AppExit;
+    use bevy::ecs::system::RunSystemOnce as _;
+
+    const TILED: WinID = 0;
+    const FLOATING: WinID = 1;
+
+    let mut params = crate::config::WindowParams::new("Floating", None);
+    params.floating = Some(true);
+    let config: Config = (MainOptions::default(), vec![params]).into();
+
+    let floating_frame = IRect::new(37, 41, 337, 241);
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_windows(1)
+        .with_workspace_window(FLOATING, TEST_WORKSPACE_ID, move |w| {
+            w.title = "Floating".to_string();
+            w.frame = floating_frame;
+        });
+    harness.advance(Duration::from_secs(1));
+
+    // Park the tiled window off-screen past the right edge of the display.
+    let parked = IRect::new(
+        TEST_DISPLAY_WIDTH + 200,
+        TEST_MENUBAR_HEIGHT,
+        TEST_DISPLAY_WIDTH + 200 + TEST_WINDOW_WIDTH,
+        TEST_MENUBAR_HEIGHT + TEST_WINDOW_HEIGHT,
+    );
+    harness.mock_state.update_window(TILED, |w| {
+        w.frame = parked;
+    });
+    let tiled_entity = find_window_entity(TILED, harness.world());
+    let floating_entity = find_window_entity(FLOATING, harness.world());
+    assert!(matches!(
+        harness
+            .world()
+            .get::<crate::ecs::Unmanaged>(floating_entity),
+        Some(crate::ecs::Unmanaged::Floating)
+    ));
+    harness
+        .world()
+        .entity_mut(tiled_entity)
+        .remove::<crate::ecs::PreLaunchFrame>();
+    harness
+        .world()
+        .get_mut::<Window>(tiled_entity)
+        .expect("tiled window")
+        .update_frame()
+        .expect("frame read");
+
+    let world = harness.world();
+    world.write_message(AppExit::Success);
+    world
+        .run_system_once(crate::ecs::systems::cleanup_on_exit)
+        .expect("running cleanup_on_exit");
+
+    let frame_of = |world: &mut World, id: WinID| {
+        let mut query = world.query::<&Window>();
+        query
+            .iter(world)
+            .find(|window| window.id() == id)
+            .expect("window exists")
+            .frame()
+    };
+
+    assert_eq!(
+        frame_of(world, FLOATING),
+        floating_frame,
+        "exit cleanup must not move or resize a floating window"
+    );
+
+    let display = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    let tiled_frame = frame_of(world, TILED);
+    assert!(
+        display.contains(tiled_frame.min) && display.contains(tiled_frame.max),
+        "exit cleanup must bring a tiled window fully onto a display, got {tiled_frame:?}"
+    );
+}
+
+/// Exit cleanup must leave a minimized window's frame alone, so it comes back
+/// where it was when the user restores it.
+#[test]
+fn test_exit_cleanup_leaves_minimized_windows_in_place() {
+    use bevy::app::AppExit;
+    use bevy::ecs::system::RunSystemOnce as _;
+
+    const MINIMIZED: WinID = 1;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(Duration::from_secs(1));
+    let state = harness.mock_state.clone();
+    state.os_minimize_window(MINIMIZED, true);
+    harness.advance(Duration::from_secs(1));
+
+    let world = harness.world();
+    let entity = find_window_entity(MINIMIZED, world);
+    assert!(
+        matches!(
+            world.entity(entity).get::<crate::ecs::Unmanaged>(),
+            Some(crate::ecs::Unmanaged::Minimized)
+        ),
+        "the window should be minimized"
+    );
+    let before = world
+        .entity(entity)
+        .get::<Window>()
+        .expect("window")
+        .frame();
+
+    world.write_message(AppExit::Success);
+    world
+        .run_system_once(crate::ecs::systems::cleanup_on_exit)
+        .expect("running cleanup_on_exit");
+
+    let after = world
+        .entity(entity)
+        .get::<Window>()
+        .expect("window")
+        .frame();
+    assert_eq!(
+        after, before,
+        "exit cleanup must not move or resize a minimized window"
+    );
+}
+
+/// Hiding an app marks its tiled windows `Unmanaged::Hidden` while leaving
+/// their tiled frames, some parked past the display edge. Exit cleanup must
+/// still restore them onto the display so unhiding the app after exit does not
+/// leave them stranded as slivers.
+#[test]
+fn test_exit_cleanup_restores_hidden_app_windows() {
+    use bevy::app::AppExit;
+    use bevy::ecs::system::RunSystemOnce as _;
+
+    const WINDOWS: i32 = 5;
+
+    let commands = vec![
+        Event::Command {
+            command: Command::PrintState,
+        },
+        Event::ApplicationHidden {
+            pid: TEST_PROCESS_ID,
+        },
+    ];
+
+    TestHarness::new()
+        .with_windows(WINDOWS)
+        .on_iteration(1, |world, _state| {
+            let mut query = world.query::<(&Window, Option<&crate::ecs::Unmanaged>)>();
+            let off_screen = query
+                .iter(world)
+                .inspect(|(window, unmanaged)| {
+                    assert!(
+                        matches!(unmanaged, Some(crate::ecs::Unmanaged::Hidden)),
+                        "window {} should be hidden with its app",
+                        window.id()
+                    );
+                })
+                .filter(|(window, _)| window.frame().max.x > TEST_DISPLAY_WIDTH)
+                .count();
+            assert!(
+                off_screen > 0,
+                "some windows should reach past the display edge"
+            );
+
+            world.write_message(AppExit::Success);
+            world
+                .run_system_once(crate::ecs::systems::cleanup_on_exit)
+                .expect("running cleanup_on_exit");
+
+            let display = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+            let mut query = world.query::<&Window>();
+            let mut count = 0;
+            for window in query.iter(world) {
+                count += 1;
+                let frame = window.frame();
+                assert!(
+                    display.contains(frame.min) && display.contains(frame.max),
+                    "exit cleanup must bring hidden window {} fully onto the display, got {frame:?}",
+                    window.id()
+                );
+            }
+            assert_eq!(count, WINDOWS);
+        })
+        .run(commands);
+}
+
+#[test]
+fn modifier_scroll_and_swipe_move_strip_in_the_same_direction() {
+    use crate::config::swipe::SwipeGestureDirection;
+
+    for direction in [
+        SwipeGestureDirection::Natural,
+        SwipeGestureDirection::Reversed,
+    ] {
+        let make_harness = || {
+            let config: Config = (
+                MainOptions {
+                    swipe_gesture_fingers: Some(3),
+                    swipe_gesture_direction: Some(direction.clone()),
+                    continuous_swipe: Some(true),
+                    auto_center: Some(crate::config::AutoCenter::Off),
+                    ..Default::default()
+                },
+                vec![],
+            )
+                .into();
+            let mut harness = TestHarness::new().with_config(config).with_windows(3);
+            harness.advance(Duration::from_millis(100));
+            harness
+        };
+
+        let strip_x = |harness: &mut TestHarness| {
+            let world = harness.world();
+            world
+                .query_filtered::<&Position, With<ActiveWorkspaceMarker>>()
+                .single(world)
+                .expect("active strip")
+                .0
+                .x
+        };
+
+        let mut swipe_harness = make_harness();
+        let swipe_start = strip_x(&mut swipe_harness);
+        swipe_harness.world().write_message(Event::TouchpadDown);
+        swipe_harness.world().write_message(Event::Swipe {
+            delta: 0.05,
+            fingers: 3,
+            distance_cm: 0.0,
+        });
+        swipe_harness.advance(Duration::from_millis(20));
+        let swipe_dx = strip_x(&mut swipe_harness) - swipe_start;
+
+        let mut scroll_harness = make_harness();
+        let scroll_start = strip_x(&mut scroll_harness);
+        scroll_harness
+            .world()
+            .write_message(Event::Scroll { delta: 5.0 });
+        scroll_harness.advance(Duration::from_millis(20));
+        let scroll_dx = strip_x(&mut scroll_harness) - scroll_start;
+
+        assert_ne!(swipe_dx, 0, "swipe should move strip ({direction:?})");
+        assert_ne!(scroll_dx, 0, "scroll should move strip ({direction:?})");
+        assert_eq!(
+            swipe_dx.signum(),
+            scroll_dx.signum(),
+            "direction={direction:?}: swipe moved by {swipe_dx}px while scroll moved by {scroll_dx}px"
+        );
+    }
 }

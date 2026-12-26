@@ -1,9 +1,9 @@
-use crate::assert_focused;
-use crate::commands::{Command, Direction, Operation};
+use crate::commands::{Command, Direction, MoveFocus, Operation};
 use crate::config::{Config, MainOptions};
 use crate::events::Event;
 use crate::manager::{Origin, Window};
 use crate::platform::Modifiers;
+use crate::{assert_focused, assert_on_workspace};
 use bevy::math::IRect;
 use objc2_core_foundation::CGPoint;
 use std::time::Duration;
@@ -416,6 +416,45 @@ fn window_center_warps_mouse_only_when_it_follows_focus() {
             .on_iteration(1, move |_, state| {
                 if follows {
                     assert_ne!(state.cursor_position(), Origin::ZERO);
+                } else {
+                    assert_eq!(state.cursor_position(), Origin::ZERO);
+                }
+            })
+            .run(commands);
+    }
+}
+
+/// Moving a window to the next display warps the pointer to that display only
+/// when the pointer follows focus: with it off the pointer stays where it was.
+#[test]
+fn to_next_display_warps_mouse_only_when_it_follows_focus() {
+    let ext_bounds = IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0);
+    for follows in [false, true] {
+        let config: Config = (
+            MainOptions {
+                mouse_follows_focus: Some(follows),
+                focus_follows_mouse: Some(false),
+                ..Default::default()
+            },
+            vec![],
+        )
+            .into();
+        let commands = vec![
+            Event::Command {
+                command: Command::PrintState,
+            },
+            Event::Command {
+                command: Command::Window(Operation::ToNextDisplay(MoveFocus::Follow)),
+            },
+        ];
+        TestHarness::new()
+            .with_config(config)
+            .with_windows(1)
+            .with_display(EXT_DISPLAY_ID, ext_bounds, vec![EXT_WORKSPACE_ID])
+            .on_iteration(1, move |world, state| {
+                assert_on_workspace!(world, 0, EXT_WORKSPACE_ID);
+                if follows {
+                    assert!(ext_bounds.contains(state.cursor_position()));
                 } else {
                     assert_eq!(state.cursor_position(), Origin::ZERO);
                 }
@@ -981,4 +1020,135 @@ fn releasing_drag_in_window_padding_does_not_scroll_back() {
             );
         })
         .run(commands);
+}
+
+/// Hovering a window that belongs to a hidden (non-active, non-selected)
+/// workspace must not yank focus to it, whether the hidden window is
+/// stationary or sliding with a `RepositionMarker`. Visible workspaces on
+/// secondary displays (`SelectedVirtualMarker`) and floating windows (in no
+/// strip) must remain focusable on hover.
+fn send_mouse_hover(harness: &mut TestHarness, point: Origin) {
+    harness.advance(Duration::from_millis(100));
+    harness.world().write_message(Event::MouseMoved {
+        point: CGPoint {
+            x: f64::from(point.x),
+            y: f64::from(point.y),
+        },
+        delta_y: 0,
+        timestamp: std::time::Instant::now(),
+        modifiers: Modifiers::empty(),
+    });
+    harness.advance(Duration::from_millis(50));
+}
+
+#[test]
+fn mouse_focus_ignores_windows_in_hidden_workspace() {
+    use crate::config::WindowParams;
+    use crate::ecs::layout::LayoutStrip;
+    use crate::ecs::{ActiveWorkspaceMarker, RepositionMarker, SelectedVirtualMarker};
+    use bevy::ecs::hierarchy::ChildOf;
+    use bevy::ecs::query::With;
+
+    let mut floating_rule = WindowParams::new("float", None);
+    floating_rule.floating = Some(true);
+    let config: Config = (
+        MainOptions {
+            focus_follows_mouse: Some(true),
+            mouse_follows_focus: Some(false),
+            ..Default::default()
+        },
+        vec![floating_rule],
+    )
+        .into();
+
+    let ext_bounds = IRect::new(
+        TEST_DISPLAY_WIDTH,
+        0,
+        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+        EXT_DISPLAY_HEIGHT,
+    );
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_display(EXT_DISPLAY_ID, ext_bounds, vec![EXT_WORKSPACE_ID])
+        .with_windows(2)
+        .with_workspace_window(2, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(
+                TEST_DISPLAY_WIDTH + 50,
+                TEST_MENUBAR_HEIGHT,
+                TEST_DISPLAY_WIDTH + 450,
+                TEST_MENUBAR_HEIGHT + 400,
+            );
+        })
+        .with_workspace_window(3, TEST_WORKSPACE_ID, |window| {
+            window.title = "float".to_string();
+            window.frame = IRect::new(750, 100, 980, 350);
+        });
+    harness.settle();
+    assert_focused!(harness.world(), 0);
+
+    // Move window 1 out of the active strip into a hidden strip (neither
+    // ActiveWorkspaceMarker nor SelectedVirtualMarker) on an inactive space.
+    let hidden_entity = find_window_entity(1, harness.world());
+    let primary_display = harness
+        .world()
+        .query_filtered::<&ChildOf, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
+        .single(harness.world())
+        .expect("active strip parent")
+        .parent();
+    harness
+        .world()
+        .query_filtered::<&mut LayoutStrip, With<ActiveWorkspaceMarker>>()
+        .single_mut(harness.world())
+        .expect("active strip")
+        .remove(hidden_entity);
+    let mut hidden_strip = LayoutStrip::new(99, 0);
+    hidden_strip.append(hidden_entity);
+    let hidden_strip_entity = harness
+        .world()
+        .spawn((hidden_strip, ChildOf(primary_display)))
+        .id();
+    assert!(
+        harness
+            .world()
+            .get::<ActiveWorkspaceMarker>(hidden_strip_entity)
+            .is_none()
+            && harness
+                .world()
+                .get::<SelectedVirtualMarker>(hidden_strip_entity)
+                .is_none(),
+        "hidden strip must lack both ActiveWorkspaceMarker and SelectedVirtualMarker"
+    );
+
+    // Place hidden window 1 in an uncovered region of the primary display,
+    // disjoint from window 0 (0..400) and floating window 3 (750..980).
+    let hidden_rect = IRect::new(450, 100, 700, 350);
+    harness.mock_state.update_window(1, |w| {
+        w.frame = hidden_rect;
+    });
+    harness.world().entity_mut(hidden_entity).insert((
+        crate::ecs::Position(hidden_rect.min),
+        crate::ecs::Bounds(hidden_rect.size()),
+    ));
+    harness.advance(Duration::from_millis(100));
+
+    // 1. Stationary hidden-workspace window must not steal focus on hover.
+    send_mouse_hover(&mut harness, hidden_rect.center());
+    assert_focused!(harness.world(), 0);
+
+    // 2. Sliding hidden-workspace window (with RepositionMarker) must not steal focus either.
+    harness
+        .world()
+        .entity_mut(hidden_entity)
+        .insert(RepositionMarker(Origin::new(450, 120)));
+    send_mouse_hover(&mut harness, hidden_rect.center());
+    assert_focused!(harness.world(), 0);
+
+    // 3. Visible secondary-display window (SelectedVirtualMarker) still focuses on hover.
+    let ext_center = Origin::new(TEST_DISPLAY_WIDTH + 200, TEST_MENUBAR_HEIGHT + 200);
+    send_mouse_hover(&mut harness, ext_center);
+    assert_focused!(harness.world(), 2);
+
+    // 4. Floating window (in no strip) still focuses on hover.
+    send_mouse_hover(&mut harness, Origin::new(865, 225));
+    assert_focused!(harness.world(), 3);
 }

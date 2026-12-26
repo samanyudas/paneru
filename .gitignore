@@ -3,7 +3,7 @@
 # Outputs from `nix build`
 /result
 
-# Personal Claude Code config
+# Personal Claude Code instructions
 CLAUDE.local.md
 .direnv
 **/.DS_Store

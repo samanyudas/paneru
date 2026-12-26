@@ -32,10 +32,10 @@ use crate::ecs::workspace::{PreviousStripPosition, RestoreFocusMarker, SnapStrip
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, DockPosition, EnsureVisibleMarker, FocusedMarker, Initializing,
     LayoutPosition, ManualStripOffset, MaximumHeight, MinimumHeight, MouseHeldMarker,
-    OversizedWidth, PlaceAfterArrival, Position, PresentedOrigin, RefitAfterRemoval,
-    RepositionMarker, ReshuffleAroundMarker, ResizeMarker, Scrolling, SelectedVirtualMarker,
-    SkipReshuffle, SpawnCommandsExt, TopBarHeight, TopBarRetry, Unmanaged, UpdateSet,
-    VerifyWindowSize, ViewportMoved, WidthAnchor, WidthLimits, WidthRun,
+    OversizedWidth, PendingWidthSettlement, PlaceAfterArrival, Position, PresentedOrigin,
+    RefitAfterRemoval, RepositionMarker, ReshuffleAroundMarker, ResizeMarker, Scrolling,
+    SelectedVirtualMarker, SkipReshuffle, SpawnCommandsExt, TopBarHeight, TopBarRetry, Unmanaged,
+    UpdateSet, VerifyWindowSize, ViewportMoved, WidthAnchor, WidthLimits, WidthRun,
 };
 use crate::events::Event;
 use crate::manager::{Display, Margins, Origin, Size, Window, WindowManager};
@@ -1532,14 +1532,19 @@ type StripPositionParam<'w, 's> = ParamSet<
 
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(crate) fn ensure_visible_in_strip(
-    markers: Query<(Entity, &LayoutPosition, &EnsureVisibleMarker)>,
+    mut markers: Query<(
+        Entity,
+        &LayoutPosition,
+        &EnsureVisibleMarker,
+        Option<&mut PendingWidthSettlement>,
+    )>,
     mut strip_params: StripPositionParam,
     displays: DisplayViewports,
     windows: Windows,
     config: Res<Config>,
     mut commands: Commands,
 ) {
-    for (entity, layout_position, marker) in markers {
+    for (entity, layout_position, marker, pending_width) in &mut markers {
         if let Ok(mut cmd) = commands.get_entity(entity) {
             cmd.try_remove::<EnsureVisibleMarker>();
         }
@@ -1588,6 +1593,12 @@ pub(crate) fn ensure_visible_in_strip(
             continue;
         }
         trace!("ensure_visible_in_strip: entity {entity}, scroll strip to {scroll_to}");
+        if let Some(mut pending) = pending_width
+            && pending.strip == strip_entity
+            && pending.expected_strip_x.is_some()
+        {
+            pending.expected_strip_x = Some(scroll_to.x);
+        }
         // Scrolling to expose a window overrides whatever the user placed here.
         if let Ok(mut cmd) = commands.get_entity(strip_entity) {
             cmd.try_remove::<ManualStripOffset>();
@@ -1621,7 +1632,7 @@ pub(crate) fn position_layout_strips(
         if strip.is_fullscreen() {
             continue;
         }
-        for entity in strip.all_windows() {
+        for entity in strip.window_iter() {
             if let Ok(mut position) = windows.get_mut(entity) {
                 position.set_changed();
             }

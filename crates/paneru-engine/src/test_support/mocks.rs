@@ -332,6 +332,7 @@ struct MockStateInner {
     membership_reads: HashMap<WorkspaceId, usize>,
     window_list_reads: HashMap<Pid, usize>,
     focused_window_reads: HashMap<Pid, usize>,
+    focused_window_id_reads: HashMap<Pid, usize>,
     observe_calls: HashMap<Pid, usize>,
     active_display_id: u32,
     cursor_position: Origin,
@@ -778,6 +779,7 @@ impl MockState {
             membership_reads: HashMap::new(),
             window_list_reads: HashMap::new(),
             focused_window_reads: HashMap::new(),
+            focused_window_id_reads: HashMap::new(),
             observe_calls: HashMap::new(),
             active_display_id: 0,
             cursor_position: Origin::ZERO,
@@ -1374,6 +1376,10 @@ impl MockState {
         });
     }
 
+    pub fn os_settle_window_list(&self) {
+        self.inner.force_write().stale_window_ids.clear();
+    }
+
     /// Moves a window to `workspace_id` the way an app that rebuilds its AX
     /// element on a display change reports it. The window server keeps the
     /// window ID ordered in on the new space, but every `Window` handle created
@@ -1550,6 +1556,17 @@ impl MockState {
             .unwrap_or(0)
     }
 
+    /// How many times the engine asked app `pid` for its focused window ID
+    /// (via `focused_window_id` or `ask_focused_window_id`).
+    pub fn focused_window_id_reads(&self, pid: Pid) -> usize {
+        self.inner
+            .force_read()
+            .focused_window_id_reads
+            .get(&pid)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// How many times the engine tried to register app `pid`'s observers.
     pub fn observe_calls(&self, pid: Pid) -> usize {
         self.inner
@@ -1681,8 +1698,9 @@ impl MockState {
     }
 
     fn focused_window_id_of(&self, pid: Pid) -> crate::errors::Result<WinID> {
-        self.inner
-            .force_read()
+        let mut inner = self.inner.force_write();
+        *inner.focused_window_id_reads.entry(pid).or_default() += 1;
+        inner
             .apps
             .get(&pid)
             .and_then(|a| a.focused_window_id)
@@ -2049,7 +2067,7 @@ impl MockState {
                 )));
             }
             if inner.os.screen_locked {
-                return Err(crate::errors::Error::Generic(format!(
+                return Err(crate::errors::Error::InvalidUIElement(format!(
                     "window {id} role: invalid element while locked"
                 )));
             }
@@ -2058,7 +2076,9 @@ impl MockState {
                 .get(&id)
                 .filter(|window| window.ax_generation == ax_generation)
                 .map(|window| window.role.clone())
-                .ok_or_else(|| crate::errors::Error::Generic(format!("window {id} not found")))
+                .ok_or_else(|| {
+                    crate::errors::Error::InvalidUIElement(format!("window {id} not found"))
+                })
         });
 
         let s = self.clone();
@@ -2148,7 +2168,7 @@ impl MockState {
                 .force_read()
                 .windows
                 .get(&id)
-                .is_some_and(|w| w.traits.fixed_size)
+                .is_some_and(|w| w.traits.fixed_size && !w.is_full_screen)
         });
 
         let s = self.clone();
@@ -2470,6 +2490,12 @@ impl MockState {
             .returning(move || s.inner.force_read().os.screen_locked);
 
         let s = self.clone();
+        wm.expect_displays_unsettled().returning(move || {
+            let inner = s.inner.force_read();
+            inner.displays.is_empty() || inner.displays.values().any(|d| d.workspaces.is_empty())
+        });
+
+        let s = self.clone();
         wm.expect_accessibility_trusted()
             .returning(move || s.inner.force_read().os.accessibility_trusted);
 
@@ -2487,7 +2513,7 @@ impl MockState {
                 .force_read()
                 .displays
                 .get(&id)
-                .map(|d| d.workspaces[0])
+                .and_then(|d| d.workspaces.first().copied())
                 .ok_or(Error::InvalidWindow)
         });
 

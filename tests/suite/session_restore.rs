@@ -2734,3 +2734,42 @@ fn restoring_an_oversized_saved_width_clamps_to_the_display_tiling_width() {
         "restored window must clamp saved >1.0 share to display tiling width {expected_width}"
     );
 }
+
+/// Regression (f098df42 Part 1): restoring a `SavedColumn::Tabs([w0, w1, w2])`
+/// must preserve the exact saved tab order `[w0, w1, w2]` instead of reversing
+/// it via repeated `convert_to_tabs` prepends.
+#[test]
+fn test_restore_preserves_saved_native_tab_group_order() {
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.settle();
+
+    let state = state_with_strips(vec![SavedStrip {
+        view: None,
+        virtual_index: 0,
+        columns: vec![SavedColumn::Tabs(vec![
+            saved_window(0),
+            saved_window(1),
+            saved_window(2),
+        ])],
+    }]);
+    harness.world().insert_resource(state);
+    harness.world().trigger(RestoreWindowState);
+    harness.settle();
+
+    let expected = [0, 1, 2].map(|id| find_window_entity(id, harness.world()));
+    let strip = harness
+        .world()
+        .query::<&LayoutStrip>()
+        .single(harness.world())
+        .expect("one strip");
+    assert_eq!(
+        strip.len(),
+        1,
+        "all three tabs must restore into one column"
+    );
+    assert_eq!(
+        strip.get(0).expect("first column"),
+        Column::Tabs(expected.to_vec()),
+        "restored native tab group must preserve saved order [0, 1, 2]"
+    );
+}

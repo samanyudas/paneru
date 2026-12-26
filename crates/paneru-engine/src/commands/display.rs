@@ -18,7 +18,9 @@ use crate::ecs::display::{DisplayMove as DisplayArrival, DisplayMoves};
 use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{Column, LayoutStrip};
 use crate::ecs::params::{ActiveDisplay, Windows};
-use crate::ecs::{SelectedVirtualMarker, SpawnCommandsExt, Unmanaged};
+use crate::ecs::{
+    ActiveDisplayMarker, ActiveWorkspaceMarker, SelectedVirtualMarker, SpawnCommandsExt, Unmanaged,
+};
 use crate::events::Event;
 use crate::manager::{Display, Size, WindowManager, origin_from};
 
@@ -69,8 +71,7 @@ fn active_window_on_display(
         .and_then(|entity| Some((entity, visible(entity)?)))
         .or_else(|| {
             strip
-                .all_windows()
-                .into_iter()
+                .window_iter()
                 .filter_map(|entity| Some((entity, visible(entity)?)))
                 .max_by_key(|(_, visible)| visible.width())
         })
@@ -237,9 +238,15 @@ fn finish_display_arrival(
     }
     if let Some(strip) = arrival.strip {
         if matches!(move_focus, MoveFocus::Follow)
-            && let Ok((_, layout, ..)) = moves.strips.get(strip)
+            && let Ok((_, layout, _, child, _)) = moves.strips.get(strip)
         {
             env.focus_history.record(layout.id(), entity, unmanaged);
+            if let Ok(mut strip_cmds) = commands.get_entity(strip) {
+                strip_cmds.try_insert(ActiveWorkspaceMarker);
+            }
+            if let Ok(mut display_cmds) = commands.get_entity(child.parent()) {
+                display_cmds.try_insert(ActiveDisplayMarker);
+            }
         }
         commands.place_after_arrival(entity, strip, at_crossed_edge);
     }
@@ -297,7 +304,7 @@ pub(super) fn to_next_display(
         debug!("no display to move window to ({:?}).", request.target);
         return;
     };
-    let Some(size) = windows.size(entity) else {
+    let Some(size) = windows.moving_frame(entity).map(|frame| frame.size()) else {
         return;
     };
     // The destination's active column is chosen before anything moves.
@@ -597,8 +604,7 @@ pub(super) fn mouse_to_next_display(
 
     // Keep the first window on equal-width ties (e.g. top window of a stack).
     let Some((visible_frame, entity)) = other_strip
-        .all_windows()
-        .into_iter()
+        .window_iter()
         .filter_map(|entity| {
             let visible = other.bounds().intersect(windows.frame(entity)?);
             (!visible.is_empty()).then_some((visible, entity))

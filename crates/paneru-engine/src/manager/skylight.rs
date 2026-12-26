@@ -1,6 +1,6 @@
 use std::{ffi::c_void, os::raw::c_float, ptr::NonNull};
 
-use objc2_core_foundation::{CFArray, CFDictionary, CFString, CFType, CFUUID, CGPoint, CGRect};
+use objc2_core_foundation::{CFArray, CFType, CFUUID, CGPoint, CGRect};
 use objc2_core_graphics::{CGDirectDisplayID, CGError};
 
 use crate::platform::{CFStringRef, ConnID, OSStatus, ProcessSerialNumber, WinID};
@@ -56,19 +56,14 @@ unsafe extern "C" {
     pub fn SLSGetSpaceManagementMode(cid: ConnID) -> i32;
 
     /// `extern CFArrayRef SLSCopyManagedDisplaySpaces(int cid);`
-    pub fn SLSCopyManagedDisplaySpaces(
-        cid: ConnID,
-    ) -> *mut CFArray<CFDictionary<CFString, CFString>>;
+    pub fn SLSCopyManagedDisplaySpaces(cid: ConnID) -> *mut CFArray<CFType>;
 
     /// `extern CFTypeRef SLSWindowQueryWindows(int cid, CFArrayRef windows, int count);`
-    pub fn SLSWindowQueryWindows(
-        cid: ConnID,
-        windows: *const CFArray,
-        count: isize,
-    ) -> NonNull<CFType>;
+    pub fn SLSWindowQueryWindows(cid: ConnID, windows: *const CFArray, count: isize)
+    -> *mut CFType;
 
     /// `extern CFTypeRef SLSWindowQueryResultCopyWindows(CFTypeRef window_query);`
-    pub fn SLSWindowQueryResultCopyWindows(type_ref: NonNull<CFType>) -> NonNull<CFType>;
+    pub fn SLSWindowQueryResultCopyWindows(type_ref: NonNull<CFType>) -> *mut CFType;
 
     /// `extern bool SLSWindowIteratorAdvance(CFTypeRef iterator);`
     pub fn SLSWindowIteratorAdvance(iterator: *const CFType) -> bool;

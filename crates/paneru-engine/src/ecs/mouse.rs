@@ -2,7 +2,7 @@ use bevy::app::{App, Plugin, Update};
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::MessageReader;
-use bevy::ecs::query::With;
+use bevy::ecs::query::{With, Without};
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::system::{Commands, Local, Query, Res, Single, SystemParam};
 use bevy::math::IRect;
@@ -20,7 +20,7 @@ use crate::ecs::layout::LayoutStrip;
 use crate::ecs::params::{GlobalState, WindowCtx, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, FocusedMarker, MissionControlActive, Position,
-    RepositionMarker, Scrolling, SpawnCommandsExt, UpdateSet,
+    RepositionMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt, UpdateSet,
 };
 use bevy::ecs::schedule::common_conditions::on_message;
 
@@ -98,6 +98,26 @@ fn is_in_corner_dead_zone(
 /// * `focused_window` - A query for the currently focused window.
 /// * `main_cid` - The main connection ID resource.
 /// * `config` - The optional configuration resource.
+type HiddenWorkspaces<'w, 's> = Query<
+    'w,
+    's,
+    &'static LayoutStrip,
+    (
+        Without<ActiveWorkspaceMarker>,
+        Without<SelectedVirtualMarker>,
+    ),
+>;
+
+/// Whether `entity` belongs to a hidden (non-selected) virtual workspace.
+/// Focusing it on hover - on the switch frame itself, while its workspace
+/// slides out of view, or via a parked sliver - would yank focus straight back
+/// to the hidden workspace. Visible workspaces on other displays carry
+/// `SelectedVirtualMarker` and floating windows belong to no strip, so neither
+/// is affected.
+fn in_hidden_workspace(entity: Entity, hidden_workspaces: &HiddenWorkspaces) -> bool {
+    hidden_workspaces.iter().any(|strip| strip.contains(entity))
+}
+
 #[derive(SystemParam)]
 struct MouseMovedEnv<'w, 's> {
     displays: Query<'w, 's, (&'static Display, Option<&'static DockPosition>)>,
@@ -108,6 +128,7 @@ struct MouseMovedEnv<'w, 's> {
     pending_focus_layout: Query<'w, 's, (), With<PendingFocusLayout>>,
     moving: Query<'w, 's, Entity, With<RepositionMarker>>,
     active_workspaces: Query<'w, 's, (Entity, &'static LayoutStrip), With<ActiveWorkspaceMarker>>,
+    hidden_workspaces: HiddenWorkspaces<'w, 's>,
 }
 
 fn mouse_moved_trigger(
@@ -118,6 +139,28 @@ fn mouse_moved_trigger(
     mut commands: Commands,
 ) {
     const FIND_WINDOW_THROTTLE: Duration = Duration::from_millis(50);
+
+    if !env.config.focus_follows_mouse() || global_state.ffm_flag().is_some() {
+        messages.clear();
+        return;
+    }
+
+    // Command focus is applied before auto-centering starts in PostUpdate.
+    // Until the strip and its windows settle, hit-testing sees intermediate
+    // geometry and can undo that focus by selecting the previous window.
+    // Mouse-driven focus keeps skip_reshuffle set and remains unaffected.
+    if !global_state.skip_reshuffle()
+        && (!env.pending_focus_layout.is_empty()
+            || env.active_workspaces.iter().any(|(entity, strip)| {
+                env.moving
+                    .iter()
+                    .any(|moving| moving == entity || strip.contains(moving))
+            }))
+    {
+        trace!("mouse focus suppressed during command-driven slide");
+        messages.clear();
+        return;
+    }
 
     for InputEvent(event) in messages.read() {
         let Event::MouseMoved {
@@ -140,39 +183,15 @@ fn mouse_moved_trigger(
         // Corner dead zone: suppress focus events when the cursor sits in
         // the bottom-right of any display (where hidden virtual workspace
         // slivers park). See is_in_corner_dead_zone for details.
-        let cursor = origin_from(*point);
+        let pointer = origin_from(*point);
         if env.displays.iter().any(|(display, dock)| {
-            display.bounds().contains(cursor)
-                && is_in_corner_dead_zone(cursor, display, dock, &env.config)
+            display.bounds().contains(pointer)
+                && is_in_corner_dead_zone(pointer, display, dock, &env.config)
         }) {
             trace!("mouse moved suppressed in corner dead-zone {point:?}");
             continue;
         }
 
-        if !env.config.focus_follows_mouse() {
-            continue;
-        }
-        if global_state.ffm_flag().is_some() {
-            trace!("ffm_window_id > 0");
-            continue;
-        }
-
-        // Command focus is applied before auto-centering starts in PostUpdate.
-        // Until the strip and its windows settle, hit-testing sees intermediate
-        // geometry and can undo that focus by selecting the previous window.
-        // Mouse-driven focus keeps skip_reshuffle set and remains unaffected.
-        if !global_state.skip_reshuffle()
-            && (!env.pending_focus_layout.is_empty()
-                || env.active_workspaces.iter().any(|(entity, strip)| {
-                    env.moving
-                        .iter()
-                        .any(|moving| moving == entity || strip.contains(moving))
-                }))
-        {
-            trace!("mouse focus suppressed during command-driven slide");
-            continue;
-        }
-        let pointer = origin_from(*point);
         if let Some((focused, _)) = windows.focused()
             && focused.frame().contains(pointer)
         {
@@ -209,6 +228,10 @@ fn mouse_moved_trigger(
             trace!("can not find focused window: {window_id}");
             continue;
         };
+        if in_hidden_workspace(entity, &env.hidden_workspaces) {
+            trace!("mouse focus suppressed on a window in a hidden workspace");
+            continue;
+        }
 
         // Do not reshuffle windows due to moved mouse focus.
         global_state.set_skip_reshuffle(true);
@@ -725,6 +748,98 @@ const MAX_CARRY_PX: i32 = 80;
 /// Stale velocity samples (e.g. from a prior gesture) shouldn't carry.
 const VELOCITY_FRESHNESS: Duration = Duration::from_millis(80);
 
+fn select_horizontal_warp_target<'a>(
+    current_display: &Display,
+    pointer_y: i32,
+    on_left_edge: bool,
+    warp_direction: i16,
+    desk: Option<&WarpDesk>,
+    displays: impl IntoIterator<Item = &'a Display>,
+    config: &Config,
+) -> Option<(&'a Display, i32)> {
+    let current_bounds = current_display.bounds();
+    if pointer_y < current_bounds.min.y || pointer_y > current_bounds.max.y {
+        return None;
+    }
+    if desk.is_some_and(|desk| desk.is_lowest(current_display)) {
+        return None;
+    }
+    let warp_to = displays
+        .into_iter()
+        .filter(|display| desk.is_none_or(|desk| !desk.is_lowest(display)))
+        .filter(|display| {
+            let above = display.bounds().min.y < current_bounds.min.y;
+            let below = display.bounds().min.y > current_bounds.min.y;
+            if on_left_edge {
+                if warp_direction > 0 { below } else { above }
+            } else if warp_direction > 0 {
+                above
+            } else {
+                below
+            }
+        })
+        .min_by_key(|display| (display.bounds().min.y - current_bounds.min.y).abs())?;
+    let target = warp_to.bounds();
+    // Preserve relative Y offset from the source display's top so vertical
+    // motion feels continuous (matches macOS's behavior for side-by-side
+    // displays). Apply the configured offset signed by warp direction:
+    // positive offset pushes the cursor lower when warping downward, and
+    // raises it when warping upward - matching the user's physical desk
+    // arrangement (e.g. monitor sitting below the laptop).
+    // If the equivalent position falls outside the target's Y range (e.g. a
+    // tall portrait monitor's bottom region maps off a shorter laptop's
+    // bottom), skip the warp - matches macOS native side-by-side behavior
+    // where the cursor can only cross at Y values where both displays exist.
+    let relative_y = pointer_y - current_bounds.min.y;
+    let direction_sign = if target.min.y > current_bounds.min.y {
+        1
+    } else {
+        -1
+    };
+    let signed_offset = config.horizontal_mouse_warp_offset() * direction_sign;
+    let target_y = target.min.y + relative_y + signed_offset;
+    (target_y >= target.min.y && target_y < target.max.y).then_some((warp_to, target_y))
+}
+
+/// True when `horizontal_mouse_warp` connects `current_display`'s left or right
+/// edge at `pointer_y` to another display, making that edge a virtual crossing
+/// seam rather than an outer edge.
+pub(super) fn has_horizontal_warp_neighbor<'a>(
+    current_display: &Display,
+    pointer_y: i32,
+    on_left_edge: bool,
+    displays: impl IntoIterator<Item = &'a Display>,
+    config: &Config,
+) -> bool {
+    let Some(warp_direction) = config.horizontal_mouse_warp() else {
+        return false;
+    };
+    let all: Vec<&'a Display> = displays.into_iter().collect();
+    if all.len() < 2 {
+        return false;
+    }
+    let desk = config
+        .horizontal_mouse_warp_lowest_below()
+        .then(|| {
+            let frames: Vec<IRect> = all
+                .iter()
+                .map(|display| display.physical_bounds())
+                .collect();
+            WarpDesk::new(&frames, warp_direction)
+        })
+        .flatten();
+    select_horizontal_warp_target(
+        current_display,
+        pointer_y,
+        on_left_edge,
+        warp_direction,
+        desk.as_ref(),
+        all,
+        config,
+    )
+    .is_some()
+}
+
 fn horizontal_warp_mouse_trigger(
     mut messages: MessageReader<PointerMotion>,
     displays: Query<&Display>,
@@ -795,25 +910,15 @@ fn horizontal_warp_mouse_trigger(
             continue;
         }
 
-        let mut target_displays = displays
-            .iter()
-            .filter(|display| desk.is_none_or(|desk| !desk.is_lowest(display)))
-            .filter(|display| {
-                let above = display.bounds().min.y < current_display.bounds().min.y;
-                let below = display.bounds().min.y > current_display.bounds().min.y;
-                if on_left_edge {
-                    if warp_direction > 0 { below } else { above }
-                } else if warp_direction > 0 {
-                    above
-                } else {
-                    below
-                }
-            })
-            .collect::<Vec<_>>();
-
-        target_displays
-            .sort_by_key(|display| (display.bounds().min.y - current_display.bounds().min.y).abs());
-        let Some(warp_to) = target_displays.first() else {
+        let Some((warp_to, target_y)) = select_horizontal_warp_target(
+            current_display,
+            point.y,
+            on_left_edge,
+            warp_direction,
+            desk,
+            displays.iter(),
+            &config,
+        ) else {
             continue;
         };
         let target = warp_to.bounds();
@@ -834,28 +939,6 @@ fn horizontal_warp_mouse_trigger(
             // the left edge of the target.
             (target.min.x + LANDING_INSET + carry).clamp(target.min.x + 1, target.max.x - 1)
         };
-
-        // Preserve relative Y offset from the source display's top so vertical
-        // motion feels continuous (matches macOS's behavior for side-by-side
-        // displays). Apply the configured offset signed by warp direction:
-        // positive offset pushes the cursor lower when warping downward, and
-        // raises it when warping upward - matching the user's physical desk
-        // arrangement (e.g. monitor sitting below the laptop).
-        // If the equivalent position falls outside the target's Y range (e.g. a
-        // tall portrait monitor's bottom region maps off a shorter laptop's
-        // bottom), skip the warp - matches macOS native side-by-side behavior
-        // where the cursor can only cross at Y values where both displays exist.
-        let relative_y = point.y - current_display.bounds().min.y;
-        let direction_sign = if target.min.y > current_display.bounds().min.y {
-            1
-        } else {
-            -1
-        };
-        let signed_offset = config.horizontal_mouse_warp_offset() * direction_sign;
-        let target_y = target.min.y + relative_y + signed_offset;
-        if target_y < target.min.y || target_y >= target.max.y {
-            continue;
-        }
 
         let landing = Origin::new(target_x, target_y);
         state.record_warp(landing, &window_manager);
