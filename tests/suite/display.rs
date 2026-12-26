@@ -34,7 +34,11 @@ fn test_multi_display_lifecycle() {
         },
     ];
 
-    let mut harness = TestHarness::new().with_windows(1);
+    let mut harness = TestHarness::new().with_windows(1).with_display(
+        EXT_DISPLAY_ID,
+        IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+        vec![EXT_WORKSPACE_ID],
+    );
     harness
         .app
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
@@ -43,23 +47,29 @@ fn test_multi_display_lifecycle() {
 
     harness
         .on_iteration(1, |world, state| {
-            let mut query = world.query_filtered::<Entity, With<Display>>();
-            query.single(world).expect("should have one display");
+            assert!(
+                world
+                    .query::<&Display>()
+                    .iter(world)
+                    .any(|display| display.id() == TEST_DISPLAY_ID)
+            );
             state.remove_display(TEST_DISPLAY_ID);
         })
         .on_iteration(2, |world, mut state| {
             assert!(
                 world
-                    .query_filtered::<Entity, With<Display>>()
-                    .single(world)
-                    .is_err(),
+                    .query::<&Display>()
+                    .iter(world)
+                    .all(|display| display.id() != TEST_DISPLAY_ID),
                 "display should be despawned"
             );
 
-            let workspace_entity = {
-                let mut query = world.query_filtered::<Entity, With<LayoutStrip>>();
-                query.single(world).expect("should have one workspace")
-            };
+            let workspace_entity = world
+                .query::<(Entity, &LayoutStrip)>()
+                .iter(world)
+                .find(|(_, strip)| strip.id() == TEST_WORKSPACE_ID)
+                .expect("the workspace should survive")
+                .0;
             let workspace = world.entity(workspace_entity);
             assert!(
                 workspace.get::<Timeout>().is_some(),
@@ -77,14 +87,18 @@ fn test_multi_display_lifecycle() {
         })
         .on_iteration(3, |world, _state| {
             let new_display_entity = world
-                .query_filtered::<Entity, With<Display>>()
-                .single(world)
-                .expect("display should be spawned again");
+                .query::<(Entity, &Display)>()
+                .iter(world)
+                .find(|(_, display)| display.id() == TEST_DISPLAY_ID)
+                .expect("display should be spawned again")
+                .0;
 
-            let workspace_entity = {
-                let mut query = world.query_filtered::<Entity, With<LayoutStrip>>();
-                query.single(world).expect("should have one workspace")
-            };
+            let workspace_entity = world
+                .query::<(Entity, &LayoutStrip)>()
+                .iter(world)
+                .find(|(_, strip)| strip.id() == TEST_WORKSPACE_ID)
+                .expect("the workspace should survive")
+                .0;
             let workspace = world.entity(workspace_entity);
             assert!(
                 workspace.get::<Timeout>().is_none(),
@@ -118,21 +132,33 @@ fn test_multi_workspace_orphaning() {
     }));
 
     let workspaces = vec![TEST_WORKSPACE_ID, TEST_WORKSPACE_ID + 1];
-    let harness = TestHarness::new().with_display(
-        TEST_DISPLAY_ID,
-        IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
-        workspaces,
-    );
+    let harness = TestHarness::new()
+        .with_display(
+            TEST_DISPLAY_ID,
+            IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
+            workspaces,
+        )
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        );
     harness
         .on_iteration(1, |world, state| {
             let display_entity = world
-                .query_filtered::<Entity, With<Display>>()
-                .single(world)
-                .expect("should have one display");
+                .query::<(Entity, &Display)>()
+                .iter(world)
+                .find(|(_, display)| display.id() == TEST_DISPLAY_ID)
+                .expect("should have test display")
+                .0;
 
             let workspace_entities = world
-                .query_filtered::<Entity, With<LayoutStrip>>()
+                .query::<(Entity, &LayoutStrip)>()
                 .iter(world)
+                .filter(|(_, strip)| {
+                    strip.id() == TEST_WORKSPACE_ID || strip.id() == TEST_WORKSPACE_ID + 1
+                })
+                .map(|(entity, _)| entity)
                 .collect::<Vec<_>>();
             assert_eq!(workspace_entities.len(), 2, "should have two workspaces");
 
@@ -147,9 +173,14 @@ fn test_multi_workspace_orphaning() {
         })
         .on_iteration(8, |world, _state| {
             let workspace_entities = world
-                .query_filtered::<Entity, With<LayoutStrip>>()
+                .query::<(Entity, &LayoutStrip)>()
                 .iter(world)
+                .filter(|(_, strip)| {
+                    strip.id() == TEST_WORKSPACE_ID || strip.id() == TEST_WORKSPACE_ID + 1
+                })
+                .map(|(entity, _)| entity)
                 .collect::<Vec<_>>();
+            assert_eq!(workspace_entities.len(), 2);
             for &ws in &workspace_entities {
                 let entity: EntityRef = world.entity(ws);
                 assert!(
@@ -586,29 +617,115 @@ fn test_transient_empty_display_list_keeps_layout_and_retries() {
 }
 
 #[test]
-fn test_pass_final_gets_fresh_incomplete_scan_retry_budget_after_pass_first_exhausted_retries() {
+fn test_empty_display_list_keeps_layout_and_stops_retrying_until_display_returns() {
+    use crate::ecs::display::DisplayReconcileState;
+
     let mut harness = TestHarness::new().with_windows(1);
     harness.advance(Duration::from_millis(500));
-
-    // Burn all 3 incomplete-scan retries during Pass::First.
     harness.mock_state.remove_display(TEST_DISPLAY_ID);
     harness
         .world()
         .write_message::<Event>(Event::DisplayConfigured {
             display_id: TEST_DISPLAY_ID,
         });
-    harness.advance(Duration::from_millis(400)); // settle -> retry 1 (left: 2)
-    harness.advance(Duration::from_millis(1100)); // retry 2 (left: 1)
-    harness.advance(Duration::from_millis(1100)); // retry 3 (left: 0)
+    // Advance past the full bounded retry schedule (350ms + 1s + 1s + 2s + 4s = 8.35s).
+    harness.advance(Duration::from_secs(10));
 
-    // Recover right before the 4th scan so Pass::First succeeds and schedules
-    // Pass::Final (1 s verify timer).
+    let world = harness.world();
+    let display_entity = world
+        .query_filtered::<Entity, With<Display>>()
+        .single(world)
+        .unwrap();
+    let strip_entity = world
+        .query_filtered::<Entity, With<LayoutStrip>>()
+        .single(world)
+        .unwrap();
+    assert_eq!(
+        world.get::<ChildOf>(strip_entity).unwrap().parent(),
+        display_entity
+    );
+    let reconcile = world.resource::<DisplayReconcileState>();
+    assert!(
+        reconcile.is_idle(),
+        "reconcile must stop polling once retries are exhausted"
+    );
+    assert!(
+        !reconcile.is_settling(),
+        "reconcile must not remain stuck in settling state while idle"
+    );
+
+    // A returning display wakes reconciliation via a display event.
     harness.mock_state.add_display(
         TEST_DISPLAY_ID,
         IRect::new(100, 0, TEST_DISPLAY_WIDTH + 100, TEST_DISPLAY_HEIGHT),
         vec![TEST_WORKSPACE_ID],
     );
-    harness.advance(Duration::from_millis(1100));
+    harness.world().write_message::<Event>(Event::DisplayAdded {
+        display_id: TEST_DISPLAY_ID,
+    });
+    harness.advance(Duration::from_millis(600));
+    let world = harness.world();
+    let display = world.query::<&Display>().single(world).unwrap();
+    assert_eq!(
+        display.bounds().min.x,
+        100,
+        "display event should wake reconciliation and apply the recovered display"
+    );
+}
+
+#[test]
+fn test_empty_display_list_recovers_within_slow_dock_retry_window() {
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(Duration::from_millis(500));
+    harness.mock_state.remove_display(TEST_DISPLAY_ID);
+    harness
+        .world()
+        .write_message::<Event>(Event::DisplayConfigured {
+            display_id: TEST_DISPLAY_ID,
+        });
+    // Still within the extended 8.35s backoff window (past the old 3.35s cap).
+    harness.advance(Duration::from_secs(5));
+
+    harness.mock_state.add_display(
+        TEST_DISPLAY_ID,
+        IRect::new(100, 0, TEST_DISPLAY_WIDTH + 100, TEST_DISPLAY_HEIGHT),
+        vec![TEST_WORKSPACE_ID],
+    );
+    harness.advance(Duration::from_secs(4));
+    let world = harness.world();
+    let display = world.query::<&Display>().single(world).unwrap();
+    assert_eq!(
+        display.bounds().min.x,
+        100,
+        "extended bounded retry should catch a slow dock before going idle"
+    );
+}
+
+#[test]
+fn test_pass_final_gets_fresh_incomplete_scan_retry_budget_after_pass_first_exhausted_retries() {
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(Duration::from_millis(500));
+
+    // Burn all 4 incomplete-scan retries (1s, 1s, 2s, 4s) during Pass::First.
+    harness.mock_state.remove_display(TEST_DISPLAY_ID);
+    harness
+        .world()
+        .write_message::<Event>(Event::DisplayConfigured {
+            display_id: TEST_DISPLAY_ID,
+        });
+    harness.advance(Duration::from_millis(400)); // settle -> retry 0 (1s)
+    harness.advance(Duration::from_millis(1100)); // retry 1 (1s)
+    harness.advance(Duration::from_millis(1100)); // retry 2 (2s)
+    harness.advance(Duration::from_millis(2100)); // retry 3 (4s)
+
+    // Recover right before the 4s retry fires so Pass::First succeeds and
+    // schedules Pass::Final (1s verify timer) with a fresh retry budget.
+    harness.mock_state.add_display(
+        TEST_DISPLAY_ID,
+        IRect::new(100, 0, TEST_DISPLAY_WIDTH + 100, TEST_DISPLAY_HEIGHT),
+        vec![TEST_WORKSPACE_ID],
+    );
+    harness.advance(Duration::from_millis(4100));
     {
         let world = harness.world();
         let display = world.query::<&Display>().single(world).unwrap();
@@ -1127,10 +1244,16 @@ fn test_empty_baseline_row_survives_display_removal() {
     });
 
     TestHarness::new()
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
         .on_iteration(0, |world, state| {
             let strips = world
                 .query::<&LayoutStrip>()
                 .iter(world)
+                .filter(|strip| strip.id() == TEST_WORKSPACE_ID)
                 .map(|strip| strip.virtual_index)
                 .collect::<Vec<_>>();
             assert_eq!(strips, vec![0], "the space starts with an empty row 0");
@@ -1138,9 +1261,11 @@ fn test_empty_baseline_row_survives_display_removal() {
         })
         .on_iteration(7, |world, mut state| {
             let entity = world
-                .query_filtered::<Entity, With<LayoutStrip>>()
-                .single(world)
-                .expect("empty row 0 should be orphaned, not despawned");
+                .query::<(Entity, &LayoutStrip)>()
+                .iter(world)
+                .find(|(_, strip)| strip.id() == TEST_WORKSPACE_ID)
+                .expect("empty row 0 should be orphaned, not despawned")
+                .0;
             assert!(
                 world.entity(entity).get::<Timeout>().is_some(),
                 "orphaned row 0 should carry a timeout"
@@ -1153,9 +1278,11 @@ fn test_empty_baseline_row_survives_display_removal() {
         })
         .on_iteration(8, |world, _state| {
             let entity = world
-                .query_filtered::<Entity, With<LayoutStrip>>()
-                .single(world)
-                .expect("row 0 should still exist after the display returns");
+                .query::<(Entity, &LayoutStrip)>()
+                .iter(world)
+                .find(|(_, strip)| strip.id() == TEST_WORKSPACE_ID)
+                .expect("row 0 should still exist after the display returns")
+                .0;
             assert!(
                 world.entity(entity).get::<ChildOf>().is_some(),
                 "row 0 should be re-parented to the returning display"

@@ -394,8 +394,14 @@ pub(crate) fn size_for_arrival(member: Entity, bounds: Size, commands: &mut Comm
 const ORPHANED_SPACES_TIMEOUT_SEC: u64 = 30;
 const DISPLAY_SETTLE_DELAY: Duration = Duration::from_millis(350);
 const DISPLAY_VERIFY_DELAY: Duration = Duration::from_secs(1);
-const DISPLAY_RETRY_DELAY: Duration = Duration::from_secs(1);
-const DISPLAY_RETRIES: u8 = 3;
+/// Bounded backoff schedule for incomplete or empty display scans (~8s total)
+/// to tolerate slow Thunderbolt/USB-C dock re-enumeration without polling forever.
+const DISPLAY_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
 
 /// Width shares awaiting an orphan's destination. Owned by the strip so its
 /// existing 30-second timeout also bounds this snapshot's lifetime.
@@ -604,7 +610,7 @@ pub(crate) fn apply_width_ratios(
 #[derive(Default, Resource)]
 pub struct DisplayReconcileState {
     pending: Option<Timer>,
-    retries_left: u8,
+    retry_index: usize,
     verify_again: bool,
     /// The displays present when the latest burst began. macOS refiles a
     /// window between two of them only because the arrangement changed.
@@ -612,8 +618,15 @@ pub struct DisplayReconcileState {
 }
 
 impl DisplayReconcileState {
-    pub(crate) fn is_settling(&self) -> bool {
+    #[must_use]
+    pub fn is_settling(&self) -> bool {
         self.pending.is_some() && self.verify_again
+    }
+
+    /// Whether no display reconciliation timer is pending.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.pending.is_none()
     }
 
     /// Whether a display change is still in progress: its burst began, and
@@ -643,8 +656,30 @@ impl DisplayReconcileState {
             });
         }
         self.pending = Some(Timer::new(DISPLAY_SETTLE_DELAY, TimerMode::Once));
-        self.retries_left = DISPLAY_RETRIES;
+        self.retry_index = 0;
         self.verify_again = true;
+    }
+
+    /// Defers applying an empty or incomplete display scan. Returns `true` when
+    /// the caller should skip this scan - either because another bounded retry
+    /// was scheduled, or because the scan is still empty after retries and the
+    /// current layout should be preserved until a display returns.
+    fn defer_incomplete_scan(&mut self, empty: bool) -> bool {
+        if let Some(&delay) = DISPLAY_RETRY_DELAYS.get(self.retry_index) {
+            self.retry_index += 1;
+            warn!("Display list is incomplete; retrying in {delay:?}");
+            self.pending = Some(Timer::new(delay, TimerMode::Once));
+            return true;
+        }
+        if empty {
+            warn!(
+                "Display list is still empty after retries; keeping current layout until a display returns"
+            );
+            self.verify_again = false;
+            return true;
+        }
+        warn!("Display list is still incomplete after retries; applying the latest scan");
+        false
     }
 
     /// The pass that applies now.
@@ -834,18 +869,12 @@ pub(crate) fn reconcile_displays(
         .into_iter()
         .map(|(display, workspaces)| (display.id(), (display, workspaces)))
         .collect();
-    if present_displays.is_empty()
+    let incomplete = present_displays.is_empty()
         || present_displays
             .values()
-            .any(|(_, spaces)| spaces.is_empty())
-    {
-        if env.state.retries_left > 0 {
-            env.state.retries_left -= 1;
-            warn!("Display list is incomplete; retrying in {DISPLAY_RETRY_DELAY:?}");
-            env.state.pending = Some(Timer::new(DISPLAY_RETRY_DELAY, TimerMode::Once));
-            return;
-        }
-        warn!("Display list is still incomplete after retries; applying the latest scan");
+            .any(|(_, spaces)| spaces.is_empty());
+    if incomplete && env.state.defer_incomplete_scan(present_displays.is_empty()) {
+        return;
     }
 
     let (previous_widths, previous_parents) =
@@ -913,7 +942,7 @@ pub(crate) fn reconcile_displays(
         // incomplete-scan retry budget so Pass::Final never applies an empty
         // scan immediately after Pass::First exhausted its retries.
         env.state.verify_again = false;
-        env.state.retries_left = DISPLAY_RETRIES;
+        env.state.retry_index = 0;
         env.state.pending = Some(Timer::new(DISPLAY_VERIFY_DELAY, TimerMode::Once));
     }
 }
