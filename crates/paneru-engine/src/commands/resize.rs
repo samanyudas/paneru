@@ -1,5 +1,5 @@
 use bevy::ecs::entity::Entity;
-use bevy::ecs::lifecycle::{Add, Remove};
+use bevy::ecs::lifecycle::Add;
 use bevy::ecs::message::{MessageReader, MessageWriter};
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Has, With, Without};
@@ -84,12 +84,6 @@ pub(super) fn end_width_runs(
         if let Ok(mut cmds) = commands.get_entity(entity) {
             cmds.try_remove::<WidthRun>();
         }
-    }
-}
-
-pub(super) fn cancel_width_settlement(trigger: On<Remove<WidthRun>>, mut commands: Commands) {
-    if let Ok(mut entity) = commands.get_entity(trigger.entity) {
-        entity.try_remove::<PendingWidthSettlement>();
     }
 }
 
@@ -267,11 +261,16 @@ fn apply_column_width_resize(
     );
     let origin = anchored_origin(anchor, frame, size, viewport);
     ctx.commands.reposition_entity(entity, origin);
-    if !interrupted && let Ok(mut cmds) = ctx.commands.get_entity(entity) {
-        cmds.try_insert((
-            WidthRun { anchor },
-            PendingWidthSettlement::new(size.x, strip_entity, viewport, elapsed),
+    if let Ok(mut cmds) = ctx.commands.get_entity(entity) {
+        cmds.try_insert(PendingWidthSettlement::new(
+            size.x,
+            strip_entity,
+            viewport,
+            elapsed,
         ));
+        if !interrupted {
+            cmds.try_insert(WidthRun { anchor });
+        }
     }
 
     // Resize all windows in the column so stacked siblings share the new width.

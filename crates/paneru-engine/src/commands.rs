@@ -27,9 +27,8 @@ pub use manage::{
 };
 use manage::{copy_window_rule, manage_window};
 use resize::{
-    WidthBatchInterrupted, balance_strip, cancel_width_settlement, end_width_runs,
-    end_width_runs_on_focus, equalize_column, resize_window, resize_window_vertical,
-    reveal_clipped_page, snap_window,
+    WidthBatchInterrupted, balance_strip, end_width_runs, end_width_runs_on_focus, equalize_column,
+    resize_window, resize_window_vertical, reveal_clipped_page, snap_window,
 };
 
 use crate::config::Config;
@@ -176,7 +175,6 @@ pub fn register_commands(app: &mut bevy::app::App) {
     );
     app.init_resource::<WidthBatchInterrupted>();
     app.add_observer(end_width_runs_on_focus);
-    app.add_observer(cancel_width_settlement);
 }
 
 pub fn filter_window_operations<'a, F: Fn(&Operation) -> bool>(

@@ -1788,3 +1788,35 @@ fn test_existing_lua_script_takes_precedence_over_missing_explicit_config() {
 
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn test_animation_speed_nonpositive_and_nonfinite_snap_instantly() {
+    let empty = Config::try_from("").expect("empty config parses");
+    let instant = empty.animation_speed();
+    assert_eq!(instant.to_bits(), 1_000_000.0_f64.to_bits());
+    assert!(!empty.has_animation_speed());
+
+    for value in [0.0, -0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let config: Config = (
+            MainOptions {
+                animation_speed: Some(value),
+                ..Default::default()
+            },
+            vec![],
+        )
+            .into();
+        assert_eq!(
+            config.animation_speed().to_bits(),
+            instant.to_bits(),
+            "animation_speed {value:?} should snap instantly instead of stalling"
+        );
+        assert!(
+            !config.has_animation_speed(),
+            "animation_speed {value:?} should report animation disabled"
+        );
+    }
+
+    let smooth = Config::try_from("[options]\nanimation_speed = 12.5\n").expect("parses");
+    assert_eq!(smooth.animation_speed().to_bits(), 12.5_f64.to_bits());
+    assert!(smooth.has_animation_speed());
+}

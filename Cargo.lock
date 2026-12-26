@@ -1514,7 +1514,7 @@ dependencies = [
 
 [[package]]
 name = "paneru"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "cfg-if",
  "clap",
@@ -1538,7 +1538,7 @@ dependencies = [
 
 [[package]]
 name = "paneru-bevy"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "bevy_app",
  "bevy_ecs",
@@ -1551,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "paneru-engine"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "accessibility-sys",
  "arc-swap",
@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "paneru-types"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-mach-ports",
  "mlua",

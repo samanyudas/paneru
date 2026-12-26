@@ -1156,6 +1156,7 @@ pub struct PendingWidthSettlement {
     strip: Entity,
     viewport: bevy::math::IRect,
     expires: Duration,
+    expected_strip_x: Option<i32>,
     phase: WidthSettlementPhase,
 }
 
@@ -1180,6 +1181,7 @@ impl PendingWidthSettlement {
             strip,
             viewport,
             expires: now + Duration::from_secs(10),
+            expected_strip_x: None,
             phase: WidthSettlementPhase::InitialReadback,
         }
     }

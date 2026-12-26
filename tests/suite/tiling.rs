@@ -2504,6 +2504,129 @@ fn test_width_settlement_center_cancels_during_animation_and_grace() {
     }
 }
 
+fn delayed_middle_resize_harness() -> TestHarness {
+    let config: Config = (
+        MainOptions {
+            auto_center: Some(crate::config::AutoCenter::Off),
+            preset_column_widths: vec![0.25, 0.5, 0.75],
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(1));
+    harness.mock_state.update_window(1, |window| {
+        window.minimum_size = Some(crate::manager::Size::new(400, 0));
+    });
+    harness
+}
+
+/// When a slow app settles asynchronously to a different width without emitting
+/// `WindowResized`, and the strip moved during the grace period, settlement
+/// still reads back the settled width and updates column bounds and neighbor
+/// positions without recentering the strip back to the old anchor.
+#[test]
+fn test_width_settlement_reconciles_bounds_after_strip_moves_without_recentering() {
+    let mut harness = delayed_middle_resize_harness();
+    set_width(&mut harness, 0.25);
+    harness.advance(Duration::from_millis(200));
+
+    // Shift the strip during the settlement wait so its x differs from its settled target.
+    let moved_x = {
+        let world = harness.world();
+        let owner = find_window_entity(1, world);
+        assert!(
+            world
+                .get::<crate::ecs::PendingWidthSettlement>(owner)
+                .is_some(),
+            "test setup: window 1 should have PendingWidthSettlement while awaiting delayed resize"
+        );
+        let mut strip_pos = world
+            .query_filtered::<&mut crate::ecs::Position, With<LayoutStrip>>()
+            .single_mut(world)
+            .expect("one strip");
+        strip_pos.0.x -= 60;
+        strip_pos.0.x + TEST_WINDOW_WIDTH
+    };
+    harness.advance(Duration::from_millis(50));
+
+    // Slow app settles asynchronously to 320 px without emitting `WindowResized`.
+    harness.mock_state.update_window(1, |window| {
+        window.minimum_size = None;
+        window.frame.max.x = window.frame.min.x + 320;
+    });
+
+    // Advance past `LATE_RESIZE_GRACE` and the 1-second grace period.
+    harness.advance(Duration::from_secs(3));
+
+    let world = harness.world();
+    let owner = find_window_entity(1, world);
+    assert_eq!(
+        world.get::<crate::ecs::Bounds>(owner).expect("bounds").0.x,
+        320
+    );
+    assert_window_size!(world, 1, 320, 748);
+    assert_window_at!(world, 1, moved_x, TEST_MENUBAR_HEIGHT);
+    assert_window_at!(world, 2, moved_x + 320, TEST_MENUBAR_HEIGHT);
+    assert_width_settlement_idle(&mut harness);
+}
+
+/// Even when a user command (`Operation::Center`) ends `WidthRun` during the
+/// grace period, a slow app that settles asynchronously without emitting
+/// `WindowResized` still gets its column width and neighbor layout reconciled
+/// without being yanked back to the pre-Center anchor.
+#[test]
+fn test_width_settlement_reconciles_bounds_after_width_run_cancelled_without_recentering() {
+    let mut harness = delayed_middle_resize_harness();
+    set_width(&mut harness, 0.25);
+    harness.advance(Duration::from_millis(600));
+
+    let owner = find_window_entity(1, harness.world());
+    let center_x = 512
+        - harness
+            .world()
+            .get::<crate::ecs::Bounds>(owner)
+            .expect("bounds")
+            .0
+            .x
+            / 2;
+    harness.app.world_mut().write_message(Event::Command {
+        command: Command::Window(Operation::Center),
+    });
+    harness.advance(Duration::from_millis(100));
+    assert!(
+        harness.world().get::<crate::ecs::WidthRun>(owner).is_none(),
+        "test setup: Center should end WidthRun"
+    );
+    assert_eq!(window_x(harness.world(), 1), center_x);
+
+    // Slow app settles asynchronously to 320 px without emitting `WindowResized`.
+    harness.mock_state.update_window(1, |window| {
+        window.minimum_size = None;
+        window.frame.max.x = window.frame.min.x + 320;
+    });
+
+    // Advance past the 1-second grace period.
+    harness.advance(Duration::from_secs(2));
+
+    let world = harness.world();
+    assert_eq!(
+        world.get::<crate::ecs::Bounds>(owner).expect("bounds").0.x,
+        320
+    );
+    assert_window_size!(world, 1, 320, 748);
+    assert_window_at!(world, 1, center_x, TEST_MENUBAR_HEIGHT);
+    assert_window_at!(world, 2, center_x + 320, TEST_MENUBAR_HEIGHT);
+    assert_width_settlement_idle(&mut harness);
+}
+
 #[test]
 fn test_width_settlement_mixed_batches_give_interruption_precedence() {
     for width_first in [false, true] {
