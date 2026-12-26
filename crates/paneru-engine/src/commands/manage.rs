@@ -160,17 +160,18 @@ fn toggle_focused_window_managed(env: &mut ManageWindowEnv, commands: &mut Comma
         );
         return;
     }
-    // The engine's focus lags behind macOS while a newly focused window is
-    // not managed yet. Toggling then would float a window the user is not
-    // looking at, so only the window macOS has focused is toggled.
+    // The focus mark stays on the last managed window while macOS focuses a
+    // window the engine does not manage. Only skip when the owning app is no
+    // longer frontmost or reports another window, so an app too busy to answer
+    // can still float its window.
     let app = env
         .windows
         .parent_of(entity)
         .and_then(|parent| env.apps.get(parent).ok());
-    let focused_by_macos = app.is_some_and(|app| {
-        app.is_frontmost() && app.focused_window_id().is_ok_and(|id| id == window.id())
+    let focused_elsewhere = app.is_some_and(|app| {
+        !app.is_frontmost() || app.focused_window_id().is_ok_and(|id| id != window.id())
     });
-    if !focused_by_macos {
+    if focused_elsewhere {
         debug!(
             "not toggling window {}: macOS has focused another window",
             window.id()
