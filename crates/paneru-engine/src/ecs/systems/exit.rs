@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use crate::ecs::drag::DragOverlayHandle;
 use crate::ecs::layout::LayoutStrip;
-use crate::ecs::{PreLaunchFrame, Unmanaged};
+use crate::ecs::{OpenedHidden, PreLaunchFrame, Unmanaged};
 use crate::manager::{Display, WINDOW_CONFLICT_EXIT_CODE, Window, WindowManager};
 use crate::overlay::OverlayManager;
 use crate::platform::{Pid, PlatformCallbacks, WinID};
@@ -21,8 +21,9 @@ use crate::platform::{Pid, PlatformCallbacks, WinID};
 type ExitWindow = (
     Entity,
     &'static mut Window,
-    Has<Unmanaged>,
+    Option<&'static Unmanaged>,
     Option<&'static PreLaunchFrame>,
+    Has<OpenedHidden>,
 );
 
 #[derive(SystemParam)]
@@ -55,7 +56,8 @@ const CONFLICT_FINISH_GRACE: Duration =
 /// brightness dim, removes the drag overlay and the dim/border overlay window,
 /// and puts every tiled window where [`exit_frame`] says, so none is left
 /// parked off-screen. A window in a strip stays on that strip's display.
-/// Floating, minimized, and hidden windows stay where they are.
+/// Hidden apps' windows still hold tiled frames, so they are restored too;
+/// floating and minimized windows stay where they are.
 pub fn cleanup_on_exit(
     mut exit_events: MessageReader<AppExit>,
     mut all_windows: Query<ExitWindow>,
@@ -99,7 +101,7 @@ pub fn cleanup_on_exit(
     }
     let mut ids = all_windows
         .iter()
-        .map(|(_, w, _, _)| w.id())
+        .map(|(_, w, _, _, _)| w.id())
         .collect::<Vec<_>>();
     if let Some(ref mut dim_state) = dim_state {
         for id in dim_state.extra_dimmed_ids() {
@@ -139,8 +141,8 @@ pub fn cleanup_on_exit(
             .map(Display::bounds)
     };
     let mut targets = Vec::new();
-    for (entity, mut window, unmanaged, pre_launch) in &mut all_windows {
-        if unmanaged {
+    for (entity, mut window, unmanaged, pre_launch, opened_hidden) in &mut all_windows {
+        if opened_hidden || matches!(unmanaged, Some(Unmanaged::Floating | Unmanaged::Minimized)) {
             continue;
         }
         let home = strip_display(entity);
@@ -236,8 +238,8 @@ fn settle_exit_frames(
             if Instant::now() > retry_deadline {
                 return true;
             }
-            let Some((_, mut window, _, _)) =
-                all_windows.iter_mut().find(|(_, w, _, _)| w.id() == *id)
+            let Some((_, mut window, _, _, _)) =
+                all_windows.iter_mut().find(|(_, w, _, _, _)| w.id() == *id)
             else {
                 return drop_target(*pid);
             };

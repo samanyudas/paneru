@@ -5564,3 +5564,193 @@ fn reshuffle_enforces_edge_invariant_with_stale_entity_at_strip_end() {
         "reshuffle must enforce the right-edge invariant past a trailing stale entry"
     );
 }
+
+/// Exit cleanup must leave a floating window where the user put it, while a
+/// tiled window parked off-screen still comes back onto a display.
+#[test]
+fn test_exit_cleanup_leaves_floating_windows_in_place() {
+    use bevy::app::AppExit;
+    use bevy::ecs::system::RunSystemOnce as _;
+
+    const TILED: WinID = 0;
+    const FLOATING: WinID = 1;
+
+    let mut params = crate::config::WindowParams::new("Floating", None);
+    params.floating = Some(true);
+    let config: Config = (MainOptions::default(), vec![params]).into();
+
+    let floating_frame = IRect::new(37, 41, 337, 241);
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_windows(1)
+        .with_workspace_window(FLOATING, TEST_WORKSPACE_ID, move |w| {
+            w.title = "Floating".to_string();
+            w.frame = floating_frame;
+        });
+    harness.advance(Duration::from_secs(1));
+
+    // Park the tiled window off-screen past the right edge of the display.
+    let parked = IRect::new(
+        TEST_DISPLAY_WIDTH + 200,
+        TEST_MENUBAR_HEIGHT,
+        TEST_DISPLAY_WIDTH + 200 + TEST_WINDOW_WIDTH,
+        TEST_MENUBAR_HEIGHT + TEST_WINDOW_HEIGHT,
+    );
+    harness.mock_state.update_window(TILED, |w| {
+        w.frame = parked;
+    });
+    let tiled_entity = find_window_entity(TILED, harness.world());
+    let floating_entity = find_window_entity(FLOATING, harness.world());
+    assert!(matches!(
+        harness
+            .world()
+            .get::<crate::ecs::Unmanaged>(floating_entity),
+        Some(crate::ecs::Unmanaged::Floating)
+    ));
+    harness
+        .world()
+        .entity_mut(tiled_entity)
+        .remove::<crate::ecs::PreLaunchFrame>();
+    harness
+        .world()
+        .get_mut::<Window>(tiled_entity)
+        .expect("tiled window")
+        .update_frame()
+        .expect("frame read");
+
+    let world = harness.world();
+    world.write_message(AppExit::Success);
+    world
+        .run_system_once(crate::ecs::systems::cleanup_on_exit)
+        .expect("running cleanup_on_exit");
+
+    let frame_of = |world: &mut World, id: WinID| {
+        let mut query = world.query::<&Window>();
+        query
+            .iter(world)
+            .find(|window| window.id() == id)
+            .expect("window exists")
+            .frame()
+    };
+
+    assert_eq!(
+        frame_of(world, FLOATING),
+        floating_frame,
+        "exit cleanup must not move or resize a floating window"
+    );
+
+    let display = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    let tiled_frame = frame_of(world, TILED);
+    assert!(
+        display.contains(tiled_frame.min) && display.contains(tiled_frame.max),
+        "exit cleanup must bring a tiled window fully onto a display, got {tiled_frame:?}"
+    );
+}
+
+/// Exit cleanup must leave a minimized window's frame alone, so it comes back
+/// where it was when the user restores it.
+#[test]
+fn test_exit_cleanup_leaves_minimized_windows_in_place() {
+    use bevy::app::AppExit;
+    use bevy::ecs::system::RunSystemOnce as _;
+
+    const MINIMIZED: WinID = 1;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(Duration::from_secs(1));
+    let state = harness.mock_state.clone();
+    state.os_minimize_window(MINIMIZED, true);
+    harness.advance(Duration::from_secs(1));
+
+    let world = harness.world();
+    let entity = find_window_entity(MINIMIZED, world);
+    assert!(
+        matches!(
+            world.entity(entity).get::<crate::ecs::Unmanaged>(),
+            Some(crate::ecs::Unmanaged::Minimized)
+        ),
+        "the window should be minimized"
+    );
+    let before = world
+        .entity(entity)
+        .get::<Window>()
+        .expect("window")
+        .frame();
+
+    world.write_message(AppExit::Success);
+    world
+        .run_system_once(crate::ecs::systems::cleanup_on_exit)
+        .expect("running cleanup_on_exit");
+
+    let after = world
+        .entity(entity)
+        .get::<Window>()
+        .expect("window")
+        .frame();
+    assert_eq!(
+        after, before,
+        "exit cleanup must not move or resize a minimized window"
+    );
+}
+
+/// Hiding an app marks its tiled windows `Unmanaged::Hidden` while leaving
+/// their tiled frames, some parked past the display edge. Exit cleanup must
+/// still restore them onto the display so unhiding the app after exit does not
+/// leave them stranded as slivers.
+#[test]
+fn test_exit_cleanup_restores_hidden_app_windows() {
+    use bevy::app::AppExit;
+    use bevy::ecs::system::RunSystemOnce as _;
+
+    const WINDOWS: i32 = 5;
+
+    let commands = vec![
+        Event::Command {
+            command: Command::PrintState,
+        },
+        Event::ApplicationHidden {
+            pid: TEST_PROCESS_ID,
+        },
+    ];
+
+    TestHarness::new()
+        .with_windows(WINDOWS)
+        .on_iteration(1, |world, _state| {
+            let mut query = world.query::<(&Window, Option<&crate::ecs::Unmanaged>)>();
+            let off_screen = query
+                .iter(world)
+                .inspect(|(window, unmanaged)| {
+                    assert!(
+                        matches!(unmanaged, Some(crate::ecs::Unmanaged::Hidden)),
+                        "window {} should be hidden with its app",
+                        window.id()
+                    );
+                })
+                .filter(|(window, _)| window.frame().max.x > TEST_DISPLAY_WIDTH)
+                .count();
+            assert!(
+                off_screen > 0,
+                "some windows should reach past the display edge"
+            );
+
+            world.write_message(AppExit::Success);
+            world
+                .run_system_once(crate::ecs::systems::cleanup_on_exit)
+                .expect("running cleanup_on_exit");
+
+            let display = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+            let mut query = world.query::<&Window>();
+            let mut count = 0;
+            for window in query.iter(world) {
+                count += 1;
+                let frame = window.frame();
+                assert!(
+                    display.contains(frame.min) && display.contains(frame.max),
+                    "exit cleanup must bring hidden window {} fully onto the display, got {frame:?}",
+                    window.id()
+                );
+            }
+            assert_eq!(count, WINDOWS);
+        })
+        .run(commands);
+}
