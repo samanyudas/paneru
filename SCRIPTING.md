@@ -160,8 +160,7 @@ end)
 | `application_hidden` | An application became hidden | `type`, `pid` |
 | `mouse_down` / `mouse_up` / `mouse_dragged` / `mouse_moved` | Mouse actions | `type`, `x`, `y`, `modifiers` |
 | `space_changed` | Active workspace changed | `type` |
-| `space_current_changed` | Active native Space changed on a display | `type`, `space_id` |
-| `space_created` / `space_destroyed` | Native Space added or removed | `type`, `space_id` |
+| `space_created` / `space_destroyed` | Virtual workspace added or removed | `type`, `space_id` |
 
 ---
 

@@ -27,8 +27,8 @@ use crate::ecs::native_membership::NativeMembership;
 use crate::ecs::params::Windows;
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
-    FocusedMarker, RepositionMarker, ReshuffleAroundMarker, Scrolling, SendMessageTrigger,
-    SpawnCommandsExt, Unmanaged, WidthRun,
+    FocusedMarker, PendingWidthSettlement, RepositionMarker, ReshuffleAroundMarker, ResizeMarker,
+    Scrolling, SendMessageTrigger, SpawnCommandsExt, Unmanaged, WidthRun,
 };
 use crate::events::{Event, Reply};
 use crate::manager::{Origin, Size, WindowManager};
@@ -546,6 +546,26 @@ fn apply_set_frame(
     ctx.batch.notify_subscribers = true;
 }
 
+fn toggle_column_tabbed_display(
+    strip: &mut crate::ecs::layout::LayoutStrip,
+    column_index: usize,
+    active: Entity,
+    commands: &mut Commands,
+) -> Option<bool> {
+    let members: Vec<Entity> = strip
+        .get(column_index)
+        .ok()
+        .map(|col| col.window_iter().collect())
+        .unwrap_or_default();
+    let now_tabbed = strip.toggle_tabbed_display(active)?;
+    for member in members {
+        if let Ok(mut entity_commands) = commands.get_entity(member) {
+            entity_commands.try_remove::<(ResizeMarker, WidthRun, PendingWidthSettlement)>();
+        }
+    }
+    Some(now_tabbed)
+}
+
 fn apply_stack(entity: Entity, onto: i32, tabs: bool, ctx: &mut OpContext) -> Result<(), String> {
     let Some((_, onto_entity)) = ctx.windows.find(onto) else {
         return Err(format!("window {onto} is gone"));
@@ -597,7 +617,7 @@ fn apply_stack(entity: Entity, onto: i32, tabs: bool, ctx: &mut OpContext) -> Re
             .map(|(_, focused)| focused)
             .filter(|&focused| strip.index_of(focused).ok() == Some(entity_index))
             .unwrap_or(onto_entity);
-        if strip.toggle_tabbed_display(active).is_none() {
+        if toggle_column_tabbed_display(strip, entity_index, active, ctx.commands).is_none() {
             return Err("the layout refused the stack".into());
         }
         ctx.commands.reshuffle_around(active);
@@ -633,7 +653,7 @@ fn apply_stack(entity: Entity, onto: i32, tabs: bool, ctx: &mut OpContext) -> Re
             .map(|(_, focused)| focused)
             .filter(|&focused| strip.index_of(focused).ok() == Some(index))
             .unwrap_or(onto_entity);
-        strip.toggle_tabbed_display(active);
+        toggle_column_tabbed_display(strip, index, active, ctx.commands);
     }
     ctx.commands.reshuffle_around(entity);
     ctx.batch.notify_subscribers = true;

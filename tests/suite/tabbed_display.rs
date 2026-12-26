@@ -745,3 +745,54 @@ fn test_delayed_window_resized_for_stacked_member_does_not_shrink_tabbed_stack()
         }
     }
 }
+
+/// Regression: an in-flight `ResizeMarker` (e.g. from `Equalize` or a stack
+/// resize) must not block `ToggleTabbedDisplay` from expanding every member of
+/// the column to the full viewport height.
+#[test]
+fn test_toggle_tabbed_display_overrides_inflight_stack_resize_marker() {
+    let config: Config = (
+        crate::config::MainOptions {
+            animation_speed: Some(3.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let mut h = TestHarness::new().with_config(config).with_windows(3);
+    h.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(Side::West)),
+        },
+    ]);
+
+    let full_height = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+    let entity0 = find_window_entity(0, h.world());
+    let entity1 = find_window_entity(1, h.world());
+    let half_height = full_height / 2;
+    h.world()
+        .entity_mut(entity0)
+        .insert(crate::ecs::ResizeMarker(crate::manager::Size::new(
+            TEST_WINDOW_WIDTH,
+            half_height,
+        )));
+    h.world()
+        .entity_mut(entity1)
+        .insert(crate::ecs::ResizeMarker(crate::manager::Size::new(
+            TEST_WINDOW_WIDTH,
+            half_height,
+        )));
+
+    h.app.world_mut().write_message::<Event>(Event::Command {
+        command: Command::Window(Operation::ToggleTabbedDisplay),
+    });
+    h.advance(std::time::Duration::from_secs(2));
+
+    assert_window_size!(h.world(), 0, TEST_WINDOW_WIDTH, full_height);
+    assert_window_size!(h.world(), 1, TEST_WINDOW_WIDTH, full_height);
+}
