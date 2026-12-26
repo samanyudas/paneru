@@ -5754,3 +5754,67 @@ fn test_exit_cleanup_restores_hidden_app_windows() {
         })
         .run(commands);
 }
+
+#[test]
+fn modifier_scroll_and_swipe_move_strip_in_the_same_direction() {
+    use crate::config::swipe::SwipeGestureDirection;
+
+    for direction in [
+        SwipeGestureDirection::Natural,
+        SwipeGestureDirection::Reversed,
+    ] {
+        let make_harness = || {
+            let config: Config = (
+                MainOptions {
+                    swipe_gesture_fingers: Some(3),
+                    swipe_gesture_direction: Some(direction.clone()),
+                    continuous_swipe: Some(true),
+                    auto_center: Some(crate::config::AutoCenter::Off),
+                    ..Default::default()
+                },
+                vec![],
+            )
+                .into();
+            let mut harness = TestHarness::new().with_config(config).with_windows(3);
+            harness.advance(Duration::from_millis(100));
+            harness
+        };
+
+        let strip_x = |harness: &mut TestHarness| {
+            let world = harness.world();
+            world
+                .query_filtered::<&Position, With<ActiveWorkspaceMarker>>()
+                .single(world)
+                .expect("active strip")
+                .0
+                .x
+        };
+
+        let mut swipe_harness = make_harness();
+        let swipe_start = strip_x(&mut swipe_harness);
+        swipe_harness.world().write_message(Event::TouchpadDown);
+        swipe_harness.world().write_message(Event::Swipe {
+            delta: 0.05,
+            fingers: 3,
+            distance_cm: 0.0,
+        });
+        swipe_harness.advance(Duration::from_millis(20));
+        let swipe_dx = strip_x(&mut swipe_harness) - swipe_start;
+
+        let mut scroll_harness = make_harness();
+        let scroll_start = strip_x(&mut scroll_harness);
+        scroll_harness
+            .world()
+            .write_message(Event::Scroll { delta: 5.0 });
+        scroll_harness.advance(Duration::from_millis(20));
+        let scroll_dx = strip_x(&mut scroll_harness) - scroll_start;
+
+        assert_ne!(swipe_dx, 0, "swipe should move strip ({direction:?})");
+        assert_ne!(scroll_dx, 0, "scroll should move strip ({direction:?})");
+        assert_eq!(
+            swipe_dx.signum(),
+            scroll_dx.signum(),
+            "direction={direction:?}: swipe moved by {swipe_dx}px while scroll moved by {scroll_dx}px"
+        );
+    }
+}

@@ -911,14 +911,16 @@ impl InputHandler {
                 return true;
             }
 
-            // If we have any horizontal delta, or if there's only vertical delta, use it.
-            let delta = if h_delta.abs() > 0.001 {
-                h_delta
-            } else if v_delta.abs() > 0.001 {
-                v_delta
-            } else {
-                0.0
-            };
+            // Normalize macOS scroll deltas into Paneru's horizontal gesture sign
+            // convention (positive = fingers left / forward) so modifier+scroll
+            // matches multi-finger swipes under the shared `direction` setting.
+            let inverted = !is_continuous
+                || h_delta.abs() <= 0.001
+                || objc2::rc::autoreleasepool(|_| {
+                    NSEvent::eventWithCGEvent(event)
+                        .is_none_or(|ns_event| ns_event.isDirectionInvertedFromDevice())
+                });
+            let delta = horizontal_scroll_delta(h_delta, v_delta, is_continuous, inverted);
 
             if delta.abs() > 0.001 {
                 if self.config.swipe_scroll_window_step() {
@@ -1353,6 +1355,31 @@ fn get_modifiers(eventflags: CGEventFlags) -> Modifiers {
                 modifiers
             }
         })
+}
+
+/// Converts macOS `CGEvent` scroll-wheel deltas into Paneru's horizontal
+/// gesture sign convention (matching [`SwipeAccumulator`]: positive = fingers
+/// moving left / advancing forward through the strip, negative = right).
+///
+/// For continuous trackpad horizontal scrolls, macOS already applies its system
+/// "Natural scrolling" inversion (`isDirectionInvertedFromDevice`). Undoing
+/// that inversion recovers physical finger direction so two-finger
+/// modifier-scroll and multi-finger `NSTouch` swipes always agree under
+/// Paneru's single `direction = "Natural" | "Reversed"` setting.
+/// For discrete wheels and vertical-wheel fallback, macOS reports negative
+/// deltas for forward motion (right / down), so negating aligns them too.
+fn horizontal_scroll_delta(h_delta: f64, v_delta: f64, continuous: bool, inverted: bool) -> f64 {
+    if h_delta.abs() > 0.001 {
+        if continuous && !inverted {
+            h_delta
+        } else {
+            -h_delta
+        }
+    } else if v_delta.abs() > 0.001 {
+        -v_delta
+    } else {
+        0.0
+    }
 }
 
 fn scroll_step_direction(config: &Config, delta: f64) -> Direction {
