@@ -1290,6 +1290,34 @@ pub(super) struct OverlayWindowConfigCache {
     window_id: Option<WinID>,
     focused_border_radius: Option<f64>,
     detected_border_radius: Option<f64>,
+    fullscreen_window_id: Option<WinID>,
+    is_full_screen: bool,
+}
+
+impl OverlayWindowConfigCache {
+    /// Clears cached fullscreen state so the next active overlay pass re-probes
+    /// AX instead of trusting a value cached before an early-return frame
+    /// consumed `Changed<Bounds>` or `Added<ActiveWorkspaceMarker>`.
+    fn invalidate_fullscreen(&mut self) {
+        self.fullscreen_window_id = None;
+    }
+
+    /// Returns the focused window's fullscreen state, re-probing AX only when
+    /// focus, window bounds, or active workspace changed rather than on every
+    /// horizontal position step during an animation.
+    fn resolve_fullscreen(
+        &mut self,
+        window_id: WinID,
+        bounds_changed: bool,
+        workspace_activated: bool,
+        probe: impl FnOnce() -> bool,
+    ) -> bool {
+        if self.fullscreen_window_id != Some(window_id) || bounds_changed || workspace_activated {
+            self.fullscreen_window_id = Some(window_id);
+            self.is_full_screen = probe();
+        }
+        self.is_full_screen
+    }
 }
 
 /// The active strip, and whether a swipe or a picture cover moves it.
@@ -1301,17 +1329,18 @@ type ActiveStripMotion<'w, 's> = Populated<
         Has<crate::ecs::strip_cover::CoverSlide>,
         Has<crate::ecs::strip_cover::CoverMorph>,
         &'static LayoutStrip,
+        bevy::ecs::change_detection::Ref<'static, ActiveWorkspaceMarker>,
     ),
-    With<ActiveWorkspaceMarker>,
 >;
 
 #[derive(SystemParam)]
-pub(super) struct OverlayEnv<'w> {
+pub(super) struct OverlayEnv<'w, 's> {
     mission_control_active: Res<'w, MissionControlActive>,
     drag: Option<Res<'w, DragState>>,
     config: Res<'w, Config>,
     theme: Option<Res<'w, SystemTheme>>,
     window_manager: Res<'w, WindowManager>,
+    focused_resized: Query<'w, 's, (), (With<FocusedMarker>, Changed<Bounds>)>,
 }
 
 pub(super) fn update_overlays(
@@ -1333,11 +1362,15 @@ pub(super) fn update_overlays(
 
     if env.config.is_changed() {
         window_config_cache.window_id = None;
+        window_config_cache.invalidate_fullscreen();
     }
 
     // Hide overlays during swipe, drag, mission control, native fullscreen spaces,
     // or briefly after a space change (macOS space-switch animation).
-    let Some((swiping, sliding, resizing, active_strip)) = active_workspace.iter().next() else {
+    let Some((swiping, sliding, resizing, active_strip, active_marker)) =
+        active_workspace.iter().next()
+    else {
+        window_config_cache.invalidate_fullscreen();
         return;
     };
 
@@ -1351,20 +1384,29 @@ pub(super) fn update_overlays(
         || env.mission_control_active.0
         || active_strip.is_fullscreen()
     {
+        window_config_cache.invalidate_fullscreen();
         overlay_mgr.hide_all();
         return;
     }
 
     if dim_opacity == 0.0 && !border_enabled {
+        window_config_cache.invalidate_fullscreen();
         overlay_mgr.remove_all();
         return;
     }
 
     let Some((window, entity)) = windows.focused() else {
+        window_config_cache.invalidate_fullscreen();
         return;
     };
     let focused_window_id = window.id();
-    let show_overlay = !window.is_full_screen()
+    let is_full_screen = window_config_cache.resolve_fullscreen(
+        focused_window_id,
+        !env.focused_resized.is_empty(),
+        active_marker.is_added(),
+        || window.is_full_screen(),
+    );
+    let show_overlay = !is_full_screen
         && (active_strip.contains(entity)
             // if the window is floating, check whether it's present in the workspace.
             || env
@@ -1683,5 +1725,64 @@ mod startup_exit_tests {
 
             assert_eq!(app.should_exit(), Some(AppExit::Success));
         }
+    }
+
+    #[test]
+    fn overlay_fullscreen_cache_skips_ax_probe_on_position_only_updates() {
+        let mut cache = super::OverlayWindowConfigCache::default();
+        let mut probes = 0;
+
+        // First call for window 1 probes AX.
+        assert!(!cache.resolve_fullscreen(1, false, false, || {
+            probes += 1;
+            false
+        }));
+        assert_eq!(probes, 1);
+
+        // Position-only animation ticks for the same window reuse the cached value.
+        for _ in 0..10 {
+            assert!(!cache.resolve_fullscreen(1, false, false, || {
+                probes += 1;
+                true
+            }));
+        }
+        assert_eq!(probes, 1);
+
+        // Bounds change (e.g. entering fullscreen) re-probes.
+        assert!(cache.resolve_fullscreen(1, true, false, || {
+            probes += 1;
+            true
+        }));
+        assert_eq!(probes, 2);
+
+        // Subsequent position-only tick retains `true` without probing.
+        assert!(cache.resolve_fullscreen(1, false, false, || {
+            probes += 1;
+            false
+        }));
+        assert_eq!(probes, 2);
+
+        // Workspace activation re-probes.
+        assert!(!cache.resolve_fullscreen(1, false, true, || {
+            probes += 1;
+            false
+        }));
+        assert_eq!(probes, 3);
+
+        // Focus change to another window re-probes.
+        assert!(cache.resolve_fullscreen(2, false, false, || {
+            probes += 1;
+            true
+        }));
+        assert_eq!(probes, 4);
+
+        // Invalidation (e.g. after a Mission Control / CoverSlide / disabled-overlay
+        // early return consumed Changed<Bounds>) forces the next pass to re-probe.
+        cache.invalidate_fullscreen();
+        assert!(!cache.resolve_fullscreen(2, false, false, || {
+            probes += 1;
+            false
+        }));
+        assert_eq!(probes, 5);
     }
 }
