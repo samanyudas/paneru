@@ -2067,7 +2067,7 @@ impl MockState {
                 )));
             }
             if inner.os.screen_locked {
-                return Err(crate::errors::Error::Generic(format!(
+                return Err(crate::errors::Error::InvalidUIElement(format!(
                     "window {id} role: invalid element while locked"
                 )));
             }
@@ -2076,7 +2076,9 @@ impl MockState {
                 .get(&id)
                 .filter(|window| window.ax_generation == ax_generation)
                 .map(|window| window.role.clone())
-                .ok_or_else(|| crate::errors::Error::Generic(format!("window {id} not found")))
+                .ok_or_else(|| {
+                    crate::errors::Error::InvalidUIElement(format!("window {id} not found"))
+                })
         });
 
         let s = self.clone();

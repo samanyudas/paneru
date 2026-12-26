@@ -27,6 +27,9 @@ pub enum Error {
     /// (`kAXErrorCannotComplete`), as when its main thread is busy, so the
     /// same call can succeed later.
     CannotComplete(String),
+    /// The Accessibility element is no longer valid
+    /// (`kAXErrorInvalidUIElement`), proving the window closed.
+    InvalidUIElement(String),
 }
 
 impl Error {
@@ -58,6 +61,7 @@ impl Display for Error {
             Error::IO(msg) => format!("IO error: {msg}"),
             Error::Generic(msg) => format!("Generic error: {msg}"),
             Error::CannotComplete(msg) => format!("App did not answer in time: {msg}"),
+            Error::InvalidUIElement(msg) => format!("Invalid UI element: {msg}"),
         };
         write!(f, "{msg}")
     }

@@ -101,6 +101,7 @@ pub(crate) fn check_status(status: AXError) -> AxResult<()> {
 pub(crate) fn map_error(code: AXError, place: &str) -> Error {
     match code {
         accessibility_sys::kAXErrorCannotComplete => Error::CannotComplete(place.to_string()),
+        accessibility_sys::kAXErrorInvalidUIElement => Error::InvalidUIElement(place.to_string()),
         accessibility_sys::kAXErrorAPIDisabled => {
             Error::PermissionDenied(format!("{place}: MacOS Error Code: {code}"))
         }

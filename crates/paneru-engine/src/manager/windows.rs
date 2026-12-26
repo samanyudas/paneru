@@ -911,12 +911,11 @@ impl Window {
     }
 
     /// Whether the window's AX element may still exist. Every window has a
-    /// role, so a read the app answered with an error means the element is
-    /// gone. A read the app left unanswered within the AX timeout
-    /// (`kAXErrorCannotComplete`) says nothing: a busy app, as under load,
-    /// leaves reads of its live windows unanswered too.
+    /// role, so a fresh read AX answers with `kAXErrorInvalidUIElement` means
+    /// the element is gone; any other failure is AX not answering (e.g. a busy
+    /// app or revoked/unavailable AX session) and leaves the window alive.
     pub fn is_alive(&self) -> bool {
-        !matches!(self.read_role(), Err(err) if !matches!(err, Error::CannotComplete(_)))
+        alive_after_role_read(&self.read_role())
     }
 
     /// Whether `element` is this window's AX element. A window without an
@@ -2242,6 +2241,12 @@ impl WindowApi for WindowOS {
         }
         Ok(false)
     }
+}
+
+/// Only `kAXErrorInvalidUIElement` (`Error::InvalidUIElement`) proves a window
+/// is gone; transient AX failures keep the window alive.
+fn alive_after_role_read(result: &Result<String>) -> bool {
+    !matches!(result, Err(Error::InvalidUIElement(_)))
 }
 
 #[cfg(test)]
@@ -3854,5 +3859,24 @@ mod tests {
             || panic!("cached resizable state must not re-probe AX"),
             || panic!("cached resizable state must not re-check fullscreen"),
         ));
+    }
+
+    #[test]
+    fn only_an_invalid_element_is_a_closed_window() {
+        let from_ax = |code| {
+            let result: Result<String> = if code == kAXErrorSuccess {
+                Ok(kAXWindowRole.to_string())
+            } else {
+                Err(ax_ffi::map_error(code, "role"))
+            };
+            alive_after_role_read(&result)
+        };
+
+        assert!(!from_ax(accessibility_sys::kAXErrorInvalidUIElement));
+        assert!(from_ax(kAXErrorSuccess));
+        assert!(from_ax(accessibility_sys::kAXErrorCannotComplete));
+        assert!(from_ax(accessibility_sys::kAXErrorAPIDisabled));
+        assert!(from_ax(accessibility_sys::kAXErrorFailure));
+        assert!(from_ax(kAXErrorAttributeUnsupported));
     }
 }
