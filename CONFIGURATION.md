@@ -4,13 +4,13 @@ Paneru is configured via a TOML file *or* a Lua script — never both. By
 default, it looks for the TOML configuration in the following locations (in
 order):
 
-1.  `$PANERU_CONFIG` (environment variable)
-2.  `$HOME/.paneru`
-3.  `$HOME/.paneru.toml`
-4.  `$XDG_CONFIG_HOME/paneru/paneru.toml`
+1.  `$HOME/.paneru`
+2.  `$HOME/.paneru.toml`
+3.  `$XDG_CONFIG_HOME/paneru/paneru.toml`
 
-A path in `$PANERU_CONFIG` is final. When that file is missing, Paneru creates
-the default configuration there instead of searching the other locations.
+A nonempty `$PANERU_CONFIG` overrides that search and sets the only TOML path
+Paneru checks. If the file is missing and no Lua script takes precedence, Paneru
+creates it at that path with the built-in defaults.
 
 The configuration is automatically reloaded when the file is saved.
 
@@ -42,7 +42,7 @@ General behavior settings for the window manager.
 | `menubar_height` | Integer (px) | *Auto* | Manually override the detected macOS menubar height. |
 | `window_hidden_ratio` | Float (0.0–1.0) | `0.0` | How much of a window can be hidden before it's forced into view on focus change. `0.0` = eager, `1.0` = lazy. |
 | `window_resize_cycle` | Boolean | `true` | If disabled, `window_resize` and `window_shrink` (and their `window_vertical_*` counterparts) stop at the largest/smallest preset instead of cycling back. |
-| `window_resize_step` | Float (0.0-1.0) | `0.05` | Share of the display width or height that `window_step_*` and `window_vertical_step_*` add or remove. |
+| `window_resize_step` | Float, above 0.0 and at most 1.0 | `0.05` | Share of the viewport width or height that `window_step_*` and `window_vertical_step_*` add or remove. Values out of range fall back to `0.05`. |
 | `new_window_width` | Float (0.0-1.0) | *None* | Share of the display's tiling area, the width inside the padding, that a window opening while Paneru runs starts at, as `preset_column_widths` are, so two windows at `0.5` fit side by side. Windows that were open when Paneru started keep their widths, and so does a window that a restored session places. A `[windows]` rule's `width` wins. Unset, a new window keeps the width it opened with. |
 | `mouse_resize_modifier` | String | *None* | If enabled allows window resizing using mouse movement. For example `cmd + shift` will allow resizing of the window when holding those keys. Proximity of the pointer to left or right window edge determines which side will be adjusted. |
 | `reap_empty_workspaces` | String | `false` | If enabled, a virtual workspace without any windows will be removed. |

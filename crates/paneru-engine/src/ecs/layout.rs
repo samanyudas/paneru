@@ -37,9 +37,10 @@ pub use self::placement::{
     DisplayFootprint, LayoutEventsPlugin, PARKED_STRIP_SLIVER, lies_mostly_elsewhere,
 };
 pub(crate) use self::placement::{
-    DisplayViewports, RemovableStrips, anchored_origin, clamp_origin_to_viewport,
-    ensure_visible_in_strip, is_mostly_visible, origin_exposing, overlap_area,
-    position_layout_strips, shift_origin_after_left_removal, strip_content_range, strip_signature,
+    DisplayViewports, LeftRemovalShift, RemovableStrips, anchored_origin, clamp_origin_to_viewport,
+    compensate_left_removal, ensure_visible_in_strip, is_mostly_visible, origin_exposing,
+    overlap_area, position_layout_strips, shift_origin_after_left_removal, strip_content_range,
+    strip_signature,
 };
 pub(super) use self::placement::{
     ExposeFocusedSurvivorAfterRemoval, StackLayoutMorphs, layout_strip_changed,
@@ -944,6 +945,35 @@ impl LayoutStrip {
         self.copy_column(index).as_ref() == Some(column)
     }
 
+    /// Move a column within this strip, preserving its stack, tabs, and maximized state.
+    pub(crate) fn move_column(&mut self, from: usize, to: usize) {
+        if from != to
+            && to < self.columns.len()
+            && let Some(column) = self.columns.remove(from)
+        {
+            self.columns.insert(to, column);
+        }
+    }
+
+    /// Move a whole column and its tabbed-stack membership between strips.
+    pub(crate) fn transfer_column(&mut self, to: &mut Self, from: usize, slot: usize) -> bool {
+        let Some(column) = self.columns.get(from) else {
+            return false;
+        };
+        if self.is_fullscreen()
+            || to.is_fullscreen()
+            || slot > to.len()
+            || column.window_iter().any(|entity| to.contains(entity))
+        {
+            return false;
+        }
+        let Some(detached) = self.take_column(from) else {
+            return false;
+        };
+        to.insert_column(slot, detached);
+        true
+    }
+
     /// Puts `detached` into the strip as a new column at gap `index`, where
     /// gap 0 is before the first column, clamped to the column count. A
     /// stack splits its new height evenly, as after any change to its
@@ -1005,6 +1035,12 @@ impl LayoutStrip {
         }
     }
 
+    /// Iterates over all window entities in the strip in column/row order without
+    /// allocating intermediate vectors.
+    pub fn window_iter(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.columns.iter().flat_map(Column::window_iter)
+    }
+
     /// Returns a vector of all window IDs present in all panels within the pane, maintaining their order.
     /// For stacked panels, all windows in the stack are included.
     ///
@@ -1012,7 +1048,7 @@ impl LayoutStrip {
     ///
     /// A `Vec<Entity>` containing all window IDs.
     pub fn all_windows(&self) -> Vec<Entity> {
-        self.columns.iter().flat_map(Column::window_iter).collect()
+        self.window_iter().collect()
     }
 
     pub fn get_column_mut(&mut self, index: usize) -> Option<&mut Column> {
@@ -1419,6 +1455,9 @@ impl LayoutStrip {
     }
 
     pub fn above(&self, entity: Entity) -> Option<Entity> {
+        if self.is_tabbed_display(entity) {
+            return None;
+        }
         let index = self.index_of(entity).ok()?;
         let column = self.get(index).ok()?;
         match column {

@@ -180,6 +180,10 @@ impl DisplayMoves<'_, '_> {
             .iter()
             .find(|(_, strip, _, _, _)| strip.contains(entity))
             .map(|(strip_entity, _, _, child, _)| (strip_entity, child.parent()))?;
+        let source_display_id = self.displays.get(source_display).ok()?.1.id();
+        if self.shown_strip(source_display_id) != Some(source) {
+            return None;
+        }
         let (target_display_entity, display_bounds) = self
             .displays
             .iter()
@@ -302,6 +306,10 @@ impl DisplayMoves<'_, '_> {
                     let stacked = matches!(strip.get(column_index).ok()?, Column::Stack(_));
                     Some((strip_entity, child.parent(), column_index, stacked))
                 })?;
+        let source_display_id = self.displays.get(source_display).ok()?.1.id();
+        if self.shown_strip(source_display_id) != Some(source) {
+            return None;
+        }
         let strip = self.shown_strip(target);
         if !stacked {
             let placement = match (strip, index) {
@@ -355,12 +363,15 @@ impl DisplayMoves<'_, '_> {
 /// viewports: the share `width` had of the old viewport, at most the new
 /// viewport's width.
 pub(crate) fn new_column_width(width: i32, source: IRect, target: IRect) -> i32 {
+    if target.width() <= 0 {
+        return width.max(1);
+    }
     let ratio = (source.width() > 0).then(|| f64::from(width) / f64::from(source.width()));
     // A window wider than its old viewport, such as one macOS filled,
     // fills the new viewport instead of overflowing it.
     ratio
         .map_or(width, |ratio| round_px(ratio * f64::from(target.width())))
-        .min(target.width())
+        .clamp(1, target.width())
 }
 
 /// Sizes `member`, which is moving to another display, for the layout there.
@@ -944,8 +955,7 @@ pub(crate) fn migrate_windows_to_space(
                 return None;
             }
             let members: EntityHashSet = strip
-                .all_windows()
-                .into_iter()
+                .window_iter()
                 .filter(|member| admitted.contains(member))
                 .collect();
             (!members.is_empty()).then_some((entity, strip.id(), strip.virtual_index, members))
@@ -981,8 +991,7 @@ fn place_extracted_strip(
     mut extracted: LayoutStrip,
 ) {
     let retains_focus = extracted
-        .all_windows()
-        .into_iter()
+        .window_iter()
         .any(|entity| world.get::<FocusedMarker>(entity).is_some());
     let target = world
         .query::<(
@@ -1269,7 +1278,7 @@ fn refresh_strip_layout(
     {
         let members: EntityHashSet = world
             .get::<LayoutStrip>(strip_entity)
-            .map(|strip| strip.all_windows().into_iter().collect())
+            .map(|strip| strip.window_iter().collect())
             .unwrap_or_default();
         let remaining: EntityHashMap<f64> = saved
             .0

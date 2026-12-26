@@ -4006,3 +4006,1200 @@ fn test_mouse_display_targets_the_named_display() {
             },
         ]);
 }
+
+/// Regression (35793a9c): sending a window to an empty display while focus is
+/// moving must not let a mid-flight `SpaceChanged` or stale `DisplayChanged`
+/// yank the window back while `SkyLight` still lists it on the source Space.
+#[test]
+fn test_next_display_survives_delayed_focus_and_space_changed() {
+    use crate::ecs::{ActiveDisplayMarker, ActiveWorkspaceMarker};
+
+    let ext_bounds = IRect::new(
+        TEST_DISPLAY_WIDTH,
+        0,
+        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+        EXT_DISPLAY_HEIGHT,
+    );
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(12.0),
+            focus_follows_mouse: Some(true),
+            mouse_follows_focus: Some(true),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_windows(4)
+        .with_display(EXT_DISPLAY_ID, ext_bounds, vec![EXT_WORKSPACE_ID]);
+
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::Last)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(1));
+
+    // Focus left and back so the strip is still settling and the OS focus
+    // notification for window 3 is queued asynchronously.
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::West)),
+    });
+    harness.advance(Duration::from_millis(30));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::East)),
+    });
+    harness.advance(Duration::from_millis(20));
+
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::ToNextDisplay(MoveFocus::Follow)),
+    });
+    harness.advance(Duration::from_millis(20));
+
+    // Before SkyLight migrates window 3 out of TEST_WORKSPACE_ID, the OS
+    // delivers SpaceChanged (and even a transient DisplayChanged still naming
+    // Display 1). Transit protection must keep window 3 on the destination strip.
+    harness.world().write_message(Event::SpaceChanged);
+    harness.advance(Duration::from_millis(20));
+    {
+        let world = harness.world();
+        let active_disp = world
+            .query_filtered::<&Display, With<ActiveDisplayMarker>>()
+            .single(world)
+            .expect("active display")
+            .id();
+        let active_ws = world
+            .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+            .single(world)
+            .expect("active workspace")
+            .id();
+        assert_eq!(active_disp, EXT_DISPLAY_ID);
+        assert_eq!(active_ws, EXT_WORKSPACE_ID);
+    }
+
+    // Even if macOS transiently reports Display 1 active while Display 2 is
+    // empty, re-activating TEST_WORKSPACE_ID must not steal window 3 back.
+    harness.world().write_message(Event::DisplayChanged);
+    harness.advance(Duration::from_secs(2));
+
+    let world = harness.world();
+    assert_on_workspace!(world, 3, EXT_WORKSPACE_ID);
+    assert_not_on_workspace!(world, 3, TEST_WORKSPACE_ID);
+    let frame = harness.mock_state.create_window(3).frame();
+    assert!(
+        ext_bounds.contains(frame.center()),
+        "window 3 must finish on Display 2 ({ext_bounds:?}), got {frame:?}"
+    );
+    assert_eq!(
+        frame.width(),
+        750,
+        "window 3 should keep its 400/1024 proportion on 1920px Display 2"
+    );
+}
+
+/// Regression (35793a9c): sending a window to an empty display while a
+/// `Maximize` toggle-off resize is still animating must keep the window on the
+/// target display (even when `WindowFocused` + `SpaceChanged` arrive mid-flight)
+/// and scale its intended post-toggle width rather than its transient frame width.
+#[test]
+fn test_next_display_after_fullwidth_toggle_keeps_target_display_and_intended_width() {
+    use crate::ecs::{ActiveDisplayMarker, ActiveWorkspaceMarker};
+
+    let ext_bounds = IRect::new(
+        TEST_DISPLAY_WIDTH,
+        0,
+        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+        EXT_DISPLAY_HEIGHT,
+    );
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(12.0),
+            focus_follows_mouse: Some(true),
+            mouse_follows_focus: Some(true),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_windows(4)
+        .with_display(EXT_DISPLAY_ID, ext_bounds, vec![EXT_WORKSPACE_ID]);
+
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::Last)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(1));
+
+    // Expand to Maximize and toggle back to normal size, then send mid-resize.
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Maximize),
+    });
+    harness.advance(Duration::from_millis(50));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Maximize),
+    });
+    harness.advance(Duration::from_millis(20));
+
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::ToNextDisplay(MoveFocus::Follow)),
+    });
+    harness
+        .world()
+        .write_message(Event::WindowFocused { window_id: 3 });
+    harness.advance(Duration::from_millis(20));
+    harness.world().write_message(Event::SpaceChanged);
+    harness.advance(Duration::from_secs(2));
+
+    let world = harness.world();
+    assert_on_workspace!(world, 3, EXT_WORKSPACE_ID);
+    assert_not_on_workspace!(world, 3, TEST_WORKSPACE_ID);
+    let active_disp = world
+        .query_filtered::<&Display, With<ActiveDisplayMarker>>()
+        .single(world)
+        .expect("active display")
+        .id();
+    let active_ws = world
+        .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+        .single(world)
+        .expect("active workspace")
+        .id();
+    assert_eq!(active_disp, EXT_DISPLAY_ID);
+    assert_eq!(active_ws, EXT_WORKSPACE_ID);
+    let frame = harness.mock_state.create_window(3).frame();
+    assert_eq!(
+        frame.width(),
+        750,
+        "window 3 must carry its intended pre-Maximize ratio (400/1024 -> 750px), got {frame:?}"
+    );
+}
+
+/// Regression (35793a9c): `ToNextDisplay(MoveFocus::Stay)` must guard the
+/// moving window in transit so display reconciliation while the window is
+/// mid-flight cannot pull it back onto the source display.
+#[test]
+fn test_next_display_send_survives_reconciliation_in_transit() {
+    let ext_bounds = IRect::new(
+        TEST_DISPLAY_WIDTH,
+        0,
+        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+        EXT_DISPLAY_HEIGHT,
+    );
+    let mut harness = TestHarness::new().with_windows(2).with_display(
+        EXT_DISPLAY_ID,
+        ext_bounds,
+        vec![EXT_WORKSPACE_ID],
+    );
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_secs(1));
+
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::ToNextDisplay(MoveFocus::Stay)),
+    });
+    harness.advance(Duration::from_millis(20));
+
+    // SkyLight still lists window 0 in TEST_WORKSPACE_ID while it animates.
+    crate::ecs::native_membership::NativeMembership::display_pass(harness.world());
+    harness.advance(Duration::from_secs(1));
+
+    let world = harness.world();
+    assert_on_workspace!(world, 0, EXT_WORKSPACE_ID);
+    assert_not_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+    assert_on_workspace!(world, 1, TEST_WORKSPACE_ID);
+}
+
+/// Regression (35793a9c): moving a window to an empty display updates both
+/// active markers immediately, allowing an immediate send-back without losing
+/// the window or letting the first move's delayed resize apply the other
+/// display's size.
+#[test]
+fn test_next_display_rapid_round_trip_keeps_window_and_skips_stale_resize() {
+    use crate::ecs::{ActiveDisplayMarker, ActiveWorkspaceMarker};
+
+    let ext_bounds = IRect::new(
+        TEST_DISPLAY_WIDTH,
+        0,
+        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+        EXT_DISPLAY_HEIGHT,
+    );
+    let mut harness = TestHarness::new().with_windows(2).with_display(
+        EXT_DISPLAY_ID,
+        ext_bounds,
+        vec![EXT_WORKSPACE_ID],
+    );
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_secs(1));
+
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::ToNextDisplay(MoveFocus::Follow)),
+    });
+    harness.advance(Duration::from_millis(50));
+    {
+        let world = harness.world();
+        assert_on_workspace!(world, 0, EXT_WORKSPACE_ID);
+        let active_disp = world
+            .query_filtered::<&Display, With<ActiveDisplayMarker>>()
+            .single(world)
+            .expect("active display")
+            .id();
+        let active_ws = world
+            .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+            .single(world)
+            .expect("active workspace")
+            .id();
+        assert_eq!(active_disp, EXT_DISPLAY_ID);
+        assert_eq!(active_ws, EXT_WORKSPACE_ID);
+    }
+
+    // Bounce straight back before the first move's delayed resize fires.
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::ToNextDisplay(MoveFocus::Follow)),
+    });
+    harness.advance(Duration::from_secs(1));
+
+    let world = harness.world();
+    assert_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+    assert_not_on_workspace!(world, 0, EXT_WORKSPACE_ID);
+    let active_disp = world
+        .query_filtered::<&Display, With<ActiveDisplayMarker>>()
+        .single(world)
+        .expect("active display")
+        .id();
+    let active_ws = world
+        .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+        .single(world)
+        .expect("active workspace")
+        .id();
+    assert_eq!(active_disp, TEST_DISPLAY_ID);
+    assert_eq!(active_ws, TEST_WORKSPACE_ID);
+    let frame = harness.mock_state.create_window(0).frame();
+    assert_eq!(
+        frame.height(),
+        TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT,
+        "stale resize from Display 2 must not resize window 0 back to Display 2's height: {frame:?}"
+    );
+}
+
+#[test]
+fn test_layout_op_place_carries_the_tabbed_column_without_following() {
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new().with_windows(3).with_display(
+        EXT_DISPLAY_ID,
+        IRect::new(
+            TEST_DISPLAY_WIDTH,
+            0,
+            TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+            EXT_DISPLAY_HEIGHT,
+        ),
+        vec![EXT_WORKSPACE_ID],
+    );
+    harness.advance(Duration::from_millis(500));
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(vec![
+            LayoutOp::Stack {
+                window: 2,
+                onto: 1,
+                tabs: true,
+            },
+            LayoutOp::Focus(0),
+        ]),
+    });
+    harness.advance(Duration::from_millis(500));
+    let world = harness.world();
+    let first = find_window_entity(1, world);
+    let second = find_window_entity(2, world);
+    let source = world
+        .query::<&LayoutStrip>()
+        .iter(world)
+        .find(|strip| strip.id() == TEST_WORKSPACE_ID)
+        .unwrap();
+    assert!(source.is_tabbed_display(first));
+    assert!(source.is_tabbed_display(second));
+    assert_focused!(world, 0);
+
+    // The target is addressed by its Space and may still be unfocused.
+    world.write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::Place {
+            window: 2,
+            space: EXT_WORKSPACE_ID,
+            workspace: 1,
+            index: 0,
+        }]),
+    });
+    harness.advance(Duration::from_millis(900));
+    let world = harness.world();
+    let moved = world
+        .query::<&LayoutStrip>()
+        .iter(world)
+        .find(|strip| strip.id() == EXT_WORKSPACE_ID)
+        .unwrap();
+    assert_eq!(moved.index_of(first).unwrap(), 0);
+    assert_eq!(moved.index_of(second).unwrap(), 0);
+    assert!(moved.is_tabbed_display(first));
+    assert!(moved.is_tabbed_display(second));
+    assert_not_on_workspace!(world, 1, TEST_WORKSPACE_ID);
+    assert_not_on_workspace!(world, 2, TEST_WORKSPACE_ID);
+    assert_focused!(world, 0);
+    assert!(world.get::<Window>(first).unwrap().frame().min.x >= TEST_DISPLAY_WIDTH);
+    assert!(world.get::<Window>(second).unwrap().frame().min.x >= TEST_DISPLAY_WIDTH);
+}
+
+#[test]
+fn test_layout_op_unstack_then_place_moves_only_one_window() {
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new().with_windows(3).with_display(
+        EXT_DISPLAY_ID,
+        IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+        vec![EXT_WORKSPACE_ID],
+    );
+    harness.advance(Duration::from_millis(500));
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::Stack {
+            window: 2,
+            onto: 1,
+            tabs: false,
+        }]),
+    });
+    harness.advance(Duration::from_millis(500));
+    let world = harness.world();
+    let first = find_window_entity(1, world);
+    let second = find_window_entity(2, world);
+    let source = world
+        .query::<&LayoutStrip>()
+        .iter(world)
+        .find(|strip| strip.id() == TEST_WORKSPACE_ID)
+        .unwrap();
+    assert_eq!(
+        source.index_of(first).unwrap(),
+        source.index_of(second).unwrap()
+    );
+
+    world.write_message(Event::Command {
+        command: Command::Layout(vec![
+            LayoutOp::Unstack(2),
+            LayoutOp::Place {
+                window: 2,
+                space: EXT_WORKSPACE_ID,
+                workspace: 1,
+                index: 0,
+            },
+        ]),
+    });
+    harness.advance(Duration::from_millis(900));
+    let world = harness.world();
+    assert_on_workspace!(world, 1, TEST_WORKSPACE_ID);
+    assert_not_on_workspace!(world, 1, EXT_WORKSPACE_ID);
+    assert_on_workspace!(world, 2, EXT_WORKSPACE_ID);
+    assert_not_on_workspace!(world, 2, TEST_WORKSPACE_ID);
+    let frame = world.get::<Window>(second).unwrap().frame();
+    assert!(frame.min.y < 0);
+    assert_eq!(
+        frame.width(),
+        TEST_WINDOW_WIDTH * EXT_DISPLAY_WIDTH / TEST_DISPLAY_WIDTH
+    );
+}
+
+#[test]
+fn test_layout_op_place_leaves_the_column_when_native_space_is_inactive() {
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new()
+        .with_windows(1)
+        .with_display(
+            TEST_DISPLAY_ID,
+            IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
+            vec![TEST_WORKSPACE_ID, TEST_WORKSPACE_ID + 1],
+        )
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID, EXT_WORKSPACE_ID + 1],
+        );
+    harness.advance(Duration::from_millis(500));
+    for inactive_space in [TEST_WORKSPACE_ID + 1, EXT_WORKSPACE_ID + 1] {
+        let world = harness.world();
+        assert!(
+            world
+                .query::<&LayoutStrip>()
+                .iter(world)
+                .any(|strip| strip.id() == inactive_space)
+        );
+        world.write_message(Event::Command {
+            command: Command::Layout(vec![LayoutOp::Place {
+                window: 0,
+                space: inactive_space,
+                workspace: 1,
+                index: 0,
+            }]),
+        });
+        harness.advance(Duration::from_millis(900));
+        let world = harness.world();
+        assert_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+        assert_not_on_workspace!(world, 0, inactive_space);
+    }
+    harness
+        .mock_state
+        .activate_workspace(TEST_DISPLAY_ID, TEST_WORKSPACE_ID + 1, false);
+    harness.advance(Duration::from_millis(500));
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::Place {
+            window: 0,
+            space: EXT_WORKSPACE_ID,
+            workspace: 1,
+            index: 0,
+        }]),
+    });
+    harness.advance(Duration::from_millis(900));
+    let world = harness.world();
+    assert_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+    assert_not_on_workspace!(world, 0, EXT_WORKSPACE_ID);
+}
+
+#[test]
+fn test_layout_op_place_left_of_focus_keeps_the_focused_window_stationary() {
+    use crate::ecs::ActiveWorkspaceMarker;
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new().with_windows(5).with_display(
+        EXT_DISPLAY_ID,
+        IRect::new(
+            TEST_DISPLAY_WIDTH,
+            0,
+            TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+            EXT_DISPLAY_HEIGHT,
+        ),
+        vec![EXT_WORKSPACE_ID],
+    );
+    harness.advance(Duration::from_millis(500));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Focus(Direction::Last)),
+    });
+    harness.advance(Duration::from_millis(900));
+    let world = harness.world();
+    assert_focused!(world, 4);
+    let focused = find_window_entity(4, world);
+    let left = find_window_entity(3, world);
+    let strip = world
+        .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+        .single(world)
+        .unwrap();
+    assert!(strip.index_of(left).unwrap() < strip.index_of(focused).unwrap());
+    let x = world.get::<Window>(focused).unwrap().frame().min.x;
+    world.write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::Place {
+            window: 3,
+            space: EXT_WORKSPACE_ID,
+            workspace: 1,
+            index: 0,
+        }]),
+    });
+    harness.advance(Duration::from_millis(900));
+    let world = harness.world();
+    assert_focused!(world, 4);
+    assert_eq!(world.get::<Window>(focused).unwrap().frame().min.x, x);
+    assert_on_workspace!(world, 3, EXT_WORKSPACE_ID);
+    assert_not_on_workspace!(world, 3, TEST_WORKSPACE_ID);
+}
+
+#[test]
+fn test_layout_op_place_keeps_a_reordered_focused_column_visible() {
+    use crate::ecs::ActiveWorkspaceMarker;
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new().with_windows(6);
+    harness.advance(Duration::from_millis(500));
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::Focus(0)]),
+    });
+    harness.advance(Duration::from_millis(900));
+    let world = harness.world();
+    assert_focused!(world, 0);
+    let focused = find_window_entity(0, world);
+    world.write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::Place {
+            window: 0,
+            space: TEST_WORKSPACE_ID,
+            workspace: 1,
+            index: 5,
+        }]),
+    });
+    harness.advance(Duration::from_millis(900));
+    let world = harness.world();
+    let strip = world
+        .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+        .single(world)
+        .unwrap();
+    assert_eq!(strip.index_of(focused).unwrap(), 5);
+    assert_focused!(world, 0);
+    let frame = world.get::<Window>(focused).unwrap().frame();
+    assert!(
+        frame.min.x >= 0 && frame.max.x <= TEST_DISPLAY_WIDTH,
+        "{frame:?}"
+    );
+}
+
+#[test]
+fn test_layout_op_place_rejects_a_fullscreen_strip() {
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new().with_windows(1).with_display(
+        EXT_DISPLAY_ID,
+        IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+        vec![EXT_WORKSPACE_ID],
+    );
+    harness.advance(Duration::from_millis(500));
+    let world = harness.world();
+    let window = find_window_entity(0, world);
+    let mut strips = world.query::<&mut LayoutStrip>();
+    let mut source = strips
+        .iter_mut(world)
+        .find(|strip| strip.id() == TEST_WORKSPACE_ID)
+        .unwrap();
+    *source = LayoutStrip::fullscreen(TEST_WORKSPACE_ID, window);
+    world.write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::Place {
+            window: 0,
+            space: EXT_WORKSPACE_ID,
+            workspace: 1,
+            index: 0,
+        }]),
+    });
+    harness.app.update();
+    let world = harness.world();
+    assert_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+    assert_not_on_workspace!(world, 0, EXT_WORKSPACE_ID);
+}
+
+#[test]
+fn test_layout_op_place_batch_round_trip_preserves_width() {
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new().with_windows(2).with_display(
+        EXT_DISPLAY_ID,
+        IRect::new(
+            TEST_DISPLAY_WIDTH,
+            0,
+            TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+            EXT_DISPLAY_HEIGHT,
+        ),
+        vec![EXT_WORKSPACE_ID],
+    );
+    harness.advance(Duration::from_millis(600));
+    let entity = find_window_entity(1, harness.world());
+    let width = harness
+        .world()
+        .get::<Window>(entity)
+        .unwrap()
+        .frame()
+        .width();
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(vec![
+            LayoutOp::Place {
+                window: 1,
+                space: EXT_WORKSPACE_ID,
+                workspace: 1,
+                index: 0,
+            },
+            LayoutOp::Place {
+                window: 1,
+                space: TEST_WORKSPACE_ID,
+                workspace: 1,
+                index: 1,
+            },
+        ]),
+    });
+    harness.advance(Duration::from_millis(900));
+    let world = harness.world();
+    assert_on_workspace!(world, 1, TEST_WORKSPACE_ID);
+    assert_eq!(world.get::<Window>(entity).unwrap().frame().width(), width);
+}
+
+#[test]
+fn test_layout_op_place_batch_does_not_focus_an_offscreen_neighbour() {
+    use crate::ecs::FocusedMarker;
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new().with_windows(2).with_display(
+        EXT_DISPLAY_ID,
+        IRect::new(
+            TEST_DISPLAY_WIDTH,
+            0,
+            TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+            EXT_DISPLAY_HEIGHT,
+        ),
+        vec![EXT_WORKSPACE_ID],
+    );
+    harness.advance(Duration::from_millis(500));
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::Focus(0)]),
+    });
+    harness.advance(Duration::from_millis(250));
+    assert_focused!(harness.world(), 0);
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(vec![
+            LayoutOp::Place {
+                window: 0,
+                space: EXT_WORKSPACE_ID,
+                workspace: 1,
+                index: 0,
+            },
+            LayoutOp::Place {
+                window: 1,
+                space: EXT_WORKSPACE_ID,
+                workspace: 1,
+                index: 1,
+            },
+        ]),
+    });
+    harness.advance(Duration::from_millis(900));
+    let world = harness.world();
+    assert_on_workspace!(world, 0, EXT_WORKSPACE_ID);
+    assert_on_workspace!(world, 1, EXT_WORKSPACE_ID);
+    let focused = world
+        .query_filtered::<&Window, With<FocusedMarker>>()
+        .iter(world)
+        .map(|w| w.id())
+        .collect::<Vec<_>>();
+    assert!(
+        focused.is_empty(),
+        "moved windows holding focus after emptying source strip: {focused:?}"
+    );
+}
+
+#[test]
+fn test_layout_op_place_then_set_width_keeps_the_requested_width() {
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new().with_windows(2).with_display(
+        EXT_DISPLAY_ID,
+        IRect::new(
+            TEST_DISPLAY_WIDTH,
+            0,
+            TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+            EXT_DISPLAY_HEIGHT,
+        ),
+        vec![EXT_WORKSPACE_ID],
+    );
+    harness.advance(Duration::from_millis(500));
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(vec![LayoutOp::Focus(0)]),
+    });
+    harness.advance(Duration::from_millis(250));
+    assert_focused!(harness.world(), 0);
+    let neighbour_entity = find_window_entity(1, harness.world());
+    let neighbour_width = harness
+        .world()
+        .get::<Window>(neighbour_entity)
+        .unwrap()
+        .frame()
+        .width();
+
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(vec![
+            LayoutOp::Place {
+                window: 0,
+                space: EXT_WORKSPACE_ID,
+                workspace: 1,
+                index: 0,
+            },
+            LayoutOp::SetWidth {
+                window: 0,
+                ratio: 0.5,
+            },
+        ]),
+    });
+    harness.advance(Duration::from_millis(900));
+    let world = harness.world();
+    assert_on_workspace!(world, 0, EXT_WORKSPACE_ID);
+    assert_focused!(world, 1);
+    let placed_entity = find_window_entity(0, world);
+    assert_eq!(
+        world.get::<Window>(placed_entity).unwrap().frame().width(),
+        EXT_DISPLAY_WIDTH / 2,
+        "delayed cross-display resize must not overwrite SetWidth from the same batch"
+    );
+    assert_eq!(
+        world
+            .get::<Window>(neighbour_entity)
+            .unwrap()
+            .frame()
+            .width(),
+        neighbour_width,
+        "SetWidth after moving the focused window must not resize its remaining neighbour"
+    );
+}
+
+/// While the screen is locked, macOS moves windows across spaces when monitors
+/// sleep or disconnect and emits destroy notifications for them; ignoring those
+/// avoids dropping live windows before the real close sweep runs on unlock.
+#[test]
+fn test_window_destroyed_ignored_while_screen_locked() {
+    use crate::events::DestroySource;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_millis(200));
+
+    harness.mock_state.os_lock_screen(true);
+    for source in [
+        DestroySource::SpaceNotification,
+        DestroySource::Accessibility { element: None },
+    ] {
+        harness.world().write_message(Event::WindowDestroyed {
+            window_id: 1,
+            source,
+        });
+    }
+    harness.advance(Duration::from_millis(200));
+    harness.mock_state.os_lock_screen(false);
+    harness.advance(Duration::from_millis(200));
+
+    let world = harness.world();
+    assert_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+    assert_on_workspace!(world, 1, TEST_WORKSPACE_ID);
+}
+
+/// While macOS reports no displays (e.g. lid-closed transition), space-change
+/// destroy notifications must not tear down windows that are still alive.
+#[test]
+fn test_window_destroyed_ignored_while_displays_unsettled() {
+    use crate::events::DestroySource;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_millis(200));
+
+    harness.mock_state.remove_display(TEST_DISPLAY_ID);
+    for source in [
+        DestroySource::SpaceNotification,
+        DestroySource::Accessibility { element: None },
+    ] {
+        harness.world().write_message(Event::WindowDestroyed {
+            window_id: 1,
+            source,
+        });
+    }
+    harness.advance(Duration::from_millis(200));
+
+    harness.mock_state.add_display(
+        TEST_DISPLAY_ID,
+        IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
+        vec![TEST_WORKSPACE_ID],
+    );
+    harness.advance(Duration::from_millis(200));
+
+    let world = harness.world();
+    assert_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+    assert_on_workspace!(world, 1, TEST_WORKSPACE_ID);
+}
+
+/// A window that genuinely closes while the screen is locked stays until unlock,
+/// then is removed once the app list settles.
+#[test]
+fn test_window_closed_while_screen_locked_is_swept_after_unlock() {
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_millis(200));
+
+    harness.mock_state.os_lock_screen(true);
+    harness.mock_state.os_close_window(1);
+    harness.advance(Duration::from_secs(2));
+    assert_on_workspace!(harness.world(), 1, TEST_WORKSPACE_ID);
+
+    harness.mock_state.os_settle_window_list();
+    harness.mock_state.os_lock_screen(false);
+    harness.advance(Duration::from_secs(3));
+
+    let world = harness.world();
+    assert_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+    assert!(
+        !world.query::<&Window>().iter(world).any(|w| w.id() == 1),
+        "window 1 should be despawned after unlock"
+    );
+}
+
+/// A floating window (`Unmanaged::Floating`, not in any `LayoutStrip`) that
+/// closes while the screen is locked must still be reaped once unlocked.
+#[test]
+fn test_floating_window_closed_while_screen_locked_is_swept_after_unlock() {
+    use crate::ecs::Unmanaged;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Manage),
+        },
+    ]);
+    harness.advance(Duration::from_millis(200));
+    {
+        let world = harness.world();
+        let entity = find_window_entity(1, world);
+        assert!(
+            matches!(world.get::<Unmanaged>(entity), Some(Unmanaged::Floating)),
+            "test setup: window 1 must be floating"
+        );
+    }
+
+    harness.mock_state.os_lock_screen(true);
+    harness.mock_state.os_close_window(1);
+    harness.advance(Duration::from_secs(2));
+    assert!(
+        harness
+            .world()
+            .query::<&Window>()
+            .iter(harness.world())
+            .any(|w| w.id() == 1),
+        "floating window 1 stays while screen is locked"
+    );
+
+    harness.mock_state.os_settle_window_list();
+    harness.mock_state.os_lock_screen(false);
+    harness.advance(Duration::from_secs(3));
+
+    assert!(
+        !harness
+            .world()
+            .query::<&Window>()
+            .iter(harness.world())
+            .any(|w| w.id() == 1),
+        "floating window 1 should be despawned after unlock"
+    );
+}
+
+/// A minimized window (excluded from the steady-state unordered sweep) whose
+/// destroy event is deferred while locked must still be reaped once unlocked.
+#[test]
+fn test_minimized_window_closed_while_screen_locked_is_swept_after_unlock() {
+    use crate::ecs::Unmanaged;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_millis(200));
+
+    harness.mock_state.os_minimize_window(1, true);
+    harness.advance(Duration::from_millis(200));
+    {
+        let world = harness.world();
+        let entity = find_window_entity(1, world);
+        assert!(
+            matches!(world.get::<Unmanaged>(entity), Some(Unmanaged::Minimized)),
+            "test setup: window 1 must be minimized"
+        );
+    }
+
+    harness.mock_state.os_lock_screen(true);
+    harness.mock_state.os_close_window(1);
+    harness.advance(Duration::from_secs(2));
+    assert!(
+        harness
+            .world()
+            .query::<&Window>()
+            .iter(harness.world())
+            .any(|w| w.id() == 1),
+        "minimized window 1 stays while screen is locked"
+    );
+
+    harness.mock_state.os_settle_window_list();
+    harness.mock_state.os_lock_screen(false);
+    harness.advance(Duration::from_secs(3));
+
+    assert!(
+        !harness
+            .world()
+            .query::<&Window>()
+            .iter(harness.world())
+            .any(|w| w.id() == 1),
+        "minimized window 1 should be despawned after unlock"
+    );
+}
+
+/// While the screen is locked, `cleanup_unordered_windows` must stay idle rather
+/// than emitting a dropped `Event::WindowDestroyed` every sweep (which would
+/// spam Lua listeners and state broadcasts) or polling AX IPC.
+#[test]
+fn test_cleanup_unordered_windows_silent_while_screen_locked() {
+    #[derive(Resource, Default)]
+    struct DestroyCount(usize);
+
+    fn count_destroys(mut events: MessageReader<Event>, mut count: ResMut<DestroyCount>) {
+        for event in events.read() {
+            if matches!(event, Event::WindowDestroyed { .. }) {
+                count.0 += 1;
+            }
+        }
+    }
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.app.init_resource::<DestroyCount>();
+    harness.app.add_systems(PostUpdate, count_destroys);
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_millis(200));
+
+    harness.mock_state.os_lock_screen(true);
+    harness.mock_state.os_close_window(1);
+    // Let the initial two OS close events flush through the bus.
+    harness.advance(Duration::from_millis(100));
+    harness.world().resource_mut::<DestroyCount>().0 = 0;
+
+    // Advance past the 5-second UNORDERED_WINDOW_SWEEP_FREQ timer while locked.
+    harness.advance(Duration::from_secs(6));
+    assert_eq!(
+        harness.world().resource::<DestroyCount>().0,
+        0,
+        "cleanup_unordered_windows must not emit WindowDestroyed while screen is locked"
+    );
+
+    harness.mock_state.os_settle_window_list();
+    harness.mock_state.os_lock_screen(false);
+    harness.advance(Duration::from_secs(2));
+    assert!(
+        !harness
+            .world()
+            .query::<&Window>()
+            .iter(harness.world())
+            .any(|w| w.id() == 1),
+        "window 1 should be despawned after unlock"
+    );
+}
+
+/// While any present display reports zero spaces (mid-reconfiguration), destroy
+/// notifications must be ignored so live windows survive, and the deferred
+/// liveness marker must expire cleanly once displays settle.
+#[test]
+fn test_window_destroyed_ignored_when_display_has_no_spaces() {
+    use crate::ecs::PendingDestroyCheck;
+    use crate::events::DestroySource;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_millis(200));
+
+    harness.mock_state.add_display(
+        EXT_DISPLAY_ID,
+        IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+        vec![],
+    );
+    for source in [
+        DestroySource::SpaceNotification,
+        DestroySource::Accessibility { element: None },
+    ] {
+        harness.world().write_message(Event::WindowDestroyed {
+            window_id: 1,
+            source,
+        });
+    }
+    harness.advance(Duration::from_millis(200));
+    {
+        let world = harness.world();
+        let entity = find_window_entity(1, world);
+        assert!(
+            world.get::<PendingDestroyCheck>(entity).is_some(),
+            "suppressed destroy must attach PendingDestroyCheck while unsettled"
+        );
+    }
+
+    // Give the external display a space so topology settles.
+    harness.mock_state.add_display(
+        EXT_DISPLAY_ID,
+        IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+        vec![EXT_WORKSPACE_ID],
+    );
+    harness.advance(Duration::from_secs(4));
+
+    let world = harness.world();
+    assert_on_workspace!(world, 0, TEST_WORKSPACE_ID);
+    assert_on_workspace!(world, 1, TEST_WORKSPACE_ID);
+    let entity = find_window_entity(1, world);
+    assert!(
+        world.get::<PendingDestroyCheck>(entity).is_none(),
+        "PendingDestroyCheck must expire cleanly on a live window once settled"
+    );
+}
+
+/// `window_destroyed_trigger` must short-circuit `displays_unsettled()` when
+/// locked, never call `present_displays()`, and evaluate the locked/unsettled
+/// guard at most once per tick across a burst of destroy events.
+#[test]
+fn test_window_destroyed_short_circuits_and_caches_display_check() {
+    use crate::events::DestroySource;
+    use crate::manager::{MockWindowManagerApi, WindowManager};
+
+    // Case 1: locked - neither `displays_unsettled()` nor `present_displays()`
+    // is called, and `screen_locked_fresh()` is checked once for the whole burst.
+    {
+        let mut harness = TestHarness::new().with_windows(2);
+        harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+        harness.advance(Duration::from_millis(100));
+
+        let mut wm = MockWindowManagerApi::new();
+        wm.expect_screen_locked_fresh().times(1).returning(|| true);
+        wm.expect_displays_unsettled().never();
+        wm.expect_present_displays().never();
+        harness.world().insert_resource(WindowManager(Box::new(wm)));
+
+        for window_id in [0, 1] {
+            harness.world().write_message(Event::WindowDestroyed {
+                window_id,
+                source: DestroySource::Accessibility { element: None },
+            });
+        }
+        harness.app.update();
+    }
+
+    // Case 2: unlocked with unsettled displays - both `screen_locked_fresh()`
+    // and `displays_unsettled()` are called once for the whole burst, and
+    // `present_displays()` (which queries menubar height) is never called.
+    {
+        let mut harness = TestHarness::new().with_windows(2);
+        harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+        harness.advance(Duration::from_millis(100));
+
+        let mut wm = MockWindowManagerApi::new();
+        wm.expect_screen_locked_fresh().times(1).returning(|| false);
+        wm.expect_displays_unsettled().times(1).returning(|| true);
+        wm.expect_present_displays().never();
+        harness.world().insert_resource(WindowManager(Box::new(wm)));
+
+        for window_id in [0, 1] {
+            harness.world().write_message(Event::WindowDestroyed {
+                window_id,
+                source: DestroySource::Accessibility { element: None },
+            });
+        }
+        harness.app.update();
+    }
+}
+
+/// In steady state (unlocked, all windows ordered in, no deferred destroys),
+/// the periodic `cleanup_unordered_windows` sweep must not query
+/// `displays_unsettled()` or `present_displays()`.
+#[test]
+fn test_cleanup_unordered_windows_skips_present_displays_when_all_windows_ordered() {
+    use crate::manager::{MockWindowManagerApi, WindowManager};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_millis(100));
+
+    let mut wm = MockWindowManagerApi::new();
+    wm.expect_screen_locked().returning(|| false);
+    wm.expect_screen_locked_fresh().never();
+    wm.expect_window_ordered_in().returning(|_| Ok(true));
+    wm.expect_active_display_space()
+        .returning(|_| Ok(TEST_WORKSPACE_ID));
+    wm.expect_displays_unsettled().never();
+    wm.expect_present_displays().never();
+    wm.expect_windows_on_screen().never();
+    harness.world().insert_resource(WindowManager(Box::new(wm)));
+
+    // Advance past two 5-second UNORDERED_WINDOW_SWEEP_FREQ ticks.
+    harness.advance(Duration::from_secs(11));
+}
+
+/// Live windows on an inactive native macOS Space (both managed strip windows
+/// and floating windows) report `SLSWindowIsOrderedIn == 0`. The periodic
+/// `cleanup_unordered_windows` sweep must skip them without calling
+/// `displays_unsettled()`, `present_displays()`, or probing AX `is_alive()`,
+/// while still sweeping dead floating windows that have left all Spaces.
+#[test]
+fn test_cleanup_unordered_windows_skips_inactive_native_space_windows() {
+    use crate::ecs::Unmanaged;
+    use crate::manager::{MockWindowManagerApi, WindowManager};
+
+    let inactive_space = TEST_WORKSPACE_ID + 1;
+    let mut harness = TestHarness::new()
+        .with_display(
+            TEST_DISPLAY_ID,
+            IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
+            vec![TEST_WORKSPACE_ID, inactive_space],
+        )
+        .with_workspace_window(10, TEST_WORKSPACE_ID, |_| {})
+        .with_workspace_window(20, inactive_space, |_| {})
+        .with_workspace_window(30, inactive_space, |_| {});
+    harness.run(vec![
+        Event::MenuOpened { window_id: 10 },
+        Event::DisplayChanged,
+    ]);
+    harness.advance(Duration::from_millis(100));
+
+    // Mark window 30 (on the inactive native Space) as floating (`Unmanaged::Floating`).
+    {
+        let world = harness.world();
+        let floating_entity = find_window_entity(30, world);
+        world
+            .entity_mut(floating_entity)
+            .insert(Unmanaged::Floating);
+        let mut strips = world.query::<&mut LayoutStrip>();
+        for mut strip in strips.iter_mut(world) {
+            strip.remove(floating_entity);
+        }
+    }
+
+    // Both windows on the inactive native Space report unordered while alive.
+    // Neither `displays_unsettled()` nor `present_displays()` may be called.
+    {
+        let mut wm = MockWindowManagerApi::new();
+        wm.expect_screen_locked().returning(|| false);
+        wm.expect_screen_locked_fresh().never();
+        wm.expect_window_ordered_in()
+            .returning(|id| Ok(id != 20 && id != 30));
+        wm.expect_active_display_space()
+            .returning(|_| Ok(TEST_WORKSPACE_ID));
+        wm.expect_windows_in_workspace().returning(move |space| {
+            Ok(if space == TEST_WORKSPACE_ID {
+                vec![10]
+            } else {
+                vec![20, 30]
+            })
+        });
+        wm.expect_all_window_ids().returning(|| vec![10, 20, 30]);
+        wm.expect_displays_unsettled().never();
+        wm.expect_present_displays().never();
+        wm.expect_windows_on_screen().never();
+        harness.world().insert_resource(WindowManager(Box::new(wm)));
+    }
+    harness.advance(Duration::from_secs(6));
+
+    {
+        let world = harness.world();
+        assert_on_workspace!(world, 10, TEST_WORKSPACE_ID);
+        assert_on_workspace!(world, 20, inactive_space);
+        assert!(
+            world.query::<&Window>().iter(world).any(|w| w.id() == 30),
+            "live floating window on inactive Space must survive"
+        );
+    }
+
+    // Restore default mock WindowManager, then close floating window 30 silently
+    // (removing it from WindowServer without emitting WindowDestroyed). Because
+    // window 30 is no longer present in WindowServer, the 5-second sweep must
+    // reap it.
+    let restored_wm = harness.mock_state.create_window_manager();
+    harness
+        .world()
+        .insert_resource(WindowManager(Box::new(restored_wm)));
+    harness.mock_state.os_vanish_window(30);
+    harness.advance(Duration::from_secs(6));
+
+    assert!(
+        !harness
+            .world()
+            .query::<&Window>()
+            .iter(harness.world())
+            .any(|w| w.id() == 30),
+        "dead floating window no longer on any Space must be reaped"
+    );
+    assert_on_workspace!(harness.world(), 20, inactive_space);
+}

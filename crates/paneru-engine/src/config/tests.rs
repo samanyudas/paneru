@@ -1577,3 +1577,214 @@ fn toml_parses_stack_layout_and_effective_stack_limit() {
         );
     }
 }
+
+#[test]
+fn test_parse_step_resize_commands() {
+    let parse = |key: &str| parse_command(&key.split('_').collect::<Vec<_>>()).unwrap();
+    assert!(matches!(
+        parse("window_step"),
+        Command::Window(Operation::ResizeStep(ResizeDirection::Grow))
+    ));
+    assert!(matches!(
+        parse("window_step_grow"),
+        Command::Window(Operation::ResizeStep(ResizeDirection::Grow))
+    ));
+    assert!(matches!(
+        parse("window_step_shrink"),
+        Command::Window(Operation::ResizeStep(ResizeDirection::Shrink))
+    ));
+    assert!(matches!(
+        parse("window_vertical_step"),
+        Command::Window(Operation::ResizeVerticalStep(ResizeDirection::Grow))
+    ));
+    assert!(matches!(
+        parse("window_vertical_step_grow"),
+        Command::Window(Operation::ResizeVerticalStep(ResizeDirection::Grow))
+    ));
+    assert!(matches!(
+        parse("window_vertical_step_shrink"),
+        Command::Window(Operation::ResizeVerticalStep(ResizeDirection::Shrink))
+    ));
+    assert!(parse_command(&["window", "step", "wider"]).is_err());
+}
+
+#[test]
+fn test_window_resize_step_falls_back_to_five_points() {
+    let step = |options: &str| {
+        Config::try_from(format!("[options]\n{options}\n[bindings]\n").as_str())
+            .unwrap()
+            .window_resize_step()
+    };
+    assert!((step("") - 0.05).abs() < f64::EPSILON);
+    assert!((step("window_resize_step = 0.1") - 0.1).abs() < f64::EPSILON);
+    assert!((step("window_resize_step = 1.0") - 1.0).abs() < f64::EPSILON);
+    for invalid in ["0.0", "-0.1", "1.5"] {
+        assert!(
+            (step(&format!("window_resize_step = {invalid}")) - 0.05).abs() < f64::EPSILON,
+            "window_resize_step = {invalid} must fall back to the default"
+        );
+    }
+}
+
+const STARTUP_LOOKUP_CHILD: &str = "PANERU_TEST_STARTUP_LOOKUP_CHILD";
+
+/// Child half of [`startup_config_lookup`]. The guard keeps an
+/// `--include-ignored` run from reading the real environment.
+#[test]
+#[ignore = "run by startup_config_lookup in a child process"]
+fn startup_config_lookup_child() {
+    if std::env::var_os(STARTUP_LOOKUP_CHILD).is_none() {
+        return;
+    }
+    // Same order as `setup_bevy_app`.
+    #[cfg(feature = "lua")]
+    ensure_lua_file().unwrap();
+    let found = CONFIGURATION_FILE
+        .as_deref()
+        .map(|path| path.display().to_string());
+    println!("{STARTUP_LOOKUP_CHILD}={}", found.unwrap_or_default());
+}
+
+/// Resolves the startup configuration in a child test process whose `HOME`,
+/// XDG directories, and `$PANERU_CONFIG` all point into `root`. The lookup
+/// reads process-wide state (the environment and a `LazyLock`), so it cannot
+/// run in this shared test process.
+fn startup_config_lookup(root: &Path, explicit: &Path) -> Option<PathBuf> {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "config::tests::startup_config_lookup_child",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .current_dir(root)
+        .env(STARTUP_LOOKUP_CHILD, "1")
+        .env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("xdg"))
+        .env("XDG_CONFIG_DIRS", root.join("xdg-dirs"))
+        .env("PANERU_CONFIG", explicit)
+        .env_remove("PANERU_LUA")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "child lookup failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let found = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{STARTUP_LOOKUP_CHILD}=")))
+        .unwrap_or_else(|| panic!("child lookup did not run:\n{stdout}"));
+    (!found.is_empty()).then(|| PathBuf::from(found))
+}
+
+fn scratch_config_root(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "paneru-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    root
+}
+
+#[test]
+fn test_explicit_config_path_wins_over_a_config_in_home() {
+    let root = scratch_config_root("explicit-over-home");
+    let standalone = root.join("home").join(".paneru.toml");
+    let custom = "[options]\nauto_center = false\n\n[bindings]\n";
+    std::fs::write(&standalone, custom).unwrap();
+    let explicit = root.join("app").join("paneru.toml");
+
+    assert_eq!(
+        startup_config_lookup(&root, &explicit),
+        Some(explicit.clone())
+    );
+    assert_eq!(
+        std::fs::read_to_string(&explicit).unwrap(),
+        DEFAULT_CONFIGURATION
+    );
+    assert_eq!(std::fs::read_to_string(&standalone).unwrap(), custom);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_missing_explicit_config_is_created_at_that_path() {
+    let root = scratch_config_root("explicit-missing");
+    let explicit = root.join("app").join("paneru.toml");
+
+    assert_eq!(
+        startup_config_lookup(&root, &explicit),
+        Some(explicit.clone())
+    );
+    assert_eq!(
+        std::fs::read_to_string(&explicit).unwrap(),
+        DEFAULT_CONFIGURATION
+    );
+    assert!(
+        !root.join("xdg").exists(),
+        "nothing should be created in the XDG configuration directory"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_bare_relative_explicit_config_is_created_in_working_directory() {
+    let root = scratch_config_root("explicit-bare-relative");
+    let explicit = Path::new("paneru.toml");
+
+    assert_eq!(
+        startup_config_lookup(&root, explicit),
+        Some(explicit.to_path_buf())
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(explicit)).unwrap(),
+        DEFAULT_CONFIGURATION
+    );
+    assert!(
+        !root.join("xdg").exists(),
+        "nothing should be created in the XDG configuration directory"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_empty_explicit_config_falls_back_to_standard_locations() {
+    let root = scratch_config_root("explicit-empty");
+    let standalone = root.join("home").join(".paneru.toml");
+    let custom = "[options]\nauto_center = false\n\n[bindings]\n";
+    std::fs::write(&standalone, custom).unwrap();
+
+    assert_eq!(
+        startup_config_lookup(&root, Path::new("")),
+        Some(standalone.clone())
+    );
+    assert_eq!(std::fs::read_to_string(&standalone).unwrap(), custom);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn test_existing_lua_script_takes_precedence_over_missing_explicit_config() {
+    let root = scratch_config_root("explicit-under-lua");
+    let lua_dir = root.join("xdg").join("paneru");
+    std::fs::create_dir_all(&lua_dir).unwrap();
+    std::fs::write(lua_dir.join("init.lua"), "-- custom lua\n").unwrap();
+    let explicit = root.join("app").join("paneru.toml");
+
+    assert_eq!(startup_config_lookup(&root, &explicit), None);
+    assert!(
+        !explicit.exists(),
+        "explicit TOML must not be created when an init.lua already exists"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}

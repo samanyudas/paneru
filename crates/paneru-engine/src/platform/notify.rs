@@ -100,19 +100,33 @@ impl NotifyHandler {
         };
 
         match event {
-            SpaceEvent::Created | SpaceEvent::Destroyed | SpaceEvent::CurrentChanged => {
-                if let Some(space_id) = from_bytes::<WorkspaceId>(data, len) {
-                    if matches!(event, SpaceEvent::Destroyed) {
-                        _ = self.events.send(Event::SpaceDestroyed { space_id });
+            SpaceEvent::Destroyed => {
+                if let Some(space_id) = from_bytes::<WorkspaceId>(data, len)
+                    && space_id != 0
+                {
+                    _ = self.events.send(Event::SpaceDestroyed { space_id });
+                }
+            }
+
+            SpaceEvent::CurrentChanged => {
+                if let Some(space_id) = from_bytes::<WorkspaceId>(data, len)
+                    && space_id != 0
+                {
+                    _ = self.events.send(Event::SpaceCurrentChanged { space_id });
+                }
+            }
+
+            SpaceEvent::Created => {
+                if let Some(space_id) = from_bytes::<WorkspaceId>(data, len)
+                    && space_id != 0
+                {
+                    // SAFETY: `self.conn` is the main SkyLight connection and `space_id`
+                    // is passed by value.
+                    let space_type = unsafe { SLSSpaceGetType(self.conn, space_id) };
+                    if space_type == 0 {
+                        _ = self.events.send(Event::SpaceCreated { space_id });
                     } else {
-                        // SAFETY: `self.conn` is the main SkyLight connection and `space_id`
-                        // is passed by value.
-                        let space_type = unsafe { SLSSpaceGetType(self.conn, space_id) };
-                        if space_type == 0 && matches!(event, SpaceEvent::Created) {
-                            _ = self.events.send(Event::SpaceCreated { space_id });
-                        } else {
-                            debug!("{event:?} space = {space_id}, space_type = {space_type}");
-                        }
+                        debug!("{event:?} space = {space_id}, space_type = {space_type}");
                     }
                 }
             }

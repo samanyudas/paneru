@@ -921,6 +921,13 @@ mod tests {
         map.keys().cloned().collect()
     }
 
+    fn assert_all_fields_present<T: serde::Serialize + Default>(table: &Table, path: &str) {
+        for field in struct_field_names::<T>() {
+            let val: Value = table.get(field.as_str()).unwrap();
+            assert!(!val.is_nil(), "field '{field}' is missing from {path}!");
+        }
+    }
+
     #[test]
     fn config_to_lua_table_covers_every_struct_field() {
         // Build a config where optional fields without built-in scalar defaults
@@ -969,52 +976,23 @@ mod tests {
         assert_eq!(options_table.get::<f64>("new_window_width").unwrap(), 0.5);
 
         let padding_table: Table = root.get("padding").unwrap();
-        for field in struct_field_names::<PaddingOptions>() {
-            let val: Value = padding_table.get(field.as_str()).unwrap();
-            assert!(
-                !val.is_nil(),
-                "PaddingOptions field '{field}' is missing from paneru.config.padding!"
-            );
-        }
+        assert_all_fields_present::<PaddingOptions>(&padding_table, "paneru.config.padding");
 
         let swipe_table: Table = root.get("swipe").unwrap();
-        for field in struct_field_names::<SwipeOptions>() {
-            let val: Value = swipe_table.get(field.as_str()).unwrap();
-            assert!(
-                !val.is_nil(),
-                "SwipeOptions field '{field}' is missing from paneru.config.swipe!"
-            );
-        }
+        assert_all_fields_present::<SwipeOptions>(&swipe_table, "paneru.config.swipe");
 
         let gesture_table: Table = swipe_table.get("gesture").unwrap();
-        for field in struct_field_names::<GestureOptions>() {
-            let val: Value = gesture_table.get(field.as_str()).unwrap();
-            assert!(
-                !val.is_nil(),
-                "GestureOptions field '{field}' is missing from paneru.config.swipe.gesture!"
-            );
-        }
+        assert_all_fields_present::<GestureOptions>(&gesture_table, "paneru.config.swipe.gesture");
         assert!(gesture_table.get::<bool>("paging").unwrap());
         assert_eq!(gesture_table.get::<f64>("page_distance_cm").unwrap(), 3.0);
         assert!(!gesture_table.get::<bool>("haptics").unwrap());
 
         let scroll_table: Table = swipe_table.get("scroll").unwrap();
-        for field in struct_field_names::<ScrollOptions>() {
-            let val: Value = scroll_table.get(field.as_str()).unwrap();
-            assert!(
-                !val.is_nil(),
-                "ScrollOptions field '{field}' is missing from paneru.config.swipe.scroll!"
-            );
-        }
+        assert_all_fields_present::<ScrollOptions>(&scroll_table, "paneru.config.swipe.scroll");
 
         let restore_table: Table = root.get("restore").unwrap();
-        for field in struct_field_names::<RestoreOptions>() {
-            let val: Value = restore_table.get(field.as_str()).unwrap();
-            assert!(
-                !val.is_nil(),
-                "RestoreOptions field '{field}' is missing from paneru.config.restore!"
-            );
-        }
+        assert_all_fields_present::<RestoreOptions>(&restore_table, "paneru.config.restore");
+
         let defaults = config_to_lua_table(&lua, &Config::default()).unwrap();
         let swipe: Table = defaults.get("swipe").unwrap();
         let gesture: Table = swipe.get("gesture").unwrap();

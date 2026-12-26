@@ -270,7 +270,7 @@ fn acquire_enhanced_ui<F: FnOnce() -> Result<()>>(
     now: Instant,
     read_flag: impl FnOnce() -> Result<EnhancedUiFlag>,
     disable: impl FnOnce() -> Result<()>,
-    restore: F,
+    make_restore: impl FnOnce() -> F,
 ) -> Result<Option<EnhancedUiGuard<F>>> {
     let mut locked = state
         .lock()
@@ -296,7 +296,7 @@ fn acquire_enhanced_ui<F: FnOnce() -> Result<()>>(
     drop(locked);
     Ok(acquired.then(|| EnhancedUiGuard {
         state,
-        restore: Some(restore),
+        restore: Some(make_restore()),
         pid,
     }))
 }
@@ -359,7 +359,7 @@ fn drive_enhanced_ui_disable_until<F: FnOnce() -> Result<()>>(
                 started,
                 &mut checked_read,
                 &mut checked_disable,
-                make_restore(),
+                &mut make_restore,
             )?;
             guard.is_some()
         };
@@ -1715,6 +1715,30 @@ pub struct WindowOS {
     above_ordinary: RwLock<Option<bool>>,
 }
 
+/// Resolves whether a window is resizable from an `AXUIElementIsAttributeSettable`
+/// probe, caching the result once a definitive non-transient answer is read.
+///
+/// Transient AX failures fail open (`true`) without caching. Native fullscreen
+/// temporarily makes `AXSize` non-settable on macOS, so `Ok(false)` while
+/// fullscreen also returns `true` without poisoning the cache.
+fn resolve_resizable(
+    cache: &OnceLock<bool>,
+    probe_settable: impl FnOnce() -> Result<bool>,
+    is_full_screen: impl FnOnce() -> bool,
+) -> bool {
+    if let Some(&resizable) = cache.get() {
+        return resizable;
+    }
+    let Ok(resizable) = probe_settable() else {
+        return true;
+    };
+    if !resizable && is_full_screen() {
+        return true;
+    }
+    let _ = cache.set(resizable);
+    resizable
+}
+
 impl WindowOS {
     /// Creates a new `Window` instance using an empty configuration.
     /// Non-standard windows are rejected unless they match a `manage = true` rule.
@@ -1977,15 +2001,15 @@ impl WindowApi for WindowOS {
     }
 
     fn is_resizable(&self) -> bool {
-        if let Some(resizable) = self.resizable.get() {
-            return *resizable;
-        }
-        let attribute = CFString::from_static_str(kAXSizeAttribute);
-        let Ok(resizable) = ax_ffi::is_attribute_settable(&self.ax_element, &attribute) else {
-            return true;
-        };
-        let _ = self.resizable.set(resizable);
-        resizable
+        resolve_resizable(
+            &self.resizable,
+            || {
+                let attribute = CFString::from_static_str(kAXSizeAttribute);
+                ax_ffi::is_attribute_settable(&self.ax_element, &attribute)
+                    .map_err(|err| ax_ffi::map_error(err, function_name!()))
+            },
+            || self.is_full_screen(),
+        )
     }
 
     fn is_mounted_disk_image(&self) -> bool {
@@ -2237,6 +2261,10 @@ mod tests {
         }
     }
 
+    fn never_restore() -> fn() -> Result<()> {
+        panic!("must not construct a restore closure when not acquired")
+    }
+
     #[test]
     fn enhanced_ui_termination_discards_failed_restoration_before_pid_reuse() {
         let pid: Pid = 175_003;
@@ -2250,7 +2278,7 @@ mod tests {
             Instant::now(),
             || Ok(EnhancedUiFlag::Enabled),
             || Ok(()),
-            || Err(Error::Generic("process exited before restoration".into())),
+            || || Err(Error::Generic("process exited before restoration".into())),
         )
         .unwrap()
         .unwrap();
@@ -2280,8 +2308,10 @@ mod tests {
                         Ok(())
                     },
                     || {
-                        enabled.store(true, Ordering::Relaxed);
-                        Ok(())
+                        || {
+                            enabled.store(true, Ordering::Relaxed);
+                            Ok(())
+                        }
                     },
                 )
                 .unwrap();
@@ -2301,7 +2331,7 @@ mod tests {
             Instant::now(),
             || Ok(EnhancedUiFlag::Disabled),
             || panic!("an initially false flag must not be disabled"),
-            || panic!("an initially false flag must not be restored"),
+            never_restore,
         )
         .unwrap();
         assert!(guard.is_none());
@@ -2320,8 +2350,10 @@ mod tests {
                         Ok(())
                     },
                     || {
-                        enabled.store(true, Ordering::Relaxed);
-                        Ok(())
+                        || {
+                            enabled.store(true, Ordering::Relaxed);
+                            Ok(())
+                        }
                     },
                 )
                 .unwrap();
@@ -2349,8 +2381,10 @@ mod tests {
             || Ok(EnhancedUiFlag::Enabled),
             || Ok(()),
             move || {
-                restore_count.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+                move || {
+                    restore_count.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
             },
         )
         .unwrap()
@@ -2372,9 +2406,11 @@ mod tests {
                         Ok(())
                     },
                     || {
-                        restorations.fetch_add(1, Ordering::Relaxed);
-                        enabled.store(true, Ordering::Relaxed);
-                        Ok(())
+                        || {
+                            restorations.fetch_add(1, Ordering::Relaxed);
+                            enabled.store(true, Ordering::Relaxed);
+                            Ok(())
+                        }
                     },
                 )
                 .unwrap()
@@ -2422,7 +2458,7 @@ mod tests {
                 enabled.store(false, Ordering::Relaxed);
                 Ok(())
             },
-            restore,
+            || restore,
         )
         .unwrap()
         .unwrap();
@@ -2440,7 +2476,7 @@ mod tests {
                         now,
                         || panic!("must not read another operation's temporary false"),
                         || panic!("the app is already disabled"),
-                        restore,
+                        || restore,
                     )
                     .unwrap()
                     .unwrap()
@@ -2486,10 +2522,12 @@ mod tests {
                 Ok(())
             },
             || {
-                // Nor after the count reaches zero but before true is restored.
-                assert!(state.try_lock().is_err());
-                enabled.store(true, Ordering::Relaxed);
-                Ok(())
+                || {
+                    // Nor after the count reaches zero but before true is restored.
+                    assert!(state.try_lock().is_err());
+                    enabled.store(true, Ordering::Relaxed);
+                    Ok(())
+                }
             },
         )
         .unwrap()
@@ -2517,7 +2555,7 @@ mod tests {
                         resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                         Ok(())
                     },
-                    || Ok(()),
+                    || || Ok(()),
                 )
                 .unwrap()
                 .unwrap();
@@ -2530,7 +2568,7 @@ mod tests {
                 now,
                 || Ok(EnhancedUiFlag::Enabled),
                 || Ok(()),
-                || Ok(()),
+                || || Ok(()),
             )
             .unwrap()
             .unwrap();
@@ -2550,7 +2588,7 @@ mod tests {
             t0,
             || Ok(EnhancedUiFlag::Disabled),
             || panic!("must not disable an already false flag"),
-            || panic!("must not restore a flag we didn't disable"),
+            never_restore,
         )
         .unwrap();
         assert!(guard.is_none());
@@ -2565,8 +2603,10 @@ mod tests {
             || Ok(EnhancedUiFlag::Enabled),
             || Ok(()),
             || {
-                restorations.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+                || {
+                    restorations.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
             },
         )
         .unwrap()
@@ -2589,7 +2629,7 @@ mod tests {
             t0,
             || Err(Error::CannotComplete("read AXEnhancedUserInterface".into())),
             || panic!("must not disable after a read timeout"),
-            || panic!("must not restore after a read timeout"),
+            never_restore,
         );
         assert!(matches!(err, Err(Error::CannotComplete(_))));
         assert!(state.lock().unwrap().read_backoff_until.is_some());
@@ -2602,7 +2642,7 @@ mod tests {
             t0 + Duration::from_millis(100),
             || panic!("must back off reads while unresponsive"),
             || panic!("must not disable while backed off"),
-            || panic!("must not restore while backed off"),
+            never_restore,
         )
         .unwrap();
         assert!(skipped.is_none());
@@ -2616,8 +2656,10 @@ mod tests {
             || Ok(EnhancedUiFlag::Enabled),
             || Ok(()),
             || {
-                restorations.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+                || {
+                    restorations.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
             },
         )
         .unwrap()
@@ -2866,8 +2908,10 @@ mod tests {
             || Ok(EnhancedUiFlag::Enabled),
             || Ok(()),
             || {
-                restores.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+                || {
+                    restores.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
             },
         )
         .unwrap()
@@ -2984,7 +3028,7 @@ mod tests {
             t0,
             || decode_enhanced_ui_read(kAXErrorAttributeUnsupported, None),
             || panic!("unsupported attribute must not be disabled"),
-            || panic!("unsupported attribute must not be restored"),
+            never_restore,
         )
         .unwrap();
         assert!(guard.is_none());
@@ -2996,7 +3040,7 @@ mod tests {
             t0 + Duration::from_secs(60),
             || panic!("unsupported attribute must stay cached permanently"),
             || panic!("unsupported attribute must not be disabled"),
-            || panic!("unsupported attribute must not be restored"),
+            never_restore,
         )
         .unwrap();
         assert!(guard.is_none());
@@ -3008,7 +3052,7 @@ mod tests {
             t0,
             || decode_enhanced_ui_read(kAXErrorNoValue, None),
             || panic!("no-value attribute must not be disabled"),
-            || panic!("no-value attribute must not be restored"),
+            never_restore,
         )
         .unwrap();
         assert!(guard.is_none());
@@ -3022,8 +3066,10 @@ mod tests {
             || Ok(EnhancedUiFlag::Enabled),
             || Ok(()),
             || {
-                restorations.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+                || {
+                    restorations.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
             },
         )
         .unwrap()
@@ -3042,7 +3088,7 @@ mod tests {
             now,
             || Err(Error::Generic("transient AX read failure".into())),
             || panic!("a failed read must not disable the flag"),
-            || panic!("a failed acquisition must not restore the flag"),
+            never_restore,
         );
         assert!(read_error.is_err());
         {
@@ -3060,8 +3106,10 @@ mod tests {
             || Ok(EnhancedUiFlag::Enabled),
             || Ok(()),
             || {
-                restorations.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+                || {
+                    restorations.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
             },
         )
         .unwrap()
@@ -3093,8 +3141,10 @@ mod tests {
                 ))
             },
             || {
-                enabled.store(true, Ordering::Relaxed);
-                Ok(())
+                || {
+                    enabled.store(true, Ordering::Relaxed);
+                    Ok(())
+                }
             },
         )
         .unwrap()
@@ -3160,7 +3210,7 @@ mod tests {
                 enabled.store(false, Ordering::Relaxed);
                 Ok(())
             },
-            || Err(Error::Generic("transient AX restore failure".into())),
+            || || Err(Error::Generic("transient AX restore failure".into())),
         )
         .unwrap()
         .unwrap();
@@ -3179,8 +3229,10 @@ mod tests {
             || panic!("our own unrestored false must not be read or cached"),
             || Ok(()),
             || {
-                enabled.store(true, Ordering::Relaxed);
-                Ok(())
+                || {
+                    enabled.store(true, Ordering::Relaxed);
+                    Ok(())
+                }
             },
         )
         .unwrap()
@@ -3761,5 +3813,46 @@ mod tests {
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         assert_eq!(disables.load(Ordering::SeqCst), 0);
         assert!(guard.is_none());
+    }
+
+    #[test]
+    fn resizable_skips_errors_and_fullscreen_then_caches_definitive_reads() {
+        let cache = OnceLock::new();
+
+        // Transient AX failure fails open without caching.
+        assert!(resolve_resizable(
+            &cache,
+            || Err(Error::Generic("busy".into())),
+            || panic!("is_full_screen must not be queried on AX error"),
+        ));
+        assert!(cache.get().is_none());
+
+        // Native fullscreen temporarily marks AXSize non-settable; must not
+        // float or poison the cache.
+        assert!(resolve_resizable(&cache, || Ok(false), || true));
+        assert!(cache.get().is_none());
+
+        // Non-fullscreen fixed-size window caches `false` and skips re-probing.
+        assert!(!resolve_resizable(&cache, || Ok(false), || false));
+        assert_eq!(cache.get(), Some(&false));
+        assert!(!resolve_resizable(
+            &cache,
+            || panic!("cached resizable state must not re-probe AX"),
+            || panic!("cached resizable state must not re-check fullscreen"),
+        ));
+
+        // Normal resizable window caches `true` without checking fullscreen.
+        let resizable_cache = OnceLock::new();
+        assert!(resolve_resizable(
+            &resizable_cache,
+            || Ok(true),
+            || panic!("is_full_screen must not be queried when AXSize is settable"),
+        ));
+        assert_eq!(resizable_cache.get(), Some(&true));
+        assert!(resolve_resizable(
+            &resizable_cache,
+            || panic!("cached resizable state must not re-probe AX"),
+            || panic!("cached resizable state must not re-check fullscreen"),
+        ));
     }
 }

@@ -84,10 +84,7 @@ fn parse_operation(argv: &[&str]) -> Result<Operation> {
         "togglefloatlayer" => Operation::ToggleFloatingLayer,
         "swap" => Operation::Swap(Direction::parse(argument()?)?),
         "center" => Operation::Center,
-        "resize" => Operation::Resize(
-            argv.get(1)
-                .map_or(Ok(ResizeDirection::Grow), |arg| ResizeDirection::parse(arg))?,
-        ),
+        "resize" => Operation::Resize(resize_direction_or_grow(argv.get(1).copied())?),
         "grow" => Operation::Resize(ResizeDirection::Grow),
         "shrink" => Operation::Resize(ResizeDirection::Shrink),
         // `window_step_grow` / `_shrink`, growing when the direction is absent.
@@ -512,6 +509,15 @@ mod tests {
             parse_command(&["window", "unstack"]),
             Ok(Command::Window(Operation::Unstack(Side::East)))
         );
+    }
+
+    #[test]
+    fn overview_and_desktop_commands_are_rejected() {
+        assert!(parse_command(&["overview"]).is_err());
+        assert!(parse_command(&["desktop", "focus", "east"]).is_err());
+        assert!(parse_command(&["desktop", "focus", "1"]).is_err());
+        assert!(parse_command(&["desktop", "move", "2"]).is_err());
+        assert!(parse_command(&["desktop", "create"]).is_err());
     }
 
     #[test]

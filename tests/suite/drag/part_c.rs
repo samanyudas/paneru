@@ -6421,3 +6421,132 @@ fn self_validating_drop_undo_survives_preexisting_resize() {
         "late snap must still undo the drop after an unrelated pre-existing resize completed"
     );
 }
+
+/// Regression (81b200ea Part 1): dropping a focused window onto another display
+/// must immediately move `ActiveDisplayMarker` and `ActiveWorkspaceMarker` to
+/// the destination display/strip (before any `Event::DisplayChanged`) so
+/// subsequent swipes scroll the destination display's strip.
+#[test]
+fn cross_display_drop_updates_active_display_and_workspace_immediately() {
+    use crate::ecs::ActiveDisplayMarker;
+    use crate::manager::Display;
+
+    let config = crate::config::Config::try_from(
+        "[options]\nfocus_follows_mouse = false\nauto_center = false\n\n[swipe]\ncontinuous = true\n\n[swipe.gesture]\nfingers_count = 3\ntarget = \"focused\"\n",
+    )
+    .expect("config parses");
+    let ext = ext_bounds(EXT_DISPLAY_HEIGHT);
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_display(EXT_DISPLAY_ID, ext, vec![EXT_WORKSPACE_ID])
+        .with_windows(3)
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(ext.min.x, 20, ext.min.x + 800, ext.max.y);
+        })
+        .with_workspace_window(101, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(ext.min.x + 800, 20, ext.min.x + 1600, ext.max.y);
+        })
+        .with_workspace_window(102, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(ext.min.x + 1600, 20, ext.min.x + 2400, ext.max.y);
+        });
+    harness.settle();
+    harness.advance(SETTLE);
+
+    // Drag focused window 0 onto the external display without sending any
+    // Event::DisplayChanged.
+    let target = Origin::new(ext.min.x + 100, 600);
+    press_and_drag(&mut harness, 0, target);
+    release(&mut harness, target);
+    harness.advance(SETTLE);
+
+    let active_display_id = harness
+        .world()
+        .query_filtered::<&Display, With<ActiveDisplayMarker>>()
+        .single(harness.world())
+        .expect("one active display")
+        .id();
+    assert_eq!(
+        active_display_id, EXT_DISPLAY_ID,
+        "ActiveDisplayMarker must move to the destination display immediately on drop"
+    );
+    let active_workspace_id = harness
+        .world()
+        .query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>()
+        .single(harness.world())
+        .expect("one active workspace")
+        .id();
+    assert_eq!(
+        active_workspace_id, EXT_WORKSPACE_ID,
+        "ActiveWorkspaceMarker must move to the destination strip immediately on drop"
+    );
+
+    let main_before = strip_x(harness.world(), TEST_WORKSPACE_ID);
+    let ext_before = strip_x(harness.world(), EXT_WORKSPACE_ID);
+    harness.world().write_message(Event::TouchpadDown);
+    harness.world().write_message(Event::Swipe {
+        delta: 0.1,
+        fingers: 3,
+        distance_cm: 0.0,
+    });
+    harness.advance(FRAME);
+    harness.world().write_message(Event::TouchpadUp);
+    harness.advance(SETTLE);
+
+    assert_ne!(
+        strip_x(harness.world(), EXT_WORKSPACE_ID),
+        ext_before,
+        "subsequent swipe must scroll the destination display's strip"
+    );
+    assert_eq!(
+        strip_x(harness.world(), TEST_WORKSPACE_ID),
+        main_before,
+        "subsequent swipe must leave the source display's strip stationary"
+    );
+}
+
+/// Regression (4598fb75): an edge connected to another display via
+/// `horizontal_mouse_warp` behaves as a virtual crossing seam, so holding a
+/// dragged window inside `EDGE_BAND` on that edge must not edge-scroll, while
+/// the opposite outer edge with no warp neighbor still edge-scrolls.
+#[test]
+fn horizontal_mouse_warp_edge_does_not_edge_scroll_during_drag() {
+    let config = crate::config::Config::try_from(
+        "[options]\nhorizontal_mouse_warp = 1\nfocus_follows_mouse = false\n",
+    )
+    .expect("config parses");
+    // Vertically stacked displays: external display directly above main display.
+    // With horizontal_mouse_warp = 1, the main display's right edge warps up to
+    // the external display (virtual seam), while its left edge has no display
+    // below it (outer edge).
+    let ext_above = IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0);
+
+    // Right edge (virtual warp seam): must NOT edge-scroll.
+    let mut harness = TestHarness::new()
+        .with_config(config.clone())
+        .with_display(EXT_DISPLAY_ID, ext_above, vec![EXT_WORKSPACE_ID])
+        .with_windows(6);
+    harness.settle();
+    harness.advance(SETTLE);
+    harness.run(vec![command(Operation::Focus(Direction::Nth(2)))]);
+    harness.advance(SETTLE);
+    assert!(
+        !edge_hold_scrolls(&mut harness, 0, Origin::new(TEST_DISPLAY_WIDTH - 4, 500)),
+        "holding inside EDGE_BAND on a horizontal_mouse_warp seam must not edge-scroll"
+    );
+
+    // Left edge (no warp neighbor below): MUST still edge-scroll.
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_display(EXT_DISPLAY_ID, ext_above, vec![EXT_WORKSPACE_ID])
+        .with_windows(6);
+    harness.settle();
+    harness.advance(SETTLE);
+    for column in [Direction::Last, Direction::Nth(3)] {
+        harness.run(vec![command(Operation::Focus(column))]);
+        harness.advance(SETTLE);
+    }
+    assert!(
+        edge_hold_scrolls(&mut harness, 5, Origin::new(4, 500)),
+        "holding inside EDGE_BAND on an outer edge with no warp neighbor must still edge-scroll"
+    );
+}

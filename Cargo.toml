@@ -13,7 +13,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.5.3"
+version = "0.6.0"
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
@@ -33,7 +33,6 @@ version.workspace = true
 edition = "2024"
 rust-version = "1.97.1"
 description = "A sliding, tiling window manager for MacOS."
-homepage = "https://github.com/karinushka/paneru"
 repository = "https://github.com/karinushka/paneru"
 readme = "README.md"
 license = "AGPL-3.0-or-later AND MIT"

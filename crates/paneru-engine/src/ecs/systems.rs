@@ -42,6 +42,7 @@ use super::{
     FreshMarker, PlacedUnderCover, SpawnWindowTrigger, Timeout, VerifyWindowPosition,
 };
 
+use crate::commands::Command;
 use crate::config::{Config, decorations::BorderRadiusOption};
 use crate::ecs::display::FloatingLayer;
 use crate::ecs::drag::DragState;
@@ -1239,29 +1240,40 @@ pub fn gather_initial_processes(
         return;
     };
     let mut initial_processes: Vec<BProcess> = Vec::new();
+    let mut exiting = false;
     loop {
-        let Ok(event) = receiver.recv() else {
-            break;
-        };
-        match event {
-            Event::ProcessesLoaded => break,
-            Event::Exit => {
-                // This run never saw the whole layout, so it must not write
-                // the session that the next start restores.
-                commands.remove_resource::<StateFile>();
-                exit.write(AppExit::Success);
+        match receiver.recv() {
+            Ok(Event::ProcessesLoaded) => break,
+            Ok(
+                Event::Exit
+                | Event::Command {
+                    command: Command::Quit,
+                },
+            )
+            | Err(_) => {
+                exiting = true;
                 break;
             }
-            Event::ApplicationLaunched { psn, observer } => {
-                let process: BProcess = Process::new(&psn, observer.clone()).into();
-                if process.pid() != 0 {
-                    initial_processes.push(process);
-                } else {
-                    debug!("Skipping process with PID 0 (likely kernel_task).");
+            Ok(Event::ApplicationLaunched { psn, observer }) => {
+                if !exiting {
+                    let process: BProcess = Process::new(&psn, observer.clone()).into();
+                    if process.pid() != 0 {
+                        initial_processes.push(process);
+                    } else {
+                        debug!("Skipping process with PID 0 (likely kernel_task).");
+                    }
                 }
             }
-            event => warn!("Stray event during initial process gathering: {event:?}"),
+            Ok(event) => warn!("Stray event during initial process gathering: {event:?}"),
         }
+    }
+
+    if exiting {
+        // This run never saw the whole layout, so it must not write
+        // the session that the next start restores.
+        commands.remove_resource::<StateFile>();
+        exit.write(AppExit::Success);
+        return;
     }
 
     let height = config.menubar_height();
@@ -1624,6 +1636,54 @@ pub fn window_creation_event(mut messages: MessageReader<Event>, mut commands: C
             .map(|window| Window::new(Box::new(window)))
         {
             commands.trigger(SpawnWindowTrigger(vec![window]));
+        }
+    }
+}
+
+#[cfg(test)]
+mod startup_exit_tests {
+    use std::sync::mpsc::channel;
+
+    use bevy::prelude::*;
+
+    use super::gather_initial_processes;
+    use crate::commands::Command;
+    use crate::config::Config;
+    use crate::events::Event;
+
+    #[test]
+    fn quit_command_and_disconnect_during_startup_stop_cleanly() {
+        // `paneru send-cmd quit` received ahead of `ProcessesLoaded`.
+        {
+            let (sender, receiver) = channel();
+            sender
+                .send(Event::Command {
+                    command: Command::Quit,
+                })
+                .expect("send quit");
+            sender.send(Event::ProcessesLoaded).expect("send loaded");
+
+            let mut app = App::new();
+            app.insert_resource(Config::defaults().expect("defaults should parse"));
+            app.insert_non_send(receiver);
+            app.add_systems(Startup, gather_initial_processes);
+            app.update();
+
+            assert_eq!(app.should_exit(), Some(AppExit::Success));
+        }
+
+        // Channel disconnected before `ProcessesLoaded`.
+        {
+            let (sender, receiver) = channel::<Event>();
+            drop(sender);
+
+            let mut app = App::new();
+            app.insert_resource(Config::defaults().expect("defaults should parse"));
+            app.insert_non_send(receiver);
+            app.add_systems(Startup, gather_initial_processes);
+            app.update();
+
+            assert_eq!(app.should_exit(), Some(AppExit::Success));
         }
     }
 }

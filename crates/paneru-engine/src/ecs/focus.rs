@@ -756,6 +756,20 @@ pub(super) fn fix_window_size_on_focus(
     }
 }
 
+fn cancel_other_verify_focus(
+    target: Entity,
+    verifying: &Query<Entity, With<VerifyFocus>>,
+    commands: &mut Commands,
+) {
+    for entity in verifying {
+        if entity != target
+            && let Ok(mut entity_commands) = commands.get_entity(entity)
+        {
+            entity_commands.try_remove::<(Timeout, VerifyFocus)>();
+        }
+    }
+}
+
 /// Ensures at most one window entity carries [`VerifyFocus`] at any time, so
 /// rapid focus switching cancels verification on intermediate windows.
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
@@ -764,14 +778,7 @@ fn maintain_verify_focus_singleton(
     verifying: Query<Entity, With<VerifyFocus>>,
     mut commands: Commands,
 ) {
-    let target = trigger.event().entity;
-    for entity in verifying {
-        if entity != target
-            && let Ok(mut entity_commands) = commands.get_entity(entity)
-        {
-            entity_commands.try_remove::<(Timeout, VerifyFocus)>();
-        }
-    }
+    cancel_other_verify_focus(trigger.event().entity, &verifying, &mut commands);
 }
 
 #[derive(SystemParam)]
@@ -1134,6 +1141,9 @@ fn mouse_follows_focus(
         );
         return;
     }
+    if !config.mouse_follows_focus() {
+        return;
+    }
     if workspaces
         .iter()
         .find_map(|(_, _, scrolling, active, _, _)| if active { scrolling } else { None })
@@ -1143,8 +1153,7 @@ fn mouse_follows_focus(
         return;
     }
 
-    if config.mouse_follows_focus()
-        && let Some(frame) = windows.moving_frame(entity)
+    if let Some(frame) = windows.moving_frame(entity)
         && let Some((_, child, _, _, position, reposition)) = workspaces
             .into_iter()
             .find(|(strip, _, _, _, _, _)| strip.contains(entity))
@@ -1713,13 +1722,7 @@ fn focus_window_trigger(
     mut commands: Commands,
 ) {
     let FocusWindow { entity, raise } = *trigger.event();
-    for other in verifying {
-        if other != entity
-            && let Ok(mut entity_commands) = commands.get_entity(other)
-        {
-            entity_commands.try_remove::<(Timeout, VerifyFocus)>();
-        }
-    }
+    cancel_other_verify_focus(entity, &verifying, &mut commands);
     // A newer focus request supersedes any deferred OS focus confirmation so
     // an older answer cannot pull FocusedMarker back before macOS reports it.
     for question in focus_questions {
@@ -1762,8 +1765,7 @@ fn raise_window_trigger(
         let viewport = active_display.actual_bounds(&config);
         let strip = active_display.active_strip();
         strip
-            .all_windows()
-            .into_iter()
+            .window_iter()
             .filter_map(|entity| {
                 if entity == focus {
                     None

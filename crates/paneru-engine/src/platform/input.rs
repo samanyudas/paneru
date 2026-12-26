@@ -68,6 +68,10 @@ pub fn focused_passthrough() -> Vec<(u8, Modifiers)> {
 /// covering macOS momentum scroll that continues after finger lift.
 const VERTICAL_GESTURE_SCROLL_SUPPRESS: Duration = Duration::from_millis(1200);
 
+/// Hard upper bound for carrying an already-active momentum coast past
+/// `VERTICAL_GESTURE_SCROLL_SUPPRESS` in case macOS never sends `End`.
+const GESTURE_MOMENTUM_MAX_SUPPRESS: Duration = Duration::from_millis(2500);
+
 /// Short grace period after a swipe ends to absorb staggered finger-liftoff
 /// scroll events before allowing a fresh two-finger scroll through.
 const POST_SWIPE_SCROLL_GRACE: Duration = Duration::from_millis(120);
@@ -84,6 +88,8 @@ use self::swipe::{SwipeAxis, SwipeState, physical_swipe_distance_cm};
 /// `kCGScrollPhaseBegan` and `kCGScrollPhaseMayBegin` from `CGEventTypes.h`.
 const CG_SCROLL_PHASE_BEGAN: i64 = 1;
 const CG_SCROLL_PHASE_MAY_BEGIN: i64 = 128;
+/// `kCGMomentumScrollPhaseEnd`: the final event of a macOS momentum coast.
+const CG_MOMENTUM_PHASE_END: i64 = 3;
 
 /// Limit repeated wheel inputs while the next window moves into view.
 const WINDOW_SCROLL_INTERVAL: Duration = Duration::from_millis(180);
@@ -287,6 +293,10 @@ pub(super) struct InputHandler {
     /// are suppressed for a short window after this to prevent the OS from
     /// scrolling windows underneath (including momentum scroll after finger lift).
     last_swipe_time: Option<Instant>,
+    /// Whether a macOS momentum coast started inside `VERTICAL_GESTURE_SCROLL_SUPPRESS`
+    /// and should keep being dropped until `CG_MOMENTUM_PHASE_END`, a fresh user scroll,
+    /// or `GESTURE_MOMENTUM_MAX_SUPPRESS`.
+    suppressing_momentum: bool,
     last_window_scroll: Option<(Instant, Direction)>,
     invalid_device_size_warned: bool,
     trust: crate::manager::AccessibilityTrust,
@@ -324,6 +334,7 @@ impl InputHandler {
             pinned_self: None,
             taps: None,
             last_swipe_time: None,
+            suppressing_momentum: false,
             last_window_scroll: None,
             invalid_device_size_warned: false,
             trust,
@@ -817,6 +828,7 @@ impl InputHandler {
         }
         self.swipe_accumulator.clear_retouch();
         self.last_swipe_time = None;
+        self.suppressing_momentum = false;
     }
 
     fn clear_swipe_on_tap_reset(&mut self) {
@@ -824,6 +836,7 @@ impl InputHandler {
             self.send_touchpad_up();
         }
         self.swipe_accumulator.clear_retouch();
+        self.suppressing_momentum = false;
     }
 
     fn ensure_active_swipe_compatible(&mut self, now: Instant) {
@@ -855,6 +868,7 @@ impl InputHandler {
         if should_suppress_scroll_wheel(
             self.swipe_accumulator.is_active(),
             &mut self.last_swipe_time,
+            &mut self.suppressing_momentum,
             is_continuous,
             scroll_phase,
             momentum_phase,
@@ -997,11 +1011,13 @@ impl InputHandler {
 
             let touch_batch = Touch::sample(&ns_event.allTouches());
             // AppKit interleaves phase events with an empty raw touch set
-            // between usable samples. They do not mean the fingers lifted.
-            // A non-empty raw set whose contacts all filtered out (resting or
-            // ended) is NOT an empty intermediate frame and must end the swipe.
+            // between usable samples. They do not mean the fingers lifted;
+            // swallow them while a swipe is active so macOS does not see
+            // stray gesture phases mid-swipe. A non-empty raw set whose
+            // contacts all filtered out (resting or ended) is NOT an empty
+            // intermediate frame and must end the swipe.
             if touch_batch.raw_count == 0 {
-                return false;
+                return self.swipe_accumulator.is_active();
             }
 
             if touch_batch.active.len() < configured_fingers {
@@ -1079,6 +1095,7 @@ impl InputHandler {
     ) -> bool {
         match outcome {
             SwipeSampleOutcome::Resumed => {
+                self.suppressing_momentum = false;
                 self.send_touchpad_down();
                 true
             }
@@ -1087,6 +1104,7 @@ impl InputHandler {
                 just_committed,
             } => {
                 if just_committed {
+                    self.suppressing_momentum = false;
                     self.send_touchpad_down();
                 }
                 if distance_cm.is_none() && !self.invalid_device_size_warned {
@@ -1108,6 +1126,7 @@ impl InputHandler {
                 just_committed,
             } if vertical_enabled => {
                 if just_committed {
+                    self.suppressing_momentum = false;
                     self.send_touchpad_down();
                 }
                 if let Some(events) = &self.events {
@@ -1227,6 +1246,7 @@ fn should_interrupt_hold_on_pointer(event_type: CGEventType, event: &CGEvent) ->
 fn should_suppress_scroll_wheel(
     swipe_active: bool,
     last_swipe_time: &mut Option<Instant>,
+    suppressing_momentum: &mut bool,
     is_continuous: bool,
     scroll_phase: i64,
     momentum_phase: i64,
@@ -1236,17 +1256,32 @@ fn should_suppress_scroll_wheel(
         return false;
     }
     if swipe_active {
+        *suppressing_momentum = false;
         return true;
     }
     let Some(last) = *last_swipe_time else {
+        *suppressing_momentum = false;
         return false;
     };
     let elapsed = now.saturating_duration_since(last);
     if elapsed >= VERTICAL_GESTURE_SCROLL_SUPPRESS {
+        if *suppressing_momentum
+            && elapsed < GESTURE_MOMENTUM_MAX_SUPPRESS
+            && scroll_phase == 0
+            && momentum_phase != 0
+        {
+            if momentum_phase == CG_MOMENTUM_PHASE_END {
+                *suppressing_momentum = false;
+                *last_swipe_time = None;
+            }
+            return true;
+        }
+        *suppressing_momentum = false;
         *last_swipe_time = None;
         return false;
     }
     if momentum_phase != 0 {
+        *suppressing_momentum = momentum_phase != CG_MOMENTUM_PHASE_END;
         return true;
     }
     if elapsed < POST_SWIPE_SCROLL_GRACE {
@@ -1254,6 +1289,7 @@ fn should_suppress_scroll_wheel(
     }
     if scroll_phase == CG_SCROLL_PHASE_BEGAN || scroll_phase == CG_SCROLL_PHASE_MAY_BEGIN {
         *last_swipe_time = None;
+        *suppressing_momentum = false;
     }
     false
 }

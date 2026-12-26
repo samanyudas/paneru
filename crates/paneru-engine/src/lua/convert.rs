@@ -301,13 +301,15 @@ impl TryFrom<&Event> for LuaEvent {
             | E::WindowChangedUnnamed { .. }
             | E::Command { .. }
             | E::StateQuery { .. }
+            | E::Apply { .. }
             | E::WindowSetQuery { .. }
             | E::StateSubscribe { .. }
             | E::SlicePhoto { .. }
             | E::CoverPhoto { .. }
             | E::SlicePress { .. }
             | E::ScriptState { .. }
-            | E::CheatSheetHold { .. } => return Err(NotMarshallable),
+            | E::CheatSheetHold { .. }
+            | E::SpaceCurrentChanged { .. } => return Err(NotMarshallable),
         })
     }
 }

@@ -1,6 +1,6 @@
 use bevy::ecs::entity::Entity;
 use bevy::ecs::lifecycle::{Add, Remove};
-use bevy::ecs::message::MessageReader;
+use bevy::ecs::message::{MessageReader, MessageWriter};
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Has, With, Without};
 use bevy::ecs::system::{Commands, ParamSet, Query, Res, ResMut, Single};
@@ -8,8 +8,8 @@ use bevy::math::IRect;
 use bevy::time::Time;
 
 use super::{
-    Command, Direction, Operation, PagingFocusParams, ResizeDirection, filter_window_operations,
-    mark_manual_offset,
+    Command, Direction, Operation, PagingFocusParams, ResizeDirection, StripPositions,
+    filter_window_operations, mark_manual_offset, strip_target_y,
 };
 use crate::config::Config;
 use crate::ecs::drag::NativeResizeStart;
@@ -32,19 +32,22 @@ use crate::util::round_px;
 pub(super) struct WidthBatchInterrupted(bool);
 
 fn interrupts_width_run(event: &Event) -> bool {
-    let Event::Command { command } = event else {
-        return false;
+    let layout_ops_interrupt = |ops: &[crate::types::windowset::LayoutOp]| {
+        ops.iter()
+            .any(|op| !matches!(op, crate::types::windowset::LayoutOp::SetWidth { .. }))
     };
-    match command {
-        Command::Window(
-            Operation::Resize(_) | Operation::ResizeStep(_) | Operation::SetWidth(_),
-        )
-        | Command::PrintState
-        | Command::Lua(_) => false,
-        Command::Layout(ops) => ops
-            .iter()
-            .any(|op| !matches!(op, crate::types::windowset::LayoutOp::SetWidth { .. })),
-        _ => true,
+    match event {
+        Event::Command { command } => match command {
+            Command::Window(
+                Operation::Resize(_) | Operation::ResizeStep(_) | Operation::SetWidth(_),
+            )
+            | Command::PrintState
+            | Command::Lua(_) => false,
+            Command::Layout(ops) => layout_ops_interrupt(ops),
+            _ => true,
+        },
+        Event::Apply { ops, .. } => layout_ops_interrupt(ops),
+        _ => false,
     }
 }
 
@@ -215,12 +218,10 @@ fn target_width_ratio(operation: &Operation, current_ratio: f64, config: &Config
             *direction,
             config.window_resize_cycle(),
         )),
-        Operation::ResizeStep(direction) => Some(step_ratio(
-            current_ratio,
-            *direction,
-            config.window_resize_step(),
-            1.0,
-        )),
+        Operation::ResizeStep(direction) => {
+            let step = config.window_resize_step();
+            Some(step_ratio(current_ratio, *direction, step, step, 1.0))
+        }
         _ => None,
     }
 }
@@ -291,11 +292,20 @@ fn apply_column_width_resize(
 
     ctx.commands.resize_entity(entity, size);
     ctx.commands.reshuffle_around(entity);
-    for moved in std::iter::once(strip_entity).chain(strip.all_windows()) {
+    for moved in std::iter::once(strip_entity).chain(strip.window_iter()) {
         if let Ok(mut cmds) = ctx.commands.get_entity(moved) {
             cmds.try_insert(ResizeMotion);
         }
     }
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct ResizeRunEnv<'w, 's> {
+    engine_work: WidthWork<'w, 's>,
+    runs: Query<'w, 's, &'static WidthRun>,
+    interrupted: Res<'w, WidthBatchInterrupted>,
+    time: Res<'w, Time>,
+    layout_ops_processed: MessageWriter<'w, crate::ecs::layout_ops::LayoutOpsProcessed>,
 }
 
 /// Resizes the focused window to the next or previous preset column width, or
@@ -303,10 +313,7 @@ fn apply_column_width_resize(
 pub(super) fn resize_window(
     mut messages: MessageReader<Event>,
     mut ctx: ParamSet<(WindowCtx, Query<&mut Window, Without<FloatingMaximized>>)>,
-    engine_work: WidthWork,
-    runs: Query<&WidthRun>,
-    interrupted: Res<WidthBatchInterrupted>,
-    time: Res<Time>,
+    mut run_env: ResizeRunEnv,
     mut active_display: ActiveDisplayMut,
 ) {
     let Some(operation) = filter_window_operations(&mut messages, |op| {
@@ -332,7 +339,7 @@ pub(super) fn resize_window(
         } = ctx.p0();
         restore_maximized_for_resize(entity, &mut active_display, &config, &mut commands)
     };
-    let (native_resize, verifying, settling) = engine_work.get(entity).unwrap_or_default();
+    let (native_resize, verifying, settling) = run_env.engine_work.get(entity).unwrap_or_default();
     // A write still on its way to the app counts as pending engine work: its
     // frame is the one the engine asked for, and reading the app's frame
     // would wait on the app.
@@ -341,7 +348,7 @@ pub(super) fn resize_window(
         .get(entity)
         .is_ok_and(|window| window.write_pending());
     let pending = ctx.p0().windows.is_resizing(entity) || verifying || settling || writing;
-    let held = native_resize.and_then(|start| start.held_size(time.elapsed()));
+    let held = native_resize.and_then(|start| start.held_size(run_env.time.elapsed()));
     let native = (restored.is_none()
         && !matches!(operation, Operation::SetWidth(_))
         && !pending
@@ -382,18 +389,34 @@ pub(super) fn resize_window(
     apply_column_width_resize(
         entity,
         (frame, display_bounds, viewport, size, next_ratio),
-        (restored, &runs, interrupted.0, time.elapsed()),
+        (
+            restored,
+            &run_env.runs,
+            run_env.interrupted.0,
+            run_env.time.elapsed(),
+        ),
         (strip, strip_entity),
         &mut window_ctx,
     );
+    if matches!(operation, Operation::SetWidth(_)) {
+        run_env
+            .layout_ops_processed
+            .write(crate::ecs::layout_ops::LayoutOpsProcessed);
+    }
 }
 
-/// One step from `ratio` in `direction`, kept between one step and `maximum`.
-/// A ratio already outside that range never moves further out of it.
-fn step_ratio(ratio: f64, direction: ResizeDirection, step: f64, maximum: f64) -> f64 {
+/// One step from `ratio` in `direction`, kept between `min_ratio` and
+/// `maximum`. A ratio already outside that range never moves further out of it.
+fn step_ratio(
+    ratio: f64,
+    direction: ResizeDirection,
+    step: f64,
+    min_ratio: f64,
+    maximum: f64,
+) -> f64 {
     match direction {
         ResizeDirection::Grow => (ratio + step).min(maximum.max(ratio)),
-        ResizeDirection::Shrink => (ratio - step).max(step.min(ratio)),
+        ResizeDirection::Shrink => (ratio - step).max(ratio.min(min_ratio)),
     }
 }
 
@@ -483,7 +506,15 @@ pub(super) fn resize_window_vertical(
     let current_ratio = f64::from(heights[position]) / f64::from(viewport.height());
     let presets = config.preset_stack_heights();
     let next_ratio = if stepped {
-        step_ratio(current_ratio, direction, config.window_resize_step(), 1.0)
+        // The vertical floor is `MIN_WINDOW_HEIGHT` enforced below, so use 0.0
+        // here to avoid stranding a large `window_resize_step` above it.
+        step_ratio(
+            current_ratio,
+            direction,
+            config.window_resize_step(),
+            0.0,
+            1.0,
+        )
     } else {
         next_preset_ratio(
             &presets,
@@ -712,12 +743,13 @@ pub(super) fn balance_strip(
 
 /// Slides the strip so the focused window is fully visible, snapping to the
 /// nearest edge: left-aligned when the window overflows left, right-aligned
-/// when it overflows right. No resize — the window keeps its current size.
+/// when it overflows right. No resize - the window keeps its current size.
 /// Bypasses the lazy-viewport check since the user explicitly asked to reveal.
 pub(super) fn snap_window(
     mut messages: MessageReader<Event>,
     windows: Windows,
     active_display: ActiveDisplay,
+    strips: StripPositions,
     config: Res<Config>,
     mut commands: Commands,
 ) {
@@ -731,7 +763,8 @@ pub(super) fn snap_window(
     let Some((_, entity)) = windows.focused() else {
         return;
     };
-    let Some(strip_position) = snap_strip_position(entity, &windows, &active_display, &config)
+    let Some(strip_position) =
+        snap_strip_position(entity, &windows, &active_display, &strips, &config)
     else {
         return;
     };
@@ -742,6 +775,7 @@ fn snap_strip_position(
     entity: Entity,
     windows: &Windows,
     active_display: &ActiveDisplay,
+    strips: &StripPositions,
     config: &Config,
 ) -> Option<Origin> {
     let layout_position = windows.layout_position(entity)?;
@@ -753,7 +787,13 @@ fn snap_strip_position(
     // window) so the layout stays consistent.
     let size = frame.size();
     frame.min = clamp_origin_to_viewport(frame.min, size, display_bounds);
-    Some(frame.min - layout_position.0)
+    let mut strip_position = frame.min - layout_position.0;
+    // Snapping is horizontal only. Keep the strip's target y so snapping a
+    // shorter or vertically displaced window does not move the strip vertically.
+    if let Some(target_y) = strip_target_y(active_display.active_strip_entity(), strips) {
+        strip_position.y = target_y;
+    }
+    Some(strip_position)
 }
 
 /// A page gesture reveals a mouse-focused window that is clipped on the side
@@ -782,8 +822,13 @@ pub(super) fn reveal_clipped_page(
         return false;
     }
 
-    let Some(target) = snap_strip_position(focused_entity, windows, active_display, &paging.config)
-    else {
+    let Some(target) = snap_strip_position(
+        focused_entity,
+        windows,
+        active_display,
+        &paging.strip_positions,
+        &paging.config,
+    ) else {
         return false;
     };
     let Ok((position, reposition)) = paging
@@ -817,4 +862,50 @@ fn reposition_strip_to_snap(
         windows,
         commands,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_ratio_clamps_within_bounds_without_jumping_out_of_range_ratios() {
+        let approx = |actual: f64, expected: f64| {
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "expected {expected}, got {actual}"
+            );
+        };
+
+        // Normal clamping within [min_ratio, 1.0].
+        approx(step_ratio(0.9, ResizeDirection::Grow, 0.25, 0.25, 1.0), 1.0);
+        approx(
+            step_ratio(0.3, ResizeDirection::Shrink, 0.25, 0.25, 1.0),
+            0.25,
+        );
+
+        // Already oversized (> 1.0): Grow holds steady, Shrink steps back down.
+        approx(step_ratio(1.5, ResizeDirection::Grow, 0.25, 0.25, 1.0), 1.5);
+        approx(
+            step_ratio(1.5, ResizeDirection::Shrink, 0.25, 0.25, 1.0),
+            1.25,
+        );
+
+        // Already below min_ratio: Shrink holds steady, Grow steps back up.
+        approx(
+            step_ratio(0.15, ResizeDirection::Shrink, 0.25, 0.25, 1.0),
+            0.15,
+        );
+        approx(
+            step_ratio(0.15, ResizeDirection::Grow, 0.25, 0.25, 1.0),
+            0.4,
+        );
+
+        // Vertical floor (min_ratio = 0.0) allows shrinking below a large step.
+        approx(step_ratio(0.5, ResizeDirection::Shrink, 0.5, 0.0, 1.0), 0.0);
+        approx(
+            step_ratio(0.75, ResizeDirection::Shrink, 0.5, 0.0, 1.0),
+            0.25,
+        );
+    }
 }

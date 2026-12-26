@@ -291,3 +291,43 @@ fn test_expel_raises_focused_sibling_in_tabbed_stack() {
         })
         .run(commands);
 }
+
+#[test]
+fn test_consume_tabbed_neighbor_into_split_column_clears_tabbed_state() {
+    let commands = vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(Side::West)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::ToggleTabbedDisplay),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::First)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Consume),
+        },
+    ];
+
+    TestHarness::new()
+        .with_windows(3)
+        .on_iteration(commands.len() - 1, |world, _state| {
+            let entities = [0, 1, 2].map(|id| (id, find_window_entity(id, world)));
+            let mut query = world.query::<&LayoutStrip>();
+            let strip = query.single(world).expect("a single active strip");
+            for (id, entity) in entities {
+                assert!(
+                    !strip.is_tabbed_display(entity),
+                    "consuming a tabbed stack into a non-tabbed column must clear tabbed state on window {id}"
+                );
+            }
+        })
+        .run(commands);
+}

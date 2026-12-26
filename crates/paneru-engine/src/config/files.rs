@@ -86,7 +86,9 @@ pub(super) fn create_default_file_at(
             format!("{kind} path has no parent"),
         )
     })?;
-    create_dir_all(parent)?;
+    if !parent.as_os_str().is_empty() {
+        create_dir_all(parent)?;
+    }
 
     match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut file) => {
@@ -184,8 +186,9 @@ fn default_lua_file() -> std::io::Result<PathBuf> {
     default_config_path("init.lua")
 }
 
-/// Finds the first existing Lua init script from supported locations, mirroring
-/// [`discover_configuration_file`]. Honors `$PANERU_LUA` first.
+/// Finds the first existing Lua init script from supported locations.
+/// Honors `$PANERU_LUA` first, falling back to `$HOME/.paneru.lua` and XDG
+/// locations if it does not exist.
 #[cfg(feature = "lua")]
 pub fn discover_lua_file() -> Option<PathBuf> {
     if let Ok(path_str) = env::var("PANERU_LUA") {
@@ -217,15 +220,15 @@ pub fn discover_lua_file() -> Option<PathBuf> {
 /// Returns the path to the Lua init script, creating a default one at the XDG
 /// location if none exists.
 ///
-/// Returns `Ok(None)` instead if a `paneru.toml` already exists: planting a
-/// script beside an existing TOML would silently override it (see
-/// [`CONFIGURATION_FILE`]).
+/// Returns `Ok(None)` instead if a `paneru.toml` already exists or
+/// `$PANERU_CONFIG` names one: planting a script beside a TOML would silently
+/// override it (see [`CONFIGURATION_FILE`]).
 #[cfg(feature = "lua")]
 pub fn ensure_lua_file() -> std::io::Result<Option<PathBuf>> {
     if let Some(path) = discover_lua_file() {
         return Ok(Some(path));
     }
-    if let Some(toml) = discover_configuration_file() {
+    if let Some(toml) = discover_configuration_file().or_else(explicit_configuration_file) {
         info!(
             "{}: {} is the active configuration; not creating a default init.lua",
             function_name!(),

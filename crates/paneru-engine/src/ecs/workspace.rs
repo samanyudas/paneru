@@ -28,8 +28,9 @@ use crate::ecs::native_membership::{NativeMembership, NativeScope};
 use crate::ecs::params::Windows;
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, FocusedMarker, Initializing, ManualStripOffset,
-    NativeFullscreenMarker, PointerFollowsFocus, Position, RaiseWindow, RepositionMarker,
-    Scrolling, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, Timeout, Unmanaged,
+    NativeFullscreenMarker, PendingDestroyCheck, PointerFollowsFocus, Position, RaiseWindow,
+    RepositionMarker, Scrolling, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt,
+    Timeout, Unmanaged,
 };
 use crate::events::{DestroySource, Event};
 use crate::manager::{Display, Origin, Window, WindowManager};
@@ -265,27 +266,143 @@ fn fullscreen_window_in_strip(
         })
 }
 
+type ChangeableWorkspaces<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut LayoutStrip,
+        Entity,
+        Has<ActiveWorkspaceMarker>,
+        Has<SelectedVirtualMarker>,
+        Option<&'static ChildOf>,
+    ),
+>;
+
+fn spawn_fullscreen_strip(
+    (old_strip_entity, old_strip): (Entity, &mut LayoutStrip),
+    fullscreen_window: Entity,
+    space_id: WorkspaceId,
+    display: (Entity, &Display),
+    selected: bool,
+    commands: &mut Commands,
+) -> Option<Entity> {
+    let original_index = old_strip.index_of(fullscreen_window).ok()?;
+    let marker = NativeFullscreenMarker {
+        layout_strip: old_strip_entity,
+        workspace_id: old_strip.id(),
+        index: original_index,
+    };
+    old_strip.remove(fullscreen_window);
+    let mut spawned = commands.spawn((
+        Position(display.1.bounds().min),
+        marker,
+        LayoutStrip::fullscreen(space_id, fullscreen_window),
+        ChildOf(display.0),
+    ));
+    if selected {
+        spawned.insert(SelectedVirtualMarker);
+    }
+    Some(spawned.id())
+}
+
+fn reconcile_secondary_displays(
+    displays: &Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
+    workspaces: &mut ChangeableWorkspaces,
+    windows: &Windows,
+    window_manager: &WindowManager,
+    native: &mut NativeMembership,
+    commands: &mut Commands,
+) {
+    for (display, display_entity, is_active_display) in displays {
+        if is_active_display {
+            continue;
+        }
+        let Ok(sec_space_id) = window_manager.active_display_space(display.id()) else {
+            continue;
+        };
+        let best = workspaces
+            .iter()
+            .filter(|(strip, _, _, _, _)| strip.id() == sec_space_id)
+            .min_by_key(|(strip, _, _, selected, _)| (!*selected, strip.virtual_index))
+            .map(|(_, entity, _, selected, _)| (entity, selected));
+        match best {
+            Some((strip_entity, false)) => {
+                if let Ok(mut ec) = commands.get_entity(strip_entity) {
+                    ec.try_insert(SelectedVirtualMarker);
+                }
+                native.request(NativeScope::ActivatedSpace(sec_space_id));
+            }
+            None if window_manager.is_fullscreen_space(display.id()) => {
+                let candidate = window_manager
+                    .windows_in_workspace(sec_space_id)
+                    .ok()
+                    .and_then(|space_wids| {
+                        workspaces
+                            .iter()
+                            .filter(|(strip, _, _, _, child)| {
+                                !strip.is_fullscreen()
+                                    && child.is_some_and(|c| c.parent() == display_entity)
+                            })
+                            .find_map(|(strip, entity, _, _, _)| {
+                                let fs_win = space_wids.iter().find_map(|&wid| {
+                                    let (_, win_entity) = windows.find_managed(wid)?;
+                                    strip.contains(win_entity).then_some(win_entity)
+                                })?;
+                                Some((entity, fs_win))
+                            })
+                    });
+                if let Some((old_entity, fs_win)) = candidate
+                    && let Ok((mut old_strip, _, _, _, _)) = workspaces.get_mut(old_entity)
+                {
+                    let display_id = display.id();
+                    debug!(
+                        "workspace_change: secondary display {display_id} space={sec_space_id} fullscreen"
+                    );
+                    spawn_fullscreen_strip(
+                        (old_entity, &mut old_strip),
+                        fs_win,
+                        sec_space_id,
+                        (display_entity, display),
+                        true,
+                        commands,
+                    );
+                }
+            }
+            Some((_, true)) | None => {}
+        }
+    }
+}
+
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn workspace_change_handler(
     mut messages: MessageReader<Event>,
     windows: Windows,
-    mut workspaces: Query<(
-        &mut LayoutStrip,
-        Entity,
-        Has<ActiveWorkspaceMarker>,
-        Has<SelectedVirtualMarker>,
-    )>,
+    mut workspaces: ChangeableWorkspaces,
     displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
     window_manager: Res<WindowManager>,
     mut native: ResMut<NativeMembership>,
     mut commands: Commands,
 ) {
-    if !messages
-        .read()
-        .any(|event| matches!(event, Event::SpaceChanged))
-    {
+    let mut space_changed = false;
+    for event in messages.read() {
+        space_changed |= matches!(
+            event,
+            Event::SpaceChanged | Event::SpaceCurrentChanged { .. }
+        );
+    }
+    if !space_changed {
         return;
     }
+
+    reconcile_secondary_displays(
+        &displays,
+        &mut workspaces,
+        &windows,
+        &window_manager,
+        &mut native,
+        &mut commands,
+    );
+
     let marked = displays
         .iter()
         .find(|(_, _, active)| *active)
@@ -315,7 +432,7 @@ fn workspace_change_handler(
 
     let mut remove_from = None;
     let mut insert_into = None;
-    for (strip, entity, active, selected) in &workspaces {
+    for (strip, entity, active, selected, _) in &workspaces {
         if active && strip.id() == workspace_id {
             debug!("Workspace id {} already active", strip.id());
             return;
@@ -334,9 +451,9 @@ fn workspace_change_handler(
         // Fallback: find any strip for this workspace, preferably the one with virtual_index 0.
         insert_into = workspaces
             .iter()
-            .filter(|(strip, _, _, _)| strip.id() == workspace_id)
-            .min_by_key(|(strip, _, _, _)| strip.virtual_index)
-            .map(|(_, entity, _, _)| entity);
+            .filter(|(strip, _, _, _, _)| strip.id() == workspace_id)
+            .min_by_key(|(strip, _, _, _, _)| strip.virtual_index)
+            .map(|(_, entity, _, _, _)| entity);
     }
 
     if insert_into.is_none()
@@ -347,7 +464,7 @@ fn workspace_change_handler(
             .unwrap_or_default()
         // The window can come from another display than the active strip's.
         && let Some((old_strip, fullscreen_window)) = std::iter::once(old_space)
-            .chain(workspaces.iter().map(|(_, entity, _, _)| entity))
+            .chain(workspaces.iter().map(|(_, entity, _, _, _)| entity))
             .find_map(|entity| {
                 let (strip, ..) = workspaces.get(entity).ok()?;
                 if strip.is_fullscreen() {
@@ -356,28 +473,17 @@ fn workspace_change_handler(
                 fullscreen_window_in_strip(&listed, strip, &windows)
                     .map(|window| (entity, window))
             })
-        && let Ok((mut old_strip, old_strip_entity, _, _)) = workspaces.get_mut(old_strip)
-        && let Ok(original_index) = old_strip.index_of(fullscreen_window)
+        && let Ok((mut old_strip, old_strip_entity, ..)) = workspaces.get_mut(old_strip)
     {
         debug!("workspace_change: space={workspace_id} fullscreen");
-
-        let fullscreen_marker = NativeFullscreenMarker {
-            layout_strip: old_strip_entity,
-            workspace_id: old_strip.id(),
-            index: original_index,
-        };
-        old_strip.remove(fullscreen_window);
-
-        let fullscreen_strip = LayoutStrip::fullscreen(workspace_id, fullscreen_window);
-        let entity = commands
-            .spawn((
-                Position(active_display.bounds().min),
-                fullscreen_marker,
-                fullscreen_strip,
-                ChildOf(display_entity),
-            ))
-            .id();
-        insert_into = Some(entity);
+        insert_into = spawn_fullscreen_strip(
+            (old_strip_entity, &mut old_strip),
+            fullscreen_window,
+            workspace_id,
+            (display_entity, active_display),
+            false,
+            &mut commands,
+        );
     }
 
     if let Some(into) = insert_into
@@ -417,7 +523,7 @@ fn should_float_after_fullscreen(
 }
 
 #[derive(SystemParam)]
-struct WorkspaceDestroyEnv<'w, 's> {
+pub(crate) struct WorkspaceDestroyEnv<'w, 's> {
     displays: Query<'w, 's, (Entity, &'static Display, Has<ActiveDisplayMarker>)>,
     windows: Query<
         'w,
@@ -447,7 +553,7 @@ struct FullscreenReturn {
 }
 
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
-fn workspace_destroyed_handler(
+pub(crate) fn workspace_destroyed_handler(
     mut messages: MessageReader<Event>,
     mut workspaces: DestroyableStrips,
     mut env: WorkspaceDestroyEnv,
@@ -717,25 +823,39 @@ fn find_fullscreen_return_strip(
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn workspace_created_handler(
     mut messages: MessageReader<Event>,
-    active_display: Single<(&Display, Entity), With<ActiveDisplayMarker>>,
+    displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
     workspaces: Query<&LayoutStrip>,
+    window_manager: Res<WindowManager>,
     mut display_homes: ResMut<crate::ecs::display_homes::DisplayHomes>,
     mut commands: Commands,
 ) {
+    let mut spawned = HashSet::new();
+    let mut present_displays = None;
     for event in messages.read() {
         let Event::SpaceCreated { space_id } = event else {
             continue;
         };
         display_homes.space_created(*space_id);
 
-        if workspaces.into_iter().any(|strip| strip.id() == *space_id) {
-            warn!("Workspace {space_id} already exists!");
+        if !spawned.insert(*space_id) || workspaces.iter().any(|strip| strip.id() == *space_id) {
+            debug!("Workspace {space_id} already exists");
             continue;
         }
-        debug!("Workspace create {space_id}");
-        let (active_display, display_entity) = *active_display;
+        let target_display_id = present_displays
+            .get_or_insert_with(|| window_manager.present_displays())
+            .iter()
+            .find(|(_, spaces)| spaces.contains(space_id))
+            .map(|(d, _)| d.id());
+        let owner = target_display_id
+            .and_then(|id| displays.iter().find(|(d, _, _)| d.id() == id))
+            .or_else(|| displays.iter().find(|(_, _, active)| *active));
+        let Some((target_disp, display_entity, _)) = owner else {
+            continue;
+        };
+        let disp_id = target_disp.id();
+        debug!("Workspace create {space_id} on display {disp_id}");
         let strip = LayoutStrip::new(*space_id, 0);
-        let origin = active_display.bounds().min;
+        let origin = target_disp.bounds().min;
         commands.spawn_layout_strip(strip, origin, display_entity, false);
     }
 }
@@ -776,7 +896,7 @@ fn find_orphaned_workspaces(
         if timeout.timer.is_finished() {
             // Rescue windows from orphaned strips before despawning by floating them.
             debug!("Rescue windows from timed out orphan {}.", orphan.id());
-            for lost_window in orphan.all_windows() {
+            for lost_window in orphan.window_iter() {
                 if let Ok(mut cmd) = commands.get_entity(lost_window) {
                     cmd.try_insert(Unmanaged::Floating);
                 }
@@ -817,9 +937,75 @@ fn find_orphaned_workspaces(
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Bevy system parameters are passed by value"
+)]
+pub(crate) fn verify_pending_destroys(
+    mut pending_windows: Populated<(Entity, &Window, &mut PendingDestroyCheck)>,
+    window_manager: Res<WindowManager>,
+    mut commands: Commands,
+) {
+    if window_manager.screen_locked_fresh() || window_manager.displays_unsettled() {
+        return;
+    }
+
+    for (entity, window, mut pending) in &mut pending_windows {
+        let window_id = window.id();
+        if !window.is_alive() {
+            if window_manager.screen_locked_fresh() {
+                return;
+            }
+            debug!("Deferred destroy confirmed dead for window {window_id}; removing it.");
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_remove::<PendingDestroyCheck>();
+            }
+            commands.trigger(SendMessageTrigger(Event::WindowDestroyed {
+                window_id,
+                source: DestroySource::Accessibility { element: None },
+            }));
+        } else if pending.consume_attempt() {
+            debug!("Deferred destroy cleared for live window {window_id}.");
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_remove::<PendingDestroyCheck>();
+            }
+        }
+    }
+}
+
+fn resolve_active_native_spaces(
+    displays: &Query<&Display>,
+    workspaces: &Query<(&LayoutStrip, Has<ActiveWorkspaceMarker>)>,
+    window_manager: &WindowManager,
+) -> (Vec<WorkspaceId>, bool) {
+    let active_strip_ids: Vec<WorkspaceId> = workspaces
+        .iter()
+        .filter_map(|(strip, active)| active.then_some(strip.id()))
+        .collect();
+    if displays.iter().len() == 1 && !active_strip_ids.is_empty() {
+        return (active_strip_ids, true);
+    }
+
+    let mut ids = Vec::new();
+    let mut display_count = 0usize;
+    let mut all_resolved = true;
+    for display in displays {
+        display_count += 1;
+        if let Ok(space_id) = window_manager.active_display_space(display.id()) {
+            if !ids.contains(&space_id) {
+                ids.push(space_id);
+            }
+        } else {
+            all_resolved = false;
+        }
+    }
+    (ids, display_count > 0 && all_resolved)
+}
+
 pub(crate) fn cleanup_unordered_windows(
-    windows: Query<&Window>,
-    workspaces: Query<&LayoutStrip>,
+    windows: Query<(Entity, &Window, Option<&Unmanaged>), Without<PendingDestroyCheck>>,
+    workspaces: Query<(&LayoutStrip, Has<ActiveWorkspaceMarker>)>,
+    displays: Query<&Display>,
     window_manager: Res<WindowManager>,
     mut commands: Commands,
 ) {
@@ -828,25 +1014,68 @@ pub(crate) fn cleanup_unordered_windows(
     if window_manager.screen_locked() {
         return;
     }
-    let windows = workspaces
-        .iter()
-        .flat_map(|strip| {
-            strip
-                .all_windows()
-                .into_iter()
-                .filter(|entity| !strip.tabbed(*entity))
-        })
-        .filter_map(|entity| windows.get(entity).ok());
 
-    for window in windows {
+    let mut active_spaces: Option<(Vec<WorkspaceId>, bool)> = None;
+    let mut live_window_ids: Option<Vec<WinID>> = None;
+    let mut active_space_windows: Option<HashSet<WinID>> = None;
+    let mut displays_unsettled: Option<bool> = None;
+
+    for (entity, window, unmanaged) in &windows {
+        if matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden)) {
+            continue;
+        }
         let window_id = window.id();
-        if matches!(window_manager.window_ordered_in(window_id), Ok(false)) && !window.is_alive() {
-            // Re-verify lock state directly with macOS before dropping a window:
-            // Rust's `Instant` pauses during sleep, so a cached `false` from right
-            // before sleep can stay within TTL on wake until `didWake` arrives.
-            if window_manager.screen_locked_fresh() {
-                return;
+        if !matches!(window_manager.window_ordered_in(window_id), Ok(false)) {
+            continue;
+        }
+
+        let (known_active_spaces, all_displays_covered) = active_spaces.get_or_insert_with(|| {
+            resolve_active_native_spaces(&displays, &workspaces, &window_manager)
+        });
+
+        let eligible = if matches!(unmanaged, Some(Unmanaged::Floating)) {
+            if *all_displays_covered {
+                let live = live_window_ids.get_or_insert_with(|| window_manager.all_window_ids());
+                if live.contains(&window_id) {
+                    let on_active = active_space_windows.get_or_insert_with(|| {
+                        known_active_spaces
+                            .iter()
+                            .flat_map(|&space| {
+                                window_manager
+                                    .windows_in_workspace(space)
+                                    .unwrap_or_default()
+                            })
+                            .collect()
+                    });
+                    on_active.contains(&window_id)
+                } else {
+                    true
+                }
+            } else {
+                true
             }
+        } else {
+            workspaces.iter().any(|(strip, _)| {
+                (!*all_displays_covered || known_active_spaces.contains(&strip.id()))
+                    && strip.contains(entity)
+                    && !strip.tabbed(entity)
+            })
+        };
+
+        if !eligible {
+            continue;
+        }
+
+        // Re-verify lock state directly with macOS before dropping a window:
+        // Rust's `Instant` pauses during sleep, so a cached `false` from right
+        // before sleep can stay within TTL on wake until `didWake` arrives.
+        if window_manager.screen_locked_fresh() {
+            return;
+        }
+        if *displays_unsettled.get_or_insert_with(|| window_manager.displays_unsettled()) {
+            return;
+        }
+        if !window.is_alive() {
             info!("Window {window_id} is ordered out with a dead AX element; removing it.");
             commands.trigger(SendMessageTrigger(Event::WindowDestroyed {
                 window_id,

@@ -1,12 +1,13 @@
 use std::time::Duration;
 
 use bevy::ecs::change_detection::{DetectChangesMut, Mut};
-use bevy::ecs::entity::{Entity, EntityHashSet};
+use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
 use bevy::ecs::hierarchy::{ChildOf, Children};
 use bevy::ecs::lifecycle::{Add, Insert, Remove};
 use bevy::ecs::message::{MessageReader, MessageWriter};
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Has, With, Without};
+use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{Commands, Populated, Query, Res, ResMut, Single, SystemParam};
 use bevy::ecs::world::{EntityWorldMut, World};
 use bevy::math::IRect;
@@ -40,8 +41,8 @@ use spawn::{NewColumnSpec, size_new_column};
 use super::{
     ActiveDisplayMarker, AwaitingHandle, BProcess, DepartureConfirmed, DragReleasedOutsideMarker,
     FloatsWhenRestored, FocusOnDeminimize, FocusedMarker, FrontSwitchQuestion,
-    MissionControlActive, MouseHeldMarker, OpenedHidden, PreviousManagedStrip, Rejoin,
-    StrayFocusEvent, SystemTheme, Timeout, Unmanaged, WindowFocusQuestion,
+    MissionControlActive, MouseHeldMarker, OpenedHidden, PendingDestroyCheck, PreviousManagedStrip,
+    Rejoin, StrayFocusEvent, SystemTheme, Timeout, Unmanaged, WindowFocusQuestion,
 };
 use crate::config::{Config, FocusOnClose};
 use crate::ecs::focus::FocusHistory;
@@ -81,6 +82,19 @@ type AwaitingWindow = (
     Has<Unmanaged>,
 );
 
+/// Per-frame cache of `app.focused_window_id()` results already read in
+/// `UpdateSet::Events` (`front_switched_trigger`, `answer_front_switch`),
+/// drained by `window_focused_trigger` in `UpdateSet::Focus` of the same frame
+/// so app switches do not issue a second AX round-trip.
+#[derive(Resource, Default)]
+pub(crate) struct ConfirmedAppFocus(EntityHashMap<WinID>);
+
+impl ConfirmedAppFocus {
+    pub(crate) fn record(&mut self, app_entity: Entity, window_id: WinID) {
+        self.0.insert(app_entity, window_id);
+    }
+}
+
 #[derive(SystemParam)]
 pub(super) struct FrontSwitchEnv<'w, 's> {
     processes: Query<'w, 's, (&'static BProcess, Option<&'static Children>)>,
@@ -89,6 +103,7 @@ pub(super) struct FrontSwitchEnv<'w, 's> {
     window_manager: Res<'w, WindowManager>,
     app_config: Res<'w, Config>,
     config: GlobalState<'w>,
+    confirmed_focus: Option<ResMut<'w, ConfirmedAppFocus>>,
 }
 
 /// Handles the event when an application switches to the front: asks the
@@ -165,6 +180,9 @@ pub(super) fn front_switched_trigger(
     // An app that answers at once is followed in this frame.
     let retry = match answer.take() {
         Some(Ok(focused_id)) => {
+            if let Some(confirmed) = env.confirmed_focus.as_mut() {
+                confirmed.record(app_entity, focused_id);
+            }
             focus_front_window(
                 focused_id,
                 false,
@@ -229,20 +247,26 @@ fn focus_front_window(
 /// How long an app in front has to name its focused window.
 const FRONT_SWITCH_ANSWER_SEC: u64 = 2;
 
+#[derive(SystemParam)]
+pub(super) struct AnswerFrontSwitchEnv<'w, 's> {
+    applications: Query<'w, 's, &'static Application>,
+    released_outside: Query<'w, 's, (Entity, &'static DragReleasedOutsideMarker)>,
+    windows: Windows<'w, 's>,
+    window_manager: Res<'w, WindowManager>,
+    config: GlobalState<'w>,
+    confirmed_focus: Option<ResMut<'w, ConfirmedAppFocus>>,
+}
+
 /// Reads the answers to [`FrontSwitchQuestion`]s, and focuses the window each
 /// app named. An app that failed to answer is asked again each frame, until
 /// the question's [`Timeout`] ends.
 pub(super) fn answer_front_switch(
     mut questions: Populated<(Entity, &mut FrontSwitchQuestion)>,
-    applications: Query<&Application>,
-    released_outside: Query<(Entity, &DragReleasedOutsideMarker)>,
-    windows: Windows,
-    window_manager: Res<WindowManager>,
-    mut config: GlobalState,
+    mut env: AnswerFrontSwitchEnv,
     mut commands: Commands,
 ) {
     for (entity, mut question) in &mut questions {
-        let Ok(app) = applications.get(question.app) else {
+        let Ok(app) = env.applications.get(question.app) else {
             // Application entity no longer exists, clean up.
             if let Ok(mut entity_commands) = commands.get_entity(entity) {
                 entity_commands.try_despawn();
@@ -258,10 +282,11 @@ pub(super) fn answer_front_switch(
         }
         // Keep a post-drag release guard alive while this app's front-switch
         // focus query is pending and across the focus notification it emits.
-        for (guard_entity, guard) in &released_outside {
-            if windows
+        for (guard_entity, guard) in &env.released_outside {
+            if env
+                .windows
                 .get(guard.0)
-                .and_then(|window| windows.find_parent(window.id()))
+                .and_then(|window| env.windows.find_parent(window.id()))
                 .is_some_and(|(_, _, parent)| parent == question.app)
             {
                 let refreshed = Timeout::new(Duration::from_millis(250), None, &mut commands);
@@ -289,11 +314,14 @@ pub(super) fn answer_front_switch(
                 continue;
             }
         };
+        if let Some(confirmed) = env.confirmed_focus.as_mut() {
+            confirmed.record(question.app, focused_id);
+        }
         focus_front_window(
             focused_id,
             question.retry,
-            &window_manager,
-            &mut config,
+            &env.window_manager,
+            &mut env.config,
             &mut commands,
         );
         if let Ok(mut entity_commands) = commands.get_entity(entity) {
@@ -336,6 +364,7 @@ pub(super) struct WindowFocusEnv<'w, 's> {
     mouse_held: Query<'w, 's, &'static MouseHeldMarker>,
     focus_history: ResMut<'w, FocusHistory>,
     global_state: GlobalState<'w>,
+    confirmed_focus: Option<ResMut<'w, ConfirmedAppFocus>>,
 }
 
 struct FocusBatchState {
@@ -673,6 +702,51 @@ fn process_pending_focus_questions(
     }
 }
 
+/// Spawns a bounded [`WindowFocusQuestion`] when a busy app takes longer than
+/// the brief same-frame wait, extending any outside-release guard on that
+/// window so its focus confirmation is not outlived.
+fn spawn_window_focus_question(
+    window_id: WinID,
+    parent: Entity,
+    answer: crate::manager::Answer<crate::errors::Result<WinID>>,
+    env: &mut WindowFocusEnv,
+    ctx: &mut WindowCtx,
+) -> Entity {
+    let target_entity = ctx.windows.find(window_id).map(|(_, entity)| entity);
+    let suppressed_visit =
+        target_entity.filter(|&entity| env.focus_history.visits_mut().is_batch_suppressed(entity));
+    if let Some(target_entity) = target_entity {
+        for (guard_entity, guard) in &env.released_outside {
+            if guard.0 == target_entity {
+                let extended = Timeout::new(
+                    Duration::from_secs(WINDOW_FOCUS_ANSWER_SEC),
+                    None,
+                    &mut ctx.commands,
+                );
+                if let Ok(mut entity_commands) = ctx.commands.get_entity(guard_entity) {
+                    entity_commands.try_insert(extended);
+                }
+            }
+        }
+    }
+    let timeout = Timeout::new(
+        Duration::from_secs(WINDOW_FOCUS_ANSWER_SEC),
+        None,
+        &mut ctx.commands,
+    );
+    ctx.commands
+        .spawn((
+            timeout,
+            WindowFocusQuestion {
+                window_id,
+                app: parent,
+                answer,
+                suppressed_visit,
+            },
+        ))
+        .id()
+}
+
 /// Handles the event when a window gains focus. It updates the focused window, PSN, and reshuffles windows.
 /// It also centers the mouse on the focused window if focus-follows-mouse is enabled.
 #[instrument(level = Level::DEBUG, skip_all)]
@@ -683,6 +757,12 @@ pub(super) fn window_focused_trigger(
     mut env: WindowFocusEnv,
     mut ctx: WindowCtx,
 ) {
+    let mut frame_app_focus: EntityHashMap<Option<WinID>> = env
+        .confirmed_focus
+        .as_mut()
+        .map(|confirmed| confirmed.0.drain().map(|(k, v)| (k, Some(v))).collect())
+        .unwrap_or_default();
+
     let initial_focused = ctx
         .windows
         .focused()
@@ -716,8 +796,24 @@ pub(super) fn window_focused_trigger(
             entity_commands.try_despawn();
         }
 
+        if let Some(&cached) = frame_app_focus.get(&parent) {
+            let result = cached.ok_or_else(|| {
+                crate::errors::Error::Generic("cached app focus query failed".into())
+            });
+            apply_window_focus(
+                (window_id, parent, app),
+                result,
+                None,
+                &mut env,
+                &mut ctx,
+                &mut batch,
+            );
+            continue;
+        }
+
         let answer = app.ask_focused_window_id();
         if let Some(result) = answer.take() {
+            frame_app_focus.insert(parent, result.as_ref().ok().copied());
             apply_window_focus(
                 (window_id, parent, app),
                 result,
@@ -727,45 +823,9 @@ pub(super) fn window_focused_trigger(
                 &mut batch,
             );
         } else {
-            // A busy app can take longer than the brief same-frame wait (for
-            // instance 10-50 ms for Chromium, or up to the 250 ms timeout).
-            // Wait for its real answer on a later frame instead of skipping
-            // stale-focus and native-tab redirection.
-            let target_entity = ctx.windows.find(window_id).map(|(_, entity)| entity);
-            let suppressed_visit = target_entity
-                .filter(|&entity| env.focus_history.visits_mut().is_batch_suppressed(entity));
-            if let Some(target_entity) = target_entity {
-                for (guard_entity, guard) in &env.released_outside {
-                    if guard.0 == target_entity {
-                        let extended = Timeout::new(
-                            Duration::from_secs(WINDOW_FOCUS_ANSWER_SEC),
-                            None,
-                            &mut ctx.commands,
-                        );
-                        if let Ok(mut entity_commands) = ctx.commands.get_entity(guard_entity) {
-                            entity_commands.try_insert(extended);
-                        }
-                    }
-                }
-            }
-            let timeout = Timeout::new(
-                Duration::from_secs(WINDOW_FOCUS_ANSWER_SEC),
-                None,
-                &mut ctx.commands,
-            );
-            let q_entity = ctx
-                .commands
-                .spawn((
-                    timeout,
-                    WindowFocusQuestion {
-                        window_id,
-                        app: parent,
-                        answer,
-                        suppressed_visit,
-                    },
-                ))
-                .id();
-            spawned = Some(q_entity);
+            spawned = Some(spawn_window_focus_question(
+                window_id, parent, answer, &mut env, &mut ctx,
+            ));
         }
     }
 
@@ -1084,10 +1144,19 @@ pub(super) fn dispatch_application_messages(
                     if env.focus_on_deminimize.contains(entity) {
                         entity_commands.try_remove::<(FocusOnDeminimize, Timeout)>();
                     }
-                    if matches!(env.unmanaged_query.get(entity), Ok(Unmanaged::Floating)) {
-                        entity_commands.try_insert(FloatsWhenRestored);
+                    // A repeated notification keeps the marker. Any state but
+                    // floating clears one left over from an earlier minimize.
+                    match env.unmanaged_query.get(entity) {
+                        Ok(Unmanaged::Minimized) => {}
+                        Ok(Unmanaged::Floating) => {
+                            entity_commands.try_insert((Unmanaged::Minimized, FloatsWhenRestored));
+                        }
+                        _ => {
+                            entity_commands
+                                .try_remove::<FloatsWhenRestored>()
+                                .try_insert(Unmanaged::Minimized);
+                        }
                     }
-                    entity_commands.try_insert(Unmanaged::Minimized);
                 }
             }
 
@@ -1793,7 +1862,9 @@ pub(super) fn window_managed_trigger(
     );
 
     if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
-        entity_commands.try_remove::<PreviousManagedStrip>();
+        entity_commands
+            .try_remove::<PreviousManagedStrip>()
+            .try_remove::<FloatsWhenRestored>();
     }
     // macOS can move a hidden or minimized window to another Space, and the
     // shown strip is a guess for a window that left none, so macOS is asked.
@@ -1856,6 +1927,7 @@ pub(super) fn confirm_space_departures(
     mut native: ResMut<NativeMembership>,
     mut commands: Commands,
 ) {
+    let mut displays_unsettled: Option<bool> = None;
     for event in messages.read() {
         let Event::WindowDestroyed {
             window_id,
@@ -1888,6 +1960,11 @@ pub(super) fn confirm_space_departures(
                     HANDLE_RECOVERY_TIMEOUT,
                     TimerMode::Once,
                 )));
+        } else if *displays_unsettled.get_or_insert_with(|| window_manager.displays_unsettled()) {
+            debug!("Window {window_id} Space departure deferred while displays are unsettled.");
+            entity_commands
+                .try_remove::<DepartureConfirmed>()
+                .try_insert(PendingDestroyCheck::new());
         } else {
             entity_commands.try_insert(DepartureConfirmed);
         }
@@ -2005,6 +2082,29 @@ pub(super) struct WindowDestroyedEnv<'w, 's> {
     overrides: ResMut<'w, TileOverrides>,
 }
 
+/// Maps a [`DestroySource`] to its log reason, or `None` when the event is
+/// unconfirmed or refers to a replaced AX element.
+fn window_destroy_reason(
+    window_id: WinID,
+    window: &Window,
+    entity: Entity,
+    source: &DestroySource,
+    confirmed: &Query<(), With<DepartureConfirmed>>,
+) -> Option<&'static str> {
+    match source {
+        DestroySource::SpaceNotification if !confirmed.contains(entity) => None,
+        DestroySource::SpaceNotification => Some("a Space notification with a dead AX element"),
+        DestroySource::Accessibility {
+            element: Some(element),
+        } if !window.is_current_element(element) => {
+            debug!("Window {window_id} lost a replaced AX element.");
+            None
+        }
+        DestroySource::Accessibility { element: Some(_) } => Some("its AX element was destroyed"),
+        DestroySource::Accessibility { element: None } => Some("the engine found it gone"),
+    }
+}
+
 /// Handles the event when a window is destroyed. The windows itself is not removed from the layout
 /// strip. This happens in the On<Remove, Window> trigger.
 #[instrument(level = Level::DEBUG, skip_all)]
@@ -2015,6 +2115,7 @@ pub(super) fn window_destroyed_trigger(
 ) {
     let mut destroyed_order = Vec::new();
     let mut departing_set = EntityHashSet::new();
+    let mut destroy_suppressed: Option<bool> = None;
 
     for event in messages.read() {
         match event {
@@ -2057,22 +2158,23 @@ pub(super) fn window_destroyed_trigger(
                 // windows, and the app's AX window list is still warm for a moment after the close.
                 // Re-checking them raced the window back to life, leaving the entity in the strip and a
                 // permanent gap where the window had been.
-                let reason = match source {
-                    DestroySource::SpaceNotification if !env.confirmed.contains(entity) => continue,
-                    DestroySource::SpaceNotification => {
-                        "a Space notification with a dead AX element"
-                    }
-                    DestroySource::Accessibility {
-                        element: Some(element),
-                    } if !window.is_current_element(element) => {
-                        debug!("Window {window_id} lost a replaced AX element.");
-                        continue;
-                    }
-                    DestroySource::Accessibility { element: Some(_) } => {
-                        "its AX element was destroyed"
-                    }
-                    DestroySource::Accessibility { element: None } => "the engine found it gone",
+                let Some(reason) =
+                    window_destroy_reason(*window_id, window, entity, source, &env.confirmed)
+                else {
+                    continue;
                 };
+                if *destroy_suppressed.get_or_insert_with(|| {
+                    env.window_manager.screen_locked_fresh()
+                        || env.window_manager.displays_unsettled()
+                }) {
+                    debug!(
+                        "Window {window_id} destroy ({source:?}) deferred while the screen is locked or displays are unsettled."
+                    );
+                    if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                        entity_commands.try_insert(PendingDestroyCheck::new());
+                    }
+                    continue;
+                }
                 info!("Closing window {window_id}: {reason}.");
 
                 let Ok((mut app, _)) = env.apps.get_mut(parent) else {

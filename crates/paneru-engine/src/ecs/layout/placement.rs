@@ -1621,7 +1621,7 @@ pub(crate) fn position_layout_strips(
         if strip.is_fullscreen() {
             continue;
         }
-        for entity in strip.all_windows() {
+        for entity in strip.window_iter() {
             if let Ok(mut position) = windows.get_mut(entity) {
                 position.set_changed();
             }
