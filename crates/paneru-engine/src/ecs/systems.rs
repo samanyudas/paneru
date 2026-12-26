@@ -1255,13 +1255,11 @@ pub fn gather_initial_processes(
                 break;
             }
             Ok(Event::ApplicationLaunched { psn, observer }) => {
-                if !exiting {
-                    let process: BProcess = Process::new(&psn, observer.clone()).into();
-                    if process.pid() != 0 {
-                        initial_processes.push(process);
-                    } else {
-                        debug!("Skipping process with PID 0 (likely kernel_task).");
-                    }
+                let process: BProcess = Process::new(&psn, observer.clone()).into();
+                if process.pid() != 0 {
+                    initial_processes.push(process);
+                } else {
+                    debug!("Skipping process with PID 0 (likely kernel_task).");
                 }
             }
             Ok(event) => warn!("Stray event during initial process gathering: {event:?}"),

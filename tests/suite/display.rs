@@ -4737,6 +4737,91 @@ fn test_layout_op_place_then_set_width_keeps_the_requested_width() {
     );
 }
 
+#[test]
+fn test_layout_op_place_focus_and_set_width_uses_destination_display_width() {
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new().with_windows(2).with_display(
+        EXT_DISPLAY_ID,
+        IRect::new(
+            TEST_DISPLAY_WIDTH,
+            0,
+            TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+            EXT_DISPLAY_HEIGHT,
+        ),
+        vec![EXT_WORKSPACE_ID],
+    );
+    harness.advance(Duration::from_millis(500));
+
+    harness.world().write_message(Event::Command {
+        command: Command::Layout(vec![
+            LayoutOp::Place {
+                window: 0,
+                space: EXT_WORKSPACE_ID,
+                workspace: 1,
+                index: 0,
+            },
+            LayoutOp::Focus(0),
+            LayoutOp::SetWidth {
+                window: 0,
+                ratio: 0.75,
+            },
+        ]),
+    });
+    harness.advance(Duration::from_millis(900));
+    let world = harness.world();
+    assert_on_workspace!(world, 0, EXT_WORKSPACE_ID);
+    let placed_entity = find_window_entity(0, world);
+    let expected = crate::util::round_px(0.75 * f64::from(EXT_DISPLAY_WIDTH));
+    assert_eq!(
+        world.get::<Window>(placed_entity).unwrap().frame().width(),
+        expected,
+        "Place + Focus + SetWidth must size against the destination display width"
+    );
+}
+
+#[test]
+fn test_secondary_display_space_switch_adopts_window_on_existing_space() {
+    const EXT_SPACE_2: u64 = EXT_WORKSPACE_ID + 1;
+
+    let mut harness = TestHarness::new().with_windows(2).with_display(
+        EXT_DISPLAY_ID,
+        IRect::new(
+            TEST_DISPLAY_WIDTH,
+            0,
+            TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+            EXT_DISPLAY_HEIGHT,
+        ),
+        vec![EXT_WORKSPACE_ID, EXT_SPACE_2],
+    );
+    harness.advance(Duration::from_millis(500));
+
+    // Move window 1 in macOS into the secondary display's second Space, then switch
+    // that secondary display to EXT_SPACE_2 while keeping focus on the primary display.
+    let reads_before = harness.mock_state.membership_reads(EXT_SPACE_2);
+    harness.mock_state.update_window(1, |window| {
+        window.workspace_id = EXT_SPACE_2;
+        window.frame = IRect::new(
+            TEST_DISPLAY_WIDTH + 10,
+            TEST_MENUBAR_HEIGHT,
+            TEST_DISPLAY_WIDTH + 410,
+            EXT_DISPLAY_HEIGHT,
+        );
+    });
+    harness.mock_state.show_space(EXT_DISPLAY_ID, EXT_SPACE_2);
+    harness.run(vec![Event::SpaceCurrentChanged {
+        space_id: EXT_SPACE_2,
+    }]);
+    harness.advance(Duration::from_millis(500));
+
+    assert!(
+        harness.mock_state.membership_reads(EXT_SPACE_2) > reads_before,
+        "secondary display Space switch must request native membership for the existing Space"
+    );
+    let world = harness.world();
+    assert_on_workspace!(world, 1, EXT_SPACE_2);
+}
+
 /// While the screen is locked, macOS moves windows across spaces when monitors
 /// sleep or disconnect and emits destroy notifications for them; ignoring those
 /// avoids dropping live windows before the real close sweep runs on unlock.

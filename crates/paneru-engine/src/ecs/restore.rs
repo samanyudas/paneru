@@ -848,15 +848,20 @@ fn restore_planned_strip(
         ctx.commands.ensure_visible(entity);
     }
 
-    let mut spawned =
-        ctx.commands
-            .spawn_layout_strip(strip, origin, display_entity, is_global_active);
     if is_global_active {
+        let mut spawned = ctx
+            .commands
+            .spawn_layout_strip(strip, origin, display_entity, true);
         spawned.insert(RestoredActivation);
     } else if is_active {
+        let mut spawned = ctx
+            .commands
+            .spawn_layout_strip(strip, origin, display_entity, false);
         spawned.insert(SelectedVirtualMarker);
     } else {
-        spawned.remove::<SelectedVirtualMarker>();
+        let mut spawned = ctx
+            .commands
+            .spawn_parked_strip(strip, origin, display_entity);
         spawned.insert(previous);
     }
     true

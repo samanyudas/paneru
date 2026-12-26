@@ -2627,6 +2627,57 @@ fn test_width_settlement_reconciles_bounds_after_width_run_cancelled_without_rec
     assert_width_settlement_idle(&mut harness);
 }
 
+/// When a focused window refuses a shrink width and `adopt_refused_size` shifts
+/// the strip via `EnsureVisibleMarker` to keep the wider window on screen, a
+/// later delayed settle during `Grace` still re-anchors the column to its run
+/// anchor instead of treating the engine's own visibility shift as user scroll.
+#[test]
+fn test_width_settlement_keeps_reanchoring_after_refusal_ensure_visible_shift() {
+    let config: Config = (
+        MainOptions {
+            auto_center: Some(crate::config::AutoCenter::Off),
+            preset_column_widths: vec![0.25, 0.5, 0.75],
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::Last)),
+        },
+    ]);
+    harness.advance(Duration::from_secs(1));
+    assert_focused!(harness.world(), 2);
+
+    // Rightmost column refuses 0.25 (256 px) at 500 px so `adopt_refused_size`
+    // overflows the right viewport edge and triggers `EnsureVisibleMarker`.
+    harness.mock_state.update_window(2, |window| {
+        window.minimum_size = Some(crate::manager::Size::new(500, 0));
+    });
+    set_width(&mut harness, 0.25);
+    harness.advance(Duration::from_millis(700));
+
+    // App later settles asynchronously to 320 px during `Grace`.
+    harness.mock_state.update_window(2, |window| {
+        window.minimum_size = None;
+        window.frame.max.x = window.frame.min.x + 320;
+    });
+    harness.advance(Duration::from_secs(2));
+
+    let world = harness.world();
+    let owner = find_window_entity(2, world);
+    assert_eq!(
+        world.get::<crate::ecs::Bounds>(owner).expect("bounds").0.x,
+        320
+    );
+    assert_window_size!(world, 2, 320, 748);
+    assert_window_at!(world, 2, TEST_DISPLAY_WIDTH - 320, TEST_MENUBAR_HEIGHT);
+    assert_width_settlement_idle(&mut harness);
+}
+
 #[test]
 fn test_width_settlement_mixed_batches_give_interruption_precedence() {
     for width_first in [false, true] {

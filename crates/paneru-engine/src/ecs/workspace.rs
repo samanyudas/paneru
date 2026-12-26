@@ -326,8 +326,8 @@ fn reconcile_secondary_displays(
             .min_by_key(|(strip, _, _, selected, _)| (!*selected, strip.virtual_index))
             .map(|(_, entity, _, selected, _)| (entity, selected));
         match best {
-            Some((strip_entity, false)) => {
-                if let Ok(mut ec) = commands.get_entity(strip_entity) {
+            Some((strip_entity, selected)) => {
+                if !selected && let Ok(mut ec) = commands.get_entity(strip_entity) {
                     ec.try_insert(SelectedVirtualMarker);
                 }
                 native.request(NativeScope::ActivatedSpace(sec_space_id));
@@ -368,7 +368,7 @@ fn reconcile_secondary_displays(
                     );
                 }
             }
-            Some((_, true)) | None => {}
+            None => {}
         }
     }
 }

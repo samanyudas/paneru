@@ -1363,6 +1363,14 @@ pub trait SpawnCommandsExt {
         display_entity: Entity,
         active: bool,
     ) -> EntityCommands<'_>;
+
+    // Spawns a parked layout strip without inserting SelectedVirtualMarker.
+    fn spawn_parked_strip(
+        &mut self,
+        layout_strip: LayoutStrip,
+        origin: Origin,
+        display_entity: Entity,
+    ) -> EntityCommands<'_>;
 }
 
 impl SpawnCommandsExt for Commands<'_, '_> {
@@ -1471,6 +1479,16 @@ impl SpawnCommandsExt for Commands<'_, '_> {
             spawned.insert(SelectedVirtualMarker);
         }
         spawned
+    }
+
+    #[instrument(level = Level::TRACE, skip(self))]
+    fn spawn_parked_strip(
+        &mut self,
+        layout_strip: LayoutStrip,
+        origin: Origin,
+        display_entity: Entity,
+    ) -> EntityCommands<'_> {
+        self.spawn((layout_strip, Position(origin), ChildOf(display_entity)))
     }
 }
 

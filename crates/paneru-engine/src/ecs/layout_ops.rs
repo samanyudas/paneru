@@ -428,22 +428,24 @@ fn apply_set_width(entity: Entity, ratio: f64, ctx: &mut OpContext) -> Result<()
     if ctx.batch.floated.contains(&entity) {
         return Err("window was floated in this batch".into());
     }
-    let Some((strip_viewport, initial_members)) = ctx.workspaces.iter().find_map(|item| {
-        if !item.strip.contains(entity) {
-            return None;
-        }
-        let viewport = item
-            .child_of
-            .and_then(|parent| ctx.displays.viewports.get(parent.parent()).ok())
-            .map(|(display, dock)| display.actual_display_bounds(dock, ctx.config));
-        let members: Vec<Entity> = item
-            .strip
-            .index_of(entity)
-            .ok()
-            .and_then(|index| item.strip.get(index).ok())
-            .map_or_else(|| vec![entity], |column| column.window_iter().collect());
-        Some((viewport, members))
-    }) else {
+    let Some((strip_viewport, item_active, initial_members)) =
+        ctx.workspaces.iter().find_map(|item| {
+            if !item.strip.contains(entity) {
+                return None;
+            }
+            let viewport = item
+                .child_of
+                .and_then(|parent| ctx.displays.viewports.get(parent.parent()).ok())
+                .map(|(display, dock)| display.actual_display_bounds(dock, ctx.config));
+            let members: Vec<Entity> = item
+                .strip
+                .index_of(entity)
+                .ok()
+                .and_then(|index| item.strip.get(index).ok())
+                .map_or_else(|| vec![entity], |column| column.window_iter().collect());
+            Some((viewport, item.active, members))
+        })
+    else {
         return Err("the window is in no strip".into());
     };
     if !ctx.batch.cross_display.is_empty() {
@@ -461,10 +463,12 @@ fn apply_set_width(entity: Entity, ratio: f64, ctx: &mut OpContext) -> Result<()
             .focused()
             .is_some_and(|(_, focused)| focused == entity)
     };
-    if !is_focused && strip_viewport.is_none() {
+    let delegate_to_resize_cmd =
+        is_focused && item_active && !ctx.batch.cross_display.contains_key(&entity);
+    if !delegate_to_resize_cmd && strip_viewport.is_none() {
         return Err("the strip is on no display".into());
     }
-    if !is_focused {
+    if !delegate_to_resize_cmd {
         restore_first(
             entity,
             |viewport| RestoreTo::Home {
@@ -490,7 +494,7 @@ fn apply_set_width(entity: Entity, ratio: f64, ctx: &mut OpContext) -> Result<()
             entity_commands.try_remove::<NativeResizeStart>();
         }
     }
-    if is_focused {
+    if delegate_to_resize_cmd {
         ctx.commands.trigger(SendMessageTrigger(Event::Command {
             command: Command::Window(Operation::SetWidth(ratio)),
         }));

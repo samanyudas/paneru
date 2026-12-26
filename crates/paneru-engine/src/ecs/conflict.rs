@@ -251,6 +251,7 @@ pub fn note_conflict_transitions(
                 | Event::DisplayMoved { .. }
                 | Event::DisplayChanged
                 | Event::SpaceChanged
+                | Event::SpaceCurrentChanged { .. }
                 | Event::SystemWoke { .. }
         )
     });
@@ -410,6 +411,37 @@ mod tests {
                 id,
                 IRect::new(300, 0, 700, 800),
                 t0 + Duration::from_millis(500),
+            ));
+        }
+        assert!(!guard.is_tripped());
+    }
+
+    #[test]
+    fn space_current_changed_triggers_conflict_transition_grace() {
+        let mut app = bevy::app::App::new();
+        app.add_message::<Event>()
+            .init_resource::<WindowConflictGuard>()
+            .init_resource::<Time>()
+            .add_systems(bevy::app::Update, note_conflict_transitions);
+
+        {
+            let mut guard = app.world_mut().resource_mut::<WindowConflictGuard>();
+            for i in 1..=3 {
+                guard.record_write(entity(i), IRect::new(0, 0, 400, 800));
+            }
+        }
+        app.world_mut()
+            .write_message(Event::SpaceCurrentChanged { space_id: 2 });
+        app.update();
+
+        let mut guard = app.world_mut().resource_mut::<WindowConflictGuard>();
+        for i in 1..=3 {
+            let id = i32::try_from(i).expect("small");
+            assert!(!guard.observe_frame(
+                entity(i),
+                id,
+                IRect::new(300, 0, 700, 800),
+                Duration::from_millis(500),
             ));
         }
         assert!(!guard.is_tripped());
