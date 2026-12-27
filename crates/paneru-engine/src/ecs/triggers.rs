@@ -1599,13 +1599,23 @@ fn apply_managed_window_rules(
 
     // Re-managing an existing window (e.g. after un-floating it) retains
     // its width under the dynamic rule. Fixed rules keep their old behavior.
+    let keep_share = previous.is_some_and(|p| p.rejoin == Rejoin::AnyRow);
+    let viewport_width = f64::from(display_bounds.width());
     if let Some(width_ratio) = properties.fixed_width_ratio() {
-        let width = round_px(f64::from(display_bounds.width()) * width_ratio);
+        let width = round_px(viewport_width * width_ratio);
         let height = display_bounds.height();
         if width > 0 && height > 0 {
             ctx.commands.resize_entity(entity, Size::new(width, height));
+            ctx.commands.set_width_share(entity, width_ratio);
             resized_width = Some(width);
         }
+    } else if !keep_share
+        && env.opened_hidden.get(entity).is_err()
+        && viewport_width > 0.0
+        && let Some(frame) = ctx.windows.moving_frame(entity)
+    {
+        ctx.commands
+            .set_width_share(entity, f64::from(frame.width()) / viewport_width);
     }
 
     // A rule's index places a new window, not a floated one that left a slot.

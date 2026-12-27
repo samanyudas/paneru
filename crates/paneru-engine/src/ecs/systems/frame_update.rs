@@ -595,8 +595,7 @@ fn apply_frame_outcome(
         }
         NativeFrame::Settled => {
             adopt_native_size(
-                obs.entity,
-                obs.new_frame,
+                (obs.entity, obs.new_frame, false),
                 windows,
                 workspaces,
                 &env.displays,
@@ -610,9 +609,10 @@ fn apply_frame_outcome(
             // update before the resize. The new `Position` with the old
             // `Bounds` would write the old size back.
             if (obs.change.resized || obs.placement == WindowPlacement::Floating) && !obs.engine {
+                let user_resizes = env.tiling.user_resizes(obs.entity);
                 // The user's edge resize of a maximized window ends
                 // maximize, and the window keeps the width it was given.
-                if env.tiling.user_resizes(obs.entity)
+                if user_resizes
                     && let Some((_, mut strip, _, _)) = workspaces
                         .iter_mut()
                         .find(|(_, strip, _, _)| strip.maximized(obs.entity).is_some())
@@ -621,8 +621,7 @@ fn apply_frame_outcome(
                     commands.write_message(SaveSession);
                 }
                 adopt_native_size(
-                    obs.entity,
-                    obs.new_frame,
+                    (obs.entity, obs.new_frame, user_resizes),
                     windows,
                     workspaces,
                     &env.displays,
@@ -840,9 +839,34 @@ fn notified_windows(
     notified
 }
 
+/// Dragging an edge is a deliberate width change. Other resizes of the window,
+/// an app's own among them, don't replace the column's share.
+fn record_user_edge_resize_share(
+    (entity, new_width, should_record): (Entity, i32, bool),
+    strip: &LayoutStrip,
+    strip_child: Option<&ChildOf>,
+    displays: &Query<(&Display, Option<&DockPosition>)>,
+    config: &Config,
+    commands: &mut Commands,
+) {
+    if !should_record {
+        return;
+    }
+    let Some((display, dock)) = strip_child.and_then(|child| displays.get(child.parent()).ok())
+    else {
+        return;
+    };
+    let viewport = display.actual_display_bounds(dock, config).width();
+    if viewport > 0 {
+        let share = f64::from(new_width) / f64::from(viewport);
+        for member in strip.column_members(entity) {
+            commands.set_width_share(member, share);
+        }
+    }
+}
+
 fn adopt_native_size(
-    entity: Entity,
-    new_frame: IRect,
+    (entity, new_frame, user_resizes): (Entity, IRect, bool),
     windows: &mut NativeFrameWindows,
     workspaces: &mut NativeWorkspaces,
     displays: &Query<(&Display, Option<&DockPosition>)>,
@@ -912,6 +936,14 @@ fn adopt_native_size(
         // Floating window, don't nudge the strip.
         return;
     };
+    record_user_edge_resize_share(
+        (entity, new_frame.width(), width_changed && user_resizes),
+        &strip,
+        strip_child,
+        displays,
+        config,
+        commands,
+    );
     if tabbed {
         if width_changed && let Some(group) = strip.tab_group(entity) {
             for member in group {

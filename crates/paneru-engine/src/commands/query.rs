@@ -602,6 +602,7 @@ mod tests {
                 column_active: None,
                 auto_floats: None,
                 manual_override: None,
+                width_share: None,
             })
             .collect();
 

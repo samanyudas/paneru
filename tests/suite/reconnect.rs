@@ -2524,13 +2524,30 @@ fn resize_in_flight(harness: &mut TestHarness, ids: &[WinID], from: i32, target:
         let world = harness.world();
         let entity = find_window_entity(id, world);
         let size = world.get::<crate::ecs::Bounds>(entity).expect("bounds").0;
-        world
-            .entity_mut(entity)
+        let viewport_width = {
+            let config = world.resource::<Config>().clone();
+            let display = world
+                .query::<(&LayoutStrip, &ChildOf)>()
+                .iter(world)
+                .find_map(|(strip, parent)| strip.contains(entity).then_some(parent.parent()));
+            display.and_then(|display_entity| {
+                let display = world.get::<Display>(display_entity)?;
+                let dock = world.get::<crate::ecs::DockPosition>(display_entity);
+                Some(display.actual_display_bounds(dock, &config).width())
+            })
+        };
+        let mut entity_mut = world.entity_mut(entity);
+        entity_mut
             .insert((
                 crate::ecs::Bounds(size.with_x(from)),
                 crate::ecs::ResizeMarker(size.with_x(target)),
             ))
             .remove::<crate::ecs::ease::SizeEase>();
+        if let Some(viewport_width) = viewport_width.filter(|&w| w > 0) {
+            entity_mut.insert(crate::ecs::WidthRatio(
+                f64::from(target) / f64::from(viewport_width),
+            ));
+        }
         harness.mock_state.update_window(id, |window| {
             window.frame.max.x = window.frame.min.x + from;
         });

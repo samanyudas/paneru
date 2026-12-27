@@ -738,6 +738,10 @@ pub struct Position(pub Origin);
 #[derive(Component, Clone, Debug, Deref, DerefMut)]
 pub struct Bounds(pub Size);
 
+/// The width a tiled window was given, as a share of its display's padded
+/// viewport. A command, a rule or a resize by hand sets it. A size read back
+/// from the app doesn't, so an app's least width on a narrow display isn't
+/// carried to the next one.
 #[derive(Component, Clone, Debug, Deref, DerefMut)]
 pub struct WidthRatio(pub f64);
 
@@ -1363,6 +1367,9 @@ pub trait SpawnCommandsExt {
 
     fn resize_entity(&mut self, entity: Entity, size: Size);
 
+    /// Records the width `entity` was given. See [`WidthRatio`].
+    fn set_width_share(&mut self, entity: Entity, share: f64);
+
     /// Sets or clears [`OversizedWidth`] on `entity` so explicit width intent
     /// and the marker stay synchronized through one helper.
     fn set_oversized_width(&mut self, entity: Entity, oversized: bool);
@@ -1422,6 +1429,16 @@ impl SpawnCommandsExt for Commands<'_, '_> {
         }
         if let Ok(mut entity_commands) = self.get_entity(entity) {
             entity_commands.try_insert((ResizeMarker(size), VerifyWindowSize::default()));
+        }
+    }
+
+    #[instrument(level = Level::TRACE, skip(self))]
+    fn set_width_share(&mut self, entity: Entity, share: f64) {
+        if !share.is_finite() || share <= 0.0 {
+            return;
+        }
+        if let Ok(mut entity_commands) = self.get_entity(entity) {
+            entity_commands.try_insert(WidthRatio(share));
         }
     }
 

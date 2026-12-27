@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::ecs::drag::DragState;
 use crate::ecs::focus::{PendingFocusLayout, PromoteFloatingLayer};
 use crate::ecs::layout::LayoutStrip;
-use crate::ecs::params::{GlobalState, WindowCtx, Windows};
+use crate::ecs::params::{ActiveDisplay, GlobalState, WindowCtx, Windows};
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, FocusedMarker, MissionControlActive, Position,
     RepositionMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt, UpdateSet,
@@ -466,12 +466,11 @@ pub(super) struct MouseResizeState {
 
 fn mouse_resize_trigger(
     mut messages: MessageReader<InputEvent>,
-    windows: Windows,
+    mut ctx: WindowCtx,
     active_workspace: Single<(Entity, &LayoutStrip, &Position), With<ActiveWorkspaceMarker>>,
+    active_display: ActiveDisplay,
     window_manager: Res<WindowManager>,
-    config: Res<Config>,
     mut state: Local<MouseResizeState>,
-    mut commands: Commands,
 ) {
     for InputEvent(event) in messages.read() {
         let Event::MouseMoved {
@@ -481,7 +480,8 @@ fn mouse_resize_trigger(
             continue;
         };
 
-        if config
+        if ctx
+            .config
             .mouse_resize_modifier()
             .is_none_or(|modifier| !modifier.matches(*modifiers))
         {
@@ -512,7 +512,7 @@ fn mouse_resize_trigger(
             window_id
         };
 
-        let Some((window, entity)) = windows.find(window_id) else {
+        let Some((window, entity)) = ctx.windows.find(window_id) else {
             continue;
         };
         let (strip_entity, strip, strip_position) = *active_workspace;
@@ -522,23 +522,30 @@ fn mouse_resize_trigger(
         let center = frame.center();
 
         if pointer.x < center.x {
-            if floating && let Some(mut origin) = windows.origin(entity) {
+            if floating && let Some(mut origin) = ctx.windows.origin(entity) {
                 // For floating windows, move the window itself.
                 origin.x += dx;
-                commands.reposition_entity(entity, origin);
+                ctx.commands.reposition_entity(entity, origin);
             } else {
                 // Resize Left Edge: increase/decrease width AND shift the strip so the right edge stays
                 // anchored.
                 let mut origin = strip_position.0;
                 origin.x += dx;
-                commands.reposition_entity(strip_entity, origin);
+                ctx.commands.reposition_entity(strip_entity, origin);
             }
 
             frame.min.x += dx;
         } else {
             frame.max.x += dx;
         }
-        commands.resize_entity(entity, frame.size());
+        ctx.commands.resize_entity(entity, frame.size());
+        let viewport = active_display.actual_bounds(&ctx.config).width();
+        if !floating && viewport > 0 {
+            let share = f64::from(frame.width()) / f64::from(viewport);
+            for member in strip.column_members(entity) {
+                ctx.commands.set_width_share(member, share);
+            }
+        }
     }
 }
 

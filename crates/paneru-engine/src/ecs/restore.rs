@@ -945,6 +945,7 @@ fn apply_planned_widths(
                     frame.height(),
                 ),
             );
+            ctx.commands.set_width_share(entity, width.share());
         }
     }
 }

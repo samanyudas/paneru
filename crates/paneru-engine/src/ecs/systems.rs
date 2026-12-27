@@ -47,13 +47,13 @@ use crate::config::{Config, decorations::BorderRadiusOption};
 use crate::ecs::drag::DragState;
 use crate::ecs::layout::{DisplayViewports, LayoutStrip};
 use crate::ecs::maximize::FloatingMaximized;
-use crate::ecs::params::{ActiveDisplay, FrameActivity, WindowCtx, Windows};
+use crate::ecs::params::{FrameActivity, WindowCtx, Windows};
 use crate::ecs::state::{PaneruState, StateFile};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, BruteforceWindows, FlashMessage, FocusedMarker, Initializing,
     LowPowerMode, MissionControlActive, Position, ReadDisplayProperties, RepositionMarker,
     RestoreWindowState, Scrolling, SpawnCommandsExt, SystemTheme, Unmanaged, ViewportMoved,
-    WidthRatio, WindowProperties,
+    WindowProperties,
 };
 use crate::events::{Event, InputEvent};
 use crate::manager::{
@@ -119,7 +119,6 @@ type ChangedWindowFrames<'w, 's> = Populated<
         &'static mut Window,
         Option<Ref<'static, Position>>,
         Option<Ref<'static, Bounds>>,
-        Option<&'static mut WidthRatio>,
         Has<PlacedUnderCover>,
         Has<Unmanaged>,
     ),
@@ -1507,9 +1506,7 @@ pub(super) fn update_overlays(
 
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_frame(
-    active_display: Option<ActiveDisplay>,
     strips: Query<(&LayoutStrip, &ChildOf)>,
-    displays: Query<&Display>,
     mut windows: ChangedWindowFrames,
     mut conflict: Option<ResMut<crate::ecs::conflict::WindowConflictGuard>>,
 ) {
@@ -1519,24 +1516,8 @@ pub(super) fn commit_window_frame(
     {
         return;
     }
-    let fallback_width = active_display.map(|display| display.bounds().width());
-    for (entity, mut window, position, bounds, width_ratio, covered, unmanaged) in &mut windows {
-        let size = match (bounds, width_ratio) {
-            (Some(bounds), Some(mut width_ratio)) => {
-                if bounds.is_changed()
-                    && let Some(display_width) = strips
-                        .iter()
-                        .find(|(strip, _)| strip.contains(entity))
-                        .and_then(|(_, parent)| displays.get(parent.parent()).ok())
-                        .map(|display| display.bounds().width())
-                        .or(fallback_width)
-                {
-                    width_ratio.0 = f64::from(bounds.0.x) / f64::from(display_width);
-                }
-                Some(bounds.0)
-            }
-            _ => None,
-        };
+    for (entity, mut window, position, bounds, covered, unmanaged) in &mut windows {
+        let size = bounds.map(|bounds| bounds.0);
         let track_write = !unmanaged && conflict.is_some();
         let before = track_write.then(|| window.frame());
         crate::platform::with_autoreleasepool(|| match (position, size) {

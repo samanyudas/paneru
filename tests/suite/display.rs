@@ -2114,7 +2114,9 @@ fn test_repeated_display_transfer_preserves_width_ratio() {
     harness.advance(Duration::from_millis(60));
     assert_on_workspace!(harness.world(), 0, EXT_WORKSPACE_ID);
     harness.advance(Duration::from_millis(500));
-    assert_eq!(harness.mock_state.create_window(0).frame().width(), 711);
+    // Window 0 started at 710 px (1706 - 996) on EXT_DISPLAY; preserving its
+    // exact WidthRatio across the round-trip avoids the old 710 -> 568 -> 711 rounding drift.
+    assert_eq!(harness.mock_state.create_window(0).frame().width(), 710);
 }
 
 #[test]
@@ -3659,8 +3661,8 @@ fn test_move_to_display_appends_when_join_column_fails() {
 }
 
 /// A window's width is kept as a share of its own display, not of the one
-/// with focus: 960 wide on the 1920 monitor is half, though the laptop has
-/// focus.
+/// with focus: 400 wide on the 1920 monitor is 400/1920 of it, though the
+/// laptop has focus.
 #[test]
 fn test_a_window_keeps_its_share_of_its_own_display() {
     let mut harness = TestHarness::new();
@@ -3690,20 +3692,12 @@ fn test_a_window_keeps_its_share_of_its_own_display() {
         Event::MenuOpened { window_id: 200 },
     ];
     harness
-        .on_iteration(1, |world, _state| {
-            let entity = crate::tests::harness::find_window_entity(100, world);
-            let mut bounds = world.get_mut::<crate::ecs::Bounds>(entity).expect("bounds");
-            bounds.0.x = EXT_DISPLAY_WIDTH / 2;
-        })
         .on_iteration(2, |world, _state| {
-            let entity = crate::tests::harness::find_window_entity(100, world);
-            let ratio = world
-                .get::<crate::ecs::WidthRatio>(entity)
-                .expect("ratio")
-                .0;
+            let ratio = width_share(100, world);
+            let expected = f64::from(TEST_WINDOW_WIDTH) / f64::from(EXT_DISPLAY_WIDTH);
             assert!(
-                (ratio - 0.5).abs() < 0.01,
-                "half the monitor's width is a share of 0.5, not {ratio}"
+                (ratio - expected).abs() < 0.001,
+                "400 of the monitor's 1920 is a share of {expected}, not {ratio}"
             );
         })
         .run(commands);
@@ -5707,4 +5701,100 @@ fn menubar_hidden_changed_reflows_tiled_windows() {
         restored_frame.height(),
         TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT
     );
+}
+
+/// The share an unplugged display's windows keep is the one they were given,
+/// not that of the width an app with a larger least width shows.
+#[test]
+fn test_hotplug_keeps_the_share_not_the_width_an_app_shows() {
+    let mut harness = TestHarness::new()
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(1)
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |_| {})
+        .with_workspace_window(101, EXT_WORKSPACE_ID, |_| {});
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_millis(500));
+
+    let source_width = crate::util::round_px(0.6 * f64::from(EXT_DISPLAY_WIDTH));
+    for id in [100, 101] {
+        let world = harness.world();
+        let entity = find_window_entity(id, world);
+        world
+            .get_mut::<crate::ecs::Bounds>(entity)
+            .expect("bounds")
+            .0
+            .x = source_width;
+        world.entity_mut(entity).insert(crate::ecs::WidthRatio(0.3));
+    }
+    harness.advance(Duration::from_millis(500));
+
+    harness.mock_state.remove_display(EXT_DISPLAY_ID);
+    for id in [100, 101] {
+        harness
+            .mock_state
+            .update_window(id, |w| w.workspace_id = TEST_WORKSPACE_ID);
+    }
+    harness.world().write_message(Event::SpaceDestroyed {
+        space_id: EXT_WORKSPACE_ID,
+    });
+    harness.world().write_message(Event::DisplayRemoved {
+        display_id: EXT_DISPLAY_ID,
+    });
+    harness.advance(Duration::from_secs(3));
+
+    for id in [100, 101] {
+        let width = harness.mock_state.create_window(id).frame().width();
+        assert_eq!(
+            width,
+            crate::util::round_px(0.3 * f64::from(TEST_DISPLAY_WIDTH)),
+            "window {id} should keep its 0.3 width share on hotplug, not the app's wider shown size"
+        );
+    }
+}
+
+/// Toggling a left Dock keeps every tiled window's share of the viewport, not
+/// only a maximized window's.
+#[test]
+fn left_dock_toggle_keeps_a_half_width_windows_share() {
+    use crate::manager::DockFrame;
+
+    const LEFT_DOCK_LIST_MAX_X: i32 = 84; // DockFrame inset = 4 -> DockPosition::Left(80)
+    const LEFT_DOCK: i32 = 80;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness
+        .mock_state
+        .os_set_dock_frame(Some(DockFrame::Shown(IRect::new(
+            10,
+            200,
+            LEFT_DOCK_LIST_MAX_X,
+            600,
+        ))));
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::SetWidth(0.5)),
+        },
+    ]);
+    harness.advance(Duration::from_millis(500));
+
+    for (dock_frame, viewport) in [
+        (DockFrame::AutoHidden, TEST_DISPLAY_WIDTH),
+        (
+            DockFrame::Shown(IRect::new(10, 200, LEFT_DOCK_LIST_MAX_X, 600)),
+            TEST_DISPLAY_WIDTH - LEFT_DOCK,
+        ),
+    ] {
+        harness.mock_state.os_set_dock_frame(Some(dock_frame));
+        harness
+            .world()
+            .write_message(Event::ScreenParametersChanged);
+        harness.advance(Duration::from_millis(500));
+        let width = harness.mock_state.create_window(0).frame().width();
+        assert_eq!(width, viewport / 2, "half of a {viewport} px viewport");
+    }
 }

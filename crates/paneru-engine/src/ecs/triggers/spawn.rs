@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::ecs::display::size_for_arrival;
 use crate::ecs::display_rules::RuleScope;
 use crate::ecs::layout::LayoutStrip;
-use crate::ecs::params::{ActiveDisplay, WindowCtx, Windows};
+use crate::ecs::params::{WindowCtx, Windows};
 use crate::ecs::state::PaneruState;
 use crate::ecs::tile_overrides::TileOverrides;
 use crate::ecs::{
@@ -210,21 +210,52 @@ pub(in crate::ecs) fn spawn_window_trigger(
     }
 }
 
+/// The padded viewport width of the display showing most of `frame`.
+fn viewport_width_under(
+    frame: IRect,
+    displays: &Query<(&Display, Option<&DockPosition>, Has<ActiveDisplayMarker>)>,
+    config: &Config,
+) -> Option<i32> {
+    displays
+        .iter()
+        .map(|(display, dock, _)| {
+            let shown = frame.intersect(display.bounds()).size();
+            (i64::from(shown.x) * i64::from(shown.y), display, dock)
+        })
+        .filter(|(area, ..)| *area > 0)
+        .max_by_key(|(area, ..)| *area)
+        .map(|(_, display, dock)| display.actual_display_bounds(dock, config).width())
+}
+
 pub(in crate::ecs) fn apply_window_defaults(
     mut windows: WindowDefaultsQueries,
     apps: Query<(Entity, &Application)>,
-    active_display: ActiveDisplay,
+    displays: Query<(&Display, Option<&DockPosition>, Has<ActiveDisplayMarker>)>,
     config: Res<Config>,
     initializing: Option<Res<Initializing>>,
     overrides: Res<TileOverrides>,
     mut commands: Commands,
 ) {
-    let tiling_width = f64::from(active_display.actual_bounds(&config).width());
-    let focused_ratio = (tiling_width > 0.0).then_some(()).and_then(|()| {
+    let Some(active_viewport) = displays
+        .iter()
+        .find_map(|(display, dock, active)| {
+            active.then(|| display.actual_display_bounds(dock, &config))
+        })
+        .or_else(|| {
+            displays
+                .iter()
+                .next()
+                .map(|(display, dock, _)| display.actual_display_bounds(dock, &config))
+        })
+    else {
+        return;
+    };
+    let active_width = f64::from(active_viewport.width());
+    let focused_ratio = (active_width > 0.0).then_some(()).and_then(|()| {
         let focused = windows.p1();
         let (bounds, resize) = focused.single().ok()?;
         let width = resize.map_or(bounds.0.x, |marker| marker.0.x);
-        Some(f64::from(width) / tiling_width)
+        Some(f64::from(width) / active_width)
     });
     for (entity, ref mut window, mut position, mut bounds, mut width_ratio, child) in windows.p0() {
         let Ok((_, app)) = apps.get(child.parent()) else {
@@ -243,7 +274,7 @@ pub(in crate::ecs) fn apply_window_defaults(
                 && properties.floating()
                 && let Some((rx, ry, rw, rh)) = properties.grid_ratios()
             {
-                let bounds = active_display.actual_bounds(&config);
+                let bounds = active_viewport;
                 let x = bounds.min.x + round_px(f64::from(bounds.width()) * rx);
                 let y = bounds.min.y + round_px(f64::from(bounds.height()) * ry);
                 let w = round_px(f64::from(bounds.width()) * rw);
@@ -256,34 +287,37 @@ pub(in crate::ecs) fn apply_window_defaults(
         let (hpadding, vpadding) = clamped_window_padding(&properties);
         window.set_padding(WindowPadding::Vertical(vpadding));
         window.set_padding(WindowPadding::Horizontal(hpadding));
-        let display_width = f64::from(active_display.bounds().width());
         let frame = window.frame();
         position.0 = frame.min;
         bounds.bypass_change_detection().0 = frame.size();
-        width_ratio.0 = f64::from(frame.width()) / display_width;
+        // During init or background spawns the window's display needn't be the active one.
+        let viewport_width =
+            viewport_width_under(frame, &displays, &config).map_or(active_width, f64::from);
+        if viewport_width > 0.0 {
+            width_ratio.0 = f64::from(frame.width()) / viewport_width;
+        }
 
         // Apply configured width AFTER set_padding so it isn't overwritten.
-        // A rule's width is a share of the tiling area, as the preset widths
-        // are, while WidthRatio and commit_window_frame keep the display's raw
-        // bounds. (miri#464)
+        // A rule's width is a share of the display's padded viewport, as preset widths are.
         // Safe during init: this only resizes, it doesn't reposition, so a
         // window on an inactive display stays put.
         if let Some(width) = properties.width_ratio(focused_ratio) {
-            let new_width = round_px(tiling_width * width);
+            let new_width = round_px(viewport_width * width);
             if new_width > 0 {
                 let height = window.frame().height();
                 window.resize(Size::new(new_width, height));
                 // Re-read the actual OS size: the app may enforce a minimum width
-                // that differs from our request.
+                // that differs from our request. Keep the requested share in
+                // `WidthRatio` so moving displays doesn't lock in a clamped size.
                 if let Ok(frame) = window.update_frame() {
                     position.0 = frame.min;
                     bounds.bypass_change_detection().0 = frame.size();
-                    width_ratio.0 = f64::from(frame.width()) / display_width;
+                    width_ratio.0 = width;
                 } else {
                     // The app has not taken the resize yet: keep the requested
                     // width, and check the size it takes once the write lands.
                     bounds.bypass_change_detection().0 = Size::new(new_width, height);
-                    width_ratio.0 = f64::from(new_width) / display_width;
+                    width_ratio.0 = width;
                     commands
                         .entity(entity)
                         .try_insert(VerifyWindowSize::default());
@@ -572,16 +606,26 @@ pub(super) fn size_new_column(
         new_window_width = None;
     }
     let (display, dock) = spec.display;
+    let tiling_width = display.actual_display_bounds(dock, spec.config).width();
+    let configured_ratio = spec.target_rule_width.or(new_window_width);
+    let apply_ratio = (!rule_sets_width || spec.target_rule_width.is_some())
+        .then_some(configured_ratio)
+        .flatten();
     let width = starting_width(
         frame.width(),
-        display.actual_display_bounds(dock, spec.config).width(),
-        spec.target_rule_width.or(new_window_width),
+        tiling_width,
+        configured_ratio,
         rule_sets_width && spec.target_rule_width.is_none(),
     );
     if awaits_title_match && let Ok(mut entity_commands) = commands.get_entity(entity) {
         entity_commands.try_insert(AwaitsTitleMatch {
             width: width.unwrap_or(frame.width()),
         });
+    }
+    if let Some(ratio) = apply_ratio {
+        commands.set_width_share(entity, ratio.min(1.0));
+    } else if width.is_some() && tiling_width > 0 {
+        commands.set_width_share(entity, 1.0);
     }
     if let Some(width) = width {
         size_for_arrival(entity, Size::new(width, frame.height()), commands);

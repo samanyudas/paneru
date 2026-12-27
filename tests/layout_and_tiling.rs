@@ -18,4 +18,5 @@ mod tests {
     mod slide_ease;
     mod tabs;
     mod tiling;
+    mod width;
 }

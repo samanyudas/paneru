@@ -245,7 +245,10 @@ fn apply_column_width_resize(
         for &member in members {
             clear_native_resize_start(&mut ctx.commands, member);
             ctx.commands.set_oversized_width(member, oversized);
+            ctx.commands.set_width_share(member, next_ratio);
         }
+    } else if size.x > 0 && size.y > 0 {
+        ctx.commands.set_width_share(entity, next_ratio);
     }
     let anchor = width_anchor(
         restored
@@ -718,7 +721,8 @@ pub(super) fn balance_strip(
     let viewport_width = active_display.actual_bounds(&config).width();
     let allow_oversized =
         strip.maximized(focused_entity).is_none() && sizing.allows_oversized(focused_entity);
-    // A maximized window counts with the width it returns to.
+    // A maximized window counts with the width it returns to; a window mid-resize
+    // counts with the width it is heading for.
     let focused_width = match strip.maximized(focused_entity) {
         Some(before) => Some(
             before
@@ -726,17 +730,18 @@ pub(super) fn balance_strip(
                 .of_viewport(viewport_width)
                 .min(viewport_width),
         ),
-        None => sizing.windows.size(focused_entity).map(|s| {
+        None => sizing.windows.moving_frame(focused_entity).map(|frame| {
             if allow_oversized {
-                s.x
+                frame.width()
             } else {
-                s.x.min(viewport_width)
+                frame.width().min(viewport_width)
             }
         }),
     };
     let Some(focused_width) = focused_width else {
         return;
     };
+    let share = (viewport_width > 0).then(|| f64::from(focused_width) / f64::from(viewport_width));
 
     for column in strip.columns() {
         if matches!(column, Column::Fullscreen(_) | Column::Maximized(_)) {
@@ -751,6 +756,9 @@ pub(super) fn balance_strip(
             {
                 resize_and_clear_native(&mut commands, entity, size);
                 commands.set_oversized_width(entity, allow_oversized);
+            }
+            if let Some(share) = share {
+                commands.set_width_share(entity, share);
             }
         }
     }

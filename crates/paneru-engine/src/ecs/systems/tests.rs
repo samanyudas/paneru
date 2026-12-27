@@ -382,6 +382,7 @@ mod lua_frame_commit_tests {
         let mut harness = crate::tests::TestHarness::new().with_windows(1);
         harness.settle();
         let entity = crate::tests::find_window_entity(0, harness.world());
+        let initial_share = harness.world().get::<WidthRatio>(entity).unwrap().0;
         harness.world().entity_mut(entity).remove::<Position>();
         harness.world().get_mut::<Bounds>(entity).unwrap().0.x = 700;
         harness
@@ -390,9 +391,7 @@ mod lua_frame_commit_tests {
             .unwrap();
         assert_eq!(harness.mock_state.create_window(0).frame().width(), 700);
         assert!(
-            (harness.world().get::<WidthRatio>(entity).unwrap().0
-                - 700.0 / f64::from(crate::tests::TEST_DISPLAY_WIDTH))
-            .abs()
+            (harness.world().get::<WidthRatio>(entity).unwrap().0 - initial_share).abs()
                 < f64::EPSILON
         );
     }

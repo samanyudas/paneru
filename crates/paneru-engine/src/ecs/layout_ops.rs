@@ -157,8 +157,11 @@ impl LayoutBatch {
                             Size::new(width, viewport.height()),
                             commands,
                         );
-                        if explicit_set_width && ratio.is_some_and(|r| r > 1.0) {
-                            commands.set_oversized_width(member, true);
+                        if explicit_set_width && let Some(share) = ratio {
+                            commands.set_width_share(member, share);
+                            if share > 1.0 {
+                                commands.set_oversized_width(member, true);
+                            }
                         }
                     }
                     displays.native.placed(members, None, false);
@@ -576,6 +579,7 @@ fn apply_set_width(entity: Entity, ratio: f64, ctx: &mut OpContext) -> Result<()
             ctx.commands.resize_entity(member, size.with_x(width));
         }
         ctx.commands.set_oversized_width(member, oversized);
+        ctx.commands.set_width_share(member, ratio);
     }
     ctx.commands.reshuffle_around(entity);
     ctx.batch.notify_subscribers = true;
@@ -715,6 +719,12 @@ fn apply_stack(entity: Entity, onto: i32, tabs: bool, ctx: &mut OpContext) -> Re
     strip.insert_at(index + 1, entity);
     if strip.stack(entity, Side::West).is_err() {
         return Err("the layout refused the stack".into());
+    }
+    if let Ok(column) = strip.get(index)
+        && let Some(master) = column.top()
+        && let Some(share) = ctx.windows.width_ratio(master)
+    {
+        ctx.commands.set_width_share(entity, share);
     }
     if tabs != strip.is_tabbed_display(entity) {
         let active = ctx
@@ -970,7 +980,7 @@ fn place_column(
         ctx.batch.set_focus(plan.neighbour, false);
     }
     if plan.cross_display {
-        let ratio = plan
+        let fallback_ratio = plan
             .column_width
             .filter(|_| plan.source_bounds.width() > 0)
             .map(|width| f64::from(width) / f64::from(plan.source_bounds.width()));
@@ -980,7 +990,7 @@ fn place_column(
                 .entry(window)
                 .or_insert(InitialColumnWidth {
                     display: plan.source_display,
-                    ratio,
+                    ratio: ctx.windows.width_ratio(window).or(fallback_ratio),
                     explicit_set_width: false,
                 });
         }

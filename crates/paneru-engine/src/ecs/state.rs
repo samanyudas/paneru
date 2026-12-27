@@ -865,6 +865,10 @@ fn build_query_window_state(
         column_active: column.map(|_| active_in_columns.contains(&entity)),
         auto_floats: Some(auto_floats),
         manual_override: Some(manual_override),
+        width_share: strip
+            .contains(entity)
+            .then(|| params.windows.width_ratio(entity))
+            .flatten(),
     })
 }
 

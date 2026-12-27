@@ -92,6 +92,16 @@ impl ViewportShare {
     }
 
     #[must_use]
+    pub fn from_share(share: f64) -> Self {
+        Self(share)
+    }
+
+    #[must_use]
+    pub fn share(self) -> f64 {
+        self.0
+    }
+
+    #[must_use]
     pub fn of_viewport(self, viewport: i32) -> i32 {
         viewport_share_of_viewport(self.0, viewport)
     }
