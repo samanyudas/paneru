@@ -1111,7 +1111,8 @@ pub fn pump_events(
         animation_step.as_deref(),
         *timers.timeout,
         *timers.backlog,
-    );
+    )
+    .min(activity.pending_focus_timeout_ms().unwrap_or(u32::MAX));
     platform.pump_cocoa_event_loop(cocoa_wait_timeout_secs(
         wait_timeout_ms,
         *timers.last_trust_check,

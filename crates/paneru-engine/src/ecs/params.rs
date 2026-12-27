@@ -257,6 +257,7 @@ pub struct FrameActivity<'w, 's> {
     window_focus_questions: Query<'w, 's, (), With<crate::ecs::WindowFocusQuestion>>,
     shown_space: Option<Res<'w, crate::ecs::shown_space::ShownSpaceCheck>>,
     dim_state: Option<Res<'w, crate::ecs::focus::WindowDimState>>,
+    pending_same_app_focus: Option<Res<'w, crate::ecs::focus::PendingSameAppFocus>>,
     window_manager: Option<Res<'w, WindowManager>>,
 }
 
@@ -300,6 +301,17 @@ impl FrameActivity<'_, '_> {
                 .as_ref()
                 .is_some_and(|resize| !matches!(**resize, crate::ecs::drag::PointerResize::Idle))
             || self.awaits_an_app()
+    }
+
+    /// Maximum event-pump sleep (in ms) while waiting for the delayed second
+    /// half of a same-app `focus_without_raise` switch.
+    pub fn pending_focus_timeout_ms(&self) -> Option<u32> {
+        let pending = self.pending_same_app_focus.as_ref()?;
+        let now = self
+            .time
+            .as_ref()
+            .map_or(std::time::Duration::ZERO, |time| time.elapsed());
+        Some(pending.remaining_ms(now))
     }
 
     /// Whether a size check can go on. It waits while the screen is locked,

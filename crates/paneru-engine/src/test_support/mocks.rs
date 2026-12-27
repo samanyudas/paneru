@@ -318,6 +318,14 @@ struct MockBehaviorFlags {
     lags: bool,
 }
 
+/// Chronological trace entry of OS focus calls made on mocked windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MockFocusOp {
+    Deactivate(WinID),
+    FocusWithoutRaise { id: WinID, activate: bool },
+    FocusWithRaise(WinID),
+}
+
 /// The internal state of our "Virtual macOS".
 struct MockStateInner {
     apps: HashMap<Pid, MockAppData>,
@@ -347,7 +355,7 @@ struct MockStateInner {
     /// below, the lowest ID on top, so overlapping windows resolve the same
     /// way on every run.
     raised: Vec<WinID>,
-    focused_without_raise: Vec<(WinID, WinID)>,
+    focus_ops: Vec<MockFocusOp>,
     event_queue: VecDeque<Event>,
     /// Windows that are gone but which the app's AX window list still reports,
     /// modelling the lag real apps show right after a window closes.
@@ -795,7 +803,7 @@ impl MockState {
             posted_presses: Vec::new(),
             cancelled_presses: Vec::new(),
             raised: Vec::new(),
-            focused_without_raise: Vec::new(),
+            focus_ops: Vec::new(),
             event_queue: VecDeque::new(),
             stale_window_ids: HashMap::new(),
             unordered_windows: HashSet::new(),
@@ -837,10 +845,9 @@ impl MockState {
         std::mem::take(&mut self.inner.force_write().raised)
     }
 
-    /// `(target, currently_focused)` pairs passed to `focus_without_raise`
-    /// since this was last called, in order.
-    pub fn take_focused_without_raise(&self) -> Vec<(WinID, WinID)> {
-        std::mem::take(&mut self.inner.force_write().focused_without_raise)
+    /// Chronological trace of OS focus calls since this was last called.
+    pub fn take_focus_ops(&self) -> Vec<MockFocusOp> {
+        std::mem::take(&mut self.inner.force_write().focus_ops)
     }
 
     pub fn set_window_unordered(&self, window_id: WinID, unordered: bool) {
@@ -1922,6 +1929,10 @@ impl MockState {
         let w = writes.clone();
         let to = window.clone();
         mw.expect_focus_with_raise().returning(move |_psn| {
+            s.inner
+                .force_write()
+                .focus_ops
+                .push(MockFocusOp::FocusWithRaise(id));
             s.focus_window(id);
             if !s.inner.force_read().behavior.lags {
                 lock(&w).raise(queue, to());
@@ -2003,6 +2014,10 @@ impl MockState {
             self.expect_inline_writes(&mut mw, id, ax_generation);
             let s = self.clone();
             mw.expect_focus_with_raise().returning(move |_psn| {
+                s.inner
+                    .force_write()
+                    .focus_ops
+                    .push(MockFocusOp::FocusWithRaise(id));
                 if !s.inner.force_read().behavior.lags {
                     s.raise_window(id);
                 }
@@ -2278,12 +2293,20 @@ impl MockState {
         // window, which made `window_focused_trigger` discard events for the
         // window that had actually been focused.
         let s = self.clone();
+        mw.expect_deactivate_window().returning(move |_psn| {
+            s.inner
+                .force_write()
+                .focus_ops
+                .push(MockFocusOp::Deactivate(id));
+        });
+
+        let s = self.clone();
         mw.expect_focus_without_raise()
-            .returning(move |_psn, focused, _focused_psn| {
+            .returning(move |_psn, activate| {
                 s.inner
                     .force_write()
-                    .focused_without_raise
-                    .push((id, focused.id()));
+                    .focus_ops
+                    .push(MockFocusOp::FocusWithoutRaise { id, activate });
                 s.set_focused_window(id);
             });
         let s = self.clone();

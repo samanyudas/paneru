@@ -12,6 +12,7 @@ use bevy::ecs::message::{Message, MessageCursor, MessageReader, MessageWriter, M
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Added, Changed, Has, With, Without};
 use bevy::ecs::resource::Resource;
+use bevy::ecs::schedule::common_conditions::{on_message, resource_exists};
 use bevy::ecs::schedule::{IntoScheduleConfigs as _, SystemCondition as _};
 use bevy::ecs::system::{
     Commands, Local, NonSend, Populated, Query, Res, ResMut, Single, SystemParam,
@@ -46,13 +47,42 @@ use crate::ecs::{
 };
 use crate::events::Event;
 use crate::manager::{Application, Display, Window, WindowManager};
-use crate::platform::WinID;
-use crate::platform::WorkspaceId;
+use crate::platform::{ProcessSerialNumber, WinID, WorkspaceId};
 
 const REFRESH_WINDOW_CHECK_FREQ_MS: u64 = 1000;
 pub(crate) const VERIFY_FOCUS_TIMEOUT: Duration = Duration::from_millis(300);
 /// How long a busy application gets to answer the repeated focus request.
 const VERIFY_FOCUS_AGAIN_TIMEOUT: Duration = Duration::from_secs(1);
+/// Gap between deactivating the previous window and activating the next window
+/// of the same application without raising. Some apps misbehave if both
+/// `SkyLight` focus events arrive back-to-back.
+pub(crate) const SAME_APP_FOCUS_DELAY: Duration = Duration::from_millis(20);
+
+/// Pending second half of a same-app `focus_without_raise` switch.
+///
+/// Kept in ECS state so the 20 ms wait runs via `pump_events`'s timeout clamp
+/// instead of a background thread or main-thread sleep, keeping `CGEventTap`
+/// live and allowing clicks, app switches, desktop focus, or newer focus
+/// requests to cancel it.
+#[derive(Resource, Debug, Clone, Copy)]
+pub struct PendingSameAppFocus {
+    entity: Entity,
+    window_id: WinID,
+    from_window_id: WinID,
+    psn: ProcessSerialNumber,
+    due: Duration,
+}
+
+impl PendingSameAppFocus {
+    /// Milliseconds remaining until this activation is due (`0` once elapsed),
+    /// rounded up to at least `1` while any sub-millisecond remainder is left
+    /// so `pump_events` does not busy-spin.
+    #[must_use]
+    pub(crate) fn remaining_ms(&self, now: Duration) -> u32 {
+        let remaining = self.due.saturating_sub(now);
+        u32::try_from(remaining.as_micros().div_ceil(1000)).unwrap_or(u32::MAX)
+    }
+}
 /// How long a focus check waits, each time, for a busy application to say
 /// which window it focused, and how many times.
 const VERIFY_FOCUS_ANSWER_WAIT: Duration = Duration::from_millis(500);
@@ -409,6 +439,13 @@ impl Plugin for FocusEventsPlugin {
             Update,
             (
                 detect_focus_rejection.in_set(super::UpdateSet::Events),
+                cancel_pending_same_app_focus
+                    .in_set(super::UpdateSet::Events)
+                    .run_if(resource_exists::<PendingSameAppFocus>)
+                    .run_if(on_message::<Event>),
+                complete_pending_same_app_focus
+                    .in_set(super::UpdateSet::Focus)
+                    .run_if(resource_exists::<PendingSameAppFocus>),
                 fix_window_size_on_focus.in_set(super::UpdateSet::Focus),
                 autocenter_window_on_focus
                     .in_set(super::UpdateSet::Layout)
@@ -1751,19 +1788,26 @@ fn virtual_strip_activated(
     }
 }
 
+#[derive(SystemParam)]
+struct PendingFocusChecks<'w, 's> {
+    verifying: Query<'w, 's, Entity, With<VerifyFocus>>,
+    focus_questions: Query<'w, 's, Entity, With<WindowFocusQuestion>>,
+}
+
 fn focus_window_trigger(
     trigger: On<FocusWindow>,
     windows: Windows,
     apps: Query<&Application>,
-    verifying: Query<Entity, With<VerifyFocus>>,
-    focus_questions: Query<Entity, With<WindowFocusQuestion>>,
+    checks: PendingFocusChecks,
+    pending: Option<ResMut<PendingSameAppFocus>>,
+    time: Res<Time>,
     mut commands: Commands,
 ) {
     let FocusWindow { entity, raise } = *trigger.event();
-    cancel_other_verify_focus(entity, &verifying, &mut commands);
+    cancel_other_verify_focus(entity, &checks.verifying, &mut commands);
     // A newer focus request supersedes any deferred OS focus confirmation so
     // an older answer cannot pull FocusedMarker back before macOS reports it.
-    for question in focus_questions {
+    for question in checks.focus_questions {
         if let Ok(mut entity_commands) = commands.get_entity(question) {
             entity_commands.try_despawn();
         }
@@ -1775,13 +1819,94 @@ fn focus_window_trigger(
         return;
     };
     if raise {
+        if pending.is_some() {
+            commands.remove_resource::<PendingSameAppFocus>();
+        }
         window.focus_with_raise(psn);
     } else {
-        let (focused_window, focused_psn) = windows
-            .focused()
-            .and_then(|(w, e)| Some((w, windows.psn_of(e, &apps)?)))
-            .unwrap_or((window, psn));
-        window.focus_without_raise(psn, focused_window, focused_psn);
+        if let Some((focused_window, focused_entity)) = windows.focused()
+            && let Some(focused_psn) = windows.psn_of(focused_entity, &apps)
+            && focused_psn == psn
+            && focused_window.id() != window.id()
+        {
+            // If we already deactivated a window of this app and are still
+            // waiting out the delay, redirect the pending activation instead
+            // of posting a bogus deactivate for an unactivated intermediate
+            // window.
+            if let Some(mut pending) = pending.filter(|p| p.psn == psn) {
+                pending.entity = entity;
+                pending.window_id = window.id();
+            } else {
+                focused_window.deactivate_window(focused_psn);
+                commands.insert_resource(PendingSameAppFocus {
+                    entity,
+                    window_id: window.id(),
+                    from_window_id: focused_window.id(),
+                    psn,
+                    due: time.elapsed() + SAME_APP_FOCUS_DELAY,
+                });
+            }
+            return;
+        }
+        // Re-focusing the same target while its delayed activation is still
+        // pending keeps the remaining gap after deactivate.
+        if pending.as_ref().is_some_and(|p| p.entity == entity) {
+            return;
+        }
+        if pending.is_some() {
+            commands.remove_resource::<PendingSameAppFocus>();
+        }
+        window.focus_without_raise(psn, false);
+    }
+}
+
+fn cancel_pending_same_app_focus(
+    mut messages: MessageReader<Event>,
+    pending: Res<PendingSameAppFocus>,
+    windows: Windows,
+    apps: Query<&Application>,
+    mut commands: Commands,
+) {
+    let should_cancel = messages.read().any(|event| match event {
+        Event::MouseDown { .. } => true,
+        Event::ApplicationFrontSwitched { psn } => *psn != pending.psn,
+        Event::WindowDestroyed {
+            window_id,
+            source: crate::events::DestroySource::Accessibility { .. },
+        } => *window_id == pending.window_id,
+        Event::WindowFocused { window_id }
+            if *window_id != pending.from_window_id && *window_id != pending.window_id =>
+        {
+            windows
+                .find(*window_id)
+                .and_then(|(_, entity)| windows.psn_of(entity, &apps))
+                .is_some_and(|psn| psn == pending.psn)
+        }
+        _ => false,
+    });
+    if should_cancel {
+        debug!(
+            "cancelling pending same-app focus for window {}",
+            pending.window_id
+        );
+        commands.remove_resource::<PendingSameAppFocus>();
+    }
+}
+
+fn complete_pending_same_app_focus(
+    pending: Res<PendingSameAppFocus>,
+    time: Res<Time>,
+    windows: Windows,
+    mut commands: Commands,
+) {
+    if time.elapsed() < pending.due {
+        return;
+    }
+    commands.remove_resource::<PendingSameAppFocus>();
+    if let Some((window, _, unmanaged)) = windows.get_managed(pending.entity)
+        && !matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden))
+    {
+        window.focus_without_raise(pending.psn, true);
     }
 }
 
