@@ -218,17 +218,6 @@ pub trait WindowManagerApi: Send + Sync {
 #[derive(Deref, DerefMut, Resource)]
 pub struct WindowManager(pub Box<dyn WindowManagerApi>);
 
-impl WindowManager {
-    /// Returns `true` while the macOS session is locked or display/space
-    /// topology has not settled (no active displays, or a display with no
-    /// spaces yet). Checks the cheap session lock flag before querying display
-    /// spaces.
-    #[must_use]
-    pub fn screen_locked_or_displays_unsettled(&self) -> bool {
-        self.0.screen_locked() || self.0.displays_unsettled()
-    }
-}
-
 pub struct WindowManagerOS {
     main_cid: ConnID,
     event_sender: EventSender,

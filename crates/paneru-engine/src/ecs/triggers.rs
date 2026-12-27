@@ -83,9 +83,11 @@ type AwaitingWindow = (
 );
 
 /// Per-frame cache of `app.focused_window_id()` results already read in
-/// `UpdateSet::Events` (`front_switched_trigger`, `answer_front_switch`),
-/// drained by `window_focused_trigger` in `UpdateSet::Focus` of the same frame
-/// so app switches do not issue a second AX round-trip.
+/// `UpdateSet::Events` by same-frame `front_switched_trigger`, drained by
+/// `window_focused_trigger` in `UpdateSet::Focus` of the same frame so app
+/// switches do not issue a second AX round-trip. Deferred `answer_front_switch`
+/// answers are intentionally excluded because they sampled an earlier moment
+/// and could override a newer `WindowFocused` notification.
 #[derive(Resource, Default)]
 pub(crate) struct ConfirmedAppFocus(EntityHashMap<WinID>);
 
@@ -254,7 +256,6 @@ pub(super) struct AnswerFrontSwitchEnv<'w, 's> {
     windows: Windows<'w, 's>,
     window_manager: Res<'w, WindowManager>,
     config: GlobalState<'w>,
-    confirmed_focus: Option<ResMut<'w, ConfirmedAppFocus>>,
 }
 
 /// Reads the answers to [`FrontSwitchQuestion`]s, and focuses the window each
@@ -314,9 +315,6 @@ pub(super) fn answer_front_switch(
                 continue;
             }
         };
-        if let Some(confirmed) = env.confirmed_focus.as_mut() {
-            confirmed.record(question.app, focused_id);
-        }
         focus_front_window(
             focused_id,
             question.retry,
