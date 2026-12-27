@@ -15,8 +15,8 @@ use crate::{
     ecs::{
         ActiveWorkspaceMarker, AwaitingHandle, Bounds, DockPosition, FlashMessage, FocusedMarker,
         Initializing, LayoutPosition, NativeFullscreenMarker, PendingWidthSettlement, Position,
-        RepositionMarker, ResizeMarker, Scrolling, Unmanaged, VerifyWindowSize, WidthRatio,
-        layout::LayoutStrip,
+        RepositionMarker, ResizeMarker, Scrolling, Unmanaged, VerifyWindowPosition,
+        VerifyWindowSize, WidthRatio, layout::LayoutStrip,
     },
     manager::{Application, Display, Origin, Size, Window, WindowManager},
     platform::{ProcessSerialNumber, WinID},
@@ -154,14 +154,14 @@ pub struct ActiveDisplayMut<'w, 's> {
     display: Single<
         'w,
         's,
-        (&'static mut Display, Entity, Option<&'static DockPosition>),
+        (&'static Display, Entity, Option<&'static DockPosition>),
         With<ActiveDisplayMarker>,
     >,
 }
 
 impl ActiveDisplayMut<'_, '_> {
     pub fn display(&self) -> &Display {
-        &self.display.0
+        self.display.0
     }
 
     pub fn dock(&self) -> Option<&DockPosition> {
@@ -188,12 +188,58 @@ impl ActiveDisplayMut<'_, '_> {
     }
 }
 
-/// Work that needs prompt frames without another external event.
+/// Queries indicating layout geometry is actively changing on screen.
+///
+/// Kept separate from [`FrameActivity`] so `Send` systems (such as subscription
+/// broadcasting and `AwaitLayout`) can observe layout motion without pulling in
+/// unrelated OSD [`FlashMessage`]s or `NonSend` resources.
 #[derive(SystemParam)]
-pub struct FrameActivity<'w, 's> {
+pub struct LayoutMotion<'w, 's> {
     repositioning: Query<'w, 's, (), With<RepositionMarker>>,
     resizing: Query<'w, 's, (), With<ResizeMarker>>,
     scrolling: Query<'w, 's, (), With<Scrolling>>,
+    drag: Option<Res<'w, crate::ecs::drag::DragState>>,
+    slides: Query<'w, 's, (), With<crate::ecs::shared_edge::Slide>>,
+    covers: Query<'w, 's, (), With<crate::ecs::strip_cover::CoverSlide>>,
+    swipe_covers: Query<'w, 's, (), With<crate::ecs::strip_cover::CoverSwipe>>,
+    resize_covers: Query<'w, 's, (), With<crate::ecs::strip_cover::CoverMorph>>,
+}
+
+impl LayoutMotion<'_, '_> {
+    /// Returns `true` while any layout strip, window, or cover is animating or scrolling.
+    pub fn is_animating(&self) -> bool {
+        !self.repositioning.is_empty()
+            || !self.resizing.is_empty()
+            || !self.scrolling.is_empty()
+            || !self.slides.is_empty()
+            || !self.covers.is_empty()
+            || !self.swipe_covers.is_empty()
+            || !self.resize_covers.is_empty()
+    }
+
+    /// Returns `true` while window geometry is actively in motion, including
+    /// an in-progress manual window drag.
+    pub fn is_moving(&self) -> bool {
+        self.is_animating() || self.drag.as_ref().is_some_and(|drag| drag.is_dragging())
+    }
+}
+
+type VerifyingPositions<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    (
+        With<VerifyWindowPosition>,
+        Without<RepositionMarker>,
+        Without<Unmanaged>,
+    ),
+>;
+
+/// Work that needs prompt frames without another external event.
+#[derive(SystemParam)]
+pub struct FrameActivity<'w, 's> {
+    layout_motion: LayoutMotion<'w, 's>,
+    verifying_positions: VerifyingPositions<'w, 's>,
     flash_messages: Query<'w, 's, (), With<FlashMessage>>,
     awaiting_handles: Query<'w, 's, (), With<AwaitingHandle>>,
     size_checks: Query<'w, 's, (), With<VerifyWindowSize>>,
@@ -205,25 +251,30 @@ pub struct FrameActivity<'w, 's> {
     drag_edges: Query<'w, 's, (), With<crate::ecs::drag::EdgeHold>>,
     native_resizes: Query<'w, 's, &'static crate::ecs::drag::NativeResizeStart>,
     slice_press: Option<Res<'w, crate::ecs::slice_input::PendingPress>>,
-    slides: Query<'w, 's, (), With<crate::ecs::shared_edge::Slide>>,
-    covers: Query<'w, 's, (), With<crate::ecs::strip_cover::CoverSlide>>,
-    swipe_covers: Query<'w, 's, (), With<crate::ecs::strip_cover::CoverSwipe>>,
-    resize_covers: Query<'w, 's, (), With<crate::ecs::strip_cover::CoverMorph>>,
     frame_reads: Query<'w, 's, &'static crate::ecs::systems::DeferredFrameRead>,
     focus_checks: Query<'w, 's, &'static crate::ecs::VerifyFocus>,
     front_switches: Query<'w, 's, &'static crate::ecs::FrontSwitchQuestion>,
     window_focus_questions: Query<'w, 's, (), With<crate::ecs::WindowFocusQuestion>>,
     shown_space: Option<Res<'w, crate::ecs::shown_space::ShownSpaceCheck>>,
     dim_state: Option<Res<'w, crate::ecs::focus::WindowDimState>>,
+    pending_same_app_focus: Option<Res<'w, crate::ecs::focus::PendingSameAppFocus>>,
     window_manager: Option<Res<'w, WindowManager>>,
 }
 
 impl FrameActivity<'_, '_> {
+    /// Returns `true` while any window is still awaiting a post-refresh position check.
+    pub fn is_verifying(&self) -> bool {
+        !self.verifying_positions.is_empty()
+            && !self
+                .window_manager
+                .as_ref()
+                .is_some_and(|manager| manager.screen_locked())
+    }
+
     /// Returns `true` while drawing or handle recovery needs another frame.
     pub fn mid_frame(&self) -> bool {
-        !self.repositioning.is_empty()
-            || !self.resizing.is_empty()
-            || !self.scrolling.is_empty()
+        self.layout_motion.is_animating()
+            || self.is_verifying()
             || !self.flash_messages.is_empty()
             || !self.awaiting_handles.is_empty()
             || self.checks_a_size()
@@ -231,10 +282,6 @@ impl FrameActivity<'_, '_> {
             || !self.width_settlements.is_empty()
             || !self.drag_edges.is_empty()
             || self.slice_press.is_some()
-            || !self.slides.is_empty()
-            || !self.covers.is_empty()
-            || !self.swipe_covers.is_empty()
-            || !self.resize_covers.is_empty()
             || self
                 .shown_space
                 .as_ref()
@@ -254,6 +301,17 @@ impl FrameActivity<'_, '_> {
                 .as_ref()
                 .is_some_and(|resize| !matches!(**resize, crate::ecs::drag::PointerResize::Idle))
             || self.awaits_an_app()
+    }
+
+    /// Maximum event-pump sleep (in ms) while waiting for the delayed second
+    /// half of a same-app `focus_without_raise` switch.
+    pub fn pending_focus_timeout_ms(&self) -> Option<u32> {
+        let pending = self.pending_same_app_focus.as_ref()?;
+        let now = self
+            .time
+            .as_ref()
+            .map_or(std::time::Duration::ZERO, |time| time.elapsed());
+        Some(pending.remaining_ms(now))
     }
 
     /// Whether a size check can go on. It waits while the screen is locked,
@@ -341,6 +399,13 @@ impl Windows<'_, '_> {
         self.get_all(entity).map(|(window, _, _, _)| window)
     }
 
+    pub fn parent(&self, entity: Entity) -> Option<Entity> {
+        self.all
+            .get(entity)
+            .ok()
+            .map(|(_, _, child, _)| child.parent())
+    }
+
     pub fn find(&self, window_id: WinID) -> Option<(&Window, Entity)> {
         self.all
             .into_iter()
@@ -385,9 +450,21 @@ impl Windows<'_, '_> {
             .map(|(_, _, childof, _)| childof.parent())
     }
 
-    pub fn psn(&self, window_id: WinID, apps: &Query<&Application>) -> Option<ProcessSerialNumber> {
-        self.find_parent(window_id)
-            .and_then(|(_, _, parent)| apps.get(parent).ok())
+    pub fn floating_iter(&self) -> impl Iterator<Item = (&Window, Entity)> {
+        self.all
+            .iter()
+            .filter_map(|(window, entity, _, unmanaged)| {
+                matches!(unmanaged, Some(Unmanaged::Floating)).then_some((window, entity))
+            })
+    }
+
+    pub fn psn_of(
+        &self,
+        entity: Entity,
+        apps: &Query<&Application>,
+    ) -> Option<ProcessSerialNumber> {
+        self.parent(entity)
+            .and_then(|parent| apps.get(parent).ok())
             .map(|app| app.psn())
     }
 

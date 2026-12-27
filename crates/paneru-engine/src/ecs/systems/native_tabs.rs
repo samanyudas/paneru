@@ -11,8 +11,8 @@ use tracing::{debug, error, trace};
 use crate::config::Config;
 use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLIVER};
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, MissionControlActive, Position,
-    RepositionMarker, ResizeMarker, SpawnCommandsExt, SpawnWindowTrigger, Unmanaged,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, FocusedMarker, MissionControlActive,
+    Position, RepositionMarker, ResizeMarker, SpawnCommandsExt, SpawnWindowTrigger, Unmanaged,
 };
 use crate::events::Event;
 use crate::manager::{Application, Display, Origin, Size, Window, WindowManager};
@@ -264,9 +264,22 @@ pub fn regroup_stray_native_tabs(
     }
 }
 
+type TabCandidateWindows<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Window,
+        &'static Position,
+        &'static Bounds,
+        &'static ChildOf,
+        Has<FocusedMarker>,
+    ),
+>;
+
 pub fn detect_tabbed_windows(
     created: Populated<(Entity, &Position, &Bounds, &ChildOf), Added<Window>>,
-    windows: Query<(Entity, &Window, &Position, &Bounds, &ChildOf), With<Window>>,
+    windows: TabCandidateWindows,
     apps: Query<(Entity, &Application)>,
     mut workspaces: Query<(&mut LayoutStrip, Has<ActiveWorkspaceMarker>)>,
     window_manager: Res<WindowManager>,
@@ -281,6 +294,9 @@ pub fn detect_tabbed_windows(
         return;
     };
 
+    let mut on_screen: Option<Vec<WinID>> = None;
+    let mut ax_windows: EntityHashMap<Vec<WinID>> = EntityHashMap::default();
+
     for (entity, Position(position), Bounds(bounds), child) in created {
         let Ok((app_entity, app)) = apps.get(child.parent()) else {
             continue;
@@ -291,7 +307,7 @@ pub fn detect_tabbed_windows(
         let mut same_size = workspace_entities
             .iter()
             .filter_map(|e| windows.get(*e).ok())
-            .filter(|(leader, _, _, Bounds(leader_bounds), child)| {
+            .filter(|(leader, _, _, Bounds(leader_bounds), child, _)| {
                 *leader != entity
                     && child.parent() == app_entity
                     && leader_bounds.chebyshev_distance(*bounds) <= 1
@@ -301,39 +317,52 @@ pub fn detect_tabbed_windows(
             continue;
         }
 
-        let on_screen = window_manager.windows_on_screen().unwrap_or_default();
-        let ax_window_ids = app.ax_window_ids();
+        let on_screen =
+            on_screen.get_or_insert_with(|| window_manager.windows_on_screen().unwrap_or_default());
+        let ax_window_ids = ax_windows
+            .entry(app_entity)
+            .or_insert_with(|| app.ax_window_ids());
         // A leader the app has stopped showing is the tab this one replaced.
-        let hidden_leader = |leader_id| !app_shows_window(&ax_window_ids, &on_screen, leader_id);
+        let hidden_leader = |leader_id| !app_shows_window(ax_window_ids, on_screen, leader_id);
 
         // Now check whether any of these found windows have the same position?
         let tabbed = same_size
             .iter()
-            .find_map(|(leader, window, Position(leader_position), _, _)| {
-                // If the window has a positional match, it's tabbed! The hidden
-                // test belongs here rather than after the search: a group the
-                // app is already showing one member of would otherwise be
-                // picked and then rejected, hiding the sibling that matches.
-                (leader_position.chebyshev_distance(*position) <= 1 && hidden_leader(window.id()))
-                    .then_some((*leader, window.id()))
-            })
+            .find_map(
+                |(leader, window, Position(leader_position), _, _, leader_focused)| {
+                    // If the window has a positional match, it's tabbed! The hidden
+                    // test belongs here rather than after the search: a group the
+                    // app is already showing one member of would otherwise be
+                    // picked and then rejected, hiding the sibling that matches.
+                    (leader_position.chebyshev_distance(*position) <= 1
+                        && hidden_leader(window.id()))
+                    .then_some((*leader, window.id(), *leader_focused))
+                },
+            )
             .or_else(|| {
                 // Otherwise if no windows were found by position, sort all the windows by distance
                 // and then pick the one which is currently offscreen.
                 // This heuristic relaxes the position matching, because the window is bumped into view.
-                same_size.sort_by_key(|(_, _, Position(candidate_position), _, _)| {
+                same_size.sort_by_key(|(_, _, Position(candidate_position), _, _, _)| {
                     position.x.abs_diff(candidate_position.x)
                 });
                 same_size.into_iter().find_map(
-                    |(leader, window, Position(leader_position), Bounds(leader_bounds), _)| {
+                    |(
+                        leader,
+                        window,
+                        Position(leader_position),
+                        Bounds(leader_bounds),
+                        _,
+                        leader_focused,
+                    )| {
                         let offscreen = !display_bounds.contains(*leader_position)
                             || !display_bounds.contains(*leader_position + leader_bounds);
-                        offscreen.then_some((leader, window.id()))
+                        offscreen.then_some((leader, window.id(), leader_focused))
                     },
                 )
             });
 
-        if let Some((leader, leader_id)) = tabbed
+        if let Some((leader, leader_id, leader_focused)) = tabbed
             && hidden_leader(leader_id)
             && let Some((mut strip, _)) =
                 workspaces.iter_mut().find(|strip| strip.0.contains(leader))
@@ -344,8 +373,14 @@ pub fn detect_tabbed_windows(
                 .convert_to_tabs(leader, entity)
                 .inspect_err(|err| error!("Failed to convert to tabs: {err}"))
                 .is_ok()
+                && (leader_focused || app.is_frontmost())
+                && let Ok(mut entity_commands) = commands.get_entity(entity)
             {
-                commands.focus_entity(entity, false);
+                // The app already switched its native tab group from `leader`
+                // to `entity`. Mirror the focus in ECS without sending a raw
+                // SkyLight deactivate to the hidden sibling tab, which leaves
+                // native-tabbed apps like Ghostty thinking the tab lost focus.
+                entity_commands.try_insert(FocusedMarker);
             }
         }
     }

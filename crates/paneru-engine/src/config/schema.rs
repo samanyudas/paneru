@@ -26,17 +26,17 @@ pub(super) enum OneOrMore {
 }
 
 impl OneOrMore {
-    pub(super) fn all(&self) -> Vec<&Keybinding> {
+    pub(super) fn all(&self) -> &[Keybinding] {
         match self {
-            OneOrMore::Single(one) => vec![one],
-            OneOrMore::Multiple(many) => many.iter().collect::<Vec<_>>(),
+            OneOrMore::Single(one) => std::slice::from_ref(one),
+            OneOrMore::Multiple(many) => many.as_slice(),
         }
     }
 
-    fn all_mut(&mut self) -> Vec<&mut Keybinding> {
+    fn all_mut(&mut self) -> &mut [Keybinding] {
         match self {
-            OneOrMore::Single(one) => vec![one],
-            OneOrMore::Multiple(many) => many.iter_mut().collect::<Vec<_>>(),
+            OneOrMore::Single(one) => std::slice::from_mut(one),
+            OneOrMore::Multiple(many) => many.as_mut_slice(),
         }
     }
 

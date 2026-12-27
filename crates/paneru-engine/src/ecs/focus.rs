@@ -12,6 +12,7 @@ use bevy::ecs::message::{Message, MessageCursor, MessageReader, MessageWriter, M
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Added, Changed, Has, With, Without};
 use bevy::ecs::resource::Resource;
+use bevy::ecs::schedule::common_conditions::{on_message, resource_exists};
 use bevy::ecs::schedule::{IntoScheduleConfigs as _, SystemCondition as _};
 use bevy::ecs::system::{
     Commands, Local, NonSend, Populated, Query, Res, ResMut, Single, SystemParam,
@@ -29,12 +30,13 @@ use super::{
 };
 use crate::commands::visible_floating_entities;
 use crate::config::Config;
-use crate::ecs::display::FloatingLayer;
 use crate::ecs::drag::DragState;
 use crate::ecs::ease;
-use crate::ecs::layout::{Column, LayoutStrip, StackItem, clamp_origin_to_viewport};
+use crate::ecs::layout::{
+    Column, DisplayViewports, LayoutStrip, StackItem, clamp_origin_to_viewport,
+};
 use crate::ecs::maximize::FloatingMaximized;
-use crate::ecs::params::{ActiveDisplay, GlobalState, WindowCtx, Windows};
+use crate::ecs::params::{GlobalState, WindowCtx, Windows};
 use crate::ecs::scroll::{PageGestureState, PageInFlight};
 use crate::ecs::systems::AnimationStep;
 use crate::ecs::workspace::RestoreFocusMarker;
@@ -45,13 +47,42 @@ use crate::ecs::{
 };
 use crate::events::Event;
 use crate::manager::{Application, Display, Window, WindowManager};
-use crate::platform::WinID;
-use crate::platform::WorkspaceId;
+use crate::platform::{ProcessSerialNumber, WinID, WorkspaceId};
 
 const REFRESH_WINDOW_CHECK_FREQ_MS: u64 = 1000;
 pub(crate) const VERIFY_FOCUS_TIMEOUT: Duration = Duration::from_millis(300);
 /// How long a busy application gets to answer the repeated focus request.
 const VERIFY_FOCUS_AGAIN_TIMEOUT: Duration = Duration::from_secs(1);
+/// Gap between deactivating the previous window and activating the next window
+/// of the same application without raising. Some apps misbehave if both
+/// `SkyLight` focus events arrive back-to-back.
+pub(crate) const SAME_APP_FOCUS_DELAY: Duration = Duration::from_millis(20);
+
+/// Pending second half of a same-app `focus_without_raise` switch.
+///
+/// Kept in ECS state so the 20 ms wait runs via `pump_events`'s timeout clamp
+/// instead of a background thread or main-thread sleep, keeping `CGEventTap`
+/// live and allowing clicks, app switches, desktop focus, or newer focus
+/// requests to cancel it.
+#[derive(Resource, Debug, Clone, Copy)]
+pub struct PendingSameAppFocus {
+    entity: Entity,
+    window_id: WinID,
+    from_window_id: WinID,
+    psn: ProcessSerialNumber,
+    due: Duration,
+}
+
+impl PendingSameAppFocus {
+    /// Milliseconds remaining until this activation is due (`0` once elapsed),
+    /// rounded up to at least `1` while any sub-millisecond remainder is left
+    /// so `pump_events` does not busy-spin.
+    #[must_use]
+    pub(crate) fn remaining_ms(&self, now: Duration) -> u32 {
+        let remaining = self.due.saturating_sub(now);
+        u32::try_from(remaining.as_micros().div_ceil(1000)).unwrap_or(u32::MAX)
+    }
+}
 /// How long a focus check waits, each time, for a busy application to say
 /// which window it focused, and how many times.
 const VERIFY_FOCUS_ANSWER_WAIT: Duration = Duration::from_millis(500);
@@ -70,10 +101,22 @@ type MouseFocusStrips<'w, 's> = Query<
     ),
 >;
 
-#[derive(Default)]
 pub struct TierMemory {
     pub last_managed: Option<Entity>,
     pub last_floating: Option<Entity>,
+    /// Whether floating windows on this workspace sit above tiled ones in OS
+    /// z-order. Defaults to `true` (floats above tiles).
+    pub floating_front: bool,
+}
+
+impl Default for TierMemory {
+    fn default() -> Self {
+        Self {
+            last_managed: None,
+            last_floating: None,
+            floating_front: true,
+        }
+    }
 }
 
 /// Keyed by `WorkspaceId` so toggling on one Space can't reach a window last
@@ -289,6 +332,25 @@ impl FocusHistory {
             .and_then(|t| t.last_floating)
     }
 
+    pub fn floating_front(&self, workspace: WorkspaceId) -> bool {
+        self.by_workspace
+            .get(&workspace)
+            .is_none_or(|t| t.floating_front)
+    }
+
+    pub fn set_floating_front(&mut self, workspace: WorkspaceId, front: bool) {
+        self.by_workspace
+            .entry(workspace)
+            .or_default()
+            .floating_front = front;
+    }
+
+    pub fn toggle_floating_front(&mut self, workspace: WorkspaceId, desired: Option<bool>) -> bool {
+        let slot = self.by_workspace.entry(workspace).or_default();
+        slot.floating_front = desired.unwrap_or(!slot.floating_front);
+        slot.floating_front
+    }
+
     /// The window macOS last said has focus, if any.
     pub fn confirmed(&self) -> Option<Entity> {
         self.confirmed
@@ -377,6 +439,13 @@ impl Plugin for FocusEventsPlugin {
             Update,
             (
                 detect_focus_rejection.in_set(super::UpdateSet::Events),
+                cancel_pending_same_app_focus
+                    .in_set(super::UpdateSet::Events)
+                    .run_if(resource_exists::<PendingSameAppFocus>)
+                    .run_if(on_message::<Event>),
+                complete_pending_same_app_focus
+                    .in_set(super::UpdateSet::Focus)
+                    .run_if(resource_exists::<PendingSameAppFocus>),
                 fix_window_size_on_focus.in_set(super::UpdateSet::Focus),
                 autocenter_window_on_focus
                     .in_set(super::UpdateSet::Layout)
@@ -428,6 +497,7 @@ impl Plugin for FocusEventsPlugin {
             .add_observer(virtual_strip_activated)
             .add_observer(stray_focus_observer)
             .add_observer(focus_window_trigger)
+            .add_observer(promote_floating_layer_trigger)
             .add_observer(raise_window_trigger);
     }
 }
@@ -593,6 +663,11 @@ pub(super) struct FocusWindow {
     pub entity: Entity,
     pub raise: bool,
 }
+
+/// Marks a workspace's floating layer as in front after a floating window is
+/// deliberately raised (click, Cmd-Tab, `focus unmanaged`, `raise floating`).
+#[derive(BevyEvent)]
+pub(crate) struct PromoteFloatingLayer(pub(crate) Option<WorkspaceId>);
 
 /// Protects command focus until its pending layout has queued movement targets.
 #[derive(Component)]
@@ -1713,19 +1788,26 @@ fn virtual_strip_activated(
     }
 }
 
+#[derive(SystemParam)]
+struct PendingFocusChecks<'w, 's> {
+    verifying: Query<'w, 's, Entity, With<VerifyFocus>>,
+    focus_questions: Query<'w, 's, Entity, With<WindowFocusQuestion>>,
+}
+
 fn focus_window_trigger(
     trigger: On<FocusWindow>,
     windows: Windows,
     apps: Query<&Application>,
-    verifying: Query<Entity, With<VerifyFocus>>,
-    focus_questions: Query<Entity, With<WindowFocusQuestion>>,
+    checks: PendingFocusChecks,
+    pending: Option<ResMut<PendingSameAppFocus>>,
+    time: Res<Time>,
     mut commands: Commands,
 ) {
     let FocusWindow { entity, raise } = *trigger.event();
-    cancel_other_verify_focus(entity, &verifying, &mut commands);
+    cancel_other_verify_focus(entity, &checks.verifying, &mut commands);
     // A newer focus request supersedes any deferred OS focus confirmation so
     // an older answer cannot pull FocusedMarker back before macOS reports it.
-    for question in focus_questions {
+    for question in checks.focus_questions {
         if let Ok(mut entity_commands) = commands.get_entity(question) {
             entity_commands.try_despawn();
         }
@@ -1733,76 +1815,195 @@ fn focus_window_trigger(
     let Some(window) = windows.get(entity) else {
         return;
     };
-    let Some(psn) = windows.psn(window.id(), &apps) else {
+    let Some(psn) = windows.psn_of(entity, &apps) else {
         return;
     };
-    if !raise
-        && let Some((focused_window, _)) = windows.focused()
-        && let Some(focused_psn) = windows.psn(focused_window.id(), &apps)
-    {
-        window.focus_without_raise(psn, focused_window, focused_psn);
-    } else {
+    if raise {
+        if pending.is_some() {
+            commands.remove_resource::<PendingSameAppFocus>();
+        }
         window.focus_with_raise(psn);
+    } else {
+        if let Some((focused_window, focused_entity)) = windows.focused()
+            && let Some(focused_psn) = windows.psn_of(focused_entity, &apps)
+            && focused_psn == psn
+            && focused_window.id() != window.id()
+        {
+            // If we already deactivated a window of this app and are still
+            // waiting out the delay, redirect the pending activation instead
+            // of posting a bogus deactivate for an unactivated intermediate
+            // window.
+            if let Some(mut pending) = pending.filter(|p| p.psn == psn) {
+                pending.entity = entity;
+                pending.window_id = window.id();
+            } else {
+                focused_window.deactivate_window(focused_psn);
+                commands.insert_resource(PendingSameAppFocus {
+                    entity,
+                    window_id: window.id(),
+                    from_window_id: focused_window.id(),
+                    psn,
+                    due: time.elapsed() + SAME_APP_FOCUS_DELAY,
+                });
+            }
+            return;
+        }
+        // Re-focusing the same target while its delayed activation is still
+        // pending keeps the remaining gap after deactivate.
+        if pending.as_ref().is_some_and(|p| p.entity == entity) {
+            return;
+        }
+        if pending.is_some() {
+            commands.remove_resource::<PendingSameAppFocus>();
+        }
+        window.focus_without_raise(psn, false);
     }
 }
 
+fn cancel_pending_same_app_focus(
+    mut messages: MessageReader<Event>,
+    pending: Res<PendingSameAppFocus>,
+    windows: Windows,
+    apps: Query<&Application>,
+    mut commands: Commands,
+) {
+    let should_cancel = messages.read().any(|event| match event {
+        Event::MouseDown { .. } => true,
+        Event::ApplicationFrontSwitched { psn } => *psn != pending.psn,
+        Event::WindowDestroyed {
+            window_id,
+            source: crate::events::DestroySource::Accessibility { .. },
+        } => *window_id == pending.window_id,
+        Event::WindowFocused { window_id }
+            if *window_id != pending.from_window_id && *window_id != pending.window_id =>
+        {
+            windows
+                .find(*window_id)
+                .and_then(|(_, entity)| windows.psn_of(entity, &apps))
+                .is_some_and(|psn| psn == pending.psn)
+        }
+        _ => false,
+    });
+    if should_cancel {
+        debug!(
+            "cancelling pending same-app focus for window {}",
+            pending.window_id
+        );
+        commands.remove_resource::<PendingSameAppFocus>();
+    }
+}
+
+fn complete_pending_same_app_focus(
+    pending: Res<PendingSameAppFocus>,
+    time: Res<Time>,
+    windows: Windows,
+    mut commands: Commands,
+) {
+    if time.elapsed() < pending.due {
+        return;
+    }
+    commands.remove_resource::<PendingSameAppFocus>();
+    if let Some((window, _, unmanaged)) = windows.get_managed(pending.entity)
+        && !matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden))
+    {
+        window.focus_without_raise(pending.psn, true);
+    }
+}
+
+fn promote_floating_layer_trigger(
+    trigger: On<PromoteFloatingLayer>,
+    active_strip: Query<&LayoutStrip, With<ActiveWorkspaceMarker>>,
+    mut focus_history: ResMut<FocusHistory>,
+) {
+    let Some(workspace_id) = trigger
+        .event()
+        .0
+        .or_else(|| active_strip.single().ok().map(LayoutStrip::id))
+    else {
+        return;
+    };
+    if !focus_history.floating_front(workspace_id) {
+        focus_history.set_floating_front(workspace_id, true);
+    }
+}
+
+type ActiveStripPlacement<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static LayoutStrip,
+        &'static Position,
+        Option<&'static RepositionMarker>,
+        &'static ChildOf,
+    ),
+    With<ActiveWorkspaceMarker>,
+>;
+
 fn raise_window_trigger(
     trigger: On<RaiseWindow>,
-    windows: Query<(Entity, &Window, &Position, &Bounds)>,
-    all_windows: Windows,
-    floating_layers: Query<&FloatingLayer>,
+    windows: Windows,
+    active_strip: ActiveStripPlacement,
+    displays: DisplayViewports,
+    focus_history: Res<FocusHistory>,
     window_manager: Res<WindowManager>,
-    active_display: ActiveDisplay,
     config: Res<Config>,
 ) {
     let RaiseWindow { entity, with_strip } = *trigger.event();
 
-    let Ok((focus, window, _, _)) = windows.get(entity) else {
+    let Some(window) = windows.get(entity) else {
         return;
     };
 
-    if with_strip {
-        let viewport = active_display.actual_bounds(&config);
-        let strip = active_display.active_strip();
-        strip
-            .window_iter()
-            .filter_map(|entity| {
-                if entity == focus {
-                    None
-                } else {
-                    windows.get(entity).ok()
-                }
-            })
-            .filter(|(_, _, origin, size)| {
-                let frame = IRect::from_corners(origin.0, origin.0 + size.0);
-                viewport.intersect(frame).width() > 50
-            })
-            .for_each(|(_, window, _, _)| {
-                window.raise_without_focus();
-            });
+    if with_strip
+        && let Ok((strip, strip_position, strip_reposition, child)) = active_strip.single()
+    {
+        let strip_target = strip_reposition.map_or(strip_position.0, |target| target.0);
+        if let Ok((display, dock)) = displays.get(child.parent()) {
+            let display_bounds = display.bounds();
+            let viewport = display.actual_display_bounds(dock, &config);
 
-        // Raising the strip buried the floats, which a workspace switch would
-        // otherwise leave behind every tile. They go back over the other
-        // tiles, still under the focused window, unless the workspace has
-        // sent them behind on purpose.
-        let workspace_id = strip.id();
-        let floats_in_front = floating_layers
-            .iter()
-            .find(|layer| layer.workspace_id == workspace_id)
-            .is_none_or(|layer| layer.front);
-        if floats_in_front {
-            visible_floating_entities(
-                &all_windows,
-                &window_manager,
-                workspace_id,
-                active_display.bounds(),
-            )
-            .into_iter()
-            .filter(|&entity| entity != focus && !strip.contains(entity))
-            .filter_map(|entity| windows.get(entity).ok())
-            .for_each(|(_, window, _, _)| {
-                window.raise_without_focus();
-            });
+            // Project each visible strip window's frame from `strip_target + LayoutPosition`
+            // so sibling raises stay accurate during animations, and skip parked members of
+            // full-height/tabbed stacks so only each column's active tab is raised.
+            for column in strip.columns() {
+                let members: Vec<Entity> = if strip.column_is_full_height_stack(column, &config) {
+                    focus_history.last_focused_in(column).into_iter().collect()
+                } else {
+                    column.window_iter().collect()
+                };
+                for member in members {
+                    if member == entity {
+                        continue;
+                    }
+                    let Some(win) = windows.get(member) else {
+                        continue;
+                    };
+                    let Some(layout_pos) = windows.layout_position(member) else {
+                        continue;
+                    };
+                    let Some(size) = windows.moving_frame(member).map(|frame| frame.size()) else {
+                        continue;
+                    };
+                    let origin = strip_target + layout_pos.0;
+                    let frame = IRect::from_corners(origin, origin + size);
+                    if viewport.intersect(frame).width() > 50 {
+                        win.raise_without_focus();
+                    }
+                }
+            }
+
+            // Raising the strip buried the floats, which a workspace switch would
+            // otherwise leave behind every tile. They go back over the other
+            // tiles, still under the focused window, unless the workspace has
+            // sent them behind on purpose.
+            let workspace_id = strip.id();
+            if focus_history.floating_front(workspace_id) {
+                visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds)
+                    .into_iter()
+                    .filter(|&float| float != entity && !strip.contains(float))
+                    .filter_map(|float| windows.get(float))
+                    .for_each(|float| float.raise_without_focus());
+            }
         }
     }
 

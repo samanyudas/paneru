@@ -10,9 +10,11 @@ use crate::types::windowset::LayoutOp;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::{Message, MessageReader, MessageWriter};
+use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{Commands, Res, ResMut, SystemParam};
 use bevy::math::IRect;
 use bevy::platform::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
 use crate::commands::{Command, Operation, Side};
@@ -24,7 +26,7 @@ use crate::ecs::layout::{
 };
 use crate::ecs::maximize::restore_tiled;
 use crate::ecs::native_membership::NativeMembership;
-use crate::ecs::params::Windows;
+use crate::ecs::params::{LayoutMotion, Windows};
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
     FocusedMarker, PendingWidthSettlement, RepositionMarker, ReshuffleAroundMarker, ResizeMarker,
@@ -155,8 +157,11 @@ impl LayoutBatch {
                             Size::new(width, viewport.height()),
                             commands,
                         );
-                        if explicit_set_width && ratio.is_some_and(|r| r > 1.0) {
-                            commands.set_oversized_width(member, true);
+                        if explicit_set_width && let Some(share) = ratio {
+                            commands.set_width_share(member, share);
+                            if share > 1.0 {
+                                commands.set_oversized_width(member, true);
+                            }
                         }
                     }
                     displays.native.placed(members, None, false);
@@ -170,6 +175,70 @@ impl LayoutBatch {
 /// subscriber check in `PostUpdate` after the layout systems run.
 #[derive(Message)]
 pub struct LayoutOpsProcessed;
+
+const LAYOUT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct LayoutWaiter {
+    reply: Reply,
+    deadline: Instant,
+    first_tick: bool,
+}
+
+/// Explicit waiters for a still layout, separate from operation replies.
+#[derive(Default, Resource)]
+pub struct LayoutWaiters(Vec<LayoutWaiter>);
+
+impl LayoutWaiters {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn expire_for_test(&mut self) {
+        for waiter in &mut self.0 {
+            waiter.deadline = Instant::now();
+        }
+    }
+}
+
+pub(crate) fn answer_layout_waiters(
+    mut messages: MessageReader<Event>,
+    mut pending: ResMut<LayoutWaiters>,
+    motion: LayoutMotion,
+) {
+    let now = Instant::now();
+    pending
+        .0
+        .extend(messages.read().filter_map(|event| match event {
+            Event::AwaitLayout { respond_to } => Some(LayoutWaiter {
+                reply: respond_to.clone(),
+                deadline: now + LAYOUT_WAIT_TIMEOUT,
+                first_tick: true,
+            }),
+            _ => None,
+        }));
+    if pending.0.is_empty() {
+        return;
+    }
+    let moving = motion.is_animating();
+    pending.0.retain_mut(|waiter| {
+        // Drops in-process waiters whose receiver was already closed. Mach IPC
+        // callers stay bounded by `deadline` because `reader::answer` holds
+        // the receiver until a reply is sent and reports `PeerGone` on send.
+        if waiter.reply.is_closed() {
+            return false;
+        }
+        // Wait at least one full frame after arrival so follow-up commands
+        // emitted via `SendMessageTrigger` (e.g. focused `LayoutOp::SetWidth`,
+        // handled on the next frame's PreUpdate) insert their motion markers
+        // before settling.
+        if (std::mem::take(&mut waiter.first_tick) || moving) && now < waiter.deadline {
+            return true;
+        }
+        _ = waiter.reply.try_send(Response::LayoutWaitComplete);
+        false
+    });
+}
 
 #[derive(SystemParam)]
 pub(crate) struct LayoutOpsEnv<'w, 's> {
@@ -510,6 +579,7 @@ fn apply_set_width(entity: Entity, ratio: f64, ctx: &mut OpContext) -> Result<()
             ctx.commands.resize_entity(member, size.with_x(width));
         }
         ctx.commands.set_oversized_width(member, oversized);
+        ctx.commands.set_width_share(member, ratio);
     }
     ctx.commands.reshuffle_around(entity);
     ctx.batch.notify_subscribers = true;
@@ -649,6 +719,12 @@ fn apply_stack(entity: Entity, onto: i32, tabs: bool, ctx: &mut OpContext) -> Re
     strip.insert_at(index + 1, entity);
     if strip.stack(entity, Side::West).is_err() {
         return Err("the layout refused the stack".into());
+    }
+    if let Ok(column) = strip.get(index)
+        && let Some(master) = column.top()
+        && let Some(share) = ctx.windows.width_ratio(master)
+    {
+        ctx.commands.set_width_share(entity, share);
     }
     if tabs != strip.is_tabbed_display(entity) {
         let active = ctx
@@ -904,7 +980,7 @@ fn place_column(
         ctx.batch.set_focus(plan.neighbour, false);
     }
     if plan.cross_display {
-        let ratio = plan
+        let fallback_ratio = plan
             .column_width
             .filter(|_| plan.source_bounds.width() > 0)
             .map(|width| f64::from(width) / f64::from(plan.source_bounds.width()));
@@ -914,7 +990,7 @@ fn place_column(
                 .entry(window)
                 .or_insert(InitialColumnWidth {
                     display: plan.source_display,
-                    ratio,
+                    ratio: ctx.windows.width_ratio(window).or(fallback_ratio),
                     explicit_set_width: false,
                 });
         }

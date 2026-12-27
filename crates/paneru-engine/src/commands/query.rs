@@ -1,9 +1,10 @@
 use bevy::app::{App, PostUpdate, PreUpdate};
 use bevy::ecs::entity::Entity;
 use bevy::ecs::message::MessageReader;
-use bevy::ecs::query::{Added, Or, With};
+use bevy::ecs::query::Added;
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs;
+use bevy::ecs::schedule::common_conditions::on_message;
 use bevy::ecs::system::{Query, Res, ResMut};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -13,13 +14,12 @@ use tracing::warn;
 use super::{Command, Operation};
 
 use crate::ecs::layout_ops::LayoutOpsProcessed;
+use crate::ecs::params::LayoutMotion;
 use crate::ecs::state::{
     PaneruActiveState, PaneruQueryState, PaneruVirtualWorkspaceState, PaneruWindowState,
     QueryStateParams, StateEvent,
 };
-use crate::ecs::{
-    ActiveWorkspaceMarker, FocusedMarker, RepositionMarker, ResizeMarker, Scrolling, Unmanaged,
-};
+use crate::ecs::{ActiveWorkspaceMarker, FocusedMarker, Unmanaged};
 use crate::events::Event;
 use crate::platform::WinID;
 use crate::types::wire::{self, Response};
@@ -280,7 +280,9 @@ pub(super) fn register_query_commands(app: &mut App) {
     app.init_resource::<StateBroadcastCache>();
     app.add_systems(
         PreUpdate,
-        (state_subscribe_handler, state_query_handler).in_set(crate::ecs::PreUpdateSet::Dispatch),
+        (state_subscribe_handler, state_query_handler)
+            .run_if(on_message::<Event>)
+            .in_set(crate::ecs::PreUpdateSet::Dispatch),
     );
     app.add_systems(
         PostUpdate,
@@ -456,16 +458,13 @@ fn collect_state_broadcast_events_for_intent(
     outgoing
 }
 
-type ActiveMotion<'w, 's> =
-    Query<'w, 's, (), Or<(With<RepositionMarker>, With<ResizeMarker>, With<Scrolling>)>>;
-
 #[derive(bevy::ecs::system::SystemParam)]
 struct BroadcastEnv<'w, 's> {
     subscribers: ResMut<'w, StateSubscribers>,
     cache: ResMut<'w, StateBroadcastCache>,
     focused_changes: Query<'w, 's, Entity, Added<FocusedMarker>>,
     active_workspace_changes: Query<'w, 's, Entity, Added<ActiveWorkspaceMarker>>,
-    active_motion: ActiveMotion<'w, 's>,
+    motion: LayoutMotion<'w, 's>,
 }
 
 fn state_event_broadcast_handler(
@@ -498,7 +497,7 @@ fn state_event_broadcast_handler(
     };
     let mut intent = StateBroadcastIntent::from_events(events, signals);
     let now = Instant::now();
-    let moving = !env.active_motion.is_empty();
+    let moving = env.motion.is_moving();
     if apply_on_screen_motion_coalesce(&mut intent, &mut env.cache, moving, now) {
         return;
     }
@@ -520,7 +519,10 @@ fn state_event_broadcast_handler(
     );
 
     if intent.on_screen_changed {
-        env.cache.pending_on_screen_flush = false;
+        // Keep the post-settle flush armed when this broadcast ran mid-motion
+        // (e.g. due to a structural event or periodic 80 ms swipe sample), so
+        // subscribers still receive final settled coordinates once motion ends.
+        env.cache.pending_on_screen_flush = moving;
         if outgoing
             .iter()
             .any(|event| matches!(event, StateEvent::OnScreenChanged { .. }))
@@ -600,6 +602,7 @@ mod tests {
                 column_active: None,
                 auto_floats: None,
                 manual_override: None,
+                width_share: None,
             })
             .collect();
 
@@ -1252,6 +1255,116 @@ mod tests {
                 shift: false,
                 command: true,
             }
+        );
+    }
+
+    #[test]
+    fn geometry_broadcast_coalesces_within_window_and_flushes_on_settle() {
+        let now = Instant::now();
+        let mut cache = StateBroadcastCache {
+            last_on_screen_sent: Some(now),
+            ..Default::default()
+        };
+        let moved = [Event::WindowMoved { window_id: 1 }];
+
+        let mut intent =
+            StateBroadcastIntent::from_events(&moved, StateBroadcastSignals::default());
+        assert!(apply_on_screen_motion_coalesce(
+            &mut intent,
+            &mut cache,
+            true,
+            now + Duration::from_millis(16),
+        ));
+        assert!(cache.pending_on_screen_flush);
+
+        // Once motion settles (even inside the 80 ms window), the pending flush fires.
+        let mut settled = StateBroadcastIntent::from_events(&[], StateBroadcastSignals::default());
+        assert!(!apply_on_screen_motion_coalesce(
+            &mut settled,
+            &mut cache,
+            false,
+            now + Duration::from_millis(32),
+        ));
+        assert!(settled.on_screen_changed);
+    }
+
+    #[test]
+    fn test_geometry_broadcast_defers_during_reposition_and_flushes_despite_flash_message() {
+        use std::time::Duration;
+
+        use crate::config::Config;
+        use crate::ecs::{RepositionMarker, SpawnCommandsExt as _};
+        use crate::manager::{Origin, Window};
+        use crate::tests::TestHarness;
+
+        let config = Config::try_from("[options]\nanimation_speed = 3.0\n").unwrap();
+        let mut harness = TestHarness::new().with_config(config).with_windows(2);
+        harness.advance(Duration::from_millis(500));
+        let (_, rx) = attach_primed_subscriber(&mut harness);
+
+        // Seed `last_on_screen_sent` to now so the next mid-motion geometry
+        // event hits the 80 ms motion-coalescing window.
+        harness
+            .world()
+            .resource_mut::<StateBroadcastCache>()
+            .last_on_screen_sent = Some(Instant::now());
+
+        let entity = {
+            let mut query = harness.world().query::<(Entity, &Window)>();
+            query
+                .iter(harness.world())
+                .find(|(_, w)| w.id() == 0)
+                .map(|(e, _)| e)
+                .expect("window 0")
+        };
+
+        // Start a real animation (`RepositionMarker`) and echo `WindowMoved` mid-slide.
+        let target = Origin::new(100, 20);
+        harness
+            .world()
+            .entity_mut(entity)
+            .insert(RepositionMarker(target));
+        harness
+            .world()
+            .write_message(Event::WindowMoved { window_id: 0 });
+        harness.advance(Duration::from_millis(16));
+
+        assert!(
+            harness.world().get::<RepositionMarker>(entity).is_some(),
+            "animation should still be in flight after one 16 ms frame"
+        );
+        assert!(
+            harness
+                .world()
+                .resource::<StateBroadcastCache>()
+                .pending_on_screen_flush
+        );
+
+        // Show an unrelated OSD `FlashMessage` while the slide finishes naturally.
+        // Motion settling must flush `OnScreenChanged` despite the active OSD.
+        harness
+            .world()
+            .commands()
+            .flash_message("Workspace 1".to_owned(), 5.0);
+        harness.world().flush();
+        harness.advance(Duration::from_secs(2));
+
+        assert!(
+            harness.world().get::<RepositionMarker>(entity).is_none(),
+            "animation should have settled"
+        );
+        let delivered = drain_subscriber(&rx);
+        assert!(
+            delivered
+                .iter()
+                .any(|event| matches!(event, StateEvent::OnScreenChanged { .. })),
+            "deferred OnScreenChanged must flush on settle even with an active FlashMessage: {delivered:?}"
+        );
+        assert!(
+            !harness
+                .world()
+                .resource::<StateBroadcastCache>()
+                .pending_on_screen_flush
         );
     }
 }

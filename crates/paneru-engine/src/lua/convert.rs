@@ -294,12 +294,14 @@ impl TryFrom<&Event> for LuaEvent {
             // internal plumbing.
             E::ConfigRefresh(_)
             | E::ScreenParametersChanged
+            | E::ScreenUnlocked
             | E::ApplicationLaunched { .. }
             | E::ApplicationTerminated { .. }
             | E::ApplicationFrontSwitched { .. }
             | E::WindowCreated { .. }
             | E::WindowChangedUnnamed { .. }
             | E::Command { .. }
+            | E::AwaitLayout { .. }
             | E::StateQuery { .. }
             | E::Apply { .. }
             | E::WindowSetQuery { .. }

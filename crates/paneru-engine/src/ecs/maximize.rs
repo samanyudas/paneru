@@ -53,7 +53,7 @@ use crate::ecs::systems::window_frame_update;
 use crate::ecs::{
     Bounds, DockPosition, FocusedMarker, Position, PostUpdateSet, PreUpdateSet, ResizeMarker,
     SpawnCommandsExt as _, TopBarHeight, Unmanaged, UpdateSet, VerifyWindowSize, WidthAnchor,
-    WidthRun,
+    WidthRatio, WidthRun,
 };
 use crate::events::{Event, InputEvent, MouseButton};
 use crate::manager::{Display, Origin, Size, Window, WindowManager, origin_from};
@@ -386,6 +386,7 @@ type Toggles<'w, 's> = Query<
         &'static mut Window,
         &'static mut Position,
         &'static mut Bounds,
+        Option<&'static WidthRatio>,
         Option<&'static Unmanaged>,
         Option<&'static FloatingMaximized>,
         Option<&'static MaximizeRefused>,
@@ -405,7 +406,7 @@ fn toggle_maximize(
     mut commands: Commands,
 ) {
     let ToggleMaximize { entity, at } = *toggle;
-    let Ok((mut window, mut position, mut bounds, unmanaged, maximized, refused)) =
+    let Ok((mut window, mut position, mut bounds, width_ratio, unmanaged, maximized, refused)) =
         windows.get_mut(entity)
     else {
         return;
@@ -454,8 +455,7 @@ fn toggle_maximize(
         }
         let frame = IRect::from_corners(position.0, position.0 + bounds.0);
         toggle_tiled(
-            entity,
-            frame,
+            (entity, frame, width_ratio.map(|share| share.0)),
             strip_entity,
             &mut strip,
             (display.bounds(), viewport),
@@ -506,6 +506,7 @@ fn toggle_maximize(
 pub struct RestoredFrame {
     pub size: Size,
     pub anchor: WidthAnchor,
+    pub width_share: f64,
 }
 
 /// Ends maximize for tiled window `entity` of `strip`, whose viewport is
@@ -539,18 +540,19 @@ pub fn restore_tiled(
                 .try_insert(Bounds(size));
         }
         commands.set_oversized_width(member, false);
+        commands.set_width_share(member, restored.width.share());
     }
     Some(RestoredFrame {
         size,
         anchor: restored.anchor.in_viewport(viewport),
+        width_share: restored.width.share(),
     })
 }
 
 /// Maximizes tiled window `entity`, which shows `frame`, in `strip`, whose
 /// viewport is `viewport`, or restores it when it is maximized.
 fn toggle_tiled(
-    entity: Entity,
-    frame: IRect,
+    (entity, frame, width_ratio): (Entity, IRect, Option<f64>),
     strip_entity: Entity,
     strip: &mut LayoutStrip,
     (display_bounds, viewport): (IRect, IRect),
@@ -582,8 +584,16 @@ fn toggle_tiled(
             index.is_some_and(|index| index + 1 == strip.len()),
             config.auto_center_for(display_bounds),
         );
+        // A tiled window comes back to its share, not to the width an app that
+        // wouldn't go narrower shows.
+        let width_share = width_ratio
+            .filter(|share| share.is_finite() && *share > 0.0)
+            .map_or_else(
+                || ViewportShare::of(frame.width(), viewport.width()),
+                ViewportShare::from_share,
+            );
         let before = Before::new(
-            ViewportShare::of(frame.width(), viewport.width()),
+            width_share,
             ViewportShare::of(frame.height(), viewport.height()),
             anchor,
         );
@@ -597,6 +607,9 @@ fn toggle_tiled(
                 debug!("no maximize: {err}");
                 return;
             }
+        }
+        for &member in &members {
+            commands.set_width_share(member, 1.0);
         }
         // A native resize the window was settling would otherwise adopt the
         // window's old size into the column it left.

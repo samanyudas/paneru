@@ -2114,7 +2114,9 @@ fn test_repeated_display_transfer_preserves_width_ratio() {
     harness.advance(Duration::from_millis(60));
     assert_on_workspace!(harness.world(), 0, EXT_WORKSPACE_ID);
     harness.advance(Duration::from_millis(500));
-    assert_eq!(harness.mock_state.create_window(0).frame().width(), 711);
+    // Window 0 started at 710 px (1706 - 996) on EXT_DISPLAY; preserving its
+    // exact WidthRatio across the round-trip avoids the old 710 -> 568 -> 711 rounding drift.
+    assert_eq!(harness.mock_state.create_window(0).frame().width(), 710);
 }
 
 #[test]
@@ -3659,8 +3661,8 @@ fn test_move_to_display_appends_when_join_column_fails() {
 }
 
 /// A window's width is kept as a share of its own display, not of the one
-/// with focus: 960 wide on the 1920 monitor is half, though the laptop has
-/// focus.
+/// with focus: 400 wide on the 1920 monitor is 400/1920 of it, though the
+/// laptop has focus.
 #[test]
 fn test_a_window_keeps_its_share_of_its_own_display() {
     let mut harness = TestHarness::new();
@@ -3690,20 +3692,12 @@ fn test_a_window_keeps_its_share_of_its_own_display() {
         Event::MenuOpened { window_id: 200 },
     ];
     harness
-        .on_iteration(1, |world, _state| {
-            let entity = crate::tests::harness::find_window_entity(100, world);
-            let mut bounds = world.get_mut::<crate::ecs::Bounds>(entity).expect("bounds");
-            bounds.0.x = EXT_DISPLAY_WIDTH / 2;
-        })
         .on_iteration(2, |world, _state| {
-            let entity = crate::tests::harness::find_window_entity(100, world);
-            let ratio = world
-                .get::<crate::ecs::WidthRatio>(entity)
-                .expect("ratio")
-                .0;
+            let ratio = width_share(100, world);
+            let expected = f64::from(TEST_WINDOW_WIDTH) / f64::from(EXT_DISPLAY_WIDTH);
             assert!(
-                (ratio - 0.5).abs() < 0.01,
-                "half the monitor's width is a share of 0.5, not {ratio}"
+                (ratio - expected).abs() < 0.001,
+                "400 of the monitor's 1920 is a share of {expected}, not {ratio}"
             );
         })
         .run(commands);
@@ -5414,4 +5408,481 @@ fn test_cleanup_unordered_windows_skips_inactive_native_space_windows() {
         "dead floating window no longer on any Space must be reaped"
     );
     assert_on_workspace!(harness.world(), 20, inactive_space);
+}
+
+/// Moving a window to another display resizes it to the new display a moment
+/// later. A Center pressed before that resize must still leave the window
+/// centered once the resize lands. (#28 / 17d73444)
+#[test]
+fn test_center_right_after_next_display_survives_the_delayed_resize() {
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(8.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_workspace_window(0, TEST_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(0, 0, TEST_DISPLAY_WIDTH / 2, 700);
+        });
+    for id in [1, 2] {
+        harness = harness.with_workspace_window(id, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(0, -EXT_DISPLAY_HEIGHT, 800, -100);
+        });
+    }
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::ToNextDisplay(MoveFocus::Follow)),
+    });
+    harness.advance(Duration::from_millis(20));
+    harness
+        .mock_state
+        .update_window(0, |window| window.workspace_id = EXT_WORKSPACE_ID);
+    harness.mock_state.activate_display(EXT_DISPLAY_ID);
+    harness.advance(Duration::from_millis(60));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Center),
+    });
+    harness.advance(Duration::from_secs(3));
+
+    let width = EXT_DISPLAY_WIDTH / 2;
+    let left = (EXT_DISPLAY_WIDTH - width) / 2;
+    let frame = harness.mock_state.create_window(0).frame();
+    assert_eq!(
+        (frame.min.x, frame.max.x),
+        (left, left + width),
+        "the window must stay centered after the delayed resize, got {frame:?}"
+    );
+}
+
+/// Unlocking the screen reconciles displays and queues position verification
+/// that catches a window macOS drifted while the engine's cached frame stayed
+/// stale. (#18 / c7590aab)
+#[test]
+fn screen_unlocked_reconciles_displays_and_restores_drifted_window() {
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(Duration::from_secs(1));
+
+    let expected = harness.mock_state.create_window(0).frame();
+    let drifted = IRect::from_corners(
+        expected.min + Origin::new(180, 90),
+        expected.max + Origin::new(180, 90),
+    );
+    harness
+        .mock_state
+        .update_window(0, |window| window.frame = drifted);
+
+    harness.world().write_message(Event::ScreenUnlocked);
+    harness.advance(Duration::from_secs(2));
+
+    assert_eq!(
+        harness.mock_state.create_window(0).frame().min,
+        expected.min,
+        "ScreenUnlocked reconcile + VerifyWindowPosition must restore a drifted window"
+    );
+}
+
+/// Floating or minimizing a window clears any in-flight `VerifyWindowPosition`
+/// so verification never lingers on an unmanaged window. (#19 / 06bd39da)
+#[test]
+fn floating_and_minimizing_clear_verify_window_position() {
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(Duration::from_millis(500));
+
+    let e0 = find_window_entity(0, harness.world());
+    let e1 = find_window_entity(1, harness.world());
+    harness
+        .world()
+        .entity_mut(e0)
+        .insert(crate::ecs::VerifyWindowPosition::after_slide());
+    harness
+        .world()
+        .entity_mut(e1)
+        .insert(crate::ecs::VerifyWindowPosition::after_slide());
+
+    harness
+        .world()
+        .entity_mut(e0)
+        .insert(crate::ecs::Unmanaged::Floating);
+    harness
+        .world()
+        .entity_mut(e1)
+        .insert(crate::ecs::Unmanaged::Minimized);
+    harness.app.update();
+
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::VerifyWindowPosition>(e0)
+            .is_none(),
+        "floating a window must clear VerifyWindowPosition"
+    );
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::VerifyWindowPosition>(e1)
+            .is_none(),
+        "minimizing a window must clear VerifyWindowPosition"
+    );
+}
+
+/// Non-fullscreen strips spawned at startup, on `SpaceCreated`, and on hot-plugged
+/// `add_display` (with a left Dock!) must all land at the exact padded, dock-inset
+/// viewport origin without double-applying the Dock shift. (#31 / 54825a63)
+#[test]
+fn unfocused_startup_space_created_and_add_display_respect_padded_left_dock_without_double_shift() {
+    use crate::ecs::{DockPosition, Position};
+    use crate::manager::DockFrame;
+
+    const PAD_TOP: u16 = 6;
+    const PAD_LEFT: u16 = 14;
+    const LEFT_DOCK_LIST_MAX_X: i32 = 76; // DockFrame inset = 4 -> DockPosition::Left(72)
+    const LEFT_DOCK_WIDTH: i32 = 72;
+
+    let config: Config = (
+        MainOptions {
+            padding_top: Some(PAD_TOP),
+            padding_right: Some(8),
+            padding_bottom: Some(10),
+            padding_left: Some(PAD_LEFT),
+            ..MainOptions::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let mut harness = TestHarness::new().with_config(config).with_windows(1);
+    harness
+        .mock_state
+        .os_set_dock_frame(Some(DockFrame::Shown(IRect::new(
+            0,
+            0,
+            LEFT_DOCK_LIST_MAX_X,
+            TEST_DISPLAY_HEIGHT,
+        ))));
+    harness.advance(Duration::from_millis(500));
+
+    let strip_origin = |world: &mut World, space_id| {
+        world
+            .query::<(&LayoutStrip, &Position)>()
+            .iter(world)
+            .find_map(|(s, p)| (s.id() == space_id).then_some(p.0))
+            .expect("strip")
+    };
+
+    let expected_main_origin = Origin::new(
+        i32::from(PAD_LEFT) + LEFT_DOCK_WIDTH,
+        TEST_MENUBAR_HEIGHT + i32::from(PAD_TOP),
+    );
+    assert_eq!(
+        strip_origin(harness.world(), TEST_WORKSPACE_ID),
+        expected_main_origin,
+        "startup strip must sit at padded + left-dock origin"
+    );
+
+    // SpaceCreated on main display must also spawn inside padded + left-dock viewport.
+    let new_space = TEST_WORKSPACE_ID + 99;
+    harness.mock_state.add_display(
+        TEST_DISPLAY_ID,
+        IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
+        vec![TEST_WORKSPACE_ID, new_space],
+    );
+    harness.world().write_message(Event::SpaceCreated {
+        space_id: new_space,
+    });
+    harness.advance(Duration::from_millis(200));
+    assert_eq!(
+        strip_origin(harness.world(), new_space),
+        expected_main_origin,
+        "SpaceCreated strip must spawn inside padded + left-dock viewport"
+    );
+
+    // Hot-plug an external display whose Dock sits on its left edge and verify
+    // `add_display` + `SetDock` + `refresh_display_layout` lands at exact
+    // `viewport.min` with zero double-shift.
+    let ext_bounds = IRect::new(
+        TEST_DISPLAY_WIDTH,
+        0,
+        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+        EXT_DISPLAY_HEIGHT,
+    );
+    harness
+        .mock_state
+        .add_display(EXT_DISPLAY_ID, ext_bounds, vec![EXT_WORKSPACE_ID]);
+    harness
+        .mock_state
+        .os_set_dock_frame(Some(DockFrame::Shown(IRect::new(
+            ext_bounds.min.x,
+            ext_bounds.min.y,
+            ext_bounds.min.x + LEFT_DOCK_LIST_MAX_X,
+            ext_bounds.max.y,
+        ))));
+    harness.world().write_message(Event::DisplayAdded {
+        display_id: EXT_DISPLAY_ID,
+    });
+    harness.advance(Duration::from_secs(2));
+
+    let expected_ext_origin = Origin::new(
+        ext_bounds.min.x + i32::from(PAD_LEFT) + LEFT_DOCK_WIDTH,
+        ext_bounds.min.y + TEST_MENUBAR_HEIGHT + i32::from(PAD_TOP),
+    );
+    let ext_dock = {
+        let world = harness.world();
+        world
+            .query::<(&Display, Option<&DockPosition>)>()
+            .iter(world)
+            .find_map(|(d, dock)| (d.id() == EXT_DISPLAY_ID).then_some(dock.copied()))
+            .flatten()
+    };
+    assert_eq!(ext_dock, Some(DockPosition::Left(LEFT_DOCK_WIDTH)));
+    assert_eq!(
+        strip_origin(harness.world(), EXT_WORKSPACE_ID),
+        expected_ext_origin,
+        "hot-plugged display with left Dock must not double-shift its strip origin"
+    );
+}
+
+/// Toggling macOS menu bar auto-hide (`MenuBarHiddenChanged`) re-reads live
+/// system menu bar height and reflows tiled windows into the freed top band.
+/// (#55 / 39f95c85)
+#[test]
+fn menubar_hidden_changed_reflows_tiled_windows() {
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.advance(Duration::from_millis(500));
+
+    let initial_frame = harness.mock_state.create_window(0).frame();
+    assert_eq!(initial_frame.min.y, TEST_MENUBAR_HEIGHT);
+    assert_eq!(
+        initial_frame.height(),
+        TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT
+    );
+
+    // Hide the system menu bar (0 px).
+    harness
+        .mock_state
+        .os_set_display_menubar_height(TEST_DISPLAY_ID, 0);
+    harness.world().write_message(Event::MenuBarHiddenChanged {
+        msg: "hidden".to_owned(),
+    });
+    harness.advance(Duration::from_secs(1));
+
+    let hidden_frame = harness.mock_state.create_window(0).frame();
+    assert_eq!(
+        hidden_frame.min.y, 0,
+        "window must rise to y=0 when menu bar hides"
+    );
+    assert_eq!(
+        hidden_frame.height(),
+        TEST_DISPLAY_HEIGHT,
+        "window must grow to full display height when menu bar hides"
+    );
+
+    // Show the system menu bar again.
+    harness
+        .mock_state
+        .os_set_display_menubar_height(TEST_DISPLAY_ID, TEST_MENUBAR_HEIGHT);
+    harness.world().write_message(Event::MenuBarHiddenChanged {
+        msg: "shown".to_owned(),
+    });
+    harness.advance(Duration::from_secs(1));
+
+    let restored_frame = harness.mock_state.create_window(0).frame();
+    assert_eq!(restored_frame.min.y, TEST_MENUBAR_HEIGHT);
+    assert_eq!(
+        restored_frame.height(),
+        TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT
+    );
+}
+
+/// The share an unplugged display's windows keep is the one they were given,
+/// not that of the width an app with a larger least width shows.
+#[test]
+fn test_hotplug_keeps_the_share_not_the_width_an_app_shows() {
+    let mut harness = TestHarness::new()
+        .with_display(
+            EXT_DISPLAY_ID,
+            IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0),
+            vec![EXT_WORKSPACE_ID],
+        )
+        .with_windows(1)
+        .with_workspace_window(100, EXT_WORKSPACE_ID, |_| {})
+        .with_workspace_window(101, EXT_WORKSPACE_ID, |_| {});
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.advance(Duration::from_millis(500));
+
+    let source_width = crate::util::round_px(0.6 * f64::from(EXT_DISPLAY_WIDTH));
+    for id in [100, 101] {
+        let world = harness.world();
+        let entity = find_window_entity(id, world);
+        world
+            .get_mut::<crate::ecs::Bounds>(entity)
+            .expect("bounds")
+            .0
+            .x = source_width;
+        world.entity_mut(entity).insert(crate::ecs::WidthRatio(0.3));
+    }
+    harness.advance(Duration::from_millis(500));
+
+    harness.mock_state.remove_display(EXT_DISPLAY_ID);
+    for id in [100, 101] {
+        harness
+            .mock_state
+            .update_window(id, |w| w.workspace_id = TEST_WORKSPACE_ID);
+    }
+    harness.world().write_message(Event::SpaceDestroyed {
+        space_id: EXT_WORKSPACE_ID,
+    });
+    harness.world().write_message(Event::DisplayRemoved {
+        display_id: EXT_DISPLAY_ID,
+    });
+    harness.advance(Duration::from_secs(3));
+
+    for id in [100, 101] {
+        let width = harness.mock_state.create_window(id).frame().width();
+        assert_eq!(
+            width,
+            crate::util::round_px(0.3 * f64::from(TEST_DISPLAY_WIDTH)),
+            "window {id} should keep its 0.3 width share on hotplug, not the app's wider shown size"
+        );
+    }
+}
+
+/// Toggling a left Dock keeps every tiled window's share of the viewport, not
+/// only a maximized window's.
+#[test]
+fn left_dock_toggle_keeps_a_half_width_windows_share() {
+    use crate::manager::DockFrame;
+
+    const LEFT_DOCK_LIST_MAX_X: i32 = 84; // DockFrame inset = 4 -> DockPosition::Left(80)
+    const LEFT_DOCK: i32 = 80;
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness
+        .mock_state
+        .os_set_dock_frame(Some(DockFrame::Shown(IRect::new(
+            10,
+            200,
+            LEFT_DOCK_LIST_MAX_X,
+            600,
+        ))));
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::SetWidth(0.5)),
+        },
+    ]);
+    harness.advance(Duration::from_millis(500));
+
+    for (dock_frame, viewport) in [
+        (DockFrame::AutoHidden, TEST_DISPLAY_WIDTH),
+        (
+            DockFrame::Shown(IRect::new(10, 200, LEFT_DOCK_LIST_MAX_X, 600)),
+            TEST_DISPLAY_WIDTH - LEFT_DOCK,
+        ),
+    ] {
+        harness.mock_state.os_set_dock_frame(Some(dock_frame));
+        harness
+            .world()
+            .write_message(Event::ScreenParametersChanged);
+        harness.advance(Duration::from_millis(500));
+        let width = harness.mock_state.create_window(0).frame().width();
+        assert_eq!(width, viewport / 2, "half of a {viewport} px viewport");
+    }
+}
+
+/// Repeated `ScreenUnlocked` reconciles on an unfocused display whose live
+/// menu bar height, notch height, or menu bar override exceeds the scan value
+/// must keep its strips pinned to the top inset instead of drifting downward.
+#[test]
+fn repeated_screen_unlocks_do_not_drift_unfocused_display_with_tall_menubar_or_notch() {
+    let mut harness = harness_with_display_above();
+    // Live menu bar height is 50 px against the 20 px scan default.
+    harness
+        .mock_state
+        .os_set_display_menubar_height(EXT_DISPLAY_ID, 50);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        window_command(Operation::Focus(Direction::First)),
+    ]);
+    harness.advance(Duration::from_millis(500));
+
+    let expected_top = -EXT_DISPLAY_HEIGHT + 50;
+    let expected_height = EXT_DISPLAY_HEIGHT - 50;
+    let initial = harness.mock_state.create_window(100).frame();
+    assert_eq!(initial.min.y, expected_top);
+    assert_eq!(initial.height(), expected_height);
+
+    // Also attach a notch and override on the unfocused display, which
+    // `move_display` must carry across reconciles.
+    {
+        let world = harness.world();
+        let mut query = world.query::<&mut Display>();
+        let mut ext = query
+            .iter_mut(world)
+            .find(|display| display.id() == EXT_DISPLAY_ID)
+            .expect("external display");
+        ext.set_notch_height(50);
+        ext.set_menubar_height_override(Some(50));
+    }
+
+    for unlock in 1..=3 {
+        harness.world().write_message(Event::ScreenUnlocked);
+        harness.advance(Duration::from_secs(3));
+        let frame = harness.mock_state.create_window(100).frame();
+        assert_eq!(
+            frame.min.y, expected_top,
+            "unlock {unlock}: unfocused display must not drift downward"
+        );
+        assert_eq!(
+            frame.height(),
+            expected_height,
+            "unlock {unlock}: unfocused display height must stay intact"
+        );
+        let world = harness.world();
+        let ext = world
+            .query::<&Display>()
+            .iter(world)
+            .find(|display| display.id() == EXT_DISPLAY_ID)
+            .expect("external display");
+        assert_eq!(ext.notch_height(), 50);
+        assert_eq!(ext.menubar_height_override(), Some(50));
+    }
+}
+
+/// A real menu bar inset change discovered during a display reconcile shifts
+/// unfocused strips once (via rebase), not twice (via rebase + `ViewportMoved`).
+#[test]
+fn real_menubar_height_change_during_reconcile_shifts_once() {
+    let mut harness = harness_with_display_above();
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        window_command(Operation::Focus(Direction::First)),
+    ]);
+    harness.advance(Duration::from_millis(500));
+
+    let before = harness.mock_state.create_window(100).frame();
+    assert_eq!(before.min.y, -EXT_DISPLAY_HEIGHT + TEST_MENUBAR_HEIGHT);
+
+    harness
+        .mock_state
+        .os_set_display_menubar_height(EXT_DISPLAY_ID, 50);
+    harness.world().write_message(Event::ScreenUnlocked);
+    harness.advance(Duration::from_secs(3));
+
+    let after = harness.mock_state.create_window(100).frame();
+    assert_eq!(
+        after.min.y,
+        -EXT_DISPLAY_HEIGHT + 50,
+        "a +30 px menu bar growth during reconcile must shift once, not twice"
+    );
+    assert_eq!(after.height(), EXT_DISPLAY_HEIGHT - 50);
 }

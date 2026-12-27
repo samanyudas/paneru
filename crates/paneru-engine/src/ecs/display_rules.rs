@@ -243,13 +243,23 @@ fn tiled_to_display(
         .unwrap_or_else(|| world.get::<LayoutStrip>(target).map_or(0, LayoutStrip::len));
     let width = properties.fixed_width_ratio().map_or_else(
         || {
-            // A resize still under way, such as the one a display change just
-            // queued, is the width the window has on its source display.
-            let width = pending_size(world, entity).map_or(0, |size| size.x);
-            new_column_width(width, source_viewport, target_viewport)
+            if let Some(share) = world.get::<crate::ecs::WidthRatio>(entity).map(|w| w.0) {
+                round_px(share * f64::from(target_viewport.width()))
+                    .clamp(1, target_viewport.width())
+            } else {
+                // A resize still under way, such as the one a display change just
+                // queued, is the width the window has on its source display.
+                let width = pending_size(world, entity).map_or(0, |size| size.x);
+                new_column_width(width, source_viewport, target_viewport)
+            }
         },
         |ratio| round_px(ratio * f64::from(target_viewport.width())),
     );
+    if let Some(ratio) = properties.fixed_width_ratio() {
+        for &member in &members {
+            world.commands().set_width_share(member, ratio);
+        }
+    }
     // A column that lands at or before the focused column of `target` would
     // push it right, past the display's edge when it is full width.
     let focused_index = focused_in(world, target)
@@ -423,6 +433,7 @@ fn fit(world: &mut World, entity: Entity, properties: &WindowProperties) {
             if (bounds.x - width).abs() > WIDTH_TOLERANCE {
                 world.commands().resize_entity(entity, bounds.with_x(width));
             }
+            world.commands().set_width_share(entity, ratio);
         }
     }
     if let Some(index) = properties.insertion()

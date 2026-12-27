@@ -103,6 +103,8 @@ pub enum Request {
     WindowSetApply(Vec<LayoutOp>),
     /// Replay operations and report an outcome for each, in request order.
     Apply(Vec<LayoutOp>),
+    /// Wait for the current layout motion to settle, up to two seconds.
+    AwaitLayout,
     /// Read or write the script-state store.
     ScriptState(ScriptStateRequest),
     /// Ask for state events to be pushed as they happen.
@@ -126,6 +128,9 @@ pub enum Response {
     WindowSet(Box<WindowSet>),
     ScriptState(ScriptStateResponse),
     Applied(Vec<OpOutcome>),
+    /// The answer to [`Request::AwaitLayout`], sent when motion settles or the
+    /// two-second wait expires.
+    LayoutWaitComplete,
     /// The request could not be answered. Carries the message a client should
     /// show.
     Error(String),
@@ -136,6 +141,7 @@ pub enum Response {
 pub enum OpOutcome {
     /// Accepted by the layout handler. Window motion may still be in progress.
     Applied,
+    /// Not applied; carries the reason a client may show.
     Refused(String),
 }
 
@@ -195,6 +201,9 @@ mod tests {
         round_trip(&Request::Command(Command::Window(Operation::Focus(
             Direction::East,
         ))));
+        round_trip(&Request::Apply(vec![LayoutOp::Focus(7)]));
+        round_trip(&Request::AwaitLayout);
+        round_trip(&Response::LayoutWaitComplete);
         round_trip(&Request::Query(StateQueryKind::Active));
         round_trip(&Request::WindowSet);
         round_trip(&Request::WindowSetApply(vec![LayoutOp::Focus(7)]));

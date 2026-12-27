@@ -37,16 +37,75 @@ pub struct SessionRestore {
     state: PaneruState,
     timer: Timer,
     saved_hard_keys: HashSet<WindowHardMatchKey>,
+    /// Original `(saved_workspace_id, column_index)` of each saved window so
+    /// late grace-period passes insert recovering windows at their saved
+    /// relative position instead of always appending at the right end.
+    saved_column_rank: HashMap<SavedWindowKey, (WorkspaceId, usize)>,
+    /// Saved column rank of each entity restored in an earlier pass.
+    entity_saved_rank: EntityHashMap<(WorkspaceId, usize)>,
+    /// Entities already placed by an earlier restore pass during this grace
+    /// window, so late windows do not pull them back if the user moved them.
+    restored_entities: EntityHashSet,
+    /// Workspaces whose active row was already restored by an earlier pass,
+    /// so late windows merge into their strip without clobbering user edits.
+    activated_workspaces: HashSet<WorkspaceId>,
 }
 
 impl SessionRestore {
     fn new(state: PaneruState, grace: Duration) -> Self {
         let saved_hard_keys = saved_hard_match_keys(&state);
+        let mut saved_column_rank = HashMap::new();
+        for workspace in &state.workspaces {
+            for strip in &workspace.strips {
+                for (col_idx, column) in strip.columns.iter().enumerate() {
+                    for saved in column.windows() {
+                        saved_column_rank
+                            .entry(saved.identity_key())
+                            .or_insert((workspace.workspace_id, col_idx));
+                    }
+                }
+            }
+        }
         Self {
             state,
             timer: Timer::new(grace, TimerMode::Once),
             saved_hard_keys,
+            saved_column_rank,
+            entity_saved_rank: EntityHashMap::default(),
+            restored_entities: EntityHashSet::default(),
+            activated_workspaces: HashSet::new(),
         }
+    }
+
+    pub(crate) fn has_pending_windows(&self) -> bool {
+        !self.state.workspaces.is_empty()
+    }
+
+    fn entity_ranks_with(&self, plan: &RestorePlan) -> EntityHashMap<(WorkspaceId, usize)> {
+        let mut ranks = self.entity_saved_rank.clone();
+        for (key, &entity) in &plan.matched_saved_entities {
+            if let Some(&rank) = self.saved_column_rank.get(key) {
+                ranks.insert(entity, rank);
+            }
+        }
+        ranks
+    }
+
+    fn record_applied(&mut self, plan: &RestorePlan) {
+        self.restored_entities
+            .extend(plan.consumed_entities.iter().copied());
+        for (key, &entity) in &plan.matched_saved_entities {
+            if let Some(&rank) = self.saved_column_rank.get(key) {
+                self.entity_saved_rank.insert(entity, rank);
+            }
+        }
+        for strip in &plan.strips {
+            self.activated_workspaces.insert(strip.workspace_id);
+        }
+        let matched_keys: HashSet<SavedWindowKey> =
+            plan.matched_saved_entities.keys().cloned().collect();
+        prune_matched_saved_windows(&mut self.state, &matched_keys);
+        self.saved_hard_keys = saved_hard_match_keys(&self.state);
     }
 }
 
@@ -120,6 +179,17 @@ impl WindowHardMatchKey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SavedWindowKey {
+    window_id: WinID,
+    pid: Pid,
+    bundle_id: String,
+    title: String,
+    identifier: String,
+    role: String,
+    subrole: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlannedColumn {
     Single(Entity),
@@ -162,6 +232,7 @@ pub struct RestorePlan {
     pub matched: HashMap<WinID, Entity>,
     /// The saved width of each matched window that has one.
     pub widths: HashMap<Entity, ViewportShare>,
+    matched_saved_entities: HashMap<SavedWindowKey, Entity>,
     pub ignored_missing_windows: usize,
     pub skipped_ambiguous_matches: usize,
 }
@@ -171,6 +242,8 @@ impl RestorePlan {
     fn claim(&mut self, saved: &SavedWindow, entity: Entity) -> Entity {
         self.consumed_entities.insert(entity);
         self.matched.insert(saved.window_id, entity);
+        self.matched_saved_entities
+            .insert(saved.identity_key(), entity);
         if let Some(width) = saved.width {
             self.widths.insert(entity, width);
         }
@@ -540,6 +613,18 @@ impl SavedWindow {
         WindowHardMatchKey::new(self.window_id, self.pid, self.bundle_id.clone())
     }
 
+    fn identity_key(&self) -> SavedWindowKey {
+        SavedWindowKey {
+            window_id: self.window_id,
+            pid: self.pid,
+            bundle_id: self.bundle_id.clone(),
+            title: self.title.clone(),
+            identifier: self.identifier.clone(),
+            role: self.role.clone(),
+            subrole: self.subrole.clone(),
+        }
+    }
+
     fn fallback_match(&self, current: &CurrentWindowIdentity) -> bool {
         !self.title.is_empty()
             && self.bundle_id == current.bundle_id
@@ -554,6 +639,39 @@ fn saved_hard_match_keys(state: &PaneruState) -> HashSet<WindowHardMatchKey> {
     saved_windows_in_state(state)
         .map(SavedWindow::hard_key)
         .collect()
+}
+
+fn prune_matched_saved_windows(state: &mut PaneruState, matched: &HashSet<SavedWindowKey>) {
+    if matched.is_empty() {
+        return;
+    }
+    for workspace in &mut state.workspaces {
+        for strip in &mut workspace.strips {
+            strip.columns.retain_mut(|column| match column {
+                SavedColumn::Single(saved) | SavedColumn::Fullscreen(saved) => {
+                    !matched.contains(&saved.identity_key())
+                }
+                SavedColumn::Tabs(tabs) => {
+                    tabs.retain(|saved| !matched.contains(&saved.identity_key()));
+                    !tabs.is_empty()
+                }
+                SavedColumn::Stack(items) => {
+                    items.retain_mut(|item| match item {
+                        SavedStackItem::Single(saved) => !matched.contains(&saved.identity_key()),
+                        SavedStackItem::Tabs(tabs) => {
+                            tabs.retain(|saved| !matched.contains(&saved.identity_key()));
+                            !tabs.is_empty()
+                        }
+                    });
+                    !items.is_empty()
+                }
+            });
+        }
+        workspace.strips.retain(|strip| !strip.columns.is_empty());
+    }
+    state
+        .workspaces
+        .retain(|workspace| !workspace.strips.is_empty());
 }
 
 fn has_saved_fallback_windows(state: &PaneruState) -> bool {
@@ -580,6 +698,7 @@ pub fn may_match_by_title_later(
 }
 
 pub fn matches_startup_restore_state(
+    entity: Entity,
     window: &Window,
     app: &Application,
     session: Option<&SessionRestore>,
@@ -588,6 +707,10 @@ pub fn matches_startup_restore_state(
 ) -> bool {
     if !config.restore_enabled() || (session.is_none() && restoration.is_none()) {
         return false;
+    }
+
+    if session.is_some_and(|session| session.restored_entities.contains(&entity)) {
+        return true;
     }
 
     let Ok(pid) = window.pid() else {
@@ -606,13 +729,23 @@ pub fn matches_startup_restore_state(
     saved_windows_in_state(state).any(|saved| saved.hard_match(window.id(), pid, &bundle_id))
 }
 
+type RestoreDisplays<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Display,
+        Option<&'static DockPosition>,
+        Has<ActiveDisplayMarker>,
+    ),
+>;
+
 #[derive(SystemParam)]
 pub(super) struct RestoreEnv<'w, 's> {
-    displays: Query<'w, 's, (Entity, &'static Display, Has<ActiveDisplayMarker>)>,
-    docks: Query<'w, 's, &'static DockPosition>,
+    displays: RestoreDisplays<'w, 's>,
     width_limits: Query<'w, 's, &'static WidthLimits>,
     apps: Query<'w, 's, &'static Application>,
-    session: Option<Res<'w, SessionRestore>>,
+    session: Option<ResMut<'w, SessionRestore>>,
     restoration: Option<Res<'w, PaneruState>>,
     overrides: Res<'w, TileOverrides>,
 }
@@ -656,10 +789,14 @@ struct RestorePassState {
     existing_workspace_parents: HashMap<WorkspaceId, Entity>,
     active_workspace_ids: HashSet<WorkspaceId>,
     emptied_existing_strips: HashSet<Entity>,
+    activated_workspaces: HashSet<WorkspaceId>,
+    entity_ranks: EntityHashMap<(WorkspaceId, usize)>,
 }
 
 fn prepare_restore_strips(
     plan: &RestorePlan,
+    activated_workspaces: HashSet<WorkspaceId>,
+    entity_ranks: EntityHashMap<(WorkspaceId, usize)>,
     workspaces: &mut RestoreWorkspaces,
     commands: &mut Commands,
 ) -> RestorePassState {
@@ -683,7 +820,12 @@ fn prepare_restore_strips(
             strip.remove(*entity);
         }
         // Row 0 is the row every space is created with; keep and reuse it.
-        if had_consumed_window && strip.is_empty() && strip.virtual_index > 0 {
+        // Also keep an active row on a workspace whose active row is already settled.
+        if !(active && activated_workspaces.contains(&strip.id()))
+            && had_consumed_window
+            && strip.is_empty()
+            && strip.virtual_index > 0
+        {
             emptied_existing_strips.insert(entity);
         }
     }
@@ -703,6 +845,8 @@ fn prepare_restore_strips(
         existing_workspace_parents,
         active_workspace_ids,
         emptied_existing_strips,
+        activated_workspaces,
+        entity_ranks,
     }
 }
 
@@ -755,6 +899,91 @@ fn restore_view_anchor(
     Some((anchor, display.bounds().min.x + view.x - x))
 }
 
+/// Merges late-arriving columns from `incoming` into `existing`, placing each
+/// column before the first already-restored sibling that came after it in the
+/// original saved strip, without moving any already-restored column.
+fn merge_strip_preserving_saved_order(
+    existing: &mut LayoutStrip,
+    incoming: &mut LayoutStrip,
+    entity_ranks: &EntityHashMap<(WorkspaceId, usize)>,
+) {
+    while let Some(column) = incoming.take_column(0) {
+        let incoming_rank = column
+            .windows()
+            .into_iter()
+            .find_map(|entity| entity_ranks.get(&entity).copied());
+        let insert_at = incoming_rank
+            .and_then(|(saved_ws, col_idx)| {
+                existing.columns().enumerate().find_map(|(idx, col)| {
+                    col.window_iter()
+                        .filter_map(|entity| entity_ranks.get(&entity).copied())
+                        .any(|(ws, other_idx)| ws == saved_ws && other_idx > col_idx)
+                        .then_some(idx)
+                })
+            })
+            .unwrap_or_else(|| existing.len());
+        existing.insert_column(insert_at, column);
+    }
+}
+
+/// Resizes every window in `strip` that has a saved width in `plan` to its
+/// share of `viewport`, capped at the viewport width.
+fn apply_planned_widths(
+    strip: &LayoutStrip,
+    plan: &RestorePlan,
+    viewport: IRect,
+    ctx: &mut WindowCtx,
+) {
+    for entity in strip.window_iter() {
+        if let Some(width) = plan.widths.get(&entity)
+            && let Some(frame) = ctx.windows.frame(entity)
+        {
+            ctx.commands.resize_entity(
+                entity,
+                Size::new(
+                    width.of_viewport(viewport.width()).min(viewport.width()),
+                    frame.height(),
+                ),
+            );
+            ctx.commands.set_width_share(entity, width.share());
+        }
+    }
+}
+
+/// Merges a late grace-period strip into an already-restored workspace without
+/// moving already-restored columns or stealing `ActiveWorkspaceMarker`.
+fn restore_into_activated_workspace(
+    planned: &PlannedStrip,
+    mut strip: LayoutStrip,
+    (display_entity, display, viewport): (Entity, &Display, IRect),
+    state: &RestorePassState,
+    workspaces: &mut RestoreWorkspaces,
+    commands: &mut Commands,
+) {
+    if !strip.is_fullscreen()
+        && let Some((_, mut existing, _, _)) =
+            workspaces.iter_mut().find(|(entity, existing, _, _)| {
+                !state.emptied_existing_strips.contains(entity)
+                    && existing.id() == planned.workspace_id
+                    && existing.virtual_index == planned.virtual_index
+                    && !existing.is_fullscreen()
+            })
+    {
+        merge_strip_preserving_saved_order(&mut existing, &mut strip, &state.entity_ranks);
+    } else {
+        let previous = PreviousStripPosition {
+            origin: viewport.min,
+            focus: strip.window_iter().next(),
+        };
+        let mut spawned = commands.spawn_parked_strip(
+            strip,
+            display.bounds().max - PARKED_STRIP_SLIVER,
+            display_entity,
+        );
+        spawned.insert(previous);
+    }
+}
+
 fn restore_planned_strip(
     planned: &PlannedStrip,
     plan: &RestorePlan,
@@ -763,7 +992,7 @@ fn restore_planned_strip(
     env: &RestoreEnv,
     ctx: &mut WindowCtx,
 ) -> bool {
-    let Some((display_entity, display)) = select_display(
+    let Some((display_entity, display, dock)) = select_display(
         planned.workspace_id,
         planned.display_id,
         &state.existing_workspace_parents,
@@ -779,6 +1008,24 @@ fn restore_planned_strip(
     let mut strip = layout_strip_from_plan(planned, &plan.matched);
     if strip.is_empty() {
         return false;
+    }
+
+    let viewport = display.actual_display_bounds(dock, &ctx.config);
+    apply_planned_widths(&strip, plan, viewport, ctx);
+
+    // Once a workspace's active row was already restored by an earlier pass,
+    // late-arriving windows merge into their existing row without replacing
+    // user swaps, moves, or resizes on already-restored windows.
+    if state.activated_workspaces.contains(&planned.workspace_id) {
+        restore_into_activated_workspace(
+            planned,
+            strip,
+            (display_entity, display, viewport),
+            state,
+            workspaces,
+            &mut ctx.commands,
+        );
+        return true;
     }
 
     // Keep unmatched startup windows on the same normal row. Fullscreen
@@ -804,7 +1051,6 @@ fn restore_planned_strip(
         .get(&planned.workspace_id)
         .is_some_and(|active| *active == planned.virtual_index);
     let is_global_active = is_active && state.active_workspace_ids.contains(&planned.workspace_id);
-    let viewport = display.actual_display_bounds(env.docks.get(display_entity).ok(), &ctx.config);
     let view = restore_view_anchor(planned, plan, &strip, display, viewport, env, &ctx.windows);
     let shown = view.map_or(viewport.min, |(_, x)| viewport.min.with_x(x));
     let origin = if is_active {
@@ -820,19 +1066,6 @@ fn restore_planned_strip(
     } else {
         display.bounds().max - PARKED_STRIP_SLIVER
     };
-    for entity in strip.window_iter() {
-        if let Some(width) = plan.widths.get(&entity)
-            && let Some(frame) = ctx.windows.frame(entity)
-        {
-            ctx.commands.resize_entity(
-                entity,
-                Size::new(
-                    width.of_viewport(viewport.width()).min(viewport.width()),
-                    frame.height(),
-                ),
-            );
-        }
-    }
     let previous = PreviousStripPosition {
         origin: shown,
         focus: view
@@ -871,11 +1104,15 @@ fn restore_planned_strip(
 pub(super) fn restore_window_state(
     _: On<RestoreWindowState>,
     mut workspaces: RestoreWorkspaces,
-    env: RestoreEnv,
+    mut env: RestoreEnv,
     mut ctx: WindowCtx,
 ) {
-    let restoration = if let Some(session) = env.session.as_deref() {
-        &session.state
+    let mut initial_session = None;
+    let active_session = if let Some(session) = env.session.as_deref_mut() {
+        if !session.has_pending_windows() {
+            return;
+        }
+        session
     } else {
         let Some(restoration) = env.restoration.as_deref() else {
             return;
@@ -888,11 +1125,10 @@ pub(super) fn restore_window_state(
         match ctx.config.restore_missing_windows() {
             MissingWindowBehavior::Ignore => {}
         }
-        ctx.commands.insert_resource(SessionRestore::new(
+        initial_session.insert(SessionRestore::new(
             restoration.clone(),
             ctx.config.restore_startup_grace(),
-        ));
-        restoration
+        ))
     };
 
     let current_spaces = workspaces
@@ -903,12 +1139,11 @@ pub(super) fn restore_window_state(
         })
         .collect::<HashMap<_, _>>();
     let live_tab_groups = collect_live_tab_groups(workspaces.iter().map(|(_, strip, _, _)| strip));
-    let planner = RestorePlanner::new(restoration).with_live_tabs(live_tab_groups, true);
+    let planner = RestorePlanner::new(&active_session.state).with_live_tabs(live_tab_groups, true);
     let current = current_window_identities(
         &ctx.windows,
         &env.apps,
-        restoration,
-        &planner.saved_hard_keys,
+        active_session,
         &ctx.config,
         &env.overrides,
         &current_spaces,
@@ -922,16 +1157,35 @@ pub(super) fn restore_window_state(
             "Session restore matched 0 windows; missing={}, ambiguous={}",
             plan.ignored_missing_windows, plan.skipped_ambiguous_matches
         );
+        if let Some(new_session) = initial_session {
+            ctx.commands.insert_resource(new_session);
+        }
         return;
     }
 
-    let mut state = prepare_restore_strips(&plan, &mut workspaces, &mut ctx.commands);
+    let activated_workspaces = active_session.activated_workspaces.clone();
+    let entity_ranks = active_session.entity_ranks_with(&plan);
+    let mut state = prepare_restore_strips(
+        &plan,
+        activated_workspaces,
+        entity_ranks,
+        &mut workspaces,
+        &mut ctx.commands,
+    );
     let mut restored_strips = 0;
     for planned in &plan.strips {
         if restore_planned_strip(planned, &plan, &mut state, &mut workspaces, &env, &mut ctx) {
             restored_strips += 1;
         }
     }
+
+    if let Some(session) = env.session.as_deref_mut() {
+        session.record_applied(&plan);
+    } else if let Some(mut new_session) = initial_session {
+        new_session.record_applied(&plan);
+        ctx.commands.insert_resource(new_session);
+    }
+
     info!(
         "Session restore applied: matched={}, strips={}, missing={}, ambiguous={}",
         plan.consumed_entities.len(),
@@ -1024,14 +1278,14 @@ fn layout_strip_from_plan(planned: &PlannedStrip, matched: &HashMap<WinID, Entit
 fn current_window_identities(
     windows: &Windows,
     apps: &Query<&Application>,
-    restoration: &PaneruState,
-    saved_hard_keys: &HashSet<WindowHardMatchKey>,
+    session: &SessionRestore,
     config: &Config,
     overrides: &TileOverrides,
     window_workspaces: &HashMap<Entity, WorkspaceId>,
 ) -> Vec<CurrentWindowIdentity> {
     let mut current = windows
         .managed_iter()
+        .filter(|(_, entity, _)| !session.restored_entities.contains(entity))
         .filter_map(|(window, entity, child)| {
             let app = apps.get(child.parent()).ok()?;
             // Windows that float by rule or manual override are never restored
@@ -1058,8 +1312,8 @@ fn current_window_identities(
         })
         .collect::<Vec<_>>();
 
-    if has_saved_fallback_windows(restoration) {
-        hydrate_fallback_identities(&mut current, windows, saved_hard_keys);
+    if has_saved_fallback_windows(&session.state) {
+        hydrate_fallback_identities(&mut current, windows, &session.saved_hard_keys);
     }
 
     current
@@ -1091,10 +1345,10 @@ fn select_display<'a>(
     workspace_id: WorkspaceId,
     planned_display_id: Option<CGDirectDisplayID>,
     existing_workspace_parents: &HashMap<WorkspaceId, Entity>,
-    displays: &'a Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
-) -> Option<(Entity, &'a Display)> {
+    displays: &'a RestoreDisplays,
+) -> Option<(Entity, &'a Display, Option<&'a DockPosition>)> {
     if let Some(display_entity) = existing_workspace_parents.get(&workspace_id)
-        && let Ok((entity, display, _)) = displays.get(*display_entity)
+        && let Ok((entity, display, dock, _)) = displays.get(*display_entity)
     {
         let current_display_id = display.id();
         if planned_display_id.is_some_and(|display_id| display_id != current_display_id) {
@@ -1102,16 +1356,16 @@ fn select_display<'a>(
                 "Session restore remapping workspace {} from saved display {:?} to current display {}",
                 workspace_id, planned_display_id, current_display_id
             );
-            return Some((entity, display));
+            return Some((entity, display, dock));
         }
     }
 
     if let Some(display_id) = planned_display_id {
-        if let Some((entity, display, _)) = displays
+        if let Some((entity, display, dock, _)) = displays
             .iter()
-            .find(|(_, display, _)| display.id() == display_id)
+            .find(|(_, display, _, _)| display.id() == display_id)
         {
-            return Some((entity, display));
+            return Some((entity, display, dock));
         }
         info!(
             "Session restore remapping workspace {} from missing display {}",
@@ -1120,16 +1374,20 @@ fn select_display<'a>(
     }
 
     if let Some(display_entity) = existing_workspace_parents.get(&workspace_id)
-        && let Ok((entity, display, _)) = displays.get(*display_entity)
+        && let Ok((entity, display, dock, _)) = displays.get(*display_entity)
     {
-        return Some((entity, display));
+        return Some((entity, display, dock));
     }
 
     displays
         .iter()
-        .find(|(_, _, active)| *active)
-        .or_else(|| displays.iter().min_by_key(|(_, display, _)| display.id()))
-        .map(|(entity, display, _)| (entity, display))
+        .find(|(_, _, _, active)| *active)
+        .or_else(|| {
+            displays
+                .iter()
+                .min_by_key(|(_, display, _, _)| display.id())
+        })
+        .map(|(entity, display, dock, _)| (entity, display, dock))
 }
 
 /// Appends `columns` to `strip`. A maximized column's stack mates are the

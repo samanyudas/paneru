@@ -182,6 +182,7 @@ struct OverlaysDirtyParams<'w, 's> {
     morphs_removed: RemovedComponents<'w, 's, strip_cover::CoverMorph>,
     morphs_added: Query<'w, 's, (), Added<strip_cover::CoverMorph>>,
     focus_gained: Query<'w, 's, (), Added<FocusedMarker>>,
+    focus_lost: RemovedComponents<'w, 's, FocusedMarker>,
     workspace_changed: Query<'w, 's, (), Added<ActiveWorkspaceMarker>>,
     focused_moved: OverlayFocusedMoved<'w, 's>,
 }
@@ -192,6 +193,7 @@ fn overlays_dirty(mut params: OverlaysDirtyParams) -> bool {
         || !params.covers_added.is_empty()
         || params.morphs_removed.read().count() > 0
         || !params.morphs_added.is_empty();
+    let focus_lost = params.focus_lost.read().count() > 0;
     let dragging = params.drag.as_ref().is_some_and(|drag| drag.is_dragging());
     let drag_toggled = dragging != *params.was_dragging;
     *params.was_dragging = dragging;
@@ -206,6 +208,7 @@ fn overlays_dirty(mut params: OverlaysDirtyParams) -> bool {
                     && (params.theme.is_some_and(|theme| theme.is_changed())
                         || params.mission_control.is_some_and(|mc| mc.is_changed())
                         || scrolling_ended
+                        || focus_lost
                         || !params.strip_changed.is_empty()
                         || !params.focus_gained.is_empty()
                         || !params.workspace_changed.is_empty()
@@ -336,7 +339,7 @@ fn register_update_systems(app: &mut bevy::app::App) {
             systems::update_low_power_state
                 .run_if(resource_exists::<LowPowerMode>)
                 .run_if(on_timer(LOW_POWER_MODE_CHECK)),
-            restore::tick_restore_grace,
+            restore::tick_restore_grace.run_if(resource_exists::<restore::SessionRestore>),
             state::periodic_state_save
                 .run_if(resource_exists::<state::StateFile>)
                 .run_if(not(resource_exists::<Initializing>))
@@ -371,7 +374,9 @@ fn register_post_update_systems(app: &mut bevy::app::App) {
             systems::verify_window_position
                 .run_if(not(resource_exists::<Initializing>))
                 .run_if(not(conflict::conflict_tripped)),
-            triggers::window_resize_verifier.run_if(not(conflict::conflict_tripped)),
+            triggers::window_resize_verifier
+                .run_if(any_with_component::<VerifyWindowSize>)
+                .run_if(not(conflict::conflict_tripped)),
             triggers::settle_width_requests.run_if(not(conflict::conflict_tripped)),
         )
             .chain(),)
@@ -421,7 +426,12 @@ pub fn register_systems(app: &mut bevy::app::App) {
 
     app.add_systems(
         Startup,
-        (systems::gather_displays, systems::gather_initial_processes).chain(),
+        (
+            systems::gather_displays,
+            systems::gather_initial_processes,
+            systems::sync_initial_strip_origins,
+        )
+            .chain(),
     );
     // Registered with `add_message`, not `init_resource`, so the buffer is
     // double-buffered and dropped after a frame like any other message stream.
@@ -442,7 +452,9 @@ pub fn register_systems(app: &mut bevy::app::App) {
         PreUpdate,
         (
             systems::step_animation_clock.in_set(PreUpdateSet::Demux),
-            systems::demux_input_events.in_set(PreUpdateSet::Demux),
+            systems::demux_input_events
+                .in_set(PreUpdateSet::Demux)
+                .run_if(on_message::<Event>),
             // Read creation notifications in the same frame that pumps them.
             // Otherwise an idle pump can wait up to its next timeout before
             // the first resize of a newly visible window.
@@ -492,7 +504,8 @@ pub fn register_triggers(app: &mut bevy::app::App) {
         Update,
         triggers::window_focused_trigger
             .in_set(UpdateSet::Focus)
-            .before(focus::fix_window_size_on_focus),
+            .before(focus::fix_window_size_on_focus)
+            .run_if(on_message::<Event>.or_else(any_with_component::<WindowFocusQuestion>)),
     );
     app.add_observer(triggers::window_unmanaged_trigger)
         .add_observer(triggers::window_managed_trigger)
@@ -725,6 +738,10 @@ pub struct Position(pub Origin);
 #[derive(Component, Clone, Debug, Deref, DerefMut)]
 pub struct Bounds(pub Size);
 
+/// The width a tiled window was given, as a share of its display's padded
+/// viewport. A command, a rule or a resize by hand sets it. A size read back
+/// from the app doesn't, so an app's least width on a narrow display isn't
+/// carried to the next one.
 #[derive(Component, Clone, Debug, Deref, DerefMut)]
 pub struct WidthRatio(pub f64);
 
@@ -1236,15 +1253,36 @@ impl Default for VerifyWindowSize {
 #[derive(Component)]
 pub struct VerifyWindowPosition {
     remaining: u8,
+    /// Frames to let pass before the first check.
+    wait: u8,
 }
 
 impl Default for VerifyWindowPosition {
     fn default() -> Self {
-        Self { remaining: 3 }
+        Self {
+            remaining: 3,
+            wait: 0,
+        }
     }
 }
 
 impl VerifyWindowPosition {
+    /// For a window its strip has just finished carrying: the layout writes
+    /// the window's last position on the next frame, so that is checked.
+    pub fn after_slide() -> Self {
+        Self {
+            wait: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Whether it is still to wait, counting the frame.
+    pub fn waiting(&mut self) -> bool {
+        let waiting = self.wait > 0;
+        self.wait = self.wait.saturating_sub(1);
+        waiting
+    }
+
     pub fn tick(&mut self) -> bool {
         self.remaining = self.remaining.saturating_sub(1);
         self.remaining == 0
@@ -1294,8 +1332,14 @@ pub struct Initializing;
 #[derive(BevyEvent)]
 pub struct SpawnWindowTrigger(pub Vec<Window>);
 
+/// Reads AppKit/SkyLight/Config properties (menu bar height, notch, name,
+/// Dock position) for display `.0`. When `.1` is `true` (standalone refreshes
+/// such as `ScreenParametersChanged` or `MenuBarHiddenChanged`), a change in
+/// `Display::bounds()` records [`ViewportMoved`] so strips shift immediately.
+/// Startup and reconcile callers pass `false` because they sync or rebase
+/// every strip against the updated `Display::bounds()` directly.
 #[derive(BevyEvent)]
-pub struct ReadDisplayProperties(pub Entity);
+pub struct ReadDisplayProperties(pub Entity, pub(crate) bool);
 
 /// Records where the Dock sits on a display, and lays out that display's
 /// strips again when it moved, so tiled and maximized windows fit the new
@@ -1328,6 +1372,9 @@ pub trait SpawnCommandsExt {
     fn reposition_entity(&mut self, entity: Entity, origin: Origin);
 
     fn resize_entity(&mut self, entity: Entity, size: Size);
+
+    /// Records the width `entity` was given. See [`WidthRatio`].
+    fn set_width_share(&mut self, entity: Entity, share: f64);
 
     /// Sets or clears [`OversizedWidth`] on `entity` so explicit width intent
     /// and the marker stay synchronized through one helper.
@@ -1392,6 +1439,16 @@ impl SpawnCommandsExt for Commands<'_, '_> {
     }
 
     #[instrument(level = Level::TRACE, skip(self))]
+    fn set_width_share(&mut self, entity: Entity, share: f64) {
+        if !share.is_finite() || share <= 0.0 {
+            return;
+        }
+        if let Ok(mut entity_commands) = self.get_entity(entity) {
+            entity_commands.try_insert(WidthRatio(share));
+        }
+    }
+
+    #[instrument(level = Level::TRACE, skip(self))]
     fn set_oversized_width(&mut self, entity: Entity, oversized: bool) {
         if let Ok(mut entity_commands) = self.get_entity(entity) {
             if oversized {
@@ -1443,9 +1500,14 @@ impl SpawnCommandsExt for Commands<'_, '_> {
 
     #[instrument(level = Level::TRACE, skip(self))]
     fn focus_entity(&mut self, entity: Entity, raise: bool) {
-        if let Ok(mut entity_commands) = self.get_entity(entity) {
-            entity_commands.try_insert(FocusedMarker);
+        if self.get_entity(entity).is_ok() {
+            // Trigger `FocusWindow` before inserting `FocusedMarker` so
+            // `focus_window_trigger` still sees the previously focused window
+            // via `windows.focused()` when calling `focus_without_raise`.
             self.trigger(focus::FocusWindow { entity, raise });
+            if let Ok(mut entity_commands) = self.get_entity(entity) {
+                entity_commands.try_insert(FocusedMarker);
+            }
         }
     }
 
@@ -1599,6 +1661,7 @@ pub(crate) fn run_frame_schedules_inline(app: &mut BevyApp) {
         .resource_mut::<MessageRegistry>()
         .should_update = ShouldUpdateMessages::Always;
     for label in [
+        Startup.intern(),
         First.intern(),
         PreUpdate.intern(),
         Update.intern(),
@@ -2435,6 +2498,63 @@ floating = false
         assert!(
             system_ran_between(&harness, Last, super::systems::cleanup_on_exit, start, end),
             "systems::cleanup_on_exit must still run in Last when AppExit is pending"
+        );
+    }
+
+    #[test]
+    fn overlays_hide_without_a_focused_window() {
+        use crate::overlay::OverlayManager;
+
+        let border_config = || {
+            Config::try_from("[options]\n[decorations.active.border]\nenabled = true\n")
+                .expect("border config")
+        };
+
+        let mut harness = TestHarness::new()
+            .with_config(border_config())
+            .with_windows(1);
+        harness.advance(Duration::from_secs(1));
+        harness.mock_state.os_close_window(0);
+        harness.advance(Duration::from_secs(1));
+
+        harness
+            .world()
+            .insert_non_send(OverlayManager::new_headless());
+        harness.world().insert_resource(border_config());
+        harness.app.update();
+        assert!(harness.world().non_send::<OverlayManager>().is_hidden());
+    }
+
+    #[test]
+    fn overlays_rerun_when_the_focused_floating_window_closes() {
+        use crate::commands::{Command, Operation};
+        use crate::events::Event;
+
+        let border_config =
+            Config::try_from("[options]\n[decorations.active.border]\nenabled = true\n")
+                .expect("border config");
+        let mut harness = TestHarness::new()
+            .with_config(border_config)
+            .with_windows(1);
+        harness.advance(Duration::from_secs(1));
+        harness.world().write_message(Event::Command {
+            command: Command::Window(Operation::Manage),
+        });
+        harness.advance(Duration::from_secs(1));
+
+        let start = harness.app.world().read_change_tick();
+        harness.mock_state.os_close_window(0);
+        harness.advance(Duration::from_secs(1));
+        let end = harness.app.world().read_change_tick();
+        assert!(
+            system_ran_between(
+                &harness,
+                PostUpdate,
+                super::systems::update_overlays,
+                start,
+                end
+            ),
+            "closing the focused floating window must trigger update_overlays to hide its border"
         );
     }
 }

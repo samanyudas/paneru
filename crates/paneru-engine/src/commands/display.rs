@@ -232,8 +232,11 @@ fn finish_display_arrival(
     if matches!(move_focus, MoveFocus::Stay) {
         if let Some(neighbour) = arrival.left_behind {
             commands.focus_entity_for_command(neighbour, false);
-        } else if let Err(err) = env.window_manager.focus_desktop(source_bounds) {
-            warn!("can not focus the desktop of display {source_id}: {err}");
+        } else {
+            commands.remove_resource::<crate::ecs::focus::PendingSameAppFocus>();
+            if let Err(err) = env.window_manager.focus_desktop(source_bounds) {
+                warn!("can not focus the desktop of display {source_id}: {err}");
+            }
         }
     }
     if let Some(strip) = arrival.strip {
@@ -472,6 +475,7 @@ pub(super) fn focus_display(
         commands.focus_entity_for_command(entity, true);
         return;
     }
+    commands.remove_resource::<crate::ecs::focus::PendingSameAppFocus>();
     match env.window_manager.focus_desktop(target_bounds) {
         Ok(()) => {
             env.desktop_check.0 = Some(PendingDesktopFocus {

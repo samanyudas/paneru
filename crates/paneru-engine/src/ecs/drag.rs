@@ -48,7 +48,7 @@ use crate::ecs::native_membership::NativeMembership;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, FocusedMarker, Initializing,
     LayoutPosition, ManualStripOffset, OversizedWidth, Position, PresentedOrigin, RepositionMarker,
-    ResizeMarker, Scrolling, SpawnCommandsExt, TopBarHeight, Unmanaged,
+    ResizeMarker, Scrolling, SpawnCommandsExt, TopBarHeight, Unmanaged, WidthRatio,
 };
 use crate::events::{Event, MouseButton};
 use crate::manager::{Display, Origin, Size, Window, WindowManager, origin_from};
@@ -715,7 +715,7 @@ struct Undo {
     /// drop's layout pass finishes, so any later resize, width/height command,
     /// or native size adoption invalidates the undo centrally.
     after_sizes: Option<Vec<(Entity, Size, bool)>>,
-    sizes: Vec<(Entity, IVec2)>,
+    sizes: Vec<(Entity, IVec2, Option<f64>)>,
     /// The window's layout position inside `layout` before the drop.
     layout_position: Origin,
     /// The strip's position before the drag (before any edge-scroll).
@@ -2085,7 +2085,13 @@ fn undo_for(
     let sizes = layout
         .all_windows()
         .into_iter()
-        .filter_map(|entity| Some((entity, placements.get(entity).ok()?.1.0)))
+        .filter_map(|entity| {
+            Some((
+                entity,
+                placements.get(entity).ok()?.1.0,
+                moves.width_ratios.get(entity).ok().map(|share| share.0),
+            ))
+        })
         .collect();
     let after_layout = layout.clone();
     Some(Undo {
@@ -2276,10 +2282,15 @@ fn restore_undone_drop(
     }
     *current = layout;
     let mut home = None;
-    for (entity, size) in sizes {
+    for (entity, size, width_ratio) in sizes {
         if let Ok((mut position, mut bounds)) = env.placements.get_mut(entity) {
             bounds.0 = size;
             position.set_changed();
+        }
+        if let Some(share) = width_ratio {
+            commands.set_width_share(entity, share);
+        } else if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_remove::<WidthRatio>();
         }
         if entity == window {
             home = Some(size);
@@ -2358,7 +2369,12 @@ struct DropSpec {
 
 fn apply_cross_display_drop(
     window: Entity,
-    (display, placement, carried): (CGDirectDisplayID, Placement, bool),
+    (display, placement, carried, restored_share): (
+        CGDirectDisplayID,
+        Placement,
+        bool,
+        Option<f64>,
+    ),
     moves: &mut DisplayMoves,
     placements: &mut Placements,
     commands: &mut Commands,
@@ -2380,6 +2396,11 @@ fn apply_cross_display_drop(
         )
     });
     if let Some(transfer) = transfer {
+        if let Some(share) = restored_share {
+            for member in &transfer.members {
+                commands.set_width_share(*member, share);
+            }
+        }
         tiling::supersede_native_resize(&transfer.members, commands);
         restore_drop_members(&transfer.members, placements);
         native.placed(transfer.members, transfer.maximized, carried);
@@ -2423,7 +2444,7 @@ fn apply_drop(
         focused,
         carried,
     } = drop;
-    restore_joined_column(window, target, moves, placements, commands);
+    let restored_share = restore_joined_column(window, target, moves, placements, commands);
     let Some((source, _, _, source_display, _)) = moves
         .strips
         .iter()
@@ -2449,7 +2470,7 @@ fn apply_drop(
     {
         apply_cross_display_drop(
             window,
-            (display, placement, carried),
+            (display, placement, carried, restored_share),
             moves,
             placements,
             commands,
@@ -2469,25 +2490,42 @@ fn apply_drop(
             let destination_can_join = strip
                 .get(column)
                 .is_ok_and(|column| !matches!(column, Column::Fullscreen(_)));
-            if strip.index_of(window).ok() != Some(column) {
-                // The window takes the width of the column it joins, even
-                // as its new top window.
-                let width = strip.get(column).ok().and_then(|column| {
+            let mut joined_width = None;
+            let mut joined_share = None;
+            if destination_can_join && strip.index_of(window).ok() != Some(column) {
+                // The window takes the width and share of the column it joins,
+                // even as its new top window.
+                joined_width = strip.get(column).ok().and_then(|column| {
                     column.width(&|entity| {
                         placements.get(entity).ok().map(|(position, bounds)| {
                             IRect::from_corners(position.0, position.0 + bounds.0)
                         })
                     })
                 });
+                joined_share = restored_share.or_else(|| {
+                    strip
+                        .get(column)
+                        .ok()
+                        .and_then(|column| column.top())
+                        .and_then(|top| moves.width_ratios.get(top).ok())
+                        .map(|share| share.0)
+                });
+            }
+            let accepted =
+                destination_can_join && strip.insert_into_column(window, column, slot).is_ok();
+            if accepted {
                 for member in &members {
-                    if let Some(width) = width
+                    if let Some(width) = joined_width
                         && let Ok((_, mut bounds)) = placements.get_mut(*member)
                     {
                         bounds.0.x = width;
                     }
+                    if let Some(share) = joined_share {
+                        commands.set_width_share(*member, share);
+                    }
                 }
             }
-            strip.insert_into_column(window, column, slot).is_ok() && destination_can_join
+            accepted
         }
         DropTarget::NewColumn { index, .. } => strip.insert_as_column(window, index).is_ok(),
         DropTarget::Refused { .. } | DropTarget::Home => false,
@@ -2507,45 +2545,34 @@ fn apply_drop(
 }
 
 /// Restores a maximized window whose column `window` is dropped into, where
-/// it stands, so `window` joins it at the width it had before.
+/// it stands, so `window` joins it at the width and share it had before.
 fn restore_joined_column(
     window: Entity,
     target: DropTarget,
     moves: &mut DisplayMoves,
     placements: &mut Placements,
     commands: &mut Commands,
-) {
+) -> Option<f64> {
     let DropTarget::IntoColumn {
         display, column, ..
     } = target
     else {
-        return;
+        return None;
     };
-    let Some(viewport) = moves
+    let viewport = moves
         .displays
         .iter()
         .find(|(_, shown, _, _)| shown.id() == display)
-        .and_then(|(entity, ..)| moves.viewport(entity))
-    else {
-        return;
-    };
-    let Some((_, mut strip, ..)) = moves
+        .and_then(|(entity, ..)| moves.viewport(entity))?;
+    let (_, mut strip, ..) = moves
         .shown_strip(display)
-        .and_then(|strip| moves.strips.get_mut(strip).ok())
-    else {
-        return;
-    };
-    let Some(top) = strip
+        .and_then(|strip| moves.strips.get_mut(strip).ok())?;
+    let top = strip
         .get(column)
         .ok()
         .and_then(|column| column.top())
-        .filter(|top| *top != window && strip.maximized(*top).is_some())
-    else {
-        return;
-    };
-    let Some(restored) = restore_tiled(top, &mut strip, RestoreTo::Here, viewport, commands) else {
-        return;
-    };
+        .filter(|top| *top != window && strip.maximized(*top).is_some())?;
+    let restored = restore_tiled(top, &mut strip, RestoreTo::Here, viewport, commands)?;
     // The join reads the column's width before the restore's commands apply.
     for member in strip
         .get(column)
@@ -2556,6 +2583,7 @@ fn restore_joined_column(
             bounds.0 = restored.size;
         }
     }
+    Some(restored.width_share)
 }
 
 fn restore_ended_hold(

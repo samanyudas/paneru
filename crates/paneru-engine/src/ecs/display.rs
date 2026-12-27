@@ -27,8 +27,8 @@ use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, EnsureVisibleMarker,
     FocusedMarker, LayoutPosition, ManualStripOffset, MaximumHeight, MinimumHeight,
     NativeFullscreenMarker, Position, ReadDisplayProperties, RefreshWindowSizeOnFocus,
-    RepositionMarker, ResizeMarker, SelectedVirtualMarker, SendMessageTrigger, SetDock,
-    SpawnCommandsExt, Timeout, Unmanaged, ViewportMoved,
+    RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker, SendMessageTrigger, SetDock,
+    SpawnCommandsExt, Timeout, Unmanaged, VerifyWindowPosition, ViewportMoved, WidthRatio,
 };
 use crate::events::Event;
 use crate::manager::{Display, Origin, Size, Window, WindowManager};
@@ -103,6 +103,7 @@ pub(crate) fn shown_strip<'a>(
 pub struct DisplayMoves<'w, 's> {
     pub strips: MovableStrips<'w, 's>,
     pub displays: DisplaysWithDocks<'w, 's>,
+    pub(crate) width_ratios: Query<'w, 's, &'static WidthRatio>,
     window_manager: Res<'w, WindowManager>,
     config: Res<'w, Config>,
 }
@@ -166,6 +167,55 @@ impl DisplayMoves<'_, '_> {
     /// is no display `target`, the target strip is its own, `placement`
     /// names a column the target strip cannot fill, or a native full-screen
     /// Space is on either side. Such a Space holds only its own window.
+    fn arrival_width_and_share(
+        &self,
+        entity: Entity,
+        size: Size,
+        source_display: Entity,
+        (source_viewport, target_viewport): (IRect, IRect),
+        column_share: Option<f64>,
+    ) -> Option<(i32, Option<f64>)> {
+        let source_display_bounds = self.displays.get(source_display).ok()?.1.bounds();
+        let existing_share =
+            column_share.or_else(|| self.width_ratios.get(entity).ok().map(|share| share.0));
+        // A window macOS filled covers its display, but its share is still the one it had before.
+        let filled = size.x >= source_display_bounds.width()
+            && existing_share.is_none_or(|share| share < 1.0);
+        let share = if filled { Some(1.0) } else { existing_share };
+        let width = share.map_or_else(
+            || new_column_width(size.x, source_viewport, target_viewport),
+            |ratio| {
+                round_px(ratio * f64::from(target_viewport.width()))
+                    .clamp(1, target_viewport.width())
+            },
+        );
+        Some((width, share))
+    }
+
+    fn joined_column_target(
+        &self,
+        strip: Option<Entity>,
+        placement: Placement,
+        frame_of: &impl Fn(Entity) -> Option<IRect>,
+    ) -> Option<(Option<i32>, Option<f64>)> {
+        match placement {
+            Placement::Into(column, _) => {
+                let target_strip = self.strips.get(strip?).ok()?.1;
+                match target_strip.get(column).ok()? {
+                    Column::Fullscreen(_) => None,
+                    column => Some((
+                        column.width(frame_of),
+                        column
+                            .top()
+                            .and_then(|top| self.width_ratios.get(top).ok())
+                            .map(|share| share.0),
+                    )),
+                }
+            }
+            Placement::Append | Placement::Column(_) => Some((None, None)),
+        }
+    }
+
     pub fn move_to_display(
         &mut self,
         entity: Entity,
@@ -199,21 +249,20 @@ impl DisplayMoves<'_, '_> {
         let source_viewport = self.viewport(source_display)?;
         let target_viewport = self.viewport(target_display_entity)?;
 
-        let joined_width = match placement {
-            Placement::Into(column, _) => {
-                let target_strip = self.strips.get(strip?).ok()?.1;
-                match target_strip.get(column).ok()? {
-                    Column::Fullscreen(_) => return None,
-                    column => column.width(&frame_of),
-                }
-            }
-            Placement::Append | Placement::Column(_) => None,
-        };
+        let (joined_width, joined_share) =
+            self.joined_column_target(strip, placement, &frame_of)?;
         if strip.is_none() && placement != Placement::Append {
             return None;
         }
-        let width = joined_width
-            .unwrap_or_else(|| new_column_width(size.x, source_viewport, target_viewport));
+        let (fallback_width, share) = self.arrival_width_and_share(
+            entity,
+            size,
+            source_display,
+            (source_viewport, target_viewport),
+            None,
+        )?;
+        let width = joined_width.unwrap_or(fallback_width);
+        let propagated_share = joined_share.or(share);
         let (_, mut source_strip, _, _, _) = self.strips.get_mut(source).ok()?;
         let members = source_strip
             .tab_group(entity)
@@ -234,6 +283,9 @@ impl DisplayMoves<'_, '_> {
                 Size::new(width, target_viewport.height()),
                 commands,
             );
+            if let Some(share) = propagated_share {
+                commands.set_width_share(*member, share);
+            }
             source_strip.remove(*member);
         }
         if let Some(neighbour) = left_behind {
@@ -326,7 +378,23 @@ impl DisplayMoves<'_, '_> {
             .map(|(display_entity, display, _, _)| (display_entity, display.bounds()))?;
         let source_viewport = self.viewport(source_display)?;
         let target_viewport = self.viewport(target_display_entity)?;
-        let width = new_column_width(size.x, source_viewport, target_viewport);
+        let column_share = self
+            .strips
+            .get(source)
+            .ok()?
+            .1
+            .get(column_index)
+            .ok()?
+            .top()
+            .and_then(|top| self.width_ratios.get(top).ok())
+            .map(|share| share.0);
+        let (width, share) = self.arrival_width_and_share(
+            entity,
+            size,
+            source_display,
+            (source_viewport, target_viewport),
+            column_share,
+        )?;
 
         let [
             (_, mut source_strip, _, _, _),
@@ -343,6 +411,9 @@ impl DisplayMoves<'_, '_> {
                 Size::new(width, target_viewport.height()),
                 commands,
             );
+            if let Some(share) = share {
+                commands.set_width_share(*member, share);
+            }
         }
         if let Some(neighbour) = left_behind {
             commands.refit_after_removal(neighbour);
@@ -432,16 +503,10 @@ fn viewport_size(world: &World, display_entity: Entity) -> Option<Size> {
     Some(viewport_rect(world, display_entity)?.size())
 }
 
-/// The width of the strip viewport of `display_entity`.
-fn viewport_width(world: &World, display_entity: Entity) -> Option<i32> {
-    Some(viewport_size(world, display_entity)?.x)
-}
-
-/// Each tiled window's width in `strip` as a share of a viewport `width`
-/// wide. Full-screen and maximized columns fill any display, so they have
-/// no share.
-fn strip_width_ratios(world: &World, strip: &LayoutStrip, width: i32) -> EntityHashMap<f64> {
-    if width <= 0 || strip.is_fullscreen() {
+/// Each tiled window's width share in `strip`. Full-screen and maximized
+/// columns fill any display, so they have no share.
+fn strip_width_ratios(world: &World, strip: &LayoutStrip) -> EntityHashMap<f64> {
+    if strip.is_fullscreen() {
         return EntityHashMap::default();
     }
     strip
@@ -450,23 +515,17 @@ fn strip_width_ratios(world: &World, strip: &LayoutStrip, width: i32) -> EntityH
         .flat_map(Column::window_iter)
         .filter(|entity| world.get::<Unmanaged>(*entity).is_none())
         .filter_map(|entity| {
-            let size = pending_size(world, entity)?;
-            Some((entity, f64::from(size.x) / f64::from(width)))
+            world
+                .get::<WidthRatio>(entity)
+                .map(|share| (entity, share.0))
         })
         .collect()
 }
 
-fn remember_strip_widths(world: &mut World, strip_entity: Entity, display_entity: Entity) {
-    if let Some(width) = viewport_width(world, display_entity) {
-        remember_strip_widths_for_width(world, strip_entity, width);
-    }
-}
-
-/// Remembers the width shares the windows of `strip_entity` have of a
-/// viewport `width` wide, which the strip's display had before a reconcile
-/// pass changed it. The next layout refresh gives the windows the same
-/// shares of the viewport the strip then has.
-fn remember_strip_widths_for_width(world: &mut World, strip_entity: Entity, width: i32) {
+/// Remembers the width shares the windows of `strip_entity` were given before
+/// a reconcile pass changed their display. The next layout refresh gives them
+/// those same shares of the viewport the strip then has.
+fn remember_strip_widths(world: &mut World, strip_entity: Entity) {
     // SpaceDestroyed and DisplayRemoved can both orphan a strip in one frame.
     if world.get::<OrphanedWindowWidths>(strip_entity).is_some() {
         return;
@@ -474,7 +533,7 @@ fn remember_strip_widths_for_width(world: &mut World, strip_entity: Entity, widt
     let Some(strip) = world.get::<LayoutStrip>(strip_entity) else {
         return;
     };
-    let ratios = strip_width_ratios(world, strip, width);
+    let ratios = strip_width_ratios(world, strip);
     if !ratios.is_empty() {
         world
             .entity_mut(strip_entity)
@@ -523,13 +582,11 @@ pub(crate) fn take_migrating_widths(
             if parent == target {
                 return EntityHashMap::default();
             }
-            match (
-                world.get::<LayoutStrip>(source),
-                viewport_width(world, parent),
-            ) {
-                (Some(strip), Some(width)) => strip_width_ratios(world, strip, width),
-                _ => EntityHashMap::default(),
-            }
+            world
+                .get::<LayoutStrip>(source)
+                .map_or_else(EntityHashMap::default, |strip| {
+                    strip_width_ratios(world, strip)
+                })
         },
         |saved| saved.0,
     );
@@ -786,6 +843,23 @@ pub(crate) struct ReconcileDisplaysEnv<'w, 's> {
     state: ResMut<'w, DisplayReconcileState>,
 }
 
+/// Strips whose `Position` was reset directly to the new display's padded
+/// viewport during display reconciliation, so `refresh_display_layout` does
+/// not shift them a second time by the old display delta.
+#[derive(Default, Resource)]
+struct ResetStripOrigins(EntityHashSet);
+
+/// Raw display bounds (for off-screen parking) paired with the padded,
+/// dock-inset viewport (for visible and restorable strip origins).
+fn display_bounds_and_viewport(world: &World, display_entity: Entity) -> Option<(IRect, IRect)> {
+    let display = world.get::<Display>(display_entity)?;
+    let raw = display.bounds();
+    let viewport = world.get_resource::<Config>().map_or(raw, |config| {
+        display.actual_display_bounds(world.get::<DockPosition>(display_entity), config)
+    });
+    Some((raw, viewport))
+}
+
 fn snapshot_previous_displays(
     workspaces: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
     displays: &Query<(&mut Display, Entity)>,
@@ -839,6 +913,7 @@ pub(crate) fn reconcile_displays(
             | matches!(
                 event,
                 Event::SystemWoke { .. }
+                    | Event::ScreenUnlocked
                     | Event::DisplayAdded { .. }
                     | Event::DisplayRemoved { .. }
                     | Event::DisplayMoved { .. }
@@ -905,7 +980,7 @@ pub(crate) fn reconcile_displays(
             display,
             &workspace_ids,
             &workspaces,
-            &previous_widths,
+            &env.config,
             &mut commands,
         );
     }
@@ -931,8 +1006,9 @@ pub(crate) fn reconcile_displays(
     }
 
     let pass = env.state.pass();
+    let mut previous_parents = previous_parents;
     commands.queue(move |world: &mut World| {
-        finish_display_reconcile(world, pass, &previous_parents);
+        finish_display_reconcile(world, pass, &mut previous_parents);
     });
     commands.trigger(SendMessageTrigger(Event::DisplayChanged));
     if env.state.verify_again {
@@ -950,10 +1026,16 @@ pub(crate) fn reconcile_displays(
 fn finish_display_reconcile(
     world: &mut World,
     pass: Pass,
-    previous_parents: &HashMap<Entity, PreviousParent>,
+    previous_parents: &mut HashMap<Entity, PreviousParent>,
 ) {
+    world.init_resource::<ResetStripOrigins>();
     DisplayHomes::settle(world, pass);
     super::native_membership::NativeMembership::display_pass(world);
+    if let Some(reset) = world.remove_resource::<ResetStripOrigins>() {
+        for entity in reset.0 {
+            previous_parents.remove(&entity);
+        }
+    }
     refresh_display_layout(world, previous_parents);
     if pass == Pass::Final
         && world.resource::<Config>().display_layout_policy()
@@ -973,7 +1055,7 @@ pub(crate) fn migrate_windows_to_space(
     space: WorkspaceId,
     admitted: &EntityHashSet,
 ) {
-    let Some(bounds) = world.get::<Display>(display).map(Display::bounds) else {
+    let Some((_, viewport)) = display_bounds_and_viewport(world, display) else {
         return;
     };
     let mut sources: Vec<_> = world
@@ -1002,7 +1084,7 @@ pub(crate) fn migrate_windows_to_space(
             strip.extract_windows_into(&members, &mut extracted);
         }
         if !extracted.is_empty() {
-            place_extracted_strip(world, display, bounds, space, extracted);
+            place_extracted_strip(world, display, viewport, space, extracted);
             apply_width_ratios(world, display, ratios);
         }
         affected.insert(source_space);
@@ -1015,7 +1097,7 @@ pub(crate) fn migrate_windows_to_space(
 fn place_extracted_strip(
     world: &mut World,
     display_entity: Entity,
-    display_bounds: IRect,
+    viewport: IRect,
     target_space_id: WorkspaceId,
     mut extracted: LayoutStrip,
 ) {
@@ -1047,13 +1129,16 @@ fn place_extracted_strip(
             world
                 .entity_mut(dst_entity)
                 .remove::<PreviousStripPosition>()
-                .insert((Position(display_bounds.min), SelectedVirtualMarker));
+                .insert((Position(viewport.min), SelectedVirtualMarker));
+            if let Some(mut reset) = world.get_resource_mut::<ResetStripOrigins>() {
+                reset.0.insert(dst_entity);
+            }
         }
         dst_entity
     } else {
         world
             .spawn((
-                Position(display_bounds.min),
+                Position(viewport.min),
                 extracted,
                 ChildOf(display_entity),
                 SelectedVirtualMarker,
@@ -1162,10 +1247,13 @@ fn promote_strip_to_first(
         }
     } else if world.get::<SelectedVirtualMarker>(strip_entity).is_none()
         && let Some(display_entity) = parent
-        && let Some(bounds) = world.get::<Display>(display_entity).map(Display::bounds)
+        && let Some((_, viewport)) = display_bounds_and_viewport(world, display_entity)
         && let Some(mut pos) = world.get_mut::<Position>(strip_entity)
     {
-        pos.0 = bounds.min;
+        pos.0 = viewport.min;
+        if let Some(mut reset) = world.get_resource_mut::<ResetStripOrigins>() {
+            reset.0.insert(strip_entity);
+        }
     }
     if make_selected {
         world.entity_mut(strip_entity).insert(SelectedVirtualMarker);
@@ -1191,10 +1279,11 @@ fn rebase_strip_origin(
     previous: Option<PreviousParent>,
     display_bounds: IRect,
     viewport: IRect,
+    pending_viewport_move: IVec2,
     rescaled: bool,
 ) -> Origin {
     let Some(previous) = previous else {
-        return display_bounds.min;
+        return viewport.min - pending_viewport_move;
     };
     let y = origin.y + display_bounds.min.y - previous.bounds.min.y;
     let prev_w = previous.viewport.width();
@@ -1216,11 +1305,19 @@ fn rebase_strip_positions(
     previous_parent: Option<PreviousParent>,
     display_bounds: IRect,
     viewport: IRect,
+    pending_viewport_move: IVec2,
     rescaled: bool,
 ) {
     let hidden = world.get::<PreviousStripPosition>(strip_entity).is_some();
     let rebase = |origin: Origin| {
-        rebase_strip_origin(origin, previous_parent, display_bounds, viewport, rescaled)
+        rebase_strip_origin(
+            origin,
+            previous_parent,
+            display_bounds,
+            viewport,
+            pending_viewport_move,
+            rescaled,
+        )
     };
     if let Some(mut position) = world.get_mut::<Position>(strip_entity) {
         let origin = if hidden {
@@ -1277,6 +1374,31 @@ pub(crate) fn refresh_reparented_strip(world: &mut World, strip_entity: Entity) 
     refresh_strip_layout(world, strip_entity, None, focused);
 }
 
+/// Drops stale native-resize and deferred frame-read state for windows on a
+/// strip whose display bounds changed, skipping any window currently held by an
+/// active pointer resize.
+fn clear_stale_resize_and_frame_reads(world: &mut World, windows: &[Entity]) {
+    let now = world.resource::<Time>().elapsed();
+    let stale: Vec<Entity> = windows
+        .iter()
+        .copied()
+        .filter(|&entity| {
+            !world
+                .get_resource::<crate::ecs::drag::PointerResize>()
+                .is_some_and(|gesture| gesture.resizes(entity, now))
+        })
+        .collect();
+    crate::ecs::drag::tiling::supersede_native_resize_in_world(world, &stale);
+    for entity in stale {
+        let unread = world
+            .entity_mut(entity)
+            .take::<crate::ecs::systems::DeferredFrameRead>();
+        if unread.is_some() {
+            crate::ecs::drag::tiling::write_size_again(world, entity);
+        }
+    }
+}
+
 fn refresh_strip_layout(
     world: &mut World,
     strip_entity: Entity,
@@ -1327,12 +1449,18 @@ fn refresh_strip_layout(
         // A rescued orphan or rescaled strip has no usable pre-change manual offset.
         world.entity_mut(strip_entity).remove::<ManualStripOffset>();
     }
+    let pending_viewport_move = world
+        .get::<ViewportMoved>(display_entity)
+        .map_or(IVec2::ZERO, |moved| moved.0);
+    let hidden = world.get::<PreviousStripPosition>(strip_entity).is_some();
+    let scrolling = !hidden && world.get::<Scrolling>(strip_entity).is_some();
     rebase_strip_positions(
         world,
         strip_entity,
         previous_parent,
         display_bounds,
         viewport,
+        pending_viewport_move,
         rescaled,
     );
 
@@ -1346,27 +1474,12 @@ fn refresh_strip_layout(
     // untouched displays leave active edge-resizes, refusals, and deferred
     // frame reads intact.
     if previous_bounds != Some(display_bounds) {
-        let now = world.resource::<Time>().elapsed();
-        let stale: Vec<Entity> = windows
-            .iter()
-            .copied()
-            .filter(|&entity| {
-                !world
-                    .get_resource::<crate::ecs::drag::PointerResize>()
-                    .is_some_and(|gesture| gesture.resizes(entity, now))
-            })
-            .collect();
-        crate::ecs::drag::tiling::supersede_native_resize_in_world(world, &stale);
-        for entity in stale {
-            let unread = world
-                .entity_mut(entity)
-                .take::<crate::ecs::systems::DeferredFrameRead>();
-            if unread.is_some() {
-                crate::ecs::drag::tiling::write_size_again(world, entity);
-            }
-        }
+        clear_stale_resize_and_frame_reads(world, &windows);
     }
-    if let Some(focused) = focused.filter(|focused| windows.contains(focused)) {
+    if !hidden
+        && !scrolling
+        && let Some(focused) = focused.filter(|focused| windows.contains(focused))
+    {
         world
             .entity_mut(focused)
             .insert(EnsureVisibleMarker { snap: true });
@@ -1377,6 +1490,11 @@ fn refresh_strip_layout(
         }
         if let Some(mut position) = world.get_mut::<Position>(window) {
             position.set_changed();
+        }
+        if !scrolling && world.get::<Unmanaged>(window).is_none() {
+            world
+                .entity_mut(window)
+                .insert(VerifyWindowPosition::after_slide());
         }
     }
 }
@@ -1396,22 +1514,24 @@ fn add_display(
     display: Display,
     workspace_ids: &[WorkspaceId],
     existing_strips: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
-    previous_widths: &ViewportWidths,
+    config: &Config,
     commands: &mut Commands,
 ) {
     let display_id = display.id();
     debug!("Display Added: {display_id}");
 
-    let display_bounds = display.bounds();
+    // Dock/notch properties arrive via `ReadDisplayProperties` immediately
+    // afterwards, and `refresh_display_layout` + `ViewportMoved` place newly
+    // spawned strips onto the final viewport origin.
+    let initial_viewport = display.actual_display_bounds(None, config);
     let display_entity = commands.spawn(display).id();
-    commands.trigger(ReadDisplayProperties(display_entity));
+    commands.trigger(ReadDisplayProperties(display_entity, false));
 
     reparent_existing_workspaces(
         workspace_ids,
         display_entity,
-        &display_bounds,
+        &initial_viewport,
         existing_strips,
-        previous_widths,
         commands,
     );
 }
@@ -1427,7 +1547,7 @@ pub(crate) fn orphan_strip(
     // despawning the source Display.
     commands.queue(move |world: &mut World| {
         DisplayHomes::freeze_display(world, display_entity);
-        remember_strip_widths(world, entity, display_entity);
+        remember_strip_widths(world, entity);
     });
     let timeout = Timeout::new(
         Duration::from_secs(ORPHANED_SPACES_TIMEOUT_SEC),
@@ -1497,10 +1617,15 @@ fn move_display(
         error!("Unable to find moved display!");
         return;
     };
-    // A scan has no name, which only AppKit reads, in `ReadDisplayProperties`.
+    // A scan has no name, notch height, or configured menu bar override,
+    // which only AppKit and Config populate in `ReadDisplayProperties`.
     let name = moved_display.name().or(display.name()).map(str::to_owned);
+    let notch_height = display.notch_height();
+    let menubar_height_override = display.menubar_height_override();
     *display = moved_display.with_name(name);
-    commands.trigger(ReadDisplayProperties(display_entity));
+    display.set_notch_height(notch_height);
+    display.set_menubar_height_override(menubar_height_override);
+    commands.trigger(ReadDisplayProperties(display_entity, false));
 
     // A new resolution or scaling keeps the display, and its strips keep the
     // share of the viewport each window had, as on a display swap. Later
@@ -1515,18 +1640,19 @@ fn move_display(
         for (_, strip_entity, child) in existing_strips {
             if child.is_some_and(|child| child.parent() == display_entity) {
                 commands.queue(move |world: &mut World| {
-                    remember_strip_widths_for_width(world, strip_entity, previous);
+                    remember_strip_widths(world, strip_entity);
                 });
             }
         }
     }
 
+    let viewport =
+        display.actual_display_bounds(context.docks.get(display_entity).ok(), context.config);
     reparent_existing_workspaces(
         workspace_ids,
         display_entity,
-        &display.bounds(),
+        &viewport,
         existing_strips,
-        context.previous_widths,
         commands,
     );
 }
@@ -1534,9 +1660,8 @@ fn move_display(
 fn reparent_existing_workspaces(
     workspace_ids: &[WorkspaceId],
     display_entity: Entity,
-    display_bounds: &IRect,
+    viewport: &IRect,
     existing_strips: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
-    previous_widths: &ViewportWidths,
     commands: &mut Commands,
 ) {
     // Verifies that a moved display has all the workspaces which it owns.
@@ -1546,11 +1671,9 @@ fn reparent_existing_workspaces(
             if strip.id() == id {
                 found = true;
                 if child.is_none_or(|child| child.parent() != display_entity) {
-                    if let Some(source) = child.map(ChildOf::parent) {
-                        let previous = previous_widths.get(&source).copied();
-                        commands.queue(move |world: &mut World| match previous {
-                            Some(width) => remember_strip_widths_for_width(world, entity, width),
-                            None => remember_strip_widths(world, entity, source),
+                    if child.is_some() {
+                        commands.queue(move |world: &mut World| {
+                            remember_strip_widths(world, entity);
                         });
                     }
                     // Re-parent this workspace
@@ -1566,31 +1689,10 @@ fn reparent_existing_workspaces(
 
         if !found {
             // New workspace.
-            let origin = display_bounds.min;
+            let origin = viewport.min;
             debug!("new workspace {id} on display {display_entity}");
             commands.spawn_layout_strip(LayoutStrip::new(id, 0), origin, display_entity, false);
         }
-    }
-}
-
-/// Tracks whether floating windows on a workspace sit above or behind tiled
-/// ones in the OS z-order. Default is `Front` (floats above tiles).
-#[derive(Clone, Component, Copy)]
-pub struct FloatingLayer {
-    pub workspace_id: WorkspaceId,
-    pub front: bool,
-}
-
-impl FloatingLayer {
-    pub fn new(workspace_id: WorkspaceId) -> Self {
-        Self {
-            workspace_id,
-            front: true,
-        }
-    }
-
-    pub fn flip(&mut self) {
-        self.front = !self.front;
     }
 }
 
@@ -1639,6 +1741,10 @@ fn screen_parameters_handler(
     for event in messages.read() {
         match event {
             Event::ScreenParametersChanged => read = true,
+            Event::MenuBarHiddenChanged { .. } => {
+                read = true;
+                *rereads = DockRereads::Requested;
+            }
             Event::DockDidChangePref { .. } | Event::DockDidRestart { .. } => {
                 *rereads = DockRereads::Requested;
             }
@@ -1647,18 +1753,42 @@ fn screen_parameters_handler(
     }
     if read {
         for entity in displays {
-            commands.trigger(ReadDisplayProperties(entity));
+            commands.trigger(ReadDisplayProperties(entity, true));
         }
+    }
+}
+
+/// Resizes every tiled window on `display_entity` to its `WidthRatio` share of
+/// the display's current viewport.
+fn resize_display_to_shares(world: &mut World, display_entity: Entity) {
+    let strip_entities: Vec<Entity> = world
+        .query_filtered::<(Entity, &ChildOf), (
+            With<LayoutStrip>,
+            bevy::ecs::query::Without<NativeFullscreenMarker>,
+        )>()
+        .iter(world)
+        .filter_map(|(entity, child)| (child.parent() == display_entity).then_some(entity))
+        .collect();
+    let mut ratios = EntityHashMap::default();
+    for strip_entity in strip_entities {
+        if let Some(strip) = world.get::<LayoutStrip>(strip_entity) {
+            ratios.extend(strip_width_ratios(world, strip));
+        }
+    }
+    if !ratios.is_empty() {
+        apply_width_ratios(world, display_entity, ratios);
     }
 }
 
 /// Stores a display's Dock position. When the display already has strips,
 /// it is marked with how far its usable area's corner moved, so the layout
-/// moves its strips for the new area.
+/// moves its strips for the new area, and a side Dock width change resizes
+/// its tiled windows to keep their width shares.
 fn set_dock(
     trigger: On<SetDock>,
     displays: Query<(&Display, Option<&DockPosition>, Option<&ViewportMoved>)>,
     strips: Query<&ChildOf, With<LayoutStrip>>,
+    config: Res<Config>,
     mut commands: Commands,
 ) {
     let SetDock { display, dock } = *trigger.event();
@@ -1673,25 +1803,42 @@ fn set_dock(
         return;
     };
     entity_commands.try_insert(dock);
-    if strips.iter().any(|child_of| child_of.parent() == display) {
+    let has_strips = strips.iter().any(|child_of| child_of.parent() == display);
+    if has_strips {
         let shift = found.visible_bounds(Some(&dock)).min - found.visible_bounds(current).min;
         let earlier = moved.map_or(IVec2::ZERO, |moved| moved.0);
         entity_commands.try_insert(ViewportMoved(earlier + shift));
+        if current.is_some()
+            && found.actual_display_bounds(current, &config).width()
+                != found.actual_display_bounds(Some(&dock), &config).width()
+        {
+            commands.queue(move |world: &mut World| {
+                resize_display_to_shares(world, display);
+            });
+        }
     }
 }
 
 fn read_display_properties_trigger(
     trigger: On<ReadDisplayProperties>,
-    mut displays: Query<(&mut Display, Entity)>,
+    mut displays: Query<(&mut Display, Entity, Option<&ViewportMoved>)>,
+    strips: Query<&ChildOf, With<LayoutStrip>>,
     platform: Option<NonSend<Pin<Box<PlatformCallbacks>>>>,
     window_manager: Res<WindowManager>,
     config: Option<Res<Config>>,
     mut commands: Commands,
 ) {
-    let Ok((mut display, entity)) = displays.get_mut(trigger.event().0) else {
+    let Ok((mut display, entity, moved)) = displays.get_mut(trigger.event().0) else {
         return;
     };
     let display_id = display.id();
+    let old_bounds = display.bounds();
+
+    if let Some(menubar_height) = window_manager.display_menubar_height(display_id)
+        && display.raw_menubar_height() != menubar_height
+    {
+        display.set_menubar_height(menubar_height);
+    }
 
     // NSScreen::screens needs to run on the main thread, so we query it through the NonSend platform handle.
     let properties = platform
@@ -1703,8 +1850,32 @@ fn read_display_properties_trigger(
             "notch on display {display_id}: {} px",
             properties.notch_height
         );
-        display.set_notch_height(properties.notch_height);
-        display.set_name(Some(properties.name.clone()));
+        if display.notch_height() != properties.notch_height {
+            display.set_notch_height(properties.notch_height);
+        }
+        if display.name() != Some(properties.name.as_str()) {
+            display.set_name(Some(properties.name.clone()));
+        }
+    }
+
+    if platform.is_some()
+        && let Some(config) = config
+    {
+        let height = config.menubar_height();
+        if display.menubar_height_override() != height {
+            display.set_menubar_height_override(height);
+        }
+    }
+
+    let new_bounds = display.bounds();
+    if trigger.event().1
+        && new_bounds != old_bounds
+        && strips.iter().any(|child_of| child_of.parent() == entity)
+        && let Ok(mut entity_commands) = commands.get_entity(entity)
+    {
+        let shift = new_bounds.min - old_bounds.min;
+        let earlier = moved.map_or(IVec2::ZERO, |moved| moved.0);
+        entity_commands.try_insert(ViewportMoved(earlier + shift));
     }
 
     let reported = properties
@@ -1721,13 +1892,5 @@ fn read_display_properties_trigger(
             display: entity,
             dock,
         });
-    }
-    if platform.is_none() {
-        return;
-    }
-
-    if let Some(config) = config {
-        let height = config.menubar_height();
-        display.set_menubar_height_override(height);
     }
 }

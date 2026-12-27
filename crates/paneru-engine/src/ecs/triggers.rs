@@ -589,6 +589,10 @@ fn apply_window_focus(
     if let Some(workspace_id) = owning_workspace_id.or(active_workspace_id) {
         let unmanaged = ctx.windows.get_managed(entity).and_then(|(_, _, u)| u);
         env.focus_history.record(workspace_id, entity, unmanaged);
+        if !already_focused && matches!(unmanaged, Some(Unmanaged::Floating)) {
+            ctx.commands
+                .trigger(crate::ecs::focus::PromoteFloatingLayer(Some(workspace_id)));
+        }
     }
 
     let guarded = consume_focus_guards(entity, env, &mut ctx.commands);
@@ -1224,6 +1228,35 @@ fn clamp_origin_to_bounds(origin: IRect, size: Size, bounds: IRect) -> IRect {
     IRect::from_corners(min, min + size)
 }
 
+fn offset_frame_within_bounds(frame: IRect, bounds: IRect, offset: i32) -> IRect {
+    let candidates = [
+        (offset, offset),
+        (offset, -offset),
+        (-offset, offset),
+        (-offset, -offset),
+        (offset, 0),
+        (-offset, 0),
+        (0, offset),
+        (0, -offset),
+    ];
+
+    for (dx, dy) in candidates {
+        let moved = IRect::from_corners(
+            Origin::new(frame.min.x + dx, frame.min.y + dy),
+            Origin::new(frame.max.x + dx, frame.max.y + dy),
+        );
+        if moved.min.x >= bounds.min.x
+            && moved.max.x <= bounds.max.x
+            && moved.min.y >= bounds.min.y
+            && moved.max.y <= bounds.max.y
+        {
+            return moved;
+        }
+    }
+
+    frame
+}
+
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 pub(super) fn window_unmanaged_trigger(
     trigger: On<Add<Unmanaged>>,
@@ -1240,41 +1273,16 @@ pub(super) fn window_unmanaged_trigger(
     const UNMANAGED_MAX_SCREEN_RATIO_DEN: i32 = 5;
     const UNMANAGED_POP_OFFSET: i32 = 32;
 
-    fn offset_frame_within_bounds(frame: IRect, bounds: IRect, offset: i32) -> IRect {
-        let candidates = [
-            (offset, offset),
-            (offset, -offset),
-            (-offset, offset),
-            (-offset, -offset),
-            (offset, 0),
-            (-offset, 0),
-            (0, offset),
-            (0, -offset),
-        ];
-
-        for (dx, dy) in candidates {
-            let moved = IRect::from_corners(
-                Origin::new(frame.min.x + dx, frame.min.y + dy),
-                Origin::new(frame.max.x + dx, frame.max.y + dy),
-            );
-            if moved.min.x >= bounds.min.x
-                && moved.max.x <= bounds.max.x
-                && moved.min.y >= bounds.min.y
-                && moved.max.y <= bounds.max.y
-            {
-                return moved;
-            }
-        }
-
-        frame
-    }
-
     let entity = trigger.event().entity;
     let Some((_, _, Some(Unmanaged::Floating))) = ctx.windows.get_managed(entity) else {
         return;
     };
 
     debug!("Entity {entity} is floating.");
+
+    if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
+        entity_commands.try_remove::<crate::ecs::VerifyWindowPosition>();
+    }
 
     // A window on a virtual row that isn't on screen is off-screen by design;
     // popping it onto a display would paint it over the row the user is
@@ -1399,6 +1407,9 @@ pub(super) fn window_minimized_trigger(
     };
 
     debug!("Entity {entity} is minimized or hidden.");
+    if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
+        entity_commands.try_remove::<crate::ecs::VerifyWindowPosition>();
+    }
     let is_focused = ctx
         .windows
         .focused()
@@ -1588,13 +1599,23 @@ fn apply_managed_window_rules(
 
     // Re-managing an existing window (e.g. after un-floating it) retains
     // its width under the dynamic rule. Fixed rules keep their old behavior.
+    let keep_share = previous.is_some_and(|p| p.rejoin == Rejoin::AnyRow);
+    let viewport_width = f64::from(display_bounds.width());
     if let Some(width_ratio) = properties.fixed_width_ratio() {
-        let width = round_px(f64::from(display_bounds.width()) * width_ratio);
+        let width = round_px(viewport_width * width_ratio);
         let height = display_bounds.height();
         if width > 0 && height > 0 {
             ctx.commands.resize_entity(entity, Size::new(width, height));
+            ctx.commands.set_width_share(entity, width_ratio);
             resized_width = Some(width);
         }
+    } else if !keep_share
+        && env.opened_hidden.get(entity).is_err()
+        && viewport_width > 0.0
+        && let Some(frame) = ctx.windows.moving_frame(entity)
+    {
+        ctx.commands
+            .set_width_share(entity, f64::from(frame.width()) / viewport_width);
     }
 
     // A rule's index places a new window, not a floated one that left a slot.

@@ -226,7 +226,7 @@ impl LuaWorker {
     /// Bitmask of [`LuaEvent`] kinds the loaded script has registered
     /// `paneru.on` handlers for.
     pub(super) fn subscribed_event_mask(&self) -> u64 {
-        self.subscribed_events.load(Ordering::Relaxed)
+        self.subscribed_events.load(Ordering::Acquire)
     }
 
     /// Whether the loaded script registered any `paneru.on` handler.
@@ -327,10 +327,15 @@ fn reload(
     world: &Rc<DispatchWorld>,
     to_main: &Sender<FromLua>,
     built_config: &Mutex<Option<Config>>,
+    subscribed_events: &AtomicU64,
 ) -> Option<LuaRuntime> {
     match LuaRuntime::from_file(path, world) {
         Ok(runtime) => {
             set_lua_keybinds(runtime.published_keybinds());
+            // Before any outbox notice (`ConfigChanged` or `Flash`): whoever
+            // observes the reload on the main thread may immediately filter
+            // events against the new script's handlers.
+            subscribed_events.store(runtime.subscribed_event_mask(), Ordering::Release);
             // A reloaded `paneru.setup{...}` stays authoritative: if the
             // edited script dropped `setup`, keep the config already in
             // force rather than reverting to TOML.
@@ -394,7 +399,7 @@ fn run(ctx: &WorkerContext<'_>) {
         Arc::clone(revision),
     ));
     let loaded = load(source, &world);
-    subscribed_events.store(loaded.subscribed_event_mask(), Ordering::Relaxed);
+    subscribed_events.store(loaded.subscribed_event_mask(), Ordering::Release);
     if let Some(config) = loaded.built_config() {
         publish_config(built_config, config);
     }
@@ -436,6 +441,7 @@ fn run(ctx: &WorkerContext<'_>) {
                             }
                             let task = Task {
                                 runtime: Rc::clone(&runtime),
+                                current: &current,
                                 to_main: to_main.clone(),
                                 subscribed_events,
                             };
@@ -455,6 +461,7 @@ fn run(ctx: &WorkerContext<'_>) {
                     for id in ids {
                         let task = Task {
                             runtime: Rc::clone(&runtime),
+                            current: &current,
                             to_main: to_main.clone(),
                             subscribed_events,
                         };
@@ -467,11 +474,11 @@ fn run(ctx: &WorkerContext<'_>) {
                     }
                 }
                 ToLua::Reload(path) => {
-                    if let Some(rebuilt) = reload(&path, &world, to_main, built_config) {
+                    if let Some(rebuilt) =
+                        reload(&path, &world, to_main, built_config, subscribed_events)
+                    {
                         *current.borrow_mut() = Rc::new(rebuilt);
                     }
-                    let current_ref = current.borrow();
-                    subscribed_events.store(current_ref.subscribed_event_mask(), Ordering::Relaxed);
                 }
                 ToLua::Shutdown => break,
             }
@@ -483,6 +490,7 @@ fn run(ctx: &WorkerContext<'_>) {
 /// way back to the main thread once it is done.
 struct Task<'a> {
     runtime: Rc<LuaRuntime>,
+    current: &'a RefCell<Rc<LuaRuntime>>,
     to_main: Sender<FromLua>,
     subscribed_events: &'a AtomicU64,
 }
@@ -495,6 +503,14 @@ impl Task<'_> {
     /// command still reaches the bus exactly once, in order, just not
     /// necessarily via the dispatch that queued it.
     fn finish(&self) {
+        // Republish before sending side effects so any observer of this task's
+        // commands or flashes sees dynamic `paneru.on` changes immediately, and
+        // skip if this task belongs to a retired pre-reload runtime so it
+        // cannot overwrite the new script's event mask.
+        if Rc::ptr_eq(&self.runtime, &self.current.borrow()) {
+            self.subscribed_events
+                .store(self.runtime.subscribed_event_mask(), Ordering::Release);
+        }
         let (commands, flashes) = self.runtime.drain_outbox();
         for command in commands {
             let _ = self.to_main.try_send(FromLua::Command(command));
@@ -502,8 +518,6 @@ impl Task<'_> {
         for (message, duration) in flashes {
             flash(&self.to_main, message, duration);
         }
-        self.subscribed_events
-            .store(self.runtime.subscribed_event_mask(), Ordering::Relaxed);
     }
 }
 
@@ -665,6 +679,7 @@ mod tests {
                     column_active: None,
                     auto_floats: None,
                     manual_override: None,
+                    width_share: None,
                 }],
             }],
         }
@@ -825,6 +840,96 @@ mod tests {
 
         worker.send_events(vec![LuaEvent::SpaceChanged]);
         assert_eq!(next_flash(&worker, "the new handler"), "reloaded");
+
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn reload_publishes_handlers_before_config_changed() {
+        let directory = std::env::temp_dir().join(format!(
+            "paneru-lua-worker-reload-config-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let script = directory.join("init.lua");
+        std::fs::write(&script, r#"paneru.bind("alt - b", "window balance")"#).unwrap();
+
+        let worker = LuaWorker::spawn(LuaSource::Path(script.clone()), revision());
+        assert!(!worker.has_event_handlers());
+
+        std::fs::write(
+            &script,
+            r#"
+            paneru.setup { options = { sliver_width = 9 } }
+            paneru.on("space_changed", function() paneru.flash("reloaded") end)
+            "#,
+        )
+        .unwrap();
+        worker.send_reload(script.clone());
+
+        assert!(
+            matches!(
+                next_effect(&worker, "the config change notice"),
+                FromLua::ConfigChanged
+            ),
+            "ConfigChanged should arrive before the reload flash"
+        );
+        assert!(
+            worker.has_event_handlers(),
+            "event handlers must already be published when ConfigChanged arrives"
+        );
+        assert_eq!(next_flash(&worker, "the reload notice"), "Lua reloaded");
+
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn in_flight_pre_reload_handler_does_not_clobber_reloaded_event_mask() {
+        let directory = std::env::temp_dir().join(format!(
+            "paneru-lua-worker-reload-inflight-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let script = directory.join("init.lua");
+        std::fs::write(
+            &script,
+            r#"
+            paneru.bind("alt - q", function()
+              paneru.query_active()
+              paneru.flash("old")
+            end)
+            "#,
+        )
+        .unwrap();
+
+        let worker = LuaWorker::spawn(LuaSource::Path(script.clone()), revision());
+        assert!(!worker.has_event_handlers());
+
+        // Start a bind handler on the old runtime and pause it mid-await.
+        worker.send_binds(vec![1]);
+        serve_window_set(&worker);
+        let paused_query = next_world_request(&worker, "the paused pre-reload query");
+
+        // Reload to a script that registers a `paneru.on` handler.
+        std::fs::write(
+            &script,
+            r#"paneru.on("space_changed", function() paneru.flash("new") end)"#,
+        )
+        .unwrap();
+        worker.send_reload(script.clone());
+        assert_eq!(next_flash(&worker, "the reload notice"), "Lua reloaded");
+        assert!(worker.has_event_handlers());
+
+        // Let the suspended pre-reload handler finish and run `Task::finish`.
+        paused_query.answer(Ok(Arc::new(test_state())));
+        assert_eq!(next_flash(&worker, "the paused pre-reload handler"), "old");
+
+        assert!(
+            worker.has_event_handlers(),
+            "a retired runtime's finishing task must not overwrite the reloaded event mask"
+        );
+        worker.send_events(vec![LuaEvent::SpaceChanged]);
+        assert_eq!(next_flash(&worker, "the reloaded handler"), "new");
 
         std::fs::remove_dir_all(&directory).ok();
     }

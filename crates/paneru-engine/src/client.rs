@@ -214,6 +214,7 @@ mod tests {
             column_active: Some(true),
             auto_floats: None,
             manual_override: None,
+            width_share: None,
         };
         let ws = VirtualWorkspaceState {
             number: 1,

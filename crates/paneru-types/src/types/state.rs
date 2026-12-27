@@ -174,6 +174,11 @@ pub struct WindowState {
     /// rule. Missing from a daemon that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_override: Option<bool>,
+    /// The width a tiled window was given, as a share of its display's padded
+    /// viewport. The app may show it wider, and it can exceed 1. `None` for
+    /// floating windows, and from a daemon that predates it.
+    #[serde(default)]
+    pub width_share: Option<f64>,
 }
 
 impl QueryState {
@@ -364,6 +369,7 @@ mod tests {
                 column_active: None,
                 auto_floats: None,
                 manual_override: None,
+                width_share: None,
             }],
             active: ActiveState::default(),
         };
@@ -454,6 +460,7 @@ mod tests {
             assert_eq!(window.column_active, None);
             assert_eq!(window.auto_floats, None);
             assert_eq!(window.manual_override, None);
+            assert_eq!(window.width_share, None);
         }
     }
 
@@ -485,6 +492,7 @@ mod tests {
             column_active: None,
             auto_floats: None,
             manual_override: None,
+            width_share: None,
         };
 
         let state = QueryState {

@@ -234,27 +234,6 @@ fn toggle_focused_window_managed(env: &mut ManageWindowEnv, commands: &mut Comma
             entity_commands.try_insert(Unmanaged::Floating);
         }
     }
-
-    // Going floating -> managed only flips the component. Nothing else in
-    // the pipeline reinserts the window into a strip, so if it had been
-    // stripped of membership (spawn-floating path in window_unmanaged_trigger
-    // strip.removes; orphan rescue in find_orphaned_workspaces despawns the
-    // strip) the toggle is invisible — the window stays where it floated
-    // and the user thinks the keybind is broken. Append to the active
-    // strip and reshuffle so the layout pipeline tiles it.
-    if was_unmanaged
-        && !env
-            .workspaces
-            .iter()
-            .any(|(strip, _, _, _)| strip.contains(entity))
-        && let Some(mut strip) = env
-            .workspaces
-            .iter_mut()
-            .find_map(|(strip, active, _, _)| active.then_some(strip))
-    {
-        strip.append(entity);
-        commands.reshuffle_around(entity);
-    }
 }
 
 /// Copies a `[windows]` configuration rule for the focused window to the
@@ -342,7 +321,16 @@ pub fn stack_windows_handler(
         }
         match operation {
             Operation::Stack(side) => {
-                _ = strip.stack_within_limit(entity, side, limit);
+                if strip.stack_within_limit(entity, side, limit).is_ok()
+                    && let Ok(index) = strip.index_of(entity)
+                    && let Ok(column) = strip.get(index)
+                    && let Some(master) = column.top()
+                    && let Some(share) = windows.width_ratio(master)
+                {
+                    for member in column.window_iter() {
+                        commands.set_width_share(member, share);
+                    }
+                }
             }
             Operation::Unstack(side) => {
                 _ = strip.unstack(entity, side);
@@ -406,6 +394,8 @@ pub fn consume_windows_handler(
         if item_count(&own_col) + item_count(&neighbor_col) > limit {
             return;
         }
+        let master_share = own_col.top().and_then(|master| windows.width_ratio(master));
+        let consumed_entities: Vec<_> = neighbor_col.window_iter().collect();
         let neighbor_top = neighbor_col.top();
         let strip_entity = active_display.active_strip_entity();
         let strip = active_display.active_strip();
@@ -414,6 +404,11 @@ pub fn consume_windows_handler(
         }
         if strip.consume(entity).is_err() {
             return;
+        }
+        if let Some(share) = master_share {
+            for member in consumed_entities {
+                commands.set_width_share(member, share);
+            }
         }
         if let Ok(mut entity_commands) = commands.get_entity(strip_entity) {
             entity_commands.try_remove::<crate::ecs::Scrolling>();

@@ -2773,3 +2773,149 @@ fn test_restore_preserves_saved_native_tab_group_order() {
         "restored native tab group must preserve saved order [0, 1, 2]"
     );
 }
+
+/// Spawning a new window during the post-startup restore grace period must not
+/// re-match already-restored windows and undo swaps the user made after startup.
+/// (#21 / b7e415fc)
+#[test]
+fn new_window_during_grace_does_not_undo_user_swap_of_restored_windows() {
+    let state = state_with_strips(vec![SavedStrip {
+        view: None,
+        virtual_index: 0,
+        columns: vec![
+            SavedColumn::Single(saved_window(0)),
+            SavedColumn::Single(saved_window(1)),
+        ],
+    }]);
+
+    let mut harness = TestHarness::new().with_windows(2).with_state(state);
+    harness.advance(Duration::from_millis(300));
+    assert!(
+        harness
+            .world()
+            .contains_resource::<crate::ecs::restore::SessionRestore>(),
+        "still inside startup grace period"
+    );
+
+    // User swaps window 0 east -> order is now [1, 0].
+    harness.mock_state.focus_window(0);
+    harness.advance(Duration::from_millis(100));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Swap(crate::commands::Direction::East)),
+    });
+    harness.advance(Duration::from_millis(200));
+
+    // A brand new window 2 opens during the grace period.
+    let w2 = harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        TEST_WORKSPACE_ID,
+        2,
+        IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT),
+    );
+    harness.world().trigger(SpawnWindowTrigger(vec![w2]));
+    harness.advance(Duration::from_millis(200));
+
+    let e0 = find_window_entity(0, harness.world());
+    let e1 = find_window_entity(1, harness.world());
+    let strip = harness
+        .world()
+        .query::<&LayoutStrip>()
+        .single(harness.world())
+        .expect("one strip");
+    assert!(
+        strip.index_of(e1).expect("e1") < strip.index_of(e0).expect("e0"),
+        "user swap [1, 0] must not be reverted when a new window opens during grace"
+    );
+}
+
+/// Startup restore on an unfocused external display respects both asymmetric
+/// edge padding and a left-side Dock. (#30 / 0191559d)
+#[test]
+fn startup_restore_unfocused_display_respects_asymmetric_padding_and_left_dock() {
+    use crate::manager::DockFrame;
+
+    const PAD_TOP: u16 = 6;
+    const PAD_LEFT: u16 = 14;
+    const LEFT_DOCK_LIST_MAX_X: i32 = 76;
+    const LEFT_DOCK_WIDTH: i32 = 72;
+
+    let ext_bounds = IRect::new(0, -EXT_DISPLAY_HEIGHT, EXT_DISPLAY_WIDTH, 0);
+    let config: Config = (
+        MainOptions {
+            padding_top: Some(PAD_TOP),
+            padding_right: Some(8),
+            padding_bottom: Some(10),
+            padding_left: Some(PAD_LEFT),
+            ..MainOptions::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_display(EXT_DISPLAY_ID, ext_bounds, vec![EXT_WORKSPACE_ID])
+        .with_workspace_window(0, TEST_WORKSPACE_ID, |_| {})
+        .with_workspace_window(300, EXT_WORKSPACE_ID, |_| {})
+        .with_state(PaneruState {
+            version: 1,
+            timestamp: 0,
+            active_display_id: Some(TEST_DISPLAY_ID),
+            displays: vec![
+                saved_display(TEST_DISPLAY_ID, true),
+                SavedDisplay {
+                    display_id: EXT_DISPLAY_ID,
+                    bounds: crate::ecs::state::SavedRect {
+                        min_x: ext_bounds.min.x,
+                        min_y: ext_bounds.min.y,
+                        max_x: ext_bounds.max.x,
+                        max_y: ext_bounds.max.y,
+                    },
+                    active: false,
+                    workspace_ids: vec![EXT_WORKSPACE_ID],
+                    display_uuid: None,
+                },
+            ],
+            workspaces: vec![
+                SavedWorkspace {
+                    workspace_id: TEST_WORKSPACE_ID,
+                    display_id: Some(TEST_DISPLAY_ID),
+                    active_virtual_index: Some(0),
+                    strips: vec![SavedStrip {
+                        view: None,
+                        virtual_index: 0,
+                        columns: vec![SavedColumn::Single(saved_window(0))],
+                    }],
+                },
+                SavedWorkspace {
+                    workspace_id: EXT_WORKSPACE_ID,
+                    display_id: Some(EXT_DISPLAY_ID),
+                    active_virtual_index: Some(0),
+                    strips: vec![SavedStrip {
+                        view: None,
+                        virtual_index: 0,
+                        columns: vec![SavedColumn::Single(saved_window(300))],
+                    }],
+                },
+            ],
+        });
+    harness
+        .mock_state
+        .os_set_dock_frame(Some(DockFrame::Shown(IRect::new(
+            ext_bounds.min.x,
+            ext_bounds.min.y,
+            ext_bounds.min.x + LEFT_DOCK_LIST_MAX_X,
+            ext_bounds.max.y,
+        ))));
+    harness.advance(Duration::from_secs(1));
+
+    let expected_origin = Origin::new(
+        ext_bounds.min.x + i32::from(PAD_LEFT) + LEFT_DOCK_WIDTH,
+        ext_bounds.min.y + TEST_MENUBAR_HEIGHT + i32::from(PAD_TOP),
+    );
+    assert_eq!(
+        harness.mock_state.create_window(300).frame().min,
+        expected_origin,
+        "restored unfocused display row must start inside asymmetric padding + left Dock"
+    );
+}

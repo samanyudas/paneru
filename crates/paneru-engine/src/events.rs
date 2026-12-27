@@ -272,6 +272,8 @@ pub enum Event {
     MenuBarHiddenChanged { msg: String },
     /// The system has woken from sleep.
     SystemWoke { msg: String },
+    /// The screen unlocked, displays woke, or the console session became active.
+    ScreenUnlocked,
 
     /// The system appearance (Light/Dark mode) has changed.
     ThemeChanged,
@@ -290,6 +292,9 @@ pub enum Event {
         ops: Vec<crate::types::windowset::LayoutOp>,
         respond_to: Reply,
     },
+
+    /// A client wants to wait for layout motion to settle, up to two seconds.
+    AwaitLayout { respond_to: Reply },
 
     /// A client has asked for the window set: the same layout value a
     /// `paneru.windows` handler is given inside the daemon.

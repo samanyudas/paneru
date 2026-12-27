@@ -1,6 +1,6 @@
 use bevy::app::AppExit;
 use bevy::ecs::change_detection::{DetectChanges, Ref};
-use bevy::ecs::entity::Entity;
+use bevy::ecs::entity::{Entity, EntityHashSet};
 use bevy::ecs::hierarchy::{ChildOf, Children};
 use bevy::ecs::message::{MessageReader, MessageWriter};
 use bevy::ecs::query::{Changed, Has, Or, With, Without};
@@ -44,16 +44,16 @@ use super::{
 
 use crate::commands::Command;
 use crate::config::{Config, decorations::BorderRadiusOption};
-use crate::ecs::display::FloatingLayer;
 use crate::ecs::drag::DragState;
-use crate::ecs::layout::LayoutStrip;
+use crate::ecs::layout::{DisplayViewports, LayoutStrip};
 use crate::ecs::maximize::FloatingMaximized;
-use crate::ecs::params::{ActiveDisplay, FrameActivity, WindowCtx, Windows};
+use crate::ecs::params::{FrameActivity, WindowCtx, Windows};
 use crate::ecs::state::{PaneruState, StateFile};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, BruteforceWindows, FlashMessage, FocusedMarker, Initializing,
-    LowPowerMode, MissionControlActive, Position, ReadDisplayProperties, RestoreWindowState,
-    Scrolling, SpawnCommandsExt, SystemTheme, Unmanaged, WidthRatio, WindowProperties,
+    LowPowerMode, MissionControlActive, Position, ReadDisplayProperties, RepositionMarker,
+    RestoreWindowState, Scrolling, SpawnCommandsExt, SystemTheme, Unmanaged, ViewportMoved,
+    WindowProperties,
 };
 use crate::events::{Event, InputEvent};
 use crate::manager::{
@@ -119,7 +119,6 @@ type ChangedWindowFrames<'w, 's> = Populated<
         &'static mut Window,
         Option<Ref<'static, Position>>,
         Option<Ref<'static, Bounds>>,
-        Option<&'static mut WidthRatio>,
         Has<PlacedUnderCover>,
         Has<Unmanaged>,
     ),
@@ -208,12 +207,43 @@ pub fn gather_displays(window_manager: Res<WindowManager>, mut commands: Command
         }
         .id();
 
-        commands.trigger(ReadDisplayProperties(entity));
+        commands.trigger(ReadDisplayProperties(entity, false));
 
         for id in workspaces {
             let active = active_space == Some(id);
             commands.spawn_layout_strip(LayoutStrip::new(id, 0), origin.0, entity, active);
-            commands.spawn((FloatingLayer::new(id), ChildOf(entity)));
+        }
+    }
+}
+
+/// Syncs each initial `virtual_index == 0` strip's origin onto its display's
+/// padded, dock-inset viewport once [`gather_displays`],
+/// `ReadDisplayProperties`, and [`gather_initial_processes`] have populated
+/// `DockPosition`, notch/menubar overrides, and `Config`.
+///
+/// Clears any startup [`ViewportMoved`] so `relayout_on_viewport_move` does not
+/// apply the initial Dock offset a second time on the first frame.
+pub fn sync_initial_strip_origins(
+    mut strips: Query<(&LayoutStrip, &ChildOf, &mut Position)>,
+    displays: DisplayViewports,
+    moved_displays: Query<Entity, With<ViewportMoved>>,
+    config: Res<Config>,
+    mut commands: Commands,
+) {
+    for (strip, child_of, mut origin) in &mut strips {
+        if strip.virtual_index != 0 || strip.is_fullscreen() {
+            continue;
+        }
+        if let Ok((display, dock)) = displays.get(child_of.parent()) {
+            let viewport_min = display.actual_display_bounds(dock, &config).min;
+            if origin.0 != viewport_min {
+                origin.0 = viewport_min;
+            }
+        }
+    }
+    for display in &moved_displays {
+        if let Ok(mut entity_commands) = commands.get_entity(display) {
+            entity_commands.try_remove::<ViewportMoved>();
         }
     }
 }
@@ -1081,7 +1111,8 @@ pub fn pump_events(
         animation_step.as_deref(),
         *timers.timeout,
         *timers.backlog,
-    );
+    )
+    .min(activity.pending_focus_timeout_ms().unwrap_or(u32::MAX));
     platform.pump_cocoa_event_loop(cocoa_wait_timeout_secs(
         wait_timeout_ms,
         *timers.last_trust_check,
@@ -1126,7 +1157,7 @@ pub fn pump_events(
                 return;
             }
             Ok(event) => {
-                woke |= matches!(event, Event::SystemWoke { .. });
+                woke |= matches!(event, Event::SystemWoke { .. } | Event::ScreenUnlocked);
                 push_pumped_event(
                     event,
                     &mut pending_mouse,
@@ -1397,6 +1428,7 @@ pub(super) fn update_overlays(
 
     let Some((window, entity)) = windows.focused() else {
         window_config_cache.invalidate_fullscreen();
+        overlay_mgr.hide_all();
         return;
     };
     let focused_window_id = window.id();
@@ -1475,9 +1507,7 @@ pub(super) fn update_overlays(
 
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn commit_window_frame(
-    active_display: Option<ActiveDisplay>,
     strips: Query<(&LayoutStrip, &ChildOf)>,
-    displays: Query<&Display>,
     mut windows: ChangedWindowFrames,
     mut conflict: Option<ResMut<crate::ecs::conflict::WindowConflictGuard>>,
 ) {
@@ -1487,24 +1517,8 @@ pub(super) fn commit_window_frame(
     {
         return;
     }
-    let fallback_width = active_display.map(|display| display.bounds().width());
-    for (entity, mut window, position, bounds, width_ratio, covered, unmanaged) in &mut windows {
-        let size = match (bounds, width_ratio) {
-            (Some(bounds), Some(mut width_ratio)) => {
-                if bounds.is_changed()
-                    && let Some(display_width) = strips
-                        .iter()
-                        .find(|(strip, _)| strip.contains(entity))
-                        .and_then(|(_, parent)| displays.get(parent.parent()).ok())
-                        .map(|display| display.bounds().width())
-                        .or(fallback_width)
-                {
-                    width_ratio.0 = f64::from(bounds.0.x) / f64::from(display_width);
-                }
-                Some(bounds.0)
-            }
-            _ => None,
-        };
+    for (entity, mut window, position, bounds, covered, unmanaged) in &mut windows {
+        let size = bounds.map(|bounds| bounds.0);
         let track_write = !unmanaged && conflict.is_some();
         let before = track_write.then(|| window.frame());
         crate::platform::with_autoreleasepool(|| match (position, size) {
@@ -1547,38 +1561,98 @@ pub(super) fn finish_covered_placements(
     }
 }
 
+/// Windows awaiting post-refresh or post-move position verification.
+type VerifiableWindows<'w, 's> = Populated<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut Window,
+        &'static Position,
+        &'static mut VerifyWindowPosition,
+    ),
+    (
+        Without<FloatingMaximized>,
+        Without<RepositionMarker>,
+        Without<Unmanaged>,
+    ),
+>;
+
 #[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn verify_window_position(
-    mut windows: Populated<
-        (Entity, &mut Window, &Position, &mut VerifyWindowPosition),
-        Without<FloatingMaximized>,
-    >,
+    mut windows: VerifiableWindows,
+    drag: Option<Res<DragState>>,
+    scrolling_strips: Query<&LayoutStrip, With<Scrolling>>,
+    window_manager: Res<WindowManager>,
     mut conflict: Option<ResMut<crate::ecs::conflict::WindowConflictGuard>>,
     mut commands: Commands,
 ) {
-    for (entity, mut window, position, mut verification) in &mut windows {
-        // Checked once the engine's own write has landed, without spending
-        // an attempt on the frame the window is leaving.
-        if window.write_pending() {
-            continue;
+    if window_manager.screen_locked() {
+        return;
+    }
+    let held_window = drag.as_deref().and_then(DragState::held_window);
+    let scrolling_windows: EntityHashSet = scrolling_strips
+        .iter()
+        .flat_map(LayoutStrip::all_windows)
+        .collect();
+    let done = std::sync::Mutex::new(Vec::new());
+    let written = std::sync::Mutex::new(Vec::new());
+    let mark_done = |entity: Entity| {
+        if let Ok(mut list) = done.lock() {
+            list.push(entity);
         }
-        if window
-            .update_frame()
-            .is_ok_and(|frame| frame.min == position.0)
-        {
-            if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                entity_commands.try_remove::<VerifyWindowPosition>();
-            }
-            continue;
-        }
+    };
 
-        window.reposition(position.0);
-        if let Some(ref mut conflict) = conflict {
-            conflict.record_write(entity, window.frame());
+    // One window per task: each `update_frame` is a cross-process AX call, so
+    // a slow app must not hold up verification for windows of other apps.
+    windows
+        .par_iter_mut()
+        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(1))
+        .for_each(|(entity, mut window, position, mut verification)| {
+            if held_window == Some(entity) || scrolling_windows.contains(&entity) {
+                mark_done(entity);
+                return;
+            }
+            // Checked once the engine's own write has landed, without spending
+            // an attempt on the frame the window is leaving.
+            if window.write_pending() || verification.waiting() {
+                return;
+            }
+            crate::platform::with_autoreleasepool(|| match window.update_frame() {
+                Ok(frame) if frame.min == position.0 => {
+                    mark_done(entity);
+                }
+                // An app that cannot answer (frozen, or the window is gone)
+                // costs an AX timeout per read: give up rather than write
+                // blindly and read again; the next reconcile queues a check.
+                Err(_) => mark_done(entity),
+                Ok(frame) => {
+                    if frame.min.x != position.0.x {
+                        info!(
+                            "verify: window {} drifted to {}, restoring to {}",
+                            window.id(),
+                            frame.min,
+                            position.0,
+                        );
+                    }
+                    window.reposition(position.0);
+                    if let Ok(mut list) = written.lock() {
+                        list.push((entity, window.frame()));
+                    }
+                    if verification.tick() {
+                        mark_done(entity);
+                    }
+                }
+            });
+        });
+
+    if let Some(ref mut conflict) = conflict {
+        for (entity, frame) in written.into_inner().unwrap_or_default() {
+            conflict.record_write(entity, frame);
         }
-        if verification.tick()
-            && let Ok(mut entity_commands) = commands.get_entity(entity)
-        {
+    }
+    for entity in done.into_inner().unwrap_or_default() {
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
             entity_commands.try_remove::<VerifyWindowPosition>();
         }
     }

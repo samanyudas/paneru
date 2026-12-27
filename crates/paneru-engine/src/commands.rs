@@ -5,8 +5,8 @@ use bevy::ecs::entity::{Entity, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::{MessageReader, MessageWriter};
 use bevy::ecs::query::{Has, With};
-use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::{on_message, resource_changed};
+use bevy::ecs::schedule::{IntoScheduleConfigs as _, SystemCondition as _};
 use bevy::ecs::system::{Commands, Query, Res, ResMut, SystemParam};
 use bevy::math::IRect;
 use tracing::{Level, debug, error, info, instrument};
@@ -33,8 +33,7 @@ use resize::{
 
 use crate::config::Config;
 use crate::config::snippet::SnippetDialect;
-use crate::ecs::display::FloatingLayer;
-use crate::ecs::focus::{FocusHistory, PageHapticRequest};
+use crate::ecs::focus::{FocusHistory, PageHapticRequest, PromoteFloatingLayer};
 use crate::ecs::layout::{Column, LayoutStrip, StackItem, strip_signature};
 use crate::ecs::params::{ActiveDisplay, ActiveDisplayMut, Windows};
 use crate::ecs::scroll::{PageFocusRequest, PageGestureState, PageInFlight};
@@ -86,6 +85,37 @@ pub(super) struct PagingFocusParams<'w, 's> {
     haptics: MessageWriter<'w, PageHapticRequest>,
 }
 
+fn register_layout_ops_and_waiters(app: &mut bevy::app::App) {
+    // Registered here (not with the Lua systems) and in every build: an IPC
+    // client's `Request::WindowSetApply` / `Request::Apply` needs no embedded
+    // interpreter, and the mock harness exercises it without one.
+    app.add_message::<crate::ecs::layout_ops::LayoutOpsProcessed>();
+    app.add_systems(
+        PreUpdate,
+        crate::ecs::layout_ops::apply_layout_ops
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .before(resize_window)
+            .run_if(on_message::<Event>),
+    );
+    app.init_resource::<crate::ecs::layout_ops::LayoutWaiters>();
+    app.add_systems(
+        PostUpdate,
+        crate::ecs::layout_ops::answer_layout_waiters
+            .in_set(crate::ecs::PostUpdateSet::Bookkeeping)
+            .run_if(
+                // This reader's cursor is the condition's own, so reading here
+                // leaves the system's events to it.
+                |mut events: MessageReader<Event>,
+                 pending: Res<crate::ecs::layout_ops::LayoutWaiters>| {
+                    !pending.is_empty()
+                        || events
+                            .read()
+                            .any(|event| matches!(event, Event::AwaitLayout { .. }))
+                },
+            ),
+    );
+}
+
 pub fn register_commands(app: &mut bevy::app::App) {
     app.init_resource::<crate::menubar::MenuBarVisibility>()
         .add_systems(
@@ -100,17 +130,7 @@ pub fn register_commands(app: &mut bevy::app::App) {
                 .in_set(crate::ecs::PostUpdateSet::Bookkeeping)
                 .run_if(resource_changed::<crate::menubar::MenuBarVisibility>),
         );
-    // Registered here (not with the Lua systems) and in every build: an IPC
-    // client's `Request::WindowSetApply` / `Request::Apply` needs no embedded
-    // interpreter, and the mock harness exercises it without one.
-    app.add_message::<crate::ecs::layout_ops::LayoutOpsProcessed>();
-    app.add_systems(
-        PreUpdate,
-        crate::ecs::layout_ops::apply_layout_ops
-            .in_set(crate::ecs::PreUpdateSet::Dispatch)
-            .before(resize_window)
-            .run_if(on_message::<Event>),
-    );
+    register_layout_ops_and_waiters(app);
 
     query::register_query_commands(app);
     // Empty store so the mock harness and saveless runs still have one to
@@ -119,7 +139,9 @@ pub fn register_commands(app: &mut bevy::app::App) {
     app.init_resource::<crate::ecs::tile_overrides::TileOverrides>();
     app.add_systems(
         PreUpdate,
-        crate::ecs::script_state::script_state_handler.in_set(crate::ecs::PreUpdateSet::Dispatch),
+        crate::ecs::script_state::script_state_handler
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .run_if(on_message::<Event>),
     );
     app.add_systems(
         PreUpdate,
@@ -136,7 +158,6 @@ pub fn register_commands(app: &mut bevy::app::App) {
             balance_strip,
             manage_window,
             stack_windows_handler,
-            command_move_focus,
             command_focus_unmanaged,
             command_focus_managed,
             command_raise_floating,
@@ -144,9 +165,17 @@ pub fn register_commands(app: &mut bevy::app::App) {
             command_swap_focus,
             snap_window,
         )
-            .in_set(crate::ecs::PreUpdateSet::Dispatch),
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .run_if(on_message::<Event>),
     );
-    // A separate registration because the tuple above is already at Bevy's
+    // `command_move_focus` also consumes `PageFocusRequest` from trackpad paging.
+    app.add_systems(
+        PreUpdate,
+        command_move_focus
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .run_if(on_message::<Event>.or_else(on_message::<PageFocusRequest>)),
+    );
+    // A separate registration because the tuple above is already near Bevy's
     // 20-system limit.
     //
     // A default dialect so the mock harness has one; the real app overwrites it
@@ -163,13 +192,23 @@ pub fn register_commands(app: &mut bevy::app::App) {
             toggle_tabbed_display_handler,
             consume_windows_handler,
             expel_windows_handler,
-            focus_display.after(command_move_focus),
-            check_desktop_focus.after(focus_display),
+        )
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .run_if(on_message::<Event>),
+    );
+    app.add_systems(
+        PreUpdate,
+        (
             // A width command and a maximize restore each start a run, which
             // the command would otherwise end in the same pass.
             end_width_runs
                 .before(resize_window)
-                .before(crate::ecs::maximize::command_toggle),
+                .before(crate::ecs::maximize::command_toggle)
+                .run_if(on_message::<Event>.or_else(on_message::<crate::events::InputEvent>)),
+            focus_display
+                .after(command_move_focus)
+                .run_if(on_message::<Event>.or_else(on_message::<DisplayFocusRequest>)),
+            check_desktop_focus.after(focus_display),
         )
             .in_set(crate::ecs::PreUpdateSet::Dispatch),
     );
@@ -619,6 +658,9 @@ pub(crate) fn visible_floating_entities(
     workspace_id: WorkspaceId,
     display_bounds: IRect,
 ) -> Vec<Entity> {
+    if windows.floating_iter().next().is_none() {
+        return Vec::new();
+    }
     let workspace_window_ids: std::collections::HashSet<_> = window_manager
         .windows_in_workspace(workspace_id)
         .ok()
@@ -626,11 +668,8 @@ pub(crate) fn visible_floating_entities(
         .unwrap_or_default();
 
     windows
-        .iter()
-        .filter_map(|(_, entity)| {
-            let (window, _, Some(Unmanaged::Floating)) = windows.get_managed(entity)? else {
-                return None;
-            };
+        .floating_iter()
+        .filter_map(|(window, entity)| {
             if !workspace_window_ids.contains(&window.id()) {
                 return None;
             }
@@ -1071,10 +1110,34 @@ fn command_focus_managed(
     }
 }
 
-/// Focus-and-raise are deliberately coupled here: macOS AX raise can't lift a
-/// window above another app's frontmost window, so the target is focused to
-/// bring its app forward. Other floating windows are raised within their own
-/// apps' stacks as best effort.
+/// Focuses `target` synchronously before enqueueing ordered `RaiseWindow` calls
+/// for the floating tier. Making `target`'s app frontmost first demotes the
+/// previously focused app so `kAXRaiseAction` on sibling floats can lift them
+/// above it, and raising `target` last keeps it on top.
+fn raise_floating_tier(
+    target: Option<Entity>,
+    visible_floats: impl IntoIterator<Item = Entity>,
+    commands: &mut Commands,
+) {
+    let Some(target) = target else {
+        return;
+    };
+    commands.focus_entity_for_command(target, false);
+    for entity in visible_floats
+        .into_iter()
+        .filter(|&entity| entity != target)
+    {
+        commands.trigger(RaiseWindow {
+            entity,
+            with_strip: false,
+        });
+    }
+    commands.trigger(RaiseWindow {
+        entity: target,
+        with_strip: false,
+    });
+}
+
 fn command_raise_floating(
     mut messages: MessageReader<Event>,
     windows: Windows,
@@ -1091,34 +1154,29 @@ fn command_raise_floating(
     }
 
     let display_bounds = active_display.bounds();
-    let workspace_id = active_display.active_strip().id();
-    let visible_floats =
-        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds);
+    let active_strip = active_display.active_strip();
+    let workspace_id = active_strip.id();
+    let visible_floats: Vec<Entity> =
+        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds)
+            .into_iter()
+            .filter(|&entity| !active_strip.contains(entity))
+            .collect();
 
     let target = preferred_floating_target(workspace_id, &visible_floats, &focus_history);
 
-    for &entity in &visible_floats {
-        if Some(entity) != target {
-            commands.trigger(RaiseWindow {
-                entity,
-                with_strip: false,
-            });
-        }
+    if target.is_some() {
+        commands.trigger(PromoteFloatingLayer(Some(workspace_id)));
     }
-
-    if let Some(entity) = target {
-        commands.focus_entity_for_command(entity, true);
-    }
+    raise_floating_tier(target, visible_floats, &mut commands);
 }
 
-/// Toggles whether floating windows or tiled windows sit in front on the active
-/// workspace by raising the chosen tier without changing focus.
-/// Cross-app ordering is best effort because AX raise does not change the frontmost app.
+/// Focus-and-raise are deliberately coupled here: macOS AX raise can't lift a
+/// window above another app's frontmost window, so the target tier is focused
+/// to bring its app forward and sibling windows are raised beneath it.
 fn command_toggle_floating_layer(
     mut messages: MessageReader<Event>,
     active_display: ActiveDisplay,
-    mut floating_layers: Query<&mut FloatingLayer>,
-    focus_history: Res<FocusHistory>,
+    mut focus_history: ResMut<FocusHistory>,
     window_manager: Res<WindowManager>,
     windows: Windows,
     mut commands: Commands,
@@ -1136,37 +1194,30 @@ fn command_toggle_floating_layer(
     let active_strip = active_display.active_strip();
     let workspace_id = active_strip.id();
 
-    let floating_front = floating_layers
-        .iter_mut()
-        .find_map(|mut layer| {
-            if layer.workspace_id == workspace_id {
-                layer.flip();
-                Some(layer.front)
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| {
-            // Started in front, so this first toggle puts it behind.
-            let mut layer = FloatingLayer::new(workspace_id);
-            layer.flip();
-            commands.spawn((layer, ChildOf(active_display.entity())));
-            layer.front
-        });
+    let visible_floats: Vec<Entity> =
+        visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds)
+            .into_iter()
+            .filter(|&entity| !active_strip.contains(entity))
+            .collect();
+    let floating_target = preferred_floating_target(workspace_id, &visible_floats, &focus_history);
+    let managed_target = preferred_managed_target(active_strip, &focus_history);
+
+    // When both tiers exist on this workspace, switch directly to the opposite
+    // tier of the currently focused window (one press in either direction, even
+    // after manual focus via click, Cmd-Tab, or FFM). Fall back to flipping
+    // remembered layer order when one tier is empty or focus lives elsewhere.
+    let desired_front = match windows.focused().map(|(_, entity)| entity) {
+        Some(entity) if visible_floats.contains(&entity) && managed_target.is_some() => Some(false),
+        Some(entity) if active_strip.contains(entity) && floating_target.is_some() => Some(true),
+        _ => None,
+    };
+
+    let floating_front = focus_history.toggle_floating_front(workspace_id, desired_front);
 
     if floating_front {
-        let visible_floats =
-            visible_floating_entities(&windows, &window_manager, workspace_id, display_bounds);
-        for entity in visible_floats
-            .into_iter()
-            .filter(|entity| !active_strip.contains(*entity))
-        {
-            commands.trigger(RaiseWindow {
-                entity,
-                with_strip: false,
-            });
-        }
-    } else if let Some(entity) = preferred_managed_target(active_strip, &focus_history) {
+        raise_floating_tier(floating_target, visible_floats, &mut commands);
+    } else if let Some(entity) = managed_target {
+        commands.focus_entity_for_command(entity, false);
         commands.trigger(RaiseWindow {
             entity,
             with_strip: true,
