@@ -1,4 +1,6 @@
-pub(crate) use paneru_engine::{assert_focused, assert_window_at, assert_window_size};
+pub(crate) use paneru_engine::{
+    assert_focused, assert_on_workspace, assert_window_at, assert_window_size,
+};
 pub(crate) use paneru_engine::{
     commands, config, ecs, events, manager, pasteboard, platform, util,
 };

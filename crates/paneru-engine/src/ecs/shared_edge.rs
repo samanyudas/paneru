@@ -416,7 +416,12 @@ pub fn showing_may_change(
 ) -> bool {
     let space_changed = messages
         .read()
-        .filter(|event| matches!(event, Event::SpaceChanged))
+        .filter(|event| {
+            matches!(
+                event,
+                Event::SpaceChanged | Event::SpaceCurrentChanged { .. }
+            )
+        })
         .count()
         > 0;
     space_changed

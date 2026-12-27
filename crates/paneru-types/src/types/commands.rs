@@ -309,10 +309,10 @@ pub enum Operation {
     /// Only applies to windows inside a stack.
     ResizeVertical(ResizeDirection),
     /// Grows or shrinks the focused column's width by `window_resize_step` of
-    /// the display width. It stops at the limits instead of wrapping.
+    /// the viewport width. It stops at the limits instead of wrapping.
     ResizeStep(ResizeDirection),
     /// Grows or shrinks the focused window's height by `window_resize_step` of
-    /// the display height, taking the difference from its neighbour. Only
+    /// the viewport height, taking the difference from its neighbour. Only
     /// applies to windows inside a stack, and stops at the limits.
     ResizeVerticalStep(ResizeDirection),
     /// Resizes the focused window to an exact display-width ratio.

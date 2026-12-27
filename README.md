@@ -158,9 +158,10 @@ Paneru checks for configuration in following locations:
 - `$HOME/.paneru.toml`
 - `$XDG_CONFIG_HOME/paneru/paneru.toml`
 
-Additionally it allows overriding the location with `$PANERU_CONFIG` environment variable.
-If none of these files exists, Paneru creates
-`$XDG_CONFIG_HOME/paneru/paneru.toml` with the built-in defaults on first launch.
+Set `$PANERU_CONFIG` to use one explicit TOML path.
+If there is no Lua script and the TOML file is missing, Paneru creates it at that path with the built-in defaults.
+Without an explicit path, a build with Lua creates `$XDG_CONFIG_HOME/paneru/init.lua` when no configuration exists.
+A build without Lua creates `$XDG_CONFIG_HOME/paneru/paneru.toml` instead.
 
 A Lua script (`$XDG_CONFIG_HOME/paneru/init.lua`, `$HOME/.paneru.lua`, or
 `$PANERU_LUA`) replaces the TOML rather than layering on top of it: when one

@@ -15,7 +15,7 @@ use crate::manager::{Application, Display, WindowManager};
 use crate::platform::{Pid, ProcessSerialNumber, WinID};
 use crate::tests::{
     TEST_DISPLAY_HEIGHT, TEST_DISPLAY_ID, TEST_DISPLAY_WIDTH, TEST_MENUBAR_HEIGHT,
-    TEST_WORKSPACE_ID,
+    TEST_WORKSPACE_ID, TestHarness, apply_reply_channel, find_window_entity,
 };
 use bevy::ecs::query::Has;
 use bevy::ecs::system::SystemState;
@@ -371,6 +371,41 @@ fn saved_maximize_round_trips() {
     assert_eq!(loaded, Some(state));
 }
 
+#[test]
+fn exit_save_uses_the_layout_state_file_for_its_world() {
+    use bevy::app::AppExit;
+    use bevy::ecs::system::RunSystemOnce;
+
+    use crate::ecs::state::{StateFile, cleanup_on_exit};
+
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.advance(std::time::Duration::from_secs(1));
+    let path = unique_state_path("exit-save");
+    let _cleanup = RemoveOnDrop(path.clone());
+    let world = harness.world();
+    assert!(!world.contains_resource::<StateFile>());
+    world.insert_resource(StateFile(path.clone()));
+    world.write_message(AppExit::Success);
+    world
+        .run_system_once(cleanup_on_exit)
+        .expect("save on exit");
+
+    let saved = PaneruState::load_from_file(&path).expect("layout saved to the world's path");
+    assert!(
+        saved
+            .workspaces
+            .iter()
+            .any(|space| space.workspace_id == TEST_WORKSPACE_ID)
+    );
+}
+
 fn unique_state_path(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!(
         "paneru-{name}-{}-{}.json",
@@ -541,6 +576,172 @@ fn restore_plan_skips_ambiguous_fallback_match() {
     assert!(plan.consumed_entities.is_empty());
     assert_eq!(plan.ignored_missing_windows, 0);
     assert_eq!(plan.skipped_ambiguous_matches, 1);
+}
+
+#[test]
+fn restore_plan_expands_live_tab_groups_without_missing_or_fallback_steal() {
+    use bevy::ecs::entity::EntityHashMap;
+
+    use crate::ecs::restore::{PlannedColumn, PlannedStackItem, RestorePlanner};
+
+    let mut world = World::new();
+    let active_tab = world.spawn_empty().id();
+    let bg_tab = world.spawn_empty().id();
+    let unrelated_same_title = world.spawn_empty().id();
+    let stack_a = world.spawn_empty().id();
+    let stack_b = world.spawn_empty().id();
+    let stack_c = world.spawn_empty().id();
+    let fs_a = world.spawn_empty().id();
+    let fs_b = world.spawn_empty().id();
+
+    let saved_active = saved_window(80, 1509, "com.mitchellh.ghostty", "~");
+    let saved_bg = saved_window(36735, 1509, "com.mitchellh.ghostty", "~/Downloads");
+    let saved_stack_a = saved_window(10, 1509, "com.mitchellh.ghostty", "A");
+    let saved_stack_b = saved_window(11, 1509, "com.mitchellh.ghostty", "B");
+    let saved_stack_c = saved_window(12, 1509, "com.mitchellh.ghostty", "C");
+    let saved_fs_a = saved_window(20, 1509, "com.mitchellh.ghostty", "FS");
+
+    let state = restore_state(vec![SavedWorkspace {
+        workspace_id: TEST_WORKSPACE_ID,
+        display_id: Some(TEST_DISPLAY_ID),
+        active_virtual_index: Some(0),
+        strips: vec![
+            SavedStrip {
+                view: None,
+                virtual_index: 0,
+                columns: vec![
+                    SavedColumn::Single(saved_bg),
+                    SavedColumn::Single(saved_active),
+                    SavedColumn::Stack(vec![
+                        SavedStackItem::Single(saved_stack_a),
+                        SavedStackItem::Single(saved_stack_b),
+                        SavedStackItem::Single(saved_stack_c),
+                    ]),
+                ],
+            },
+            SavedStrip {
+                view: None,
+                virtual_index: 1,
+                columns: vec![SavedColumn::Fullscreen(saved_fs_a)],
+            },
+        ],
+    }]);
+
+    let current = vec![
+        current_window(active_tab, 80, 1509, "com.mitchellh.ghostty", "~"),
+        current_window(bg_tab, 36735, 1509, "com.mitchellh.ghostty", "~/Downloads"),
+        current_window(
+            unrelated_same_title,
+            99999,
+            1509,
+            "com.mitchellh.ghostty",
+            "~",
+        ),
+        current_window(stack_a, 10, 1509, "com.mitchellh.ghostty", "A"),
+        current_window(stack_b, 11, 1509, "com.mitchellh.ghostty", "B"),
+        current_window(stack_c, 12, 1509, "com.mitchellh.ghostty", "C"),
+        current_window(fs_a, 20, 1509, "com.mitchellh.ghostty", "FS"),
+        current_window(fs_b, 21, 1509, "com.mitchellh.ghostty", "FS tab 2"),
+    ];
+
+    let mut live_tabs = EntityHashMap::default();
+    for pair in [[active_tab, bg_tab], [stack_a, stack_b], [fs_a, fs_b]] {
+        live_tabs.insert(pair[0], pair.to_vec());
+        live_tabs.insert(pair[1], pair.to_vec());
+    }
+
+    let plan = RestorePlanner::new(&state)
+        .with_live_tabs(live_tabs, false)
+        .plan(&current);
+
+    assert_eq!(plan.strips.len(), 2);
+    assert_eq!(
+        plan.strips[0].columns,
+        vec![
+            PlannedColumn::Tabs(vec![active_tab, bg_tab]),
+            PlannedColumn::Stack(vec![
+                PlannedStackItem::Tabs(vec![stack_a, stack_b]),
+                PlannedStackItem::Single(stack_c),
+            ]),
+        ]
+    );
+    assert_eq!(
+        plan.strips[1].columns,
+        vec![PlannedColumn::Tabs(vec![fs_a, fs_b])]
+    );
+    assert!(
+        !plan.consumed_entities.contains(&unrelated_same_title),
+        "already-grouped tab sibling must not fall back onto an unrelated same-title window"
+    );
+    assert_eq!(plan.ignored_missing_windows, 0);
+    assert_eq!(plan.skipped_ambiguous_matches, 0);
+}
+
+#[test]
+fn restore_plan_respects_trust_saved_tabs_flag() {
+    use bevy::ecs::entity::EntityHashMap;
+
+    use crate::ecs::restore::{PlannedColumn, PlannedStackItem, RestorePlanner};
+
+    let mut world = World::new();
+    let e0 = world.spawn_empty().id();
+    let e1 = world.spawn_empty().id();
+    let e2 = world.spawn_empty().id();
+    let e3 = world.spawn_empty().id();
+    let s0 = saved_window(1, 100, "com.example.term", "One");
+    let s1 = saved_window(2, 100, "com.example.term", "Two");
+    let s2 = saved_window(3, 100, "com.example.term", "Three");
+    let s3 = saved_window(4, 100, "com.example.term", "Four");
+
+    let state = restore_state(vec![SavedWorkspace {
+        workspace_id: TEST_WORKSPACE_ID,
+        display_id: Some(TEST_DISPLAY_ID),
+        active_virtual_index: Some(0),
+        strips: vec![SavedStrip {
+            view: None,
+            virtual_index: 0,
+            columns: vec![
+                SavedColumn::Tabs(vec![s0, s1]),
+                SavedColumn::Stack(vec![SavedStackItem::Tabs(vec![s2, s3])]),
+            ],
+        }],
+    }]);
+    let current = vec![
+        current_window(e0, 1, 100, "com.example.term", "One"),
+        current_window(e1, 2, 100, "com.example.term", "Two"),
+        current_window(e2, 3, 100, "com.example.term", "Three"),
+        current_window(e3, 4, 100, "com.example.term", "Four"),
+    ];
+
+    // Live setup restore (`trust_saved_tabs = false`) does not invent Tabs for
+    // detached windows.
+    let setup_plan = RestorePlanner::new(&state)
+        .with_live_tabs(EntityHashMap::default(), false)
+        .plan(&current);
+    assert_eq!(
+        setup_plan.strips[0].columns,
+        vec![
+            PlannedColumn::Single(e0),
+            PlannedColumn::Single(e1),
+            PlannedColumn::Stack(vec![
+                PlannedStackItem::Single(e2),
+                PlannedStackItem::Single(e3),
+            ]),
+        ]
+    );
+
+    // Cold startup restore (`trust_saved_tabs = true`) still reconstructs saved
+    // native tab groups.
+    let startup_plan = RestorePlanner::new(&state)
+        .with_live_tabs(EntityHashMap::default(), true)
+        .plan(&current);
+    assert_eq!(
+        startup_plan.strips[0].columns,
+        vec![
+            PlannedColumn::Tabs(vec![e0, e1]),
+            PlannedColumn::Tabs(vec![e2, e3]),
+        ]
+    );
 }
 
 fn restore_state(workspaces: Vec<SavedWorkspace>) -> PaneruState {
@@ -1169,6 +1370,43 @@ fn test_layout_ops_apply_to_the_named_window_not_the_focused_one() {
 }
 
 #[test]
+fn test_layout_op_place_reorders_and_ignores_invalid_destinations() {
+    use crate::commands::Command;
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.app.update();
+    let layout = |harness: &mut TestHarness| {
+        let state = extract_window_set(harness.world()).unwrap();
+        let columns = state
+            .current()
+            .unwrap()
+            .columns
+            .iter()
+            .map(|column| column.top().unwrap().id)
+            .collect::<Vec<_>>();
+        (columns, state.focused())
+    };
+    let (before, focused) = layout(&mut harness);
+    let window = before[0];
+    for (workspace, index) in [(1, 2), (2, 0), (1, 3), (0, 0)] {
+        harness.world().write_message(Event::Command {
+            command: Command::Layout(vec![LayoutOp::Place {
+                window,
+                space: TEST_WORKSPACE_ID,
+                workspace,
+                index,
+            }]),
+        });
+        harness.app.update();
+        assert_eq!(
+            layout(&mut harness),
+            (vec![before[1], before[2], window], focused)
+        );
+    }
+}
+
+#[test]
 fn test_layout_op_stack_lands_in_the_named_column() {
     use crate::commands::Command;
     use crate::tests::harness::TestHarness;
@@ -1482,5 +1720,315 @@ fn test_query_state_reports_column_active_from_focus_history() {
         column_active(2),
         Some(true),
         "focused single-window column must report column_active = true"
+    );
+}
+
+fn apply_ops(
+    harness: &mut TestHarness,
+    ops: Vec<crate::types::windowset::LayoutOp>,
+) -> crate::types::wire::Response {
+    let (tx, rx) = apply_reply_channel();
+    harness.world().write_message(Event::Apply {
+        ops,
+        respond_to: tx,
+    });
+    harness.app.update();
+    rx.try_recv().expect("Event::Apply reply")
+}
+
+#[test]
+fn test_apply_event_returns_ordered_outcomes_and_continues_past_refusals() {
+    use bevy::ecs::message::Messages;
+
+    use crate::ecs::layout_ops::LayoutOpsProcessed;
+    use crate::types::windowset::LayoutOp;
+    use crate::types::wire::{OpOutcome, Response};
+
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.app.update();
+
+    let columns = |harness: &mut TestHarness| -> Vec<Vec<i32>> {
+        extract_window_set(harness.world())
+            .expect("window set extraction")
+            .current()
+            .expect("an active workspace")
+            .columns
+            .iter()
+            .map(|column| column.windows.iter().map(|window| window.id).collect())
+            .collect()
+    };
+    let before = columns(&mut harness);
+    assert_eq!(before.len(), 3);
+    let (w0, w1, w2) = (before[0][0], before[1][0], before[2][0]);
+
+    let mut cursor = harness
+        .world()
+        .resource::<Messages<LayoutOpsProcessed>>()
+        .get_cursor_current();
+
+    // Empty batch returns an empty outcome list and does not notify subscribers.
+    assert_eq!(
+        apply_ops(&mut harness, Vec::new()),
+        Response::Applied(Vec::new())
+    );
+    assert_eq!(
+        cursor
+            .read(harness.world().resource::<Messages<LayoutOpsProcessed>>())
+            .count(),
+        0,
+        "empty Apply must not write LayoutOpsProcessed"
+    );
+
+    // Mixed batch returns ordered Applied/Refused outcomes and still executes later ops.
+    assert_eq!(
+        apply_ops(
+            &mut harness,
+            vec![
+                LayoutOp::Swap(w0, w1),
+                LayoutOp::Focus(9999),
+                LayoutOp::Stack {
+                    window: w2,
+                    onto: w1,
+                    tabs: false,
+                },
+            ],
+        ),
+        Response::Applied(vec![
+            OpOutcome::Applied,
+            OpOutcome::Refused("window 9999 is gone".to_string()),
+            OpOutcome::Applied,
+        ])
+    );
+    assert_eq!(
+        cursor
+            .read(harness.world().resource::<Messages<LayoutOpsProcessed>>())
+            .count(),
+        1
+    );
+    assert_eq!(columns(&mut harness), vec![vec![w1, w2], vec![w0]]);
+
+    // Multiple Event::Apply batches in one tick each receive their own reply in order.
+    let (tx_a, rx_a) = apply_reply_channel();
+    let (tx_b, rx_b) = apply_reply_channel();
+    harness.world().write_message(Event::Apply {
+        ops: vec![LayoutOp::Unstack(w2)],
+        respond_to: tx_a,
+    });
+    harness.world().write_message(Event::Apply {
+        ops: vec![LayoutOp::View { workspace: 0 }, LayoutOp::Focus(w0)],
+        respond_to: tx_b,
+    });
+    harness.app.update();
+    assert_eq!(
+        rx_a.try_recv().expect("first same-tick reply"),
+        Response::Applied(vec![OpOutcome::Applied])
+    );
+    assert_eq!(
+        rx_b.try_recv().expect("second same-tick reply"),
+        Response::Applied(vec![
+            OpOutcome::Refused("workspaces are numbered from 1".to_string()),
+            OpOutcome::Applied,
+        ])
+    );
+    assert_eq!(columns(&mut harness), vec![vec![w1], vec![w2], vec![w0]]);
+}
+
+#[test]
+fn test_apply_event_refuses_invalid_unstack_and_self_stack_without_dirtying_strip() {
+    use bevy::ecs::message::Messages;
+
+    use crate::ecs::layout_ops::LayoutOpsProcessed;
+    use crate::types::windowset::LayoutOp;
+    use crate::types::wire::{OpOutcome, Response};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    for _ in 0..3 {
+        harness.app.update();
+    }
+
+    let first = extract_window_set(harness.world())
+        .expect("window set extraction")
+        .focused()
+        .expect("focused window");
+
+    let strip_entity = {
+        let world = harness.world();
+        world
+            .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
+            .single(world)
+            .expect("active strip")
+    };
+    let strip_last_changed = |harness: &mut TestHarness| {
+        harness
+            .world()
+            .entity(strip_entity)
+            .get_ref::<LayoutStrip>()
+            .expect("layout strip")
+            .last_changed()
+    };
+
+    let mut cursor = harness
+        .world()
+        .resource::<Messages<LayoutOpsProcessed>>()
+        .get_cursor_current();
+    let tick_before = strip_last_changed(&mut harness);
+
+    // Refused unstack, refused self-stack, and idempotent self-swap must neither
+    // mutate/mark Changed<LayoutStrip> nor emit LayoutOpsProcessed.
+    assert_eq!(
+        apply_ops(
+            &mut harness,
+            vec![
+                LayoutOp::Unstack(first),
+                LayoutOp::Stack {
+                    window: first,
+                    onto: first,
+                    tabs: true,
+                },
+                LayoutOp::Swap(first, first),
+            ],
+        ),
+        Response::Applied(vec![
+            OpOutcome::Refused("the window is not in a stack".to_string()),
+            OpOutcome::Refused("cannot stack a window onto itself".to_string()),
+            OpOutcome::Applied,
+        ])
+    );
+    assert_eq!(
+        strip_last_changed(&mut harness),
+        tick_before,
+        "refused or no-op strip ops must not mark LayoutStrip changed"
+    );
+    assert_eq!(
+        cursor
+            .read(harness.world().resource::<Messages<LayoutOpsProcessed>>())
+            .count(),
+        0,
+        "refused or no-op strip ops must not write LayoutOpsProcessed"
+    );
+}
+
+#[test]
+fn test_apply_event_refuses_strip_ops_on_floating_windows() {
+    use crate::types::windowset::LayoutOp;
+    use crate::types::wire::{OpOutcome, Response};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    for _ in 0..3 {
+        harness.app.update();
+    }
+
+    let before = extract_window_set(harness.world()).expect("window set extraction");
+    let first = before.focused().expect("focused window");
+    let second = before
+        .current()
+        .expect("active workspace")
+        .columns
+        .iter()
+        .filter_map(|column| column.top().map(|window| window.id))
+        .find(|&id| id != first)
+        .expect("second window");
+
+    // Floating a window earlier in the batch must refuse subsequent strip-only ops in that batch.
+    let floated_reason = "window was floated in this batch".to_string();
+    assert_eq!(
+        apply_ops(
+            &mut harness,
+            vec![
+                LayoutOp::SetFloating {
+                    window: first,
+                    floating: true,
+                },
+                LayoutOp::Swap(first, second),
+                LayoutOp::Stack {
+                    window: first,
+                    onto: second,
+                    tabs: false,
+                },
+                LayoutOp::Unstack(first),
+                LayoutOp::SetWidth {
+                    window: first,
+                    ratio: 0.5,
+                },
+            ],
+        ),
+        Response::Applied(vec![
+            OpOutcome::Applied,
+            OpOutcome::Refused(floated_reason.clone()),
+            OpOutcome::Refused(floated_reason.clone()),
+            OpOutcome::Refused(floated_reason.clone()),
+            OpOutcome::Refused(floated_reason),
+        ])
+    );
+
+    // Once floating and focused, SetWidth must still be refused consistently with unfocused floats.
+    assert_eq!(
+        apply_ops(
+            &mut harness,
+            vec![
+                LayoutOp::Focus(first),
+                LayoutOp::SetWidth {
+                    window: first,
+                    ratio: 0.5,
+                },
+            ],
+        ),
+        Response::Applied(vec![
+            OpOutcome::Applied,
+            OpOutcome::Refused("the window is in no strip".to_string()),
+        ])
+    );
+}
+
+#[test]
+fn test_apply_event_cancels_resize_intent_except_focused_set_width() {
+    use crate::ecs::{WidthAnchor, WidthRun};
+    use crate::types::windowset::LayoutOp;
+    use crate::types::wire::{OpOutcome, Response};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.app.update();
+
+    let focused = extract_window_set(harness.world())
+        .expect("window set extraction")
+        .focused()
+        .expect("focused window");
+    let other = i32::from(focused == 0);
+    let focused_entity = find_window_entity(focused, harness.world());
+
+    harness.world().entity_mut(focused_entity).insert(WidthRun {
+        anchor: WidthAnchor::Center(0),
+    });
+
+    // SetWidth targeting the focused window preserves WidthRun.
+    assert_eq!(
+        apply_ops(
+            &mut harness,
+            vec![LayoutOp::SetWidth {
+                window: focused,
+                ratio: 0.5,
+            }],
+        ),
+        Response::Applied(vec![OpOutcome::Applied])
+    );
+    assert!(
+        harness
+            .world()
+            .entity(focused_entity)
+            .contains::<WidthRun>(),
+        "focused SetWidth via Event::Apply must keep WidthRun"
+    );
+
+    // Other ops via Event::Apply cancel WidthRun, matching Command::Layout.
+    assert_eq!(
+        apply_ops(&mut harness, vec![LayoutOp::Swap(focused, other)]),
+        Response::Applied(vec![OpOutcome::Applied])
+    );
+    assert!(
+        !harness
+            .world()
+            .entity(focused_entity)
+            .contains::<WidthRun>(),
+        "non-SetWidth Event::Apply must cancel WidthRun"
     );
 }

@@ -16,15 +16,15 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGDirectDisplayID, CGDisplayBounds,
-    CGDisplayCopyDisplayMode, CGDisplayIsBuiltin, CGDisplayMode, CGEventSource,
-    CGEventSourceStateID, CGGetActiveDisplayList, CGMouseButton,
+    CGDisplayCopyDisplayMode, CGDisplayIsBuiltin, CGDisplayMode, CGError, CGEventSource,
+    CGEventSourceStateID, CGGetActiveDisplayList, CGMainDisplayID, CGMouseButton,
     CGRectMakeWithDictionaryRepresentation, CGWarpMouseCursorPosition, CGWindowLevelForKey,
     CGWindowLevelKey, CGWindowListCopyWindowInfo, CGWindowListCreateDescriptionFromArray,
     CGWindowListOption, kCGNullWindowID, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber,
     kCGWindowOwnerPID,
 };
-use objc2_foundation::NSBundle;
-use std::collections::HashMap;
+use objc2_foundation::{NSBundle, NSString, ns_string};
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -175,6 +175,9 @@ pub trait WindowManagerApi: Send + Sync {
     /// cache. Used before destructive window-removal decisions so a cached
     /// `false` from before sleep cannot drop locked windows on wake.
     fn screen_locked_fresh(&self) -> bool;
+    /// Returns `true` when macOS reports no active displays or any display with
+    /// no spaces yet (e.g. mid-reconfiguration or lid-closed transition).
+    fn displays_unsettled(&self) -> bool;
     /// Whether this process currently holds Accessibility permission.
     fn accessibility_trusted(&self) -> bool;
     /// The Dock as the Dock itself shows it, or `None` when it cannot be read,
@@ -215,6 +218,17 @@ pub trait WindowManagerApi: Send + Sync {
 #[derive(Deref, DerefMut, Resource)]
 pub struct WindowManager(pub Box<dyn WindowManagerApi>);
 
+impl WindowManager {
+    /// Returns `true` while the macOS session is locked or display/space
+    /// topology has not settled (no active displays, or a display with no
+    /// spaces yet). Checks the cheap session lock flag before querying display
+    /// spaces.
+    #[must_use]
+    pub fn screen_locked_or_displays_unsettled(&self) -> bool {
+        self.0.screen_locked() || self.0.displays_unsettled()
+    }
+}
+
 pub struct WindowManagerOS {
     main_cid: ConnID,
     event_sender: EventSender,
@@ -251,67 +265,6 @@ impl WindowManagerOS {
         Ok(uuid)
     }
 
-    fn display_space_list(&self, uuid: &CFString) -> Result<Vec<WorkspaceId>> {
-        // SAFETY: `self.main_cid` is a valid SkyLight connection ID from `SLSMainConnectionID`.
-        let display_spaces = NonNull::new(unsafe { SLSCopyManagedDisplaySpaces(self.main_cid) })
-            .map(|ptr| {
-                // SAFETY: `SLSCopyManagedDisplaySpaces` follows the Core Foundation Copy rule, so
-                // a non-null pointer is a `+1` retained `CFArray` adopted by `CFRetained::from_raw`.
-                unsafe { CFRetained::from_raw(ptr) }
-            })
-            .ok_or(Error::PermissionDenied(format!(
-                "can not copy managed display spaces for {}.",
-                self.main_cid
-            )))?;
-        let uuid = uuid.to_string();
-
-        let display = display_spaces.iter().find(|display| {
-            let identifier = display
-                .get(&CFString::from_static_str("Display Identifier"))
-                .map(|name| name.to_string());
-            identifier.is_some_and(|identifier| {
-                // FIXME: Sometimes the main display simply has the name 'Main'.
-                identifier == "Main" || identifier == uuid
-            })
-        });
-        let Some(display) = display else {
-            return Err(Error::PermissionDenied(format!(
-                "could not get any displays for {}",
-                self.main_cid
-            )));
-        };
-        debug!("found display with uuid '{uuid}'");
-
-        // SAFETY: Each display dictionary from `SLSCopyManagedDisplaySpaces` has `CFString` keys,
-        // and only `"Spaces"` (a `CFArray<CFDictionary<CFString, CFNumber>>`) is read from it.
-        let display = unsafe {
-            display.cast_unchecked::<CFString, CFArray<CFDictionary<CFString, CFNumber>>>()
-        };
-        let Some(spaces) = display.get(&CFString::from_static_str("Spaces")) else {
-            return Err(Error::PermissionDenied(format!(
-                "could not get any spaces for display '{uuid}'",
-            )));
-        };
-
-        let spaces = spaces
-            .iter()
-            .filter_map(|space| {
-                space
-                    .get(&CFString::from_static_str("id64"))
-                    .and_then(|id| id.as_i64().and_then(|value| u64::try_from(value).ok()))
-            })
-            .collect::<Vec<WorkspaceId>>();
-        debug!(
-            "spaces [{}]",
-            spaces
-                .iter()
-                .map(|id| format!("{id}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        Ok(spaces)
-    }
-
     fn active_display_uuid(&self) -> Result<CFRetained<CFString>> {
         // SAFETY: `self.main_cid` is a valid SkyLight connection ID, and
         // `SLSCopyActiveMenuBarDisplayIdentifier` follows the Core Foundation Copy rule returning
@@ -335,6 +288,204 @@ impl WindowManagerOS {
     }
 }
 
+fn as_cf_string(ns: &NSString) -> &CFString {
+    // SAFETY: `NSString` and `CFString` are toll-free bridged on macOS.
+    unsafe { &*(&raw const *ns).cast::<CFString>() }
+}
+
+/// Extracts an integer from `value` only when its `CoreFoundation` type ID is
+/// `CFNumber` and it is not a floating-point representation.
+#[must_use]
+fn cf_int_i64(value: &CFType) -> Option<i64> {
+    value
+        .downcast_ref::<CFNumber>()
+        .filter(|n| !n.is_float_type())
+        .and_then(CFNumber::as_i64)
+}
+
+#[must_use]
+fn cf_space_id(value: &CFType) -> Option<WorkspaceId> {
+    cf_int_i64(value)
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|&id| id != 0)
+}
+
+/// Safely queries active `CoreGraphics` display IDs without exposing
+/// uninitialized memory if `CGGetActiveDisplayList` fails.
+fn active_display_ids() -> Vec<CGDirectDisplayID> {
+    let mut count = 0u32;
+    // SAFETY: Passing `max_displays = 0` and a null buffer queries only the display count
+    // into the valid writable `&raw mut count` pointer.
+    let err = unsafe { CGGetActiveDisplayList(0, null_mut(), &raw mut count) };
+    if err != CGError::Success || count == 0 {
+        return Vec::new();
+    }
+    let len = usize::try_from(count).unwrap_or(0);
+    let mut ids = vec![0u32; len];
+    let mut actual = 0u32;
+    // SAFETY: `ids` has `len == count as usize` initialized elements and `&raw mut actual`
+    // is a valid writable `u32` out-pointer.
+    let err = unsafe { CGGetActiveDisplayList(count, ids.as_mut_ptr(), &raw mut actual) };
+    if err != CGError::Success {
+        return Vec::new();
+    }
+    ids.truncate(usize::try_from(actual).unwrap_or(0).min(len));
+    ids
+}
+
+fn active_display_table(
+    cid: ConnID,
+    display_ids: &[CGDirectDisplayID],
+) -> Vec<(CGDirectDisplayID, String, WorkspaceId)> {
+    display_ids
+        .iter()
+        .map(|&id| {
+            let (uuid_str, current_space) = match Display::uuid_from_id(id) {
+                Ok(uuid) => {
+                    // SAFETY: `cid` is a valid SkyLight connection ID and `uuid` is a live
+                    // retained `CFString`.
+                    let cur = unsafe { SLSManagedDisplayGetCurrentSpace(cid, &raw const *uuid) };
+                    (uuid.to_string(), cur)
+                }
+                Err(_) => (String::new(), 0),
+            };
+            (id, uuid_str, current_space)
+        })
+        .collect()
+}
+
+/// Resolves an opaque `SkyLight` `"Display Identifier"` (`"Main"` or UUID) to a
+/// `CGDirectDisplayID` without letting `"Main"` shadow external displays.
+///
+/// Priority:
+/// 1. Exact UUID match against `active_displays` `(display_id, uuid, current_space)`.
+/// 2. Active-Space match (`current_space` matches `SLSManagedDisplayGetCurrentSpace` for that display).
+/// 3. `"Main"` fallback to `main_display_id` (`CGMainDisplayID()`).
+#[must_use]
+fn resolve_skylight_display_id<S: AsRef<str>>(
+    identifier: &str,
+    current_space: WorkspaceId,
+    main_display_id: CGDirectDisplayID,
+    active_displays: &[(CGDirectDisplayID, S, WorkspaceId)],
+) -> Option<CGDirectDisplayID> {
+    if let Some((id, _, _)) = active_displays
+        .iter()
+        .find(|(_, uuid, _)| !uuid.as_ref().is_empty() && uuid.as_ref() == identifier)
+    {
+        return Some(*id);
+    }
+    if current_space != 0
+        && let Some((id, _, _)) = active_displays
+            .iter()
+            .find(|(_, _, active_sid)| *active_sid == current_space)
+    {
+        return Some(*id);
+    }
+    (identifier == "Main" && main_display_id != 0).then_some(main_display_id)
+}
+
+/// Reads and validates `SLSCopyManagedDisplaySpaces` in a single `WindowServer` call,
+/// reusing a pre-fetched `active_display_table` snapshot.
+fn read_managed_display_spaces_for_table(
+    cid: ConnID,
+    active_displays: &[(CGDirectDisplayID, String, WorkspaceId)],
+) -> Result<HashMap<CGDirectDisplayID, Vec<WorkspaceId>>> {
+    // SAFETY: `cid` is a valid SkyLight connection ID from `SLSMainConnectionID`.
+    let raw_list = NonNull::new(unsafe { SLSCopyManagedDisplaySpaces(cid) })
+        .map(|ptr| {
+            // SAFETY: `SLSCopyManagedDisplaySpaces` follows the Core Foundation Copy rule,
+            // so a non-null pointer is a `+1` retained `CFArray` adopted by `CFRetained::from_raw`.
+            unsafe { CFRetained::from_raw(ptr) }
+        })
+        .ok_or_else(|| {
+            Error::PermissionDenied(format!("can not copy managed display spaces for {cid}."))
+        })?;
+    if raw_list.is_empty() {
+        return Err(Error::NotFound(format!(
+            "SLSCopyManagedDisplaySpaces returned zero displays for {cid}."
+        )));
+    }
+
+    let main_display = CGMainDisplayID();
+    let k_disp_id = as_cf_string(ns_string!("Display Identifier"));
+    let k_current = as_cf_string(ns_string!("Current Space"));
+    let k_id64 = as_cf_string(ns_string!("id64"));
+    let k_spaces = as_cf_string(ns_string!("Spaces"));
+
+    let mut seen_displays = HashSet::with_capacity(raw_list.len());
+    let mut seen_spaces = HashSet::new();
+    let mut result = HashMap::with_capacity(raw_list.len());
+
+    for entry in raw_list.iter() {
+        let display_dict = entry
+            .downcast::<CFDictionary>()
+            .map_err(|_| Error::InvalidInput("non-dict display entry".into()))?;
+        // SAFETY: Each display dictionary from `SLSCopyManagedDisplaySpaces` has `CFString`
+        // keys and `CFType` values checked via runtime downcasts below.
+        let display_dict = unsafe { display_dict.cast_unchecked::<CFString, CFType>() };
+        let identifier = display_dict
+            .get(k_disp_id)
+            .and_then(|v| v.downcast_ref::<CFString>().map(ToString::to_string))
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| Error::InvalidInput("missing Display Identifier".into()))?;
+        let current_dict = display_dict
+            .get(k_current)
+            .and_then(|v| v.downcast::<CFDictionary>().ok())
+            .ok_or_else(|| Error::InvalidInput("missing Current Space".into()))?;
+        // SAFETY: `"Current Space"` is a `CFDictionary` with `CFString` keys and `CFType` values.
+        let current_dict = unsafe { current_dict.cast_unchecked::<CFString, CFType>() };
+        let current_space = current_dict
+            .get(k_id64)
+            .and_then(|v| cf_space_id(&v))
+            .ok_or_else(|| Error::InvalidInput("missing Current Space id64".into()))?;
+        let display_id =
+            resolve_skylight_display_id(&identifier, current_space, main_display, active_displays)
+                .ok_or_else(|| {
+                    Error::NotFound(format!("unresolved display identifier '{identifier}'"))
+                })?;
+        if display_id == 0 || !seen_displays.insert(display_id) {
+            return Err(Error::InvalidInput(format!(
+                "invalid or duplicate display id {display_id} in SLSCopyManagedDisplaySpaces"
+            )));
+        }
+        let spaces_arr = display_dict
+            .get(k_spaces)
+            .and_then(|v| v.downcast::<CFArray>().ok())
+            .ok_or_else(|| {
+                Error::PermissionDenied(format!(
+                    "could not get any spaces for display '{identifier}'"
+                ))
+            })?;
+        // SAFETY: Elements of `"Spaces"` are Core Foundation objects (`CFType`) downcast below.
+        let spaces_arr = unsafe { spaces_arr.cast_unchecked::<CFType>() };
+        let mut spaces = Vec::with_capacity(spaces_arr.len());
+        for item in spaces_arr.iter() {
+            let space = item
+                .downcast::<CFDictionary>()
+                .map_err(|_| Error::InvalidInput("non-dict space entry".into()))?;
+            // SAFETY: Each space entry is a `CFDictionary` with `CFString` keys and `CFType` values.
+            let space = unsafe { space.cast_unchecked::<CFString, CFType>() };
+            let space_id = space
+                .get(k_id64)
+                .and_then(|v| cf_space_id(&v))
+                .ok_or_else(|| Error::InvalidInput("invalid space id64".into()))?;
+            if !seen_spaces.insert(space_id) {
+                return Err(Error::InvalidInput(format!(
+                    "duplicate space id {space_id} in SLSCopyManagedDisplaySpaces"
+                )));
+            }
+            spaces.push(space_id);
+        }
+        if spaces.is_empty() || !spaces.contains(&current_space) {
+            return Err(Error::InvalidInput(format!(
+                "display {display_id} active space {current_space} missing from its Spaces list"
+            )));
+        }
+        result.insert(display_id, spaces);
+    }
+    Ok(result)
+}
+
 impl WindowManagerApi for WindowManagerOS {
     fn new_application(&self, process: &dyn ProcessApi) -> Result<Application> {
         let connection = self.connection_for_process(process.psn());
@@ -353,42 +504,34 @@ impl WindowManagerApi for WindowManagerOS {
 
     #[instrument(level = Level::DEBUG, skip_all, ret)]
     fn present_displays(&self) -> Vec<(Display, Vec<WorkspaceId>)> {
-        let mut count = 0u32;
-        // SAFETY: Passing `max_displays = 0` and a null buffer queries only the display count into
-        // the valid writable `&raw mut count` pointer.
-        unsafe {
-            CGGetActiveDisplayList(0, null_mut(), &raw mut count);
-        }
-        if count < 1 {
+        let displays = active_display_ids();
+        if displays.is_empty() {
             return vec![];
         }
-        let Ok(len) = usize::try_from(count) else {
+        let table = active_display_table(self.main_cid, &displays);
+        let Ok(mut spaces_by_display) =
+            read_managed_display_spaces_for_table(self.main_cid, &table)
+                .inspect_err(|err| warn!("unable to read managed display spaces: {err}"))
+        else {
             return vec![];
         };
-        let mut displays = Vec::with_capacity(len);
-        // SAFETY: `displays` has capacity `len == count as usize`; `CGGetActiveDisplayList` writes
-        // at most `count` initialized `CGDirectDisplayID` values and updates `count`, and
-        // `set_len` clamps to `len`.
-        unsafe {
-            CGGetActiveDisplayList(count, displays.as_mut_ptr(), &raw mut count);
-            displays.set_len(usize::try_from(count).unwrap_or(0).min(len));
-        }
-        let mut fresh_uuids = HashMap::with_capacity(displays.len());
-        let resolved: Vec<_> = displays
+        let mut fresh_uuids = HashMap::with_capacity(table.len());
+        let resolved: Vec<_> = table
             .into_iter()
-            .filter_map(|id| {
+            .filter_map(|(id, uuid_str, _)| {
+                let workspaces = spaces_by_display.remove(&id)?;
                 let bounds = CGDisplayBounds(id);
                 let mut menubar_height: u32 = 0;
                 // SAFETY: `id` is an active `CGDirectDisplayID` and `&raw mut menubar_height` is a
                 // valid writable `u32` out-pointer.
                 unsafe { SLSGetDisplayMenubarHeight(id, &raw mut menubar_height) };
                 debug!("menubar height: {menubar_height}");
-                let uuid = Display::uuid_from_id(id).ok()?;
-                let uuid_str = uuid.to_string();
-                let workspaces = self.display_space_list(uuid.as_ref()).ok()?;
-                fresh_uuids.insert(id, uuid_str.clone());
+                let uuid = (!uuid_str.is_empty()).then(|| {
+                    fresh_uuids.insert(id, uuid_str.clone());
+                    uuid_str
+                });
                 let display = Display::new(id, irect_from(bounds), menubar_height.cast_signed())
-                    .with_uuid(Some(uuid_str))
+                    .with_uuid(uuid)
                     .with_builtin(CGDisplayIsBuiltin(id))
                     .with_backing_scale(display_backing_scale(id));
                 Some((display, workspaces))
@@ -547,6 +690,22 @@ impl WindowManagerApi for WindowManagerOS {
 
     fn screen_locked_fresh(&self) -> bool {
         refresh_screen_is_locked()
+    }
+
+    fn displays_unsettled(&self) -> bool {
+        let displays = active_display_ids();
+        if displays.is_empty() {
+            return true;
+        }
+        let table = active_display_table(self.main_cid, &displays);
+        let Ok(spaces_by_display) = read_managed_display_spaces_for_table(self.main_cid, &table)
+            .inspect_err(|err| warn!("unable to read managed display spaces: {err}"))
+        else {
+            return true;
+        };
+        displays
+            .into_iter()
+            .any(|id| spaces_by_display.get(&id).is_none_or(Vec::is_empty))
     }
 
     fn accessibility_trusted(&self) -> bool {
@@ -791,7 +950,9 @@ pub(crate) fn shown_frames(ids: &[WinID]) -> Vec<(WinID, IRect)> {
     let Ok(count) = isize::try_from(ids.len()) else {
         return Vec::new();
     };
-    let iterator = window_iterator_for_array(cid, &windows, count);
+    let Ok(iterator) = window_iterator_for_array(cid, &windows, count) else {
+        return Vec::new();
+    };
     let mut frames = Vec::with_capacity(ids.len());
     // SAFETY: `iterator` is a valid retained SkyLight window iterator from
     // `window_iterator_for_array`.
@@ -977,17 +1138,36 @@ fn window_iterator_for_connection(
         )));
     }
 
-    Ok(window_iterator_for_array(main_cid, &window_list_ref, count))
+    window_iterator_for_array(main_cid, &window_list_ref, count)
 }
 
-fn window_iterator_for_array(cid: ConnID, windows: &CFArray, count: isize) -> CFRetained<CFType> {
-    // SAFETY: `cid` is a valid SkyLight connection ID, `windows` is a valid `CFArray` of `count`
-    // window IDs, and `SLSWindowQueryWindows` returns a `+1` retained non-null `CFType` query.
-    let query =
-        unsafe { CFRetained::from_raw(SLSWindowQueryWindows(cid, &raw const *windows, count)) };
-    // SAFETY: `query` is a valid retained query object and `SLSWindowQueryResultCopyWindows`
-    // follows the Copy rule returning a `+1` retained non-null `CFType` iterator.
-    unsafe { CFRetained::from_raw(SLSWindowQueryResultCopyWindows(query.deref().into())) }
+fn window_iterator_for_array(
+    cid: ConnID,
+    windows: &CFArray,
+    count: isize,
+) -> Result<CFRetained<CFType>> {
+    // SAFETY: `cid` is a valid SkyLight connection ID and `windows` is a valid `CFArray`
+    // of `count` window IDs. `SLSWindowQueryWindows` returns a `+1` retained `CFType` or null.
+    let query_ptr = NonNull::new(unsafe { SLSWindowQueryWindows(cid, &raw const *windows, count) })
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "{}: nullptr returned from SLSWindowQueryWindows.",
+                function_name!()
+            ))
+        })?;
+    // SAFETY: `query_ptr` is non-null and `+1` retained by `SLSWindowQueryWindows`.
+    let query = unsafe { CFRetained::from_raw(query_ptr) };
+    // SAFETY: `query` is a valid retained query object; `SLSWindowQueryResultCopyWindows`
+    // follows the Copy rule returning a `+1` retained `CFType` or null.
+    let iter_ptr = NonNull::new(unsafe { SLSWindowQueryResultCopyWindows(query.deref().into()) })
+        .ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "{}: nullptr returned from SLSWindowQueryResultCopyWindows.",
+            function_name!()
+        ))
+    })?;
+    // SAFETY: `iter_ptr` is non-null and `+1` retained by `SLSWindowQueryResultCopyWindows`.
+    Ok(unsafe { CFRetained::from_raw(iter_ptr) })
 }
 
 pub fn window_iterator_for_id(window_id: WinID) -> Option<CFRetained<CFType>> {
@@ -995,7 +1175,7 @@ pub fn window_iterator_for_id(window_id: WinID) -> Option<CFRetained<CFType>> {
     // connection ID.
     let cid = unsafe { SLSMainConnectionID() };
     let windows = create_array(&[window_id], CFNumberType::SInt32Type).ok()?;
-    Some(window_iterator_for_array(cid, &windows, 1))
+    window_iterator_for_array(cid, &windows, 1).ok()
 }
 
 /// Determines if a window is valid based on its parent ID, attributes, and tags.
@@ -1552,6 +1732,30 @@ fn refresh_screen_is_locked() -> bool {
     refresh_screen_is_locked_with(&SCREEN_LOCK_CACHE, Instant::now(), screen_is_locked)
 }
 
+fn session_flag(dict: &CFDictionary<CFString, CFType>, key: &NSString) -> Result<Option<bool>> {
+    let Some(value) = dict.get(as_cf_string(key)) else {
+        return Ok(None);
+    };
+    if let Some(boolean) = value.downcast_ref::<CFBoolean>() {
+        return Ok(Some(boolean.value()));
+    }
+    if let Some(int_val) = cf_int_i64(&value) {
+        return Ok(Some(int_val != 0));
+    }
+    Err(Error::InvalidInput(format!(
+        "unparseable session flag {key}"
+    )))
+}
+
+fn session_screen_locked_from_dict(dict: &CFDictionary<CFString, CFType>) -> bool {
+    match session_flag(dict, ns_string!("CGSSessionScreenIsLocked")) {
+        Ok(Some(locked)) => locked,
+        Ok(None) => false,
+        // Fail closed when the lock flag exists with an unexpected CFType.
+        Err(_) => true,
+    }
+}
+
 /// Whether the login session's screen is locked. While it is, Accessibility
 /// answers for no application's windows, so a scan then finds none.
 pub fn screen_is_locked() -> bool {
@@ -1561,10 +1765,7 @@ pub fn screen_is_locked() -> bool {
     // SAFETY: `CGSessionCopyCurrentDictionary` returns a `CFDictionary` with `CFString` keys and
     // Core Foundation (`CFType`) values.
     let session = unsafe { session.cast_unchecked::<CFString, CFType>() };
-    session
-        .get(&CFString::from_static_str("CGSSessionScreenIsLocked"))
-        .and_then(|value| value.downcast_ref::<CFBoolean>().map(CFBoolean::value))
-        .unwrap_or(false)
+    session_screen_locked_from_dict(session)
 }
 
 #[cfg(test)]
@@ -1738,7 +1939,9 @@ impl notify::EventHandler for ConfigHandler {
 
 #[cfg(test)]
 mod tests {
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_core_foundation::{
+        CFBoolean, CFDictionary, CFNumber, CFString, CFType, CGPoint, CGRect, CGSize,
+    };
 
     use std::time::{Duration, Instant};
 
@@ -1746,7 +1949,8 @@ mod tests {
 
     use super::{
         BRUTEFORCE_TRAILING_GAP, ListedWindow, ScanEnd, accessibility_reset_command,
-        claim_unresolved_window, finder_desktop_window, irect_from, scan_elements,
+        claim_unresolved_window, finder_desktop_window, irect_from, resolve_skylight_display_id,
+        scan_elements, session_screen_locked_from_dict,
     };
     use crate::platform::{Pid, WinID};
 
@@ -1957,5 +2161,70 @@ mod tests {
         let frame = irect_from(rect(-643.0, -1003.0, 629.0, 401.0));
         assert_eq!((frame.min.x, frame.min.y), (-643, -1003));
         assert_eq!((frame.width(), frame.height()), (629, 401));
+    }
+
+    #[test]
+    fn resolve_skylight_display_id_prefers_uuid_and_active_space_without_main_shadowing() {
+        let active = vec![(10, "UUID-MAIN", 100), (20, "UUID-EXT", 200)];
+        assert_eq!(
+            resolve_skylight_display_id("UUID-EXT", 200, 10, &active),
+            Some(20)
+        );
+        assert_eq!(
+            resolve_skylight_display_id("Main", 100, 10, &active),
+            Some(10)
+        );
+        // Active-space match resolves an external display even when identifier is opaque.
+        assert_eq!(
+            resolve_skylight_display_id("OPAQUE", 200, 10, &active),
+            Some(20)
+        );
+        // "Main" falls back to main_display_id only after UUID and active-space checks.
+        assert_eq!(
+            resolve_skylight_display_id("Main", 999, 10, &active),
+            Some(10)
+        );
+        assert_eq!(
+            resolve_skylight_display_id("UNKNOWN", 999, 10, &active),
+            None
+        );
+    }
+
+    #[test]
+    fn session_screen_locked_accepts_bool_and_int_and_fails_closed_on_corrupt_type() {
+        let key = CFString::from_static_str("CGSSessionScreenIsLocked");
+
+        let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
+        assert!(!session_screen_locked_from_dict(&empty));
+
+        let bool_true = CFBoolean::new(true);
+        let dict_true =
+            CFDictionary::<CFString, CFType>::from_slices(&[&*key], &[bool_true.as_ref()]);
+        assert!(session_screen_locked_from_dict(&dict_true));
+
+        let bool_false = CFBoolean::new(false);
+        let dict_false =
+            CFDictionary::<CFString, CFType>::from_slices(&[&*key], &[bool_false.as_ref()]);
+        assert!(!session_screen_locked_from_dict(&dict_false));
+
+        let int_one = CFNumber::new_i64(1);
+        let dict_int_one =
+            CFDictionary::<CFString, CFType>::from_slices(&[&*key], &[int_one.as_ref()]);
+        assert!(session_screen_locked_from_dict(&dict_int_one));
+
+        let int_zero = CFNumber::new_i64(0);
+        let dict_int_zero =
+            CFDictionary::<CFString, CFType>::from_slices(&[&*key], &[int_zero.as_ref()]);
+        assert!(!session_screen_locked_from_dict(&dict_int_zero));
+
+        let bad_str = CFString::from_static_str("corrupt");
+        let dict_bad_str =
+            CFDictionary::<CFString, CFType>::from_slices(&[&*key], &[bad_str.as_ref()]);
+        assert!(session_screen_locked_from_dict(&dict_bad_str));
+
+        let bad_float = CFNumber::new_f64(0.0);
+        let dict_bad_float =
+            CFDictionary::<CFString, CFType>::from_slices(&[&*key], &[bad_float.as_ref()]);
+        assert!(session_screen_locked_from_dict(&dict_bad_float));
     }
 }

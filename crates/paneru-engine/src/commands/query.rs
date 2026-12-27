@@ -12,6 +12,7 @@ use tracing::warn;
 
 use super::{Command, Operation};
 
+use crate::ecs::layout_ops::LayoutOpsProcessed;
 use crate::ecs::state::{
     PaneruActiveState, PaneruQueryState, PaneruVirtualWorkspaceState, PaneruWindowState,
     QueryStateParams, StateEvent,
@@ -28,9 +29,27 @@ use crate::types::wire::{self, Response};
 /// 0 ms, and the final settled frame flushes as soon as motion ends.
 const ON_SCREEN_MOTION_COALESCE: Duration = Duration::from_millis(80);
 
+enum SubscriberChannel {
+    Wire(Arc<wire::Subscriber>),
+    #[cfg(test)]
+    Test(std::sync::mpsc::Sender<StateEvent>),
+}
+
+impl SubscriberChannel {
+    fn try_send(&self, event: &StateEvent) -> Result<(), wire::Error> {
+        match self {
+            Self::Wire(channel) => channel.try_send(event),
+            #[cfg(test)]
+            Self::Test(sender) => sender
+                .send(event.clone())
+                .map_err(|_| wire::Error::PeerGone),
+        }
+    }
+}
+
 #[derive(Default, Resource)]
 struct StateSubscribers {
-    streams: Vec<Arc<wire::Subscriber>>,
+    streams: Vec<SubscriberChannel>,
 }
 
 #[derive(Default, Resource)]
@@ -117,6 +136,7 @@ impl StateBroadcastIntent {
         for event in events {
             match event {
                 Event::SpaceChanged
+                | Event::SpaceCurrentChanged { .. }
                 | Event::Command {
                     command:
                         Command::Window(
@@ -125,6 +145,10 @@ impl StateBroadcastIntent {
                             | Operation::VirtualAdd,
                         ),
                 } => intent.signals.virtual_workspace_changed = true,
+                Event::SpaceDestroyed { .. } => {
+                    intent.signals.virtual_workspace_changed = true;
+                    intent.signals.windows_changed = true;
+                }
                 Event::WindowCreated { .. }
                 | Event::WindowSpawned { .. }
                 | Event::WindowDestroyed { .. }
@@ -262,6 +286,7 @@ pub(super) fn register_query_commands(app: &mut App) {
         PostUpdate,
         state_event_broadcast_handler
             .in_set(crate::ecs::PostUpdateSet::Bookkeeping)
+            .after(crate::ecs::workspace::workspace_destroyed_handler)
             .run_if(active_subscribers),
     );
 }
@@ -276,7 +301,7 @@ fn state_query_handler(mut messages: MessageReader<Event>, state: QueryStatePara
     for event in messages.read() {
         match event {
             Event::StateQuery { kind, respond_to } => {
-                _ = respond_to.try_send(Response::Query(state.extract().to_query_payload(*kind)));
+                _ = respond_to.try_send(Response::Query(state.extract().into_query_payload(*kind)));
             }
             Event::WindowSetQuery { respond_to } => {
                 _ = respond_to.try_send(Response::WindowSet(Box::new(state.extract_window_set())));
@@ -294,7 +319,9 @@ fn state_subscribe_handler(
         let Event::StateSubscribe { subscriber } = event else {
             continue;
         };
-        subscribers.streams.push(subscriber.clone());
+        subscribers
+            .streams
+            .push(SubscriberChannel::Wire(subscriber.clone()));
     }
 }
 
@@ -432,39 +459,47 @@ fn collect_state_broadcast_events_for_intent(
 type ActiveMotion<'w, 's> =
     Query<'w, 's, (), Or<(With<RepositionMarker>, With<ResizeMarker>, With<Scrolling>)>>;
 
+#[derive(bevy::ecs::system::SystemParam)]
+struct BroadcastEnv<'w, 's> {
+    subscribers: ResMut<'w, StateSubscribers>,
+    cache: ResMut<'w, StateBroadcastCache>,
+    focused_changes: Query<'w, 's, Entity, Added<FocusedMarker>>,
+    active_workspace_changes: Query<'w, 's, Entity, Added<ActiveWorkspaceMarker>>,
+    active_motion: ActiveMotion<'w, 's>,
+}
+
 fn state_event_broadcast_handler(
     mut messages: MessageReader<Event>,
-    mut subscribers: ResMut<StateSubscribers>,
-    mut cache: ResMut<StateBroadcastCache>,
-    focused_changes: Query<Entity, Added<FocusedMarker>>,
-    active_workspace_changes: Query<Entity, Added<ActiveWorkspaceMarker>>,
-    active_motion: ActiveMotion,
+    mut layout_ops: MessageReader<LayoutOpsProcessed>,
+    mut env: BroadcastEnv,
     state: QueryStateParams,
 ) {
     let events = messages.read().collect::<Vec<_>>();
+    let layout_ops_processed = layout_ops.read().count() != 0;
 
-    if subscribers.streams.is_empty() {
+    if env.subscribers.streams.is_empty() {
         return;
     }
 
     let signals = StateBroadcastSignals {
-        virtual_workspace_changed: !active_workspace_changes.is_empty(),
-        windows_changed: events.iter().any(|event| {
-            let Event::WindowMoved { window_id } = event else {
-                return false;
-            };
-            state
-                .windows()
-                .find(*window_id)
-                .and_then(|(_, entity)| state.windows().get_managed(entity))
-                .is_some_and(|(_, _, unmanaged)| matches!(unmanaged, Some(Unmanaged::Floating)))
-        }),
-        window_focused: !focused_changes.is_empty(),
+        virtual_workspace_changed: !env.active_workspace_changes.is_empty(),
+        windows_changed: layout_ops_processed
+            || events.iter().any(|event| {
+                let Event::WindowMoved { window_id } = event else {
+                    return false;
+                };
+                state
+                    .windows()
+                    .find(*window_id)
+                    .and_then(|(_, entity)| state.windows().get_managed(entity))
+                    .is_some_and(|(_, _, unmanaged)| matches!(unmanaged, Some(Unmanaged::Floating)))
+            }),
+        window_focused: !env.focused_changes.is_empty(),
     };
     let mut intent = StateBroadcastIntent::from_events(events, signals);
     let now = Instant::now();
-    let moving = !active_motion.is_empty();
-    if apply_on_screen_motion_coalesce(&mut intent, &mut cache, moving, now) {
+    let moving = !env.active_motion.is_empty();
+    if apply_on_screen_motion_coalesce(&mut intent, &mut env.cache, moving, now) {
         return;
     }
     if intent.is_empty() {
@@ -475,7 +510,7 @@ fn state_event_broadcast_handler(
     let outgoing = collect_state_broadcast_events_for_intent(
         &intent,
         document.as_ref(),
-        &mut cache,
+        &mut env.cache,
         |window_id| {
             state
                 .windows()
@@ -485,12 +520,12 @@ fn state_event_broadcast_handler(
     );
 
     if intent.on_screen_changed {
-        cache.pending_on_screen_flush = false;
+        env.cache.pending_on_screen_flush = false;
         if outgoing
             .iter()
             .any(|event| matches!(event, StateEvent::OnScreenChanged { .. }))
         {
-            cache.last_on_screen_sent = Some(now);
+            env.cache.last_on_screen_sent = Some(now);
         }
     }
 
@@ -500,7 +535,7 @@ fn state_event_broadcast_handler(
 
     // Each send is non-blocking and bounded, so a stalled reader drops the
     // event instead of blocking the main thread.
-    subscribers.streams.retain(|channel| {
+    env.subscribers.streams.retain(|channel| {
         for event in &outgoing {
             match channel.try_send(event) {
                 Ok(()) => {}
@@ -580,6 +615,43 @@ mod tests {
                 windows,
             }],
         }
+    }
+
+    fn attach_primed_subscriber(
+        harness: &mut crate::tests::TestHarness,
+    ) -> (PaneruQueryState, std::sync::mpsc::Receiver<StateEvent>) {
+        use bevy::ecs::system::SystemState;
+
+        // Flush any buffered setup events so the subscriber starts caught up
+        // to the current tick, just like an already-connected client.
+        harness.app.update();
+        harness.app.update();
+
+        let world = harness.world();
+        let mut query = SystemState::<QueryStateParams>::new(world);
+        let snapshot = query.get(world).unwrap().extract();
+        let (tx, rx) = std::sync::mpsc::channel();
+        *world.resource_mut::<StateBroadcastCache>() = StateBroadcastCache {
+            workspace: Some(WorkspaceBroadcastSnapshot::from(&snapshot.active)),
+            focus: Some(FocusBroadcastSnapshot::from(&snapshot.active)),
+            virtual_workspaces: Some(snapshot.virtual_workspaces.clone()),
+            on_screen: Some(snapshot.on_screen().into_iter().cloned().collect()),
+            titles: BTreeMap::new(),
+            last_on_screen_sent: None,
+            pending_on_screen_flush: false,
+        };
+        world
+            .resource_mut::<StateSubscribers>()
+            .streams
+            .push(SubscriberChannel::Test(tx));
+        // Run one idle tick to sync `state_event_broadcast_handler`'s readers.
+        harness.app.update();
+        let _ = drain_subscriber(&rx);
+        (snapshot, rx)
+    }
+
+    fn drain_subscriber(rx: &std::sync::mpsc::Receiver<StateEvent>) -> Vec<StateEvent> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
     #[test]
@@ -816,6 +888,21 @@ mod tests {
         assert!(intent.requires_state());
         assert!(!intent.is_empty());
 
+        let current_changed = StateBroadcastIntent::from_events(
+            [PaneruEvent::SpaceCurrentChanged { space_id: 42 }].iter(),
+            StateBroadcastSignals::default(),
+        );
+        assert!(current_changed.signals.virtual_workspace_changed);
+        assert!(current_changed.on_screen_changed);
+
+        let destroyed = StateBroadcastIntent::from_events(
+            [PaneruEvent::SpaceDestroyed { space_id: 42 }].iter(),
+            StateBroadcastSignals::default(),
+        );
+        assert!(destroyed.signals.virtual_workspace_changed);
+        assert!(destroyed.signals.windows_changed);
+        assert!(destroyed.on_screen_changed);
+
         for op in [
             Operation::Stack(crate::commands::Side::West),
             Operation::Unstack(crate::commands::Side::East),
@@ -831,6 +918,191 @@ mod tests {
             assert!(stack_intent.signals.windows_changed);
             assert!(stack_intent.on_screen_changed);
         }
+    }
+
+    #[test]
+    fn test_layout_batches_notify_subscribers_on_swap_stack_and_place() {
+        use bevy::ecs::message::Messages;
+        use bevy::math::IRect;
+
+        use crate::tests::{
+            EXT_DISPLAY_HEIGHT, EXT_DISPLAY_ID, EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID,
+            TEST_DISPLAY_WIDTH, TestHarness,
+        };
+        use crate::types::windowset::LayoutOp;
+
+        let mut harness = TestHarness::new()
+            .with_display(
+                EXT_DISPLAY_ID,
+                IRect::new(
+                    TEST_DISPLAY_WIDTH,
+                    0,
+                    TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+                    EXT_DISPLAY_HEIGHT,
+                ),
+                vec![EXT_WORKSPACE_ID],
+            )
+            .with_windows(3)
+            .with_focused_window(0);
+        let layout = |ops| Event::Command {
+            command: Command::Layout(ops),
+        };
+        harness.advance(Duration::from_millis(500));
+
+        let (_, rx) = attach_primed_subscriber(&mut harness);
+        let mut cursor = harness
+            .world()
+            .resource::<Messages<LayoutOpsProcessed>>()
+            .get_cursor_current();
+        let assert_step = |harness: &mut TestHarness,
+                           cursor: &mut bevy::ecs::message::MessageCursor<LayoutOpsProcessed>,
+                           ops: Vec<LayoutOp>,
+                           label: &str| {
+            harness.world().write_message(layout(ops));
+            harness.app.update();
+            let processed = cursor
+                .read(harness.world().resource::<Messages<LayoutOpsProcessed>>())
+                .count();
+            assert_eq!(processed, 1, "{label}: expected one LayoutOpsProcessed");
+            let events = drain_subscriber(&rx);
+            let changed = events
+                .iter()
+                .filter(|event| matches!(event, StateEvent::WindowsChanged { .. }))
+                .count();
+            assert_eq!(
+                changed, 1,
+                "{label} must emit one WindowsChanged: {events:?}"
+            );
+        };
+
+        // 1. Swap reorders columns and emits one WindowsChanged.
+        assert_step(
+            &mut harness,
+            &mut cursor,
+            vec![LayoutOp::Swap(0, 1)],
+            "swap",
+        );
+
+        // 2. Stack mutates strip columns and emits one WindowsChanged.
+        assert_step(
+            &mut harness,
+            &mut cursor,
+            vec![LayoutOp::Stack {
+                window: 1,
+                onto: 0,
+                tabs: false,
+            }],
+            "stack",
+        );
+
+        // 3. Cross-display Place moves a window to the secondary display's Space
+        // and emits WindowsChanged.
+        assert_step(
+            &mut harness,
+            &mut cursor,
+            vec![LayoutOp::Place {
+                window: 2,
+                space: EXT_WORKSPACE_ID,
+                workspace: 1,
+                index: 0,
+            }],
+            "cross-display place",
+        );
+
+        // 4. Empty and all-skipped batches emit neither LayoutOpsProcessed nor subscriber events.
+        harness.advance(Duration::from_millis(500));
+        let _ = drain_subscriber(&rx);
+        let _ = cursor
+            .read(harness.world().resource::<Messages<LayoutOpsProcessed>>())
+            .count();
+        harness.world().write_message(layout(vec![]));
+        harness
+            .world()
+            .write_message(layout(vec![LayoutOp::Swap(1, 99)]));
+        harness.app.update();
+        assert_eq!(
+            cursor
+                .read(harness.world().resource::<Messages<LayoutOpsProcessed>>())
+                .count(),
+            0
+        );
+        assert_eq!(drain_subscriber(&rx), Vec::<StateEvent>::new());
+    }
+
+    #[test]
+    fn test_layout_focus_and_focused_set_width_broadcast_correctly() {
+        use bevy::ecs::message::Messages;
+
+        use crate::tests::TestHarness;
+        use crate::types::windowset::LayoutOp;
+
+        let mut harness = TestHarness::new().with_windows(2).with_focused_window(0);
+        let layout = |ops| Event::Command {
+            command: Command::Layout(ops),
+        };
+        harness.advance(Duration::from_millis(500));
+
+        let (_, rx) = attach_primed_subscriber(&mut harness);
+        let mut cursor = harness
+            .world()
+            .resource::<Messages<LayoutOpsProcessed>>()
+            .get_cursor_current();
+
+        // 1. Focus-only layout batch emits only WindowFocused, not WindowsChanged/OnScreenChanged.
+        harness
+            .world()
+            .write_message(layout(vec![LayoutOp::Focus(1)]));
+        harness.app.update();
+        assert_eq!(
+            cursor
+                .read(harness.world().resource::<Messages<LayoutOpsProcessed>>())
+                .count(),
+            0,
+            "focus-only layout batch must not write LayoutOpsProcessed"
+        );
+        let focus_events = drain_subscriber(&rx);
+        assert!(
+            focus_events.iter().any(|event| matches!(
+                event,
+                StateEvent::WindowFocused {
+                    window_id: Some(1),
+                    ..
+                }
+            )),
+            "focus-only layout batch must still emit WindowFocused"
+        );
+        assert!(
+            !focus_events.iter().any(|event| matches!(
+                event,
+                StateEvent::WindowsChanged { .. } | StateEvent::OnScreenChanged { .. }
+            )),
+            "focus-only layout batch must not emit spurious WindowsChanged or OnScreenChanged: {focus_events:?}"
+        );
+
+        // 2. Focused SetWidth delegates to Operation::SetWidth (ordered after
+        // apply_layout_ops in PreUpdateSet::Dispatch) and emits LayoutOpsProcessed
+        // + WindowsChanged once resize_window actually applies the resize.
+        harness
+            .world()
+            .write_message(layout(vec![LayoutOp::SetWidth {
+                window: 1,
+                ratio: 0.75,
+            }]));
+        harness.app.update();
+        assert_eq!(
+            cursor
+                .read(harness.world().resource::<Messages<LayoutOpsProcessed>>())
+                .count(),
+            1,
+            "resize_window must emit LayoutOpsProcessed once Operation::SetWidth applies"
+        );
+        let resize_events = drain_subscriber(&rx);
+        assert!(
+            resize_events
+                .iter()
+                .any(|event| matches!(event, StateEvent::WindowsChanged { .. })),
+            "focused SetWidth must notify subscribers once resize_window applies: {resize_events:?}"
+        );
     }
 
     #[test]

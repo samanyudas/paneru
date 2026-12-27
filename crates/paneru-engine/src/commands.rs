@@ -27,9 +27,8 @@ pub use manage::{
 };
 use manage::{copy_window_rule, manage_window};
 use resize::{
-    WidthBatchInterrupted, balance_strip, cancel_width_settlement, end_width_runs,
-    end_width_runs_on_focus, equalize_column, resize_window, resize_window_vertical,
-    reveal_clipped_page, snap_window,
+    WidthBatchInterrupted, balance_strip, end_width_runs, end_width_runs_on_focus, equalize_column,
+    resize_window, resize_window_vertical, reveal_clipped_page, snap_window,
 };
 
 use crate::config::Config;
@@ -68,13 +67,22 @@ type StripsWithVisibility<'w, 's> = Query<
     ),
 >;
 
+pub(super) type StripPositions<'w, 's> =
+    Query<'w, 's, (&'static Position, Option<&'static RepositionMarker>), With<LayoutStrip>>;
+
+pub(super) fn strip_target_y(strip_entity: Entity, strips: &StripPositions) -> Option<i32> {
+    strips
+        .get(strip_entity)
+        .ok()
+        .map(|(position, moving)| moving.map_or(position.0.y, |RepositionMarker(to)| to.y))
+}
+
 #[derive(SystemParam)]
 pub(super) struct PagingFocusParams<'w, 's> {
     page_requests: MessageReader<'w, 's, PageFocusRequest>,
     page_state: ResMut<'w, PageGestureState>,
     config: Res<'w, Config>,
-    strip_positions:
-        Query<'w, 's, (&'static Position, Option<&'static RepositionMarker>), With<LayoutStrip>>,
+    strip_positions: StripPositions<'w, 's>,
     haptics: MessageWriter<'w, PageHapticRequest>,
 }
 
@@ -93,11 +101,15 @@ pub fn register_commands(app: &mut bevy::app::App) {
                 .run_if(resource_changed::<crate::menubar::MenuBarVisibility>),
         );
     // Registered here (not with the Lua systems) and in every build: an IPC
-    // client's `Request::WindowSetApply` needs no embedded interpreter, and the
-    // mock harness exercises it without one.
+    // client's `Request::WindowSetApply` / `Request::Apply` needs no embedded
+    // interpreter, and the mock harness exercises it without one.
+    app.add_message::<crate::ecs::layout_ops::LayoutOpsProcessed>();
     app.add_systems(
         PreUpdate,
-        crate::ecs::layout_ops::apply_layout_ops.in_set(crate::ecs::PreUpdateSet::Dispatch),
+        crate::ecs::layout_ops::apply_layout_ops
+            .in_set(crate::ecs::PreUpdateSet::Dispatch)
+            .before(resize_window)
+            .run_if(on_message::<Event>),
     );
 
     query::register_query_commands(app);
@@ -163,7 +175,6 @@ pub fn register_commands(app: &mut bevy::app::App) {
     );
     app.init_resource::<WidthBatchInterrupted>();
     app.add_observer(end_width_runs_on_focus);
-    app.add_observer(cancel_width_settlement);
 }
 
 pub fn filter_window_operations<'a, F: Fn(&Operation) -> bool>(
@@ -1308,6 +1319,7 @@ fn command_center_window(
     mut messages: MessageReader<Event>,
     windows: Windows,
     active_display: ActiveDisplay,
+    strips: StripPositions,
     window_manager: Res<WindowManager>,
     config: Res<Config>,
     mut commands: Commands,
@@ -1330,11 +1342,16 @@ fn command_center_window(
             && let Some(layout_position) = windows.layout_position(entity)
         {
             // Directly reposition the strip (bypasses hidden_ratio check), and
-            // record the placement as deliberate so a later reshuffle — a
-            // repeated focus event, a return from another display — does not
+            // record the placement as deliberate so a later reshuffle - a
+            // repeated focus event, a return from another display - does not
             // re-derive the offset and undo the centering.
-            let strip_position = origin - layout_position.0;
             let strip_entity = active_display.active_strip_entity();
+            let mut strip_position = origin - layout_position.0;
+            // Centering is horizontal only. Keep the strip's target y so centering
+            // mid-way through a vertical transition does not strand the strip.
+            if let Some(target_y) = strip_target_y(strip_entity, &strips) {
+                strip_position.y = target_y;
+            }
             commands.reposition_entity(strip_entity, strip_position);
             mark_manual_offset(
                 strip_entity,
@@ -1447,9 +1464,8 @@ fn print_internal_state_handler(
             .filter(|child| child.0.parent() == display_entity)
         {
             let windows = strip
-                .all_windows()
-                .iter()
-                .filter_map(|entity| windows.get(*entity).ok())
+                .window_iter()
+                .filter_map(|entity| windows.get(entity).ok())
                 .inspect(|(_, entity, _, _)| {
                     seen.insert(*entity);
                 })

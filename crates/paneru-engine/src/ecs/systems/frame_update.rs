@@ -944,6 +944,7 @@ fn adopt_native_size(
     // accomodate.
     let diff = old_frame.min.y - new_frame.min.y;
     if diff.abs() > 0
+        && !strip.is_full_height_stack(entity, config)
         && let Some(above_entity) = strip.above(entity)
         && let Ok((_, _, _, mut above_bounds, ..)) = windows.get_mut(above_entity)
         && above_bounds.0.y - diff > 200

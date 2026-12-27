@@ -126,7 +126,7 @@ scopeguard = "1.2"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 stdext = "0.3"
-toml = { version = "1.1", features = ["preserve_order"] }
+toml = { version = "1.2", features = ["preserve_order"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter"] }
 xdg = "3.0"

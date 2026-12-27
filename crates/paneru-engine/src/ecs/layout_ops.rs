@@ -1,5 +1,4 @@
-//! Replays a script's [`LayoutOp`]s (returned by a Lua handler that
-//! transformed a `WindowSet`) against the live world.
+//! Replays a client or Lua handler's [`LayoutOp`]s against the live world.
 //!
 //! Unlike other command handlers, each op names a window explicitly rather
 //! than acting on the focused one. Because the snapshot a script transformed
@@ -10,248 +9,522 @@
 use crate::types::windowset::LayoutOp;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
-use bevy::ecs::message::MessageReader;
-use bevy::ecs::query::{Has, Without};
-use bevy::ecs::system::{Commands, Query, Res};
+use bevy::ecs::message::{Message, MessageReader, MessageWriter};
+use bevy::ecs::system::{Commands, Res, ResMut, SystemParam};
 use bevy::math::IRect;
-use bevy::platform::collections::HashSet;
+use bevy::platform::collections::{HashMap, HashSet};
 use tracing::{debug, warn};
 
 use crate::commands::{Command, Operation, Side};
 use crate::config::Config;
 use crate::ecs::drag::NativeResizeStart;
-use crate::ecs::layout::{Column, LayoutStrip, RestoreTo, effective_stack_limit};
-use crate::ecs::maximize::restore_tiled;
-use crate::ecs::params::Windows;
-use crate::ecs::{
-    ActiveWorkspaceMarker, DockPosition, SendMessageTrigger, SpawnCommandsExt, Unmanaged, Window,
+use crate::ecs::layout::{
+    Column, DisplayViewports, LeftRemovalShift, PARKED_STRIP_SLIVER, RemovableStrips, RestoreTo,
+    compensate_left_removal, effective_stack_limit,
 };
-use crate::events::Event;
-use crate::manager::{Display, Origin, Size};
-use crate::platform::WinID;
+use crate::ecs::maximize::restore_tiled;
+use crate::ecs::native_membership::NativeMembership;
+use crate::ecs::params::Windows;
+use crate::ecs::workspace::PreviousStripPosition;
+use crate::ecs::{
+    FocusedMarker, PendingWidthSettlement, RepositionMarker, ReshuffleAroundMarker, ResizeMarker,
+    Scrolling, SendMessageTrigger, SpawnCommandsExt, Unmanaged, WidthRun,
+};
+use crate::events::{Event, Reply};
+use crate::manager::{Origin, Size, WindowManager};
+use crate::platform::WorkspaceId;
+use crate::types::wire::{OpOutcome, Response};
 use crate::util::round_px;
 
-type Workspaces<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Entity,
-        &'static mut LayoutStrip,
-        Has<ActiveWorkspaceMarker>,
-        Option<&'static ChildOf>,
-    ),
-    Without<Window>,
->;
+#[derive(SystemParam)]
+pub(crate) struct LayoutDisplays<'w, 's> {
+    viewports: DisplayViewports<'w, 's>,
+    window_manager: Res<'w, WindowManager>,
+    native: ResMut<'w, NativeMembership>,
+}
 
-type Displays<'w, 's> = Query<'w, 's, (&'static Display, Option<&'static DockPosition>)>;
+struct LayoutBatch {
+    floated: HashSet<Entity>,
+    parked: HashSet<Entity>,
+    cross_display: HashMap<Entity, InitialColumnWidth>,
+    /// Focus commands and marker changes are deferred. Keep the effective
+    /// focus available to later placements and commit the last handoff once.
+    focused: Option<Entity>,
+    focus_change: Option<FocusChange>,
+    ensure_visible: Option<Entity>,
+    has_placement: bool,
+    notify_subscribers: bool,
+}
 
-/// Applies the layout operations a Lua handler returned.
+struct FocusChange {
+    window: Option<Entity>,
+    raise: bool,
+}
+
+struct InitialColumnWidth {
+    display: Entity,
+    ratio: Option<f64>,
+    explicit_set_width: bool,
+}
+
+impl LayoutBatch {
+    fn set_focus(&mut self, window: Option<Entity>, raise: bool) {
+        self.focused = window;
+        self.focus_change = Some(FocusChange { window, raise });
+    }
+
+    fn finish(
+        self,
+        original_focus: Option<Entity>,
+        windows: &Windows,
+        workspaces: &RemovableStrips,
+        displays: &mut LayoutDisplays,
+        config: &Config,
+        commands: &mut Commands,
+    ) {
+        if let Some(change) = self.focus_change {
+            if let Some(window) = change.window {
+                commands.focus_entity(window, change.raise);
+            } else if let Some(window) = original_focus
+                && let Ok(mut entity_commands) = commands.get_entity(window)
+            {
+                entity_commands.try_remove::<FocusedMarker>();
+            }
+        }
+        if let Some(window) = self
+            .ensure_visible
+            .filter(|window| Some(*window) == self.focused)
+        {
+            commands.ensure_visible(window);
+        }
+        if self.cross_display.is_empty() {
+            return;
+        }
+        for item in workspaces.iter() {
+            let Some(display) = item.child_of.map(ChildOf::parent) else {
+                continue;
+            };
+            let Ok((display_obj, dock)) = displays.viewports.get(display) else {
+                continue;
+            };
+            let viewport = display_obj.actual_display_bounds(dock, config);
+            if viewport.width() <= 0 || viewport.height() <= 0 {
+                continue;
+            }
+            for column in item.strip.columns() {
+                let mut members = Vec::new();
+                let mut ratio = None::<f64>;
+                let mut explicit_set_width = false;
+                for window in column.window_iter() {
+                    if let Some(initial) = self.cross_display.get(&window)
+                        && initial.display != display
+                    {
+                        members.push(window);
+                        ratio = ratio.into_iter().chain(initial.ratio).reduce(f64::max);
+                        explicit_set_width |= initial.explicit_set_width;
+                        // Unstack may have queued a reshuffle or width run on the old display.
+                        if let Ok(mut entity_commands) = commands.get_entity(window) {
+                            entity_commands.try_remove::<(ReshuffleAroundMarker, WidthRun)>();
+                        }
+                    }
+                }
+                if !members.is_empty() {
+                    let width = if matches!(column, Column::Maximized(_)) {
+                        viewport.width()
+                    } else if explicit_set_width {
+                        ratio
+                            .map_or(viewport.width(), |r| {
+                                round_px(r * f64::from(viewport.width()))
+                            })
+                            .max(1)
+                    } else {
+                        ratio
+                            .map_or_else(
+                                || {
+                                    windows
+                                        .moving_frame(members[0])
+                                        .map_or(viewport.width(), |frame| frame.width())
+                                },
+                                |r| round_px(r * f64::from(viewport.width())),
+                            )
+                            .clamp(1, viewport.width())
+                    };
+                    for &member in &members {
+                        crate::ecs::display::size_for_arrival(
+                            member,
+                            Size::new(width, viewport.height()),
+                            commands,
+                        );
+                        if explicit_set_width && ratio.is_some_and(|r| r > 1.0) {
+                            commands.set_oversized_width(member, true);
+                        }
+                    }
+                    displays.native.placed(members, None, false);
+                }
+            }
+        }
+    }
+}
+
+/// A layout batch changed window membership, layout, or geometry and needs a
+/// subscriber check in `PostUpdate` after the layout systems run.
+#[derive(Message)]
+pub struct LayoutOpsProcessed;
+
+#[derive(SystemParam)]
+pub(crate) struct LayoutOpsEnv<'w, 's> {
+    windows: Windows<'w, 's>,
+    workspaces: RemovableStrips<'w, 's>,
+    displays: LayoutDisplays<'w, 's>,
+    config: Res<'w, Config>,
+    commands: Commands<'w, 's>,
+}
+
+/// Applies layout batches from clients and Lua handlers.
 pub(crate) fn apply_layout_ops(
     mut messages: MessageReader<Event>,
-    windows: Windows,
-    mut workspaces: Workspaces,
-    displays: Displays,
-    config: Res<Config>,
-    mut commands: Commands,
+    mut env: LayoutOpsEnv,
+    mut processed: MessageWriter<LayoutOpsProcessed>,
 ) {
-    let batches: Vec<Vec<LayoutOp>> = messages
+    let batches: Vec<(Vec<LayoutOp>, Option<Reply>)> = messages
         .read()
         .filter_map(|message| match message {
             Event::Command {
                 command: Command::Layout(ops),
-            } => Some(ops.clone()),
+            } if !ops.is_empty() => Some((ops.clone(), None)),
+            Event::Apply { ops, respond_to } => Some((ops.clone(), Some(respond_to.clone()))),
             _ => None,
         })
         .collect();
+    if batches.is_empty() {
+        return;
+    }
 
-    for ops in batches {
-        // `Unmanaged` inserts don't take effect until commands flush, so track
-        // what this batch floated to tell a just-floated window from one still
-        // genuinely tiled (needed by `SetFrame`).
-        let mut floated: HashSet<Entity> = HashSet::new();
+    let has_placement = batches
+        .iter()
+        .flat_map(|(ops, _)| ops)
+        .any(|op| matches!(op, LayoutOp::Place { .. }));
+    let original_focus = has_placement
+        .then(|| env.windows.focused().map(|(_, entity)| entity))
+        .flatten();
+    let mut batch = LayoutBatch {
+        floated: HashSet::new(),
+        parked: HashSet::new(),
+        cross_display: HashMap::new(),
+        focused: original_focus,
+        focus_change: None,
+        ensure_visible: None,
+        has_placement,
+        notify_subscribers: false,
+    };
+    let mut replies = Vec::new();
+    for (ops, reply) in batches {
+        // Unmanaged inserts are deferred. Keep the existing per-request
+        // tracking for SetFrame and Place.
+        batch.floated.clear();
+        let mut outcomes = reply.as_ref().map(|_| Vec::with_capacity(ops.len()));
         for op in ops {
-            apply(
-                op,
-                &windows,
-                &mut workspaces,
-                &displays,
-                &config,
-                &mut floated,
-                &mut commands,
+            let result = apply(
+                &op,
+                &env.windows,
+                &mut env.workspaces,
+                &env.displays,
+                &env.config,
+                &mut batch,
+                &mut env.commands,
             );
+            if let Err(reason) = &result {
+                debug!(target: "paneru::lua", "skipping {op:?}: {reason}");
+            }
+            if let Some(outcomes) = &mut outcomes {
+                outcomes.push(match result {
+                    Ok(()) => OpOutcome::Applied,
+                    Err(reason) => OpOutcome::Refused(reason),
+                });
+            }
         }
+        if let (Some(reply), Some(outcomes)) = (reply, outcomes) {
+            replies.push((reply, outcomes));
+        }
+    }
+    let notify_subscribers = batch.notify_subscribers;
+    batch.finish(
+        original_focus,
+        &env.windows,
+        &env.workspaces,
+        &mut env.displays,
+        &env.config,
+        &mut env.commands,
+    );
+    for (reply, outcomes) in replies {
+        env.commands.queue(move |_: &mut bevy::ecs::world::World| {
+            _ = reply.try_send(Response::Applied(outcomes));
+        });
+    }
+    if notify_subscribers {
+        // The consumer runs in PostUpdate, after this batch and layout have run.
+        processed.write(LayoutOpsProcessed);
     }
 }
 
-fn apply_set_width(
+struct OpContext<'a, 'w, 's> {
+    windows: &'a Windows<'w, 's>,
+    workspaces: &'a mut RemovableStrips<'w, 's>,
+    displays: &'a LayoutDisplays<'w, 's>,
+    config: &'a Config,
+    batch: &'a mut LayoutBatch,
+    commands: &'a mut Commands<'w, 's>,
+}
+
+/// Applies one op, or explains why it could not be.
+fn apply<'w, 's>(
     op: &LayoutOp,
-    entity: Entity,
-    ratio: f64,
-    windows: &Windows,
-    workspaces: &mut Workspaces,
-    displays: &Displays,
-    (config, commands): (&Config, &mut Commands),
-) {
+    windows: &Windows<'w, 's>,
+    workspaces: &mut RemovableStrips<'w, 's>,
+    displays: &LayoutDisplays<'w, 's>,
+    config: &Config,
+    batch: &mut LayoutBatch,
+    commands: &mut Commands<'w, 's>,
+) -> Result<(), String> {
+    // Resolve up front so every arm below can assume the window still exists.
+    let resolve = |window_id| {
+        windows
+            .find(window_id)
+            .map(|(_, entity)| entity)
+            .ok_or_else(|| format!("window {window_id} is gone"))
+    };
+
+    let mut ctx = OpContext {
+        windows,
+        workspaces,
+        displays,
+        config,
+        batch,
+        commands,
+    };
+
+    match *op {
+        LayoutOp::Focus(window_id) => {
+            let entity = resolve(window_id)?;
+            if ctx.batch.has_placement {
+                ctx.batch.set_focus(Some(entity), true);
+            } else {
+                ctx.commands.focus_entity(entity, true);
+            }
+        }
+
+        LayoutOp::Swap(window_id, other) => {
+            apply_swap(resolve(window_id)?, other, &mut ctx)?;
+        }
+
+        LayoutOp::MoveToWorkspace {
+            window, workspace, ..
+        } => {
+            resolve(window)?;
+            if workspace == 0 {
+                return Err("workspaces are numbered from 1".into());
+            }
+            warn!(target: "paneru::lua", "Virtual workspaces are disabled, so {op:?} does nothing");
+            return Err("virtual workspaces are disabled".into());
+        }
+
+        LayoutOp::View { workspace } => {
+            if workspace == 0 {
+                return Err("workspaces are numbered from 1".into());
+            }
+            warn!(target: "paneru::lua", "Virtual workspaces are disabled, so {op:?} does nothing");
+            return Err("virtual workspaces are disabled".into());
+        }
+
+        LayoutOp::Place {
+            window,
+            space,
+            workspace,
+            index,
+        } => {
+            let entity = resolve(window)?;
+            let result = if ctx.batch.floated.contains(&entity) {
+                Err("window was floated in this batch")
+            } else {
+                place_column(entity, (space, workspace, index), &mut ctx)
+            };
+            ctx.batch.notify_subscribers |= result?;
+        }
+
+        LayoutOp::SetFloating { window, floating } => {
+            apply_floating(resolve(window)?, floating, &mut ctx);
+        }
+
+        LayoutOp::SetManaged { window, managed } => {
+            apply_floating(resolve(window)?, !managed, &mut ctx);
+        }
+
+        LayoutOp::SetWidth { window, ratio } => {
+            apply_set_width(resolve(window)?, ratio, &mut ctx)?;
+        }
+
+        LayoutOp::SetFrame { window, frame } => {
+            apply_set_frame(resolve(window)?, op, frame, &mut ctx);
+        }
+
+        LayoutOp::Stack { window, onto, tabs } => {
+            apply_stack(resolve(window)?, onto, tabs, &mut ctx)?;
+        }
+
+        LayoutOp::Unstack(window_id) => {
+            apply_unstack(resolve(window_id)?, &mut ctx)?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_swap(entity: Entity, other: i32, ctx: &mut OpContext) -> Result<(), String> {
+    let Some((_, other_entity)) = ctx.windows.find(other) else {
+        return Err(format!("window {other} is gone"));
+    };
+    if ctx.batch.floated.contains(&entity) || ctx.batch.floated.contains(&other_entity) {
+        return Err("window was floated in this batch".into());
+    }
+    let Some((strip_entity, left, right)) = ctx.workspaces.iter().find_map(|item| {
+        let left = item.strip.index_of(entity).ok()?;
+        let right = item.strip.index_of(other_entity).ok()?;
+        Some((item.entity, left, right))
+    }) else {
+        return Err("the two windows share no strip".into());
+    };
+    if left == right {
+        return Ok(());
+    }
+    let Ok(mut item) = ctx.workspaces.get_mut(strip_entity) else {
+        return Err("one of the windows is missing from its strip".into());
+    };
+    item.strip.swap(left, right);
+    ctx.commands.reshuffle_around(entity);
+    ctx.batch.notify_subscribers = true;
+    Ok(())
+}
+
+fn apply_floating(entity: Entity, floating: bool, ctx: &mut OpContext) {
+    if floating {
+        ctx.batch.floated.insert(entity);
+    } else {
+        ctx.batch.floated.remove(&entity);
+    }
+    set_floating(
+        entity,
+        floating,
+        ctx.workspaces,
+        &ctx.displays.viewports,
+        ctx.config,
+        ctx.commands,
+    );
+    ctx.batch.notify_subscribers = true;
+}
+
+fn apply_set_width(entity: Entity, ratio: f64, ctx: &mut OpContext) -> Result<(), String> {
     if !ratio.is_finite() || ratio <= 0.0 {
-        debug!(target: "paneru::lua", "skipping {op:?}: a width ratio must be positive");
-        return;
+        return Err("a width ratio must be positive".into());
     }
-    let focused = windows
-        .focused()
-        .is_some_and(|(_, focused)| focused == entity);
-    if !focused {
-        restore_first(
-            entity,
-            |viewport| RestoreTo::Home {
-                limit: effective_stack_limit(config, viewport.height()),
-            },
-            workspaces,
-            displays,
-            config,
-            commands,
-        );
+    if ctx.batch.floated.contains(&entity) {
+        return Err("window was floated in this batch".into());
     }
-    if let Some((_, strip, ..)) = workspaces
-        .iter()
-        .find(|(_, strip, ..)| strip.contains(entity))
-        && let Some(column) = strip
-            .index_of(entity)
-            .ok()
-            .and_then(|index| strip.get(index).ok())
-    {
-        for member in column.window_iter() {
-            if let Ok(mut entity_commands) = commands.get_entity(member) {
-                entity_commands.try_remove::<NativeResizeStart>();
+    let Some((strip_viewport, item_active, initial_members)) =
+        ctx.workspaces.iter().find_map(|item| {
+            if !item.strip.contains(entity) {
+                return None;
+            }
+            let viewport = item
+                .child_of
+                .and_then(|parent| ctx.displays.viewports.get(parent.parent()).ok())
+                .map(|(display, dock)| display.actual_display_bounds(dock, ctx.config));
+            let members: Vec<Entity> = item
+                .strip
+                .index_of(entity)
+                .ok()
+                .and_then(|index| item.strip.get(index).ok())
+                .map_or_else(|| vec![entity], |column| column.window_iter().collect());
+            Some((viewport, item.active, members))
+        })
+    else {
+        return Err("the window is in no strip".into());
+    };
+    if !ctx.batch.cross_display.is_empty() {
+        for &member in &initial_members {
+            if let Some(initial) = ctx.batch.cross_display.get_mut(&member) {
+                initial.ratio = Some(ratio);
+                initial.explicit_set_width = true;
             }
         }
     }
-    if focused {
-        commands.trigger(SendMessageTrigger(Event::Command {
-            command: Command::Window(Operation::SetWidth(ratio)),
-        }));
-        return;
+    let is_focused = if ctx.batch.has_placement {
+        ctx.batch.focused == Some(entity)
+    } else {
+        ctx.windows
+            .focused()
+            .is_some_and(|(_, focused)| focused == entity)
+    };
+    let delegate_to_resize_cmd =
+        is_focused && item_active && !ctx.batch.cross_display.contains_key(&entity);
+    if !delegate_to_resize_cmd && strip_viewport.is_none() {
+        return Err("the strip is on no display".into());
     }
-    let Some((_, strip, _, parent)) = workspaces
-        .iter()
-        .find(|(_, strip, ..)| strip.contains(entity))
-    else {
-        debug!(target: "paneru::lua", "skipping {op:?}: the window is in no strip");
-        return;
-    };
-    let Some(viewport) = parent
-        .and_then(|parent| displays.get(parent.parent()).ok())
-        .map(|(display, dock)| display.actual_display_bounds(dock, config))
-    else {
-        debug!(target: "paneru::lua", "skipping {op:?}: the strip is on no display");
-        return;
-    };
-    let width = round_px(ratio * f64::from(viewport.width()));
-    let members: Vec<Entity> = strip
-        .index_of(entity)
-        .ok()
-        .and_then(|index| strip.get(index).ok())
-        .map_or_else(|| vec![entity], |column| column.window_iter().collect());
-    let oversized = ratio > 1.0;
-    for member in members {
-        if let Some(size) = windows.size(member) {
-            commands.resize_entity(member, size.with_x(width));
-        }
-        commands.set_oversized_width(member, oversized);
-    }
-    commands.reshuffle_around(entity);
-}
-
-fn apply_stack(
-    op: &LayoutOp,
-    entity: Entity,
-    onto: WinID,
-    windows: &Windows,
-    workspaces: &mut Workspaces,
-    displays: &Displays,
-    (config, commands): (&Config, &mut Commands),
-) {
-    let Some((_, onto_entity)) = windows.find(onto) else {
-        debug!(target: "paneru::lua", "skipping {op:?}: window {onto} is gone");
-        return;
-    };
-    // The window, and a maximized column it would join, are restored
-    // where they stand first, as for the stack commands.
-    for window in [entity, onto_entity] {
+    if !delegate_to_resize_cmd {
         restore_first(
-            window,
-            |_| RestoreTo::Here,
-            workspaces,
-            displays,
-            config,
-            commands,
+            entity,
+            |viewport| RestoreTo::Home {
+                limit: effective_stack_limit(ctx.config, viewport.height()),
+            },
+            ctx.workspaces,
+            &ctx.displays.viewports,
+            ctx.config,
+            ctx.commands,
         );
     }
-    let Some((_, mut strip, ..)) = workspaces
-        .iter_mut()
-        .find(|(_, strip, ..)| strip.contains(entity) && strip.contains(onto_entity))
-    else {
-        debug!(target: "paneru::lua", "skipping {op:?}: the two windows share no strip");
-        return;
-    };
-    let (Ok(entity_index), Ok(onto_index)) = (strip.index_of(entity), strip.index_of(onto_entity))
-    else {
-        return;
-    };
-    if entity_index == onto_index
-        || [entity_index, onto_index]
-            .iter()
-            .any(|&at| matches!(strip.get(at), Ok(Column::Fullscreen(_))))
-    {
-        return;
+    let members: Vec<Entity> = ctx
+        .workspaces
+        .iter()
+        .find(|item| item.strip.contains(entity))
+        .and_then(|item| {
+            let index = item.strip.index_of(entity).ok()?;
+            item.strip.get(index).ok()
+        })
+        .map_or(initial_members, |column| column.window_iter().collect());
+    for &member in &members {
+        if let Ok(mut entity_commands) = ctx.commands.get_entity(member) {
+            entity_commands.try_remove::<NativeResizeStart>();
+        }
     }
-    strip.remove(entity);
-    let Ok(index) = strip.index_of(onto_entity) else {
-        return;
-    };
-    strip.insert_at(index + 1, entity);
-    if strip.stack(entity, Side::West).is_err() {
-        debug!(target: "paneru::lua", "skipping {op:?}: the layout refused the stack");
-        return;
+    if delegate_to_resize_cmd {
+        ctx.commands.trigger(SendMessageTrigger(Event::Command {
+            command: Command::Window(Operation::SetWidth(ratio)),
+        }));
+        return Ok(());
     }
-    commands.reshuffle_around(entity);
-}
-
-fn apply_swap(
-    op: &LayoutOp,
-    entity: Entity,
-    other: WinID,
-    windows: &Windows,
-    workspaces: &mut Workspaces,
-    commands: &mut Commands,
-) {
-    let Some((_, other_entity)) = windows.find(other) else {
-        debug!(target: "paneru::lua", "skipping {op:?}: window {other} is gone");
-        return;
+    let Some(viewport) = strip_viewport else {
+        return Err("the strip is on no display".into());
     };
-    let Some((_, mut strip, ..)) = workspaces
-        .iter_mut()
-        .find(|(_, strip, ..)| strip.contains(entity) && strip.contains(other_entity))
-    else {
-        debug!(target: "paneru::lua", "skipping {op:?}: the two windows share no strip");
-        return;
-    };
-    if let (Ok(left), Ok(right)) = (strip.index_of(entity), strip.index_of(other_entity)) {
-        strip.swap(left, right);
-        commands.reshuffle_around(entity);
+    let width = round_px(ratio * f64::from(viewport.width()));
+    let oversized = ratio > 1.0;
+    for member in members {
+        if let Some(size) = ctx.windows.size(member) {
+            ctx.commands.resize_entity(member, size.with_x(width));
+        }
+        ctx.commands.set_oversized_width(member, oversized);
     }
+    ctx.commands.reshuffle_around(entity);
+    ctx.batch.notify_subscribers = true;
+    Ok(())
 }
 
 fn apply_set_frame(
-    op: &LayoutOp,
     entity: Entity,
-    frame: crate::types::state::Frame,
-    windows: &Windows,
-    workspaces: &Workspaces,
-    floated: &HashSet<Entity>,
-    commands: &mut Commands,
+    op: &LayoutOp,
+    frame: paneru_types::types::state::Frame,
+    ctx: &mut OpContext,
 ) {
-    if !floated.contains(&entity)
-        && windows
+    if !ctx.batch.floated.contains(&entity)
+        && ctx
+            .windows
             .get_managed(entity)
             .is_some_and(|(_, _, unmanaged)| unmanaged.is_none())
     {
@@ -262,188 +535,401 @@ fn apply_set_frame(
     }
     let origin = Origin::new(frame.x, frame.y);
     let size = Size::new(frame.width.max(1), frame.height.max(1));
-    let group = workspaces
+    let group = ctx
+        .workspaces
         .iter()
-        .find_map(|(_, strip, ..)| strip.tab_group(entity))
+        .find_map(|item| item.strip.tab_group(entity))
         .unwrap_or_else(|| vec![entity]);
     for member in group {
-        if let Ok(mut entity_commands) = commands.get_entity(member) {
+        if let Ok(mut entity_commands) = ctx.commands.get_entity(member) {
             entity_commands.try_remove::<NativeResizeStart>();
         }
     }
-    commands.reposition_entity(entity, origin);
-    commands.resize_entity(entity, size);
+    ctx.commands.reposition_entity(entity, origin);
+    ctx.commands.resize_entity(entity, size);
+    ctx.batch.notify_subscribers = true;
 }
 
-fn apply_unstack(
-    op: &LayoutOp,
-    entity: Entity,
-    workspaces: &mut Workspaces,
-    displays: &Displays,
-    config: &Config,
+fn toggle_column_tabbed_display(
+    strip: &mut crate::ecs::layout::LayoutStrip,
+    column_index: usize,
+    active: Entity,
     commands: &mut Commands,
-) {
+) -> Option<bool> {
+    let members: Vec<Entity> = strip
+        .get(column_index)
+        .ok()
+        .map(|col| col.window_iter().collect())
+        .unwrap_or_default();
+    let now_tabbed = strip.toggle_tabbed_display(active)?;
+    for member in members {
+        if let Ok(mut entity_commands) = commands.get_entity(member) {
+            entity_commands.try_remove::<(ResizeMarker, WidthRun, PendingWidthSettlement)>();
+        }
+    }
+    Some(now_tabbed)
+}
+
+fn apply_stack(entity: Entity, onto: i32, tabs: bool, ctx: &mut OpContext) -> Result<(), String> {
+    let Some((_, onto_entity)) = ctx.windows.find(onto) else {
+        return Err(format!("window {onto} is gone"));
+    };
+    if entity == onto_entity {
+        return Err("cannot stack a window onto itself".into());
+    }
+    if ctx.batch.floated.contains(&entity) || ctx.batch.floated.contains(&onto_entity) {
+        return Err("window was floated in this batch".into());
+    }
+    let Some((strip_entity, entity_index, onto_index, has_fullscreen, is_stack, is_tabbed)) =
+        ctx.workspaces.iter().find_map(|item| {
+            let entity_index = item.strip.index_of(entity).ok()?;
+            let onto_index = item.strip.index_of(onto_entity).ok()?;
+            let has_fullscreen = [entity_index, onto_index]
+                .iter()
+                .any(|&at| matches!(item.strip.get(at), Ok(Column::Fullscreen(_))));
+            let is_stack = matches!(item.strip.get(entity_index), Ok(Column::Stack(_)));
+            let is_tabbed = item.strip.is_tabbed_display(entity);
+            Some((
+                item.entity,
+                entity_index,
+                onto_index,
+                has_fullscreen,
+                is_stack,
+                is_tabbed,
+            ))
+        })
+    else {
+        return Err("the two windows share no strip".into());
+    };
+    if has_fullscreen {
+        return Err("cannot stack a fullscreen window".into());
+    }
+    if entity_index == onto_index {
+        if tabs == is_tabbed {
+            return Ok(());
+        }
+        if !is_stack {
+            return Err("the layout refused the stack".into());
+        }
+        let Ok(mut item) = ctx.workspaces.get_mut(strip_entity) else {
+            return Err("one of the windows is missing from its strip".into());
+        };
+        let strip = &mut item.strip;
+        let active = ctx
+            .windows
+            .focused()
+            .map(|(_, focused)| focused)
+            .filter(|&focused| strip.index_of(focused).ok() == Some(entity_index))
+            .unwrap_or(onto_entity);
+        if toggle_column_tabbed_display(strip, entity_index, active, ctx.commands).is_none() {
+            return Err("the layout refused the stack".into());
+        }
+        ctx.commands.reshuffle_around(active);
+        ctx.batch.notify_subscribers = true;
+        return Ok(());
+    }
+    for window in [entity, onto_entity] {
+        restore_first(
+            window,
+            |_| RestoreTo::Here,
+            ctx.workspaces,
+            &ctx.displays.viewports,
+            ctx.config,
+            ctx.commands,
+        );
+    }
+    let Ok(mut item) = ctx.workspaces.get_mut(strip_entity) else {
+        return Err("one of the windows is missing from its strip".into());
+    };
+    let strip = &mut item.strip;
+    strip.remove(entity);
+    let Ok(index) = strip.index_of(onto_entity) else {
+        return Err("the target window is missing from its strip".into());
+    };
+    strip.insert_at(index + 1, entity);
+    if strip.stack(entity, Side::West).is_err() {
+        return Err("the layout refused the stack".into());
+    }
+    if tabs != strip.is_tabbed_display(entity) {
+        let active = ctx
+            .windows
+            .focused()
+            .map(|(_, focused)| focused)
+            .filter(|&focused| strip.index_of(focused).ok() == Some(index))
+            .unwrap_or(onto_entity);
+        toggle_column_tabbed_display(strip, index, active, ctx.commands);
+    }
+    ctx.commands.reshuffle_around(entity);
+    ctx.batch.notify_subscribers = true;
+    Ok(())
+}
+
+fn apply_unstack(entity: Entity, ctx: &mut OpContext) -> Result<(), String> {
+    if ctx.batch.floated.contains(&entity) {
+        return Err("window was floated in this batch".into());
+    }
+    let was_maximized = ctx
+        .workspaces
+        .iter()
+        .any(|item| item.strip.maximized(entity).is_some());
     restore_first(
         entity,
         |_| RestoreTo::Here,
-        workspaces,
-        displays,
-        config,
-        commands,
+        ctx.workspaces,
+        &ctx.displays.viewports,
+        ctx.config,
+        ctx.commands,
     );
-    let Some((_, mut strip, ..)) = workspaces
-        .iter_mut()
-        .find(|(_, strip, ..)| strip.contains(entity))
-    else {
-        return;
+    let Some((strip_entity, in_stack)) = ctx.workspaces.iter().find_map(|item| {
+        let index = item.strip.index_of(entity).ok()?;
+        let in_stack = matches!(item.strip.get(index), Ok(Column::Stack(_)));
+        Some((item.entity, in_stack))
+    }) else {
+        return Err("the window is in no strip".into());
     };
+    if !in_stack {
+        if was_maximized {
+            ctx.commands.reshuffle_around(entity);
+            ctx.batch.notify_subscribers = true;
+            return Ok(());
+        }
+        return Err("the window is not in a stack".into());
+    }
+    let Ok(mut item) = ctx.workspaces.get_mut(strip_entity) else {
+        return Err("the window is in no strip".into());
+    };
+    let strip = &mut item.strip;
     if strip.unstack(entity, Side::East).is_err() {
-        debug!(target: "paneru::lua", "skipping {op:?}: the window is not in a stack");
-        return;
+        return Err("the window is not in a stack".into());
     }
-    commands.reshuffle_around(entity);
+    ctx.commands.reshuffle_around(entity);
+    ctx.batch.notify_subscribers = true;
+    Ok(())
 }
 
-fn resolve_window(windows: &Windows, window_id: WinID, op: &LayoutOp) -> Option<Entity> {
-    let Some((_, entity)) = windows.find(window_id) else {
-        debug!(
-            target: "paneru::lua",
-            "skipping {op:?}: window {window_id} is gone since the handler ran"
-        );
-        return None;
-    };
-    Some(entity)
+struct PlacePlan {
+    source_entity: Entity,
+    target_entity: Entity,
+    source_display: Entity,
+    source_display_bounds: IRect,
+    source_bounds: IRect,
+    target_display_bounds: IRect,
+    cross_display: bool,
+    from: usize,
+    column: Column,
+    moved_focus: Option<Entity>,
+    neighbour: Option<Entity>,
+    column_width: Option<i32>,
+    removed_left: bool,
+    park_target: bool,
 }
 
-fn apply_float_flag(
+fn plan_place_column(
     entity: Entity,
-    floating: bool,
-    floated: &mut HashSet<Entity>,
-    workspaces: &mut Workspaces,
-    displays: &Displays,
-    (config, commands): (&Config, &mut Commands),
-) {
-    if floating {
-        floated.insert(entity);
-    } else {
-        floated.remove(&entity);
+    (space, workspace, index): (WorkspaceId, u32, usize),
+    ctx: &OpContext,
+) -> Result<PlacePlan, &'static str> {
+    let workspace = workspace
+        .checked_sub(1)
+        .ok_or("workspaces are numbered from 1")?;
+    let source = ctx
+        .workspaces
+        .iter()
+        .find(|item| item.strip.contains(entity))
+        .ok_or("window is not tiled")?;
+    let target = ctx
+        .workspaces
+        .iter()
+        .find(|item| item.strip.id() == space && item.strip.virtual_index == workspace)
+        .ok_or("destination workspace is gone")?;
+    if source.strip.is_fullscreen() || target.strip.is_fullscreen() {
+        return Err("cannot place a column in or out of a fullscreen strip");
     }
-    set_floating(entity, floating, workspaces, displays, config, commands);
+
+    let source_display = source.child_of.ok_or("source has no display")?.parent();
+    let target_display = target
+        .child_of
+        .ok_or("destination has no display")?
+        .parent();
+    let cross_display = source_display != target_display;
+    if !cross_display && source.strip.id() != space {
+        return Err("cannot change native Spaces on the same display");
+    }
+    let (source_viewport, source_dock) = ctx
+        .displays
+        .viewports
+        .get(source_display)
+        .map_err(|_| "source display is gone")?;
+    let (target_viewport, _) = ctx
+        .displays
+        .viewports
+        .get(target_display)
+        .map_err(|_| "destination display is gone")?;
+    let shown = |display_id, space| {
+        ctx.displays
+            .window_manager
+            .active_display_space(display_id)
+            .is_ok_and(|shown| shown == space)
+    };
+    if !shown(source_viewport.id(), source.strip.id()) {
+        return Err("source native Space is not shown");
+    }
+    if cross_display && !shown(target_viewport.id(), space) {
+        return Err("destination native Space is not shown");
+    }
+
+    let from = source
+        .strip
+        .index_of(entity)
+        .map_err(|_| "source column is gone")?;
+    let column = source
+        .strip
+        .get(from)
+        .map_err(|_| "source column is gone")?;
+    let source_focus = ctx.batch.focused.filter(|_| source.active);
+    let moved_focus =
+        source_focus.filter(|focused| column.window_iter().any(|member| member == *focused));
+    if source.entity == target.entity && index >= source.strip.len() {
+        return Err("column index is outside the destination");
+    }
+    let neighbour = moved_focus.and_then(|focused| {
+        source
+            .strip
+            .left_neighbour(focused)
+            .or_else(|| source.strip.right_neighbour(focused))
+    });
+    let column_width = column.width(&|member| ctx.windows.moving_frame(member));
+    let removed_left = !source.has_previous_position
+        && source_focus.is_some_and(|focused| {
+            source
+                .strip
+                .index_of(focused)
+                .is_ok_and(|focused_index| from < focused_index)
+        });
+    Ok(PlacePlan {
+        source_entity: source.entity,
+        target_entity: target.entity,
+        source_display,
+        source_display_bounds: source_viewport.bounds(),
+        source_bounds: source_viewport.actual_display_bounds(source_dock, ctx.config),
+        target_display_bounds: target_viewport.bounds(),
+        cross_display,
+        from,
+        column,
+        moved_focus,
+        neighbour,
+        column_width,
+        removed_left,
+        park_target: !target.active && !target.has_previous_position && !target.selected,
+    })
 }
 
-/// Applies one op, or explains why it could not be.
-fn apply(
-    op: LayoutOp,
-    windows: &Windows,
-    workspaces: &mut Workspaces,
-    displays: &Displays,
-    config: &Config,
-    floated: &mut HashSet<Entity>,
-    commands: &mut Commands,
-) {
-    match op {
-        LayoutOp::Focus(window_id) => {
-            if let Some(entity) = resolve_window(windows, window_id, &op) {
-                commands.focus_entity(entity, true);
+/// Place a whole tiled column without switching displays or workspaces.
+/// Returns `Ok(true)` if the column moved or changed slots, `Ok(false)` if it
+/// was already at the requested slot.
+fn place_column(
+    entity: Entity,
+    target_slot: (WorkspaceId, u32, usize),
+    ctx: &mut OpContext,
+) -> Result<bool, &'static str> {
+    let plan = plan_place_column(entity, target_slot, ctx)?;
+    let index = target_slot.2;
+
+    if plan.source_entity == plan.target_entity {
+        if plan.from != index {
+            let mut item = ctx
+                .workspaces
+                .get_mut(plan.source_entity)
+                .map_err(|_| "source workspace is gone")?;
+            item.strip.move_column(plan.from, index);
+            if plan.moved_focus.is_some() {
+                ctx.batch.ensure_visible = plan.moved_focus;
             }
+            return Ok(true);
         }
-        LayoutOp::Swap(window_id, other) => {
-            if let Some(entity) = resolve_window(windows, window_id, &op) {
-                apply_swap(&op, entity, other, windows, workspaces, commands);
-            }
-        }
-        LayoutOp::MoveToWorkspace { .. } => {
-            warn!(target: "paneru::lua", "Virtual workspaces are disabled, so {op:?} does nothing");
-        }
-        LayoutOp::View { workspace } => {
-            let Some(index) = workspace.checked_sub(1) else {
-                debug!(target: "paneru::lua", "skipping {op:?}: workspaces are numbered from 1");
-                return;
-            };
-            commands.trigger(SendMessageTrigger(Event::Command {
-                command: Command::Window(Operation::VirtualNumber(index)),
-            }));
-        }
-        LayoutOp::SetFloating {
-            window: window_id,
-            floating,
-        }
-        | LayoutOp::SetManaged {
-            window: window_id,
-            managed: floating,
-        } => {
-            let floating = match op {
-                LayoutOp::SetManaged { managed, .. } => !managed,
-                _ => floating,
-            };
-            if let Some(entity) = resolve_window(windows, window_id, &op) {
-                apply_float_flag(
-                    entity,
-                    floating,
-                    floated,
-                    workspaces,
-                    displays,
-                    (config, commands),
-                );
-            }
-        }
-        LayoutOp::SetWidth {
-            window: window_id,
-            ratio,
-        } => {
-            if let Some(entity) = resolve_window(windows, window_id, &op) {
-                apply_set_width(
-                    &op,
-                    entity,
-                    ratio,
-                    windows,
-                    workspaces,
-                    displays,
-                    (config, commands),
-                );
-            }
-        }
-        LayoutOp::SetFrame {
-            window: window_id,
-            frame,
-        } => {
-            if let Some(entity) = resolve_window(windows, window_id, &op) {
-                apply_set_frame(&op, entity, frame, windows, workspaces, floated, commands);
-            }
-        }
-        LayoutOp::Stack {
-            window: window_id,
-            onto,
-            ..
-        } => {
-            if let Some(entity) = resolve_window(windows, window_id, &op) {
-                apply_stack(
-                    &op,
-                    entity,
-                    onto,
-                    windows,
-                    workspaces,
-                    displays,
-                    (config, commands),
-                );
-            }
-        }
-        LayoutOp::Unstack(window_id) => {
-            if let Some(entity) = resolve_window(windows, window_id, &op) {
-                apply_unstack(&op, entity, workspaces, displays, config, commands);
-            }
+        return Ok(false);
+    }
+
+    let [mut source, mut target] = ctx
+        .workspaces
+        .get_many_mut([plan.source_entity, plan.target_entity])
+        .map_err(|_| "source or destination workspace is gone")?;
+    if !source
+        .strip
+        .transfer_column(&mut target.strip, plan.from, index)
+    {
+        return Err("invalid destination column slot");
+    }
+    if plan.removed_left
+        && let Some(width) = plan.column_width.filter(|width| *width > 0)
+        && let Some(position) = source.position.as_deref_mut()
+    {
+        let shift_settle = source
+            .scrolling
+            .as_deref()
+            .and_then(|scrolling| scrolling.landing_focus)
+            .and_then(|dest| source.strip.index_of(dest).ok())
+            .is_none_or(|dest_idx| dest_idx >= plan.from);
+        compensate_left_removal(
+            LeftRemovalShift {
+                removed_width: width,
+                shift_settle,
+                has_manual_offset: source.has_manual_offset,
+                display_bounds: plan.source_display_bounds,
+                viewport_min_x: plan.source_bounds.min.x,
+            },
+            position,
+            source.reposition.as_deref_mut(),
+            source.scrolling.as_deref_mut(),
+            ctx.config,
+        );
+    }
+    if plan.park_target
+        && ctx.batch.parked.insert(target.entity)
+        && let Some(position) = target.position.as_deref_mut()
+    {
+        let previous = PreviousStripPosition {
+            origin: position.0,
+            focus: None,
+        };
+        position.0 = plan.target_display_bounds.max - PARKED_STRIP_SLIVER;
+        if let Ok(mut entity_commands) = ctx.commands.get_entity(target.entity) {
+            entity_commands
+                .try_insert(previous)
+                .try_remove::<(Scrolling, RepositionMarker)>();
         }
     }
+    if plan.moved_focus.is_some() {
+        ctx.batch.ensure_visible = None;
+        ctx.batch.set_focus(plan.neighbour, false);
+    }
+    if plan.cross_display {
+        let ratio = plan
+            .column_width
+            .filter(|_| plan.source_bounds.width() > 0)
+            .map(|width| f64::from(width) / f64::from(plan.source_bounds.width()));
+        for window in plan.column.window_iter() {
+            ctx.batch
+                .cross_display
+                .entry(window)
+                .or_insert(InitialColumnWidth {
+                    display: plan.source_display,
+                    ratio,
+                    explicit_set_width: false,
+                });
+        }
+    }
+    Ok(true)
 }
 
 /// Takes a window out of the tiling layout or puts it back. Mirrors
-/// `manage_window`: floating→tiled has to re-append the window to a strip
+/// `manage_window`: floating->tiled has to re-append the window to a strip
 /// itself, since nothing downstream does it automatically.
 fn set_floating(
     entity: Entity,
     floating: bool,
-    workspaces: &mut Workspaces,
-    displays: &Displays,
+    workspaces: &mut RemovableStrips,
+    viewports: &DisplayViewports,
     config: &Config,
     commands: &mut Commands,
 ) {
@@ -453,7 +939,7 @@ fn set_floating(
             entity,
             |_| RestoreTo::Float,
             workspaces,
-            displays,
+            viewports,
             config,
             commands,
         );
@@ -467,12 +953,10 @@ fn set_floating(
     }
 
     if !floating
-        && !workspaces
-            .iter()
-            .any(|(_, strip, ..)| strip.contains(entity))
-        && let Some((_, mut strip, ..)) = workspaces.iter_mut().find(|(_, _, active, _)| *active)
+        && !workspaces.iter().any(|item| item.strip.contains(entity))
+        && let Some(mut item) = workspaces.iter_mut().find(|item| item.active)
     {
-        strip.append(entity);
+        item.strip.append(entity);
         commands.reshuffle_around(entity);
     }
 }
@@ -483,17 +967,20 @@ fn set_floating(
 fn restore_first(
     entity: Entity,
     to: impl FnOnce(IRect) -> RestoreTo,
-    workspaces: &mut Workspaces,
-    displays: &Displays,
+    workspaces: &mut RemovableStrips,
+    viewports: &DisplayViewports,
     config: &Config,
     commands: &mut Commands,
 ) {
-    if let Some((_, mut strip, _, Some(child_of))) = workspaces
-        .iter_mut()
-        .find(|(_, strip, ..)| strip.maximized(entity).is_some())
-        && let Ok((display, dock)) = displays.get(child_of.parent())
-    {
-        let viewport = display.actual_display_bounds(dock, config);
-        restore_tiled(entity, &mut strip, to(viewport), viewport, commands);
+    let Some((strip_entity, viewport)) = workspaces.iter().find_map(|item| {
+        item.strip.maximized(entity)?;
+        let child_of = item.child_of?;
+        let (display, dock) = viewports.get(child_of.parent()).ok()?;
+        Some((item.entity, display.actual_display_bounds(dock, config)))
+    }) else {
+        return;
+    };
+    if let Ok(mut item) = workspaces.get_mut(strip_entity) {
+        restore_tiled(entity, &mut item.strip, to(viewport), viewport, commands);
     }
 }

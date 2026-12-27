@@ -747,11 +747,13 @@ fn participating_fourth_contact_rejects_horizontal_swipe_even_if_it_returns() {
 fn scroll_suppression_scopes_to_active_swipe_grace_and_momentum() {
     let t0 = Instant::now();
     let mut last = Some(t0);
+    let mut suppressing_momentum = false;
 
     // Discrete mouse wheel always passes through.
     assert!(!should_suppress_scroll_wheel(
         true,
         &mut last,
+        &mut suppressing_momentum,
         false,
         0,
         0,
@@ -762,6 +764,7 @@ fn scroll_suppression_scopes_to_active_swipe_grace_and_momentum() {
     assert!(should_suppress_scroll_wheel(
         true,
         &mut last,
+        &mut suppressing_momentum,
         true,
         CG_SCROLL_PHASE_BEGAN,
         0,
@@ -772,6 +775,7 @@ fn scroll_suppression_scopes_to_active_swipe_grace_and_momentum() {
     assert!(should_suppress_scroll_wheel(
         false,
         &mut last,
+        &mut suppressing_momentum,
         true,
         CG_SCROLL_PHASE_BEGAN,
         0,
@@ -782,6 +786,7 @@ fn scroll_suppression_scopes_to_active_swipe_grace_and_momentum() {
     assert!(!should_suppress_scroll_wheel(
         false,
         &mut last,
+        &mut suppressing_momentum,
         true,
         2,
         0,
@@ -793,6 +798,7 @@ fn scroll_suppression_scopes_to_active_swipe_grace_and_momentum() {
     assert!(should_suppress_scroll_wheel(
         false,
         &mut last,
+        &mut suppressing_momentum,
         true,
         0,
         2,
@@ -804,32 +810,128 @@ fn scroll_suppression_scopes_to_active_swipe_grace_and_momentum() {
     assert!(!should_suppress_scroll_wheel(
         false,
         &mut last,
+        &mut suppressing_momentum,
         true,
         CG_SCROLL_PHASE_BEGAN,
         0,
         t0 + Duration::from_millis(250)
     ));
     assert!(last.is_none());
+    assert!(!suppressing_momentum);
     assert!(!should_suppress_scroll_wheel(
         false,
         &mut last,
+        &mut suppressing_momentum,
         true,
         0,
         2,
         t0 + Duration::from_millis(400)
     ));
 
-    // Without a fresh Began, momentum stays suppressed until 1200 ms expiry.
+    // Without prior momentum or a fresh Began, scroll stops suppressing after 1200 ms expiry.
     let mut last2 = Some(t0);
+    let mut suppressing2 = false;
     assert!(!should_suppress_scroll_wheel(
         false,
         &mut last2,
+        &mut suppressing2,
         true,
         0,
         2,
         t0 + Duration::from_millis(1250)
     ));
     assert!(last2.is_none());
+    assert!(!suppressing2);
+}
+
+#[test]
+fn scroll_suppression_carries_momentum_tail_past_fixed_window() {
+    let t0 = Instant::now();
+    let mut last = Some(t0);
+    let mut suppressing_momentum = false;
+
+    // Momentum begins inside the fixed 1200 ms window and arms carry-over.
+    assert!(should_suppress_scroll_wheel(
+        false,
+        &mut last,
+        &mut suppressing_momentum,
+        true,
+        0,
+        2,
+        t0 + Duration::from_millis(200)
+    ));
+    assert!(suppressing_momentum);
+
+    // Continuation past 1200 ms is still suppressed.
+    assert!(should_suppress_scroll_wheel(
+        false,
+        &mut last,
+        &mut suppressing_momentum,
+        true,
+        0,
+        2,
+        t0 + Duration::from_millis(1250)
+    ));
+    assert!(suppressing_momentum);
+
+    // Final momentum event (End) is suppressed and clears both guards.
+    assert!(should_suppress_scroll_wheel(
+        false,
+        &mut last,
+        &mut suppressing_momentum,
+        true,
+        0,
+        CG_MOMENTUM_PHASE_END,
+        t0 + Duration::from_millis(1265)
+    ));
+    assert!(!suppressing_momentum);
+    assert!(last.is_none());
+
+    // Subsequent fresh scroll passes through immediately.
+    assert!(!should_suppress_scroll_wheel(
+        false,
+        &mut last,
+        &mut suppressing_momentum,
+        true,
+        CG_SCROLL_PHASE_BEGAN,
+        0,
+        t0 + Duration::from_millis(1300)
+    ));
+}
+
+#[test]
+fn deliberate_scroll_interrupts_momentum_tail_and_cap_bounds_stale_flag() {
+    let t0 = Instant::now();
+    let mut last = Some(t0);
+    let mut suppressing_momentum = true;
+
+    // Fresh non-momentum Began past 1200 ms passes immediately and clears both flags.
+    assert!(!should_suppress_scroll_wheel(
+        false,
+        &mut last,
+        &mut suppressing_momentum,
+        true,
+        CG_SCROLL_PHASE_BEGAN,
+        0,
+        t0 + Duration::from_millis(1250)
+    ));
+    assert!(!suppressing_momentum);
+    assert!(last.is_none());
+
+    // Without MomentumPhaseEnd, suppression stops at GESTURE_MOMENTUM_MAX_SUPPRESS (2500 ms).
+    let mut last_capped = Some(t0);
+    let mut suppressing_capped = true;
+    assert!(!should_suppress_scroll_wheel(
+        false,
+        &mut last_capped,
+        &mut suppressing_capped,
+        true,
+        0,
+        2,
+        t0 + GESTURE_MOMENTUM_MAX_SUPPRESS
+    ));
+    assert!(!suppressing_capped);
+    assert!(last_capped.is_none());
 }
 
 fn horizontal_key(verb: &str, side: crate::commands::Side, repeat: bool) -> Event {
@@ -1003,6 +1105,81 @@ fn wheel_steps_use_delta_sign_and_configured_direction() {
                 };
                 assert_eq!(direction, expected);
             }
+        }
+    }
+}
+
+#[test]
+fn horizontal_scroll_delta_matches_swipe_sign_across_macos_direction_settings() {
+    // Trackpad fingers moving left:
+    // - macOS Natural scrolling ON (`inverted = true`): CGEvent reports h_delta < 0.
+    // - macOS Natural scrolling OFF (`inverted = false`): CGEvent reports h_delta > 0.
+    // Both must normalize to positive, matching `SwipeAccumulator` (previous.x - current.x > 0).
+    assert!((horizontal_scroll_delta(-2.5, 0.0, true, true) - 2.5).abs() < f64::EPSILON);
+    assert!((horizontal_scroll_delta(2.5, 0.0, true, false) - 2.5).abs() < f64::EPSILON);
+
+    // Trackpad fingers moving right normalize to negative.
+    assert!((horizontal_scroll_delta(2.5, 0.0, true, true) + 2.5).abs() < f64::EPSILON);
+    assert!((horizontal_scroll_delta(-2.5, 0.0, true, false) + 2.5).abs() < f64::EPSILON);
+
+    // Discrete mouse horizontal/vertical wheels: negative macOS delta means forward -> positive.
+    assert!((horizontal_scroll_delta(-1.0, 0.0, false, false) - 1.0).abs() < f64::EPSILON);
+    assert!((horizontal_scroll_delta(0.0, -1.0, false, false) - 1.0).abs() < f64::EPSILON);
+    assert!((horizontal_scroll_delta(0.0, -1.0, true, true) - 1.0).abs() < f64::EPSILON);
+    assert!((horizontal_scroll_delta(0.0, 1.0, false, false) + 1.0).abs() < f64::EPSILON);
+
+    // Sub-threshold noise yields 0.0.
+    assert!(horizontal_scroll_delta(0.0005, -0.0005, true, true).abs() < f64::EPSILON);
+}
+
+#[test]
+fn horizontal_scroll_and_swipe_step_in_the_same_direction() {
+    let mut acc = SwipeAccumulator::default();
+    let sample = |x| {
+        [0usize, 1, 2]
+            .into_iter()
+            .map(|identity| SwipeSample {
+                identity,
+                x,
+                y: 0.5,
+                device_width_points: 144.0,
+                device_height_points: 100.0,
+            })
+            .collect::<Vec<_>>()
+    };
+    let t0 = Instant::now();
+    // Fingers move left: x decreases from 0.6 to 0.4.
+    let _ = acc.sample(sample(0.6), 3, false, t0, |a, b| a == b);
+    let SwipeSampleOutcome::Movement {
+        movement: SwipeMovement::Horizontal {
+            delta: swipe_left, ..
+        },
+        ..
+    } = acc.sample(
+        sample(0.4),
+        3,
+        false,
+        t0 + Duration::from_millis(10),
+        |a, b| a == b,
+    )
+    else {
+        panic!("expected horizontal swipe");
+    };
+
+    for reversed in [false, true] {
+        let config = step_config(if reversed {
+            "[swipe.gesture]\ndirection = 'Reversed'\n"
+        } else {
+            ""
+        });
+        let swipe_dir = focus_direction(config.swipe_gesture_direction(), swipe_left);
+        for (h_delta, inverted) in [(-2.0, true), (2.0, false)] {
+            let scroll_delta = horizontal_scroll_delta(h_delta, 0.0, true, inverted);
+            assert_eq!(
+                scroll_step_direction(&config, scroll_delta),
+                swipe_dir,
+                "reversed={reversed}, inverted={inverted}"
+            );
         }
     }
 }

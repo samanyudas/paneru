@@ -46,9 +46,9 @@ use crate::ecs::layout::{
 use crate::ecs::maximize::restore_tiled;
 use crate::ecs::native_membership::NativeMembership;
 use crate::ecs::{
-    Bounds, DockPosition, FocusedMarker, Initializing, LayoutPosition, ManualStripOffset,
-    OversizedWidth, Position, PresentedOrigin, RepositionMarker, ResizeMarker, Scrolling,
-    SpawnCommandsExt, TopBarHeight, Unmanaged,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, FocusedMarker, Initializing,
+    LayoutPosition, ManualStripOffset, OversizedWidth, Position, PresentedOrigin, RepositionMarker,
+    ResizeMarker, Scrolling, SpawnCommandsExt, TopBarHeight, Unmanaged,
 };
 use crate::events::{Event, MouseButton};
 use crate::manager::{Display, Origin, Size, Window, WindowManager, origin_from};
@@ -1077,6 +1077,7 @@ fn hold_zone(
     snapshot: &LayoutSnapshot,
     dragged: Entity,
     physical_displays: &[(DisplayId, IRect)],
+    has_warp_neighbor: impl Fn(DisplayId, EdgeSide) -> bool,
     pointer: IVec2,
 ) -> Option<HoldZone> {
     let display = snapshot.display_under(pointer)?;
@@ -1097,7 +1098,8 @@ fn hold_zone(
         };
         let neighbor = physical_displays
             .iter()
-            .any(|(id, other)| *id != display.id && touches(other));
+            .any(|(id, other)| *id != display.id && touches(other))
+            || has_warp_neighbor(display.id, side);
         if neighbor { 0 } else { EDGE_BAND }
     };
     let cut_visible = |side: EdgeSide| {
@@ -1149,6 +1151,52 @@ fn x_on(bounds: IRect, pointer: IVec2) -> i32 {
 type EdgeStrips<'w, 's> =
     Query<'w, 's, &'static mut Position, (With<LayoutStrip>, Without<Window>)>;
 
+fn start_edge_hold(
+    drag: &Drag,
+    snapshot: &LayoutSnapshot,
+    moves: &DisplayMoves,
+    config: &Config,
+    now: Duration,
+    commands: &mut Commands,
+) {
+    let all_displays: Vec<&Display> = moves
+        .displays
+        .iter()
+        .map(|(_, display, _, _)| display)
+        .collect();
+    let physical_displays: Vec<_> = all_displays
+        .iter()
+        .map(|display| (display.id(), display.physical_bounds()))
+        .collect();
+    let has_warp_neighbor = |display_id: DisplayId, side: EdgeSide| {
+        all_displays
+            .iter()
+            .copied()
+            .find(|display| display.id() == display_id)
+            .is_some_and(|current| {
+                crate::ecs::mouse::has_horizontal_warp_neighbor(
+                    current,
+                    drag.pointer.y,
+                    side == EdgeSide::Left,
+                    all_displays.iter().copied(),
+                    config,
+                )
+            })
+    };
+    if let Some(zone) = hold_zone(
+        snapshot,
+        drag.window,
+        &physical_displays,
+        has_warp_neighbor,
+        drag.pointer,
+    ) {
+        commands.spawn(EdgeHold {
+            zone,
+            next_scroll: now + EDGE_DELAY,
+        });
+    }
+}
+
 fn drag_edge_scroll(
     state: Res<DragState>,
     time: Res<Time>,
@@ -1188,18 +1236,15 @@ fn drag_edge_scroll(
         }
     }
     let Some(mut hold) = current else {
-        let physical_displays: Vec<_> = parameters
-            .p0()
-            .displays
-            .iter()
-            .map(|(_, display, _, _)| (display.id(), display.physical_bounds()))
-            .collect();
-        if let Some(zone) = hold_zone(&snapshot, drag.window, &physical_displays, drag.pointer) {
-            commands.spawn(EdgeHold {
-                zone,
-                next_scroll: time.elapsed() + EDGE_DELAY,
-            });
-        }
+        let moves = parameters.p0();
+        start_edge_hold(
+            drag,
+            &snapshot,
+            &moves,
+            &config,
+            time.elapsed(),
+            &mut commands,
+        );
         return;
     };
     if time.elapsed() < hold.next_scroll {
@@ -2338,6 +2383,16 @@ fn apply_cross_display_drop(
         tiling::supersede_native_resize(&transfer.members, commands);
         restore_drop_members(&transfer.members, placements);
         native.placed(transfer.members, transfer.maximized, carried);
+        if let Some(dest_strip) = transfer.strip {
+            if let Ok(mut strip_commands) = commands.get_entity(dest_strip) {
+                strip_commands.try_insert(ActiveWorkspaceMarker);
+            }
+            if let Ok((_, _, _, parent, _)) = moves.strips.get(dest_strip)
+                && let Ok(mut display_commands) = commands.get_entity(parent.parent())
+            {
+                display_commands.try_insert(ActiveDisplayMarker);
+            }
+        }
     } else if let Some((_, strip, _, _, _)) = moves
         .strips
         .iter()

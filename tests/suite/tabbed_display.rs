@@ -687,3 +687,112 @@ fn test_stack_layout_change_animates_a_tall_stack_on_an_unfocused_display() {
         "the bottom row slides up with its height: {split_y} -> {y} -> {full_y}"
     );
 }
+
+/// Regression (2515378a): a delayed `WindowResized` notification reporting a
+/// shifted `min.y` on a lower member of a tabbed or `full_height` stacked
+/// column must not shrink or distort the sibling above it via
+/// `LayoutStrip::above`.
+#[test]
+fn test_delayed_window_resized_for_stacked_member_does_not_shrink_tabbed_stack() {
+    use crate::ecs::Bounds;
+
+    let full_height = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+
+    for use_full_height_config in [false, true] {
+        let mut commands = vec![Event::MenuOpened { window_id: 0 }];
+        stack_first_three(&mut commands);
+        if !use_full_height_config {
+            commands.push(Event::Command {
+                command: Command::Window(Operation::ToggleTabbedDisplay),
+            });
+        }
+
+        let mut h = if use_full_height_config {
+            let config =
+                Config::try_from("[options]\nstack_layout = \"full_height\"\n").expect("config");
+            TestHarness::new().with_config(config).with_windows(4)
+        } else {
+            TestHarness::new().with_windows(4)
+        };
+        h.run(commands);
+
+        // Simulate a delayed OS notification where window 1 reports a lower
+        // pre-tabbed stacked `min.y` and reduced height (so old_frame.min.y !=
+        // new_frame.min.y, exercising the `strip.above(entity)` path).
+        h.mock_state.update_window(1, |window| {
+            window.frame = IRect::new(
+                0,
+                TEST_MENUBAR_HEIGHT + 250,
+                TEST_WINDOW_WIDTH,
+                TEST_MENUBAR_HEIGHT + 500,
+            );
+        });
+        h.world()
+            .write_message::<Event>(Event::WindowResized { window_id: 1 });
+        for _ in 0..4 {
+            h.app.update();
+        }
+
+        let entity0 = find_window_entity(0, h.world());
+        let entity2 = find_window_entity(2, h.world());
+        for (id, entity) in [(0, entity0), (2, entity2)] {
+            let bounds = h.world().get::<Bounds>(entity).unwrap().0;
+            assert_eq!(
+                bounds.y, full_height,
+                "sibling {id}'s Bounds must remain at full column height ({full_height}) when full_height_config={use_full_height_config}, got {}",
+                bounds.y
+            );
+        }
+    }
+}
+
+/// Regression: an in-flight `ResizeMarker` (e.g. from `Equalize` or a stack
+/// resize) must not block `ToggleTabbedDisplay` from expanding every member of
+/// the column to the full viewport height.
+#[test]
+fn test_toggle_tabbed_display_overrides_inflight_stack_resize_marker() {
+    let config: Config = (
+        crate::config::MainOptions {
+            animation_speed: Some(3.0),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+
+    let mut h = TestHarness::new().with_config(config).with_windows(3);
+    h.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::Window(Operation::Focus(Direction::East)),
+        },
+        Event::Command {
+            command: Command::Window(Operation::Stack(Side::West)),
+        },
+    ]);
+
+    let full_height = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
+    let entity0 = find_window_entity(0, h.world());
+    let entity1 = find_window_entity(1, h.world());
+    let half_height = full_height / 2;
+    h.world()
+        .entity_mut(entity0)
+        .insert(crate::ecs::ResizeMarker(crate::manager::Size::new(
+            TEST_WINDOW_WIDTH,
+            half_height,
+        )));
+    h.world()
+        .entity_mut(entity1)
+        .insert(crate::ecs::ResizeMarker(crate::manager::Size::new(
+            TEST_WINDOW_WIDTH,
+            half_height,
+        )));
+
+    h.app.world_mut().write_message::<Event>(Event::Command {
+        command: Command::Window(Operation::ToggleTabbedDisplay),
+    });
+    h.advance(std::time::Duration::from_secs(2));
+
+    assert_window_size!(h.world(), 0, TEST_WINDOW_WIDTH, full_height);
+    assert_window_size!(h.world(), 1, TEST_WINDOW_WIDTH, full_height);
+}

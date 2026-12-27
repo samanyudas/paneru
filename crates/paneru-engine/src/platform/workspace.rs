@@ -482,6 +482,60 @@ mod delayed_readiness_tests {
     }
 
     #[test]
+    fn readiness_looks_up_application_missing_at_launch() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut harness = TestHarness::new().with_windows(1);
+        harness.advance(Duration::from_secs(1));
+        let pid: i32 = 46;
+        harness
+            .mock_state
+            .spawn_app(pid, "com.example.Late", "Late");
+        let mut wm = harness.mock_state.create_window_manager();
+        let state = harness.mock_state.clone();
+        wm.expect_new_application()
+            .returning(move |process| Ok(state.create_application(process.pid())));
+        harness.world().insert_resource(WindowManager(Box::new(wm)));
+
+        // First readiness check simulates NSRunningApplication still missing the pid;
+        // the next poll resolves it and reports the process ready.
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut process = crate::manager::MockProcessApi::new();
+        process.expect_pid().return_const(pid);
+        process
+            .expect_psn()
+            .return_const(crate::platform::ProcessSerialNumber {
+                high: 0,
+                low: pid.cast_unsigned(),
+            });
+        process.expect_name().return_const("Late".to_string());
+        process.expect_bundle_id().return_const(None);
+        let poll_counter = polls.clone();
+        process
+            .expect_ready()
+            .returning(move || poll_counter.fetch_add(1, Ordering::SeqCst) >= 1);
+
+        harness
+            .world()
+            .spawn((crate::ecs::FreshMarker, BProcess(Box::new(process))));
+
+        harness.advance(Duration::from_secs(2));
+        let world = harness.world();
+        assert!(
+            polls.load(Ordering::SeqCst) >= 2,
+            "expected at least one retry before readiness succeeded"
+        );
+        assert!(
+            world
+                .query::<&Application>()
+                .iter(world)
+                .any(|app| app.pid() == pid),
+            "a process must become ready once NSRunningApplication knows it"
+        );
+    }
+
+    #[test]
     fn force_managed_app_missing_at_launch_is_adopted_when_application_appears() {
         use crate::config::{Config, MainOptions, WindowParams};
         use std::sync::Arc;

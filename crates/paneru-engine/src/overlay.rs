@@ -22,6 +22,7 @@ use objc2_quartz_core::CAMediaTimingFunction;
 use crate::ecs::drag::{DragOverlayApi, EdgeGlow, GlowSide};
 use crate::platform::cocoa_ui::{
     OverlayLevel, cg_abs_to_cocoa, cocoa_frame, cocoa_to_local_flipped, primary_screen_height,
+    primary_screen_height_from,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -219,8 +220,8 @@ impl OverlayManager {
         focused_abs_cg: Option<IRect>,
         border: Option<&BorderParams>,
     ) {
-        let screen_h = primary_screen_height(self.mtm);
         let screens = NSScreen::screens(self.mtm);
+        let screen_h = primary_screen_height_from(&screens);
 
         // The focused window in Cocoa global coords (shared across all screens).
         let focused_cocoa = focused_abs_cg.map(|cg| {
@@ -261,7 +262,8 @@ impl OverlayManager {
                     view.setNeedsDisplay(true);
                 }
                 if window.frame() != frame {
-                    window.setFrame_display(frame, true);
+                    window.setFrame_display(frame, false);
+                    view.setNeedsDisplay(true);
                 }
                 if self.hidden {
                     window.orderFront(None::<&AnyObject>);
@@ -1229,7 +1231,6 @@ const FLASH_TEXT_FONT_SIZE: f64 = 30.0;
 
 #[derive(Debug, Clone)]
 struct FlashState {
-    opacity: f32,
     message: Retained<NSString>,
     is_badge: bool,
 }
@@ -1254,12 +1255,8 @@ define_class!(
             let bounds = self.bounds();
             let is_badge = state.is_badge;
 
-            let bezel_color = NSColor::colorWithSRGBRed_green_blue_alpha(
-                0.12,
-                0.12,
-                0.12,
-                CGFloat::from(state.opacity * 0.88),
-            );
+            // Draw at full opacity; fade-out is driven on the GPU via `NSWindow::setAlphaValue`.
+            let bezel_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.12, 0.12, 0.12, 0.88);
             bezel_color.setFill();
             let radius = if is_badge {
                 24.0
@@ -1271,12 +1268,7 @@ define_class!(
             );
             path.fill();
 
-            let border_color = NSColor::colorWithSRGBRed_green_blue_alpha(
-                1.0,
-                1.0,
-                1.0,
-                CGFloat::from(state.opacity * 0.15),
-            );
+            let border_color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.15);
             border_color.setStroke();
             path.setLineWidth(1.0);
             path.stroke();
@@ -1286,12 +1278,7 @@ define_class!(
             } else {
                 NSFont::systemFontOfSize(FLASH_TEXT_FONT_SIZE)
             };
-            let color = NSColor::colorWithSRGBRed_green_blue_alpha(
-                1.0,
-                1.0,
-                1.0,
-                CGFloat::from(state.opacity * 0.95),
-            );
+            let color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.95);
 
             // SAFETY: `defaultParagraphStyle().mutableCopy()` returns an
             // `NSMutableParagraphStyle`, which implements `setAlignment:` and
@@ -1371,19 +1358,51 @@ impl FlashMessageView {
     }
 }
 
+struct FlashWindowState {
+    window: Retained<NSWindow>,
+    view: Retained<FlashMessageView>,
+    message: String,
+    top_right: NSPoint,
+    size: NSSize,
+}
+
 pub struct FlashMessageManager {
     mtm: MainThreadMarker,
-    window: Option<(Retained<NSWindow>, Retained<FlashMessageView>)>,
+    active: Option<FlashWindowState>,
 }
 
 impl FlashMessageManager {
     pub fn new(mtm: MainThreadMarker) -> Self {
-        Self { mtm, window: None }
+        Self { mtm, active: None }
     }
 
     pub fn show(&mut self, message: &str, opacity: f32, top_right_abs_cg: IVec2) {
+        const PADDING: CGFloat = 20.0;
         let top_right_abs_cg =
             NSPoint::new(f64::from(top_right_abs_cg.x), f64::from(top_right_abs_cg.y));
+        let alpha = CGFloat::from(opacity.clamp(0.0, 1.0));
+
+        // Fast path: fade-out ticks for an unchanged message only update the
+        // window's compositor alpha (no text re-measurement or view redraw).
+        if let Some(state) = &mut self.active
+            && state.message == message
+        {
+            if state.top_right != top_right_abs_cg {
+                let screen_h = primary_screen_height(self.mtm);
+                let frame = NSRect::new(
+                    NSPoint::new(
+                        top_right_abs_cg.x - state.size.width - PADDING,
+                        screen_h - (top_right_abs_cg.y + state.size.height + PADDING),
+                    ),
+                    state.size,
+                );
+                state.window.setFrame_display(frame, false);
+                state.top_right = top_right_abs_cg;
+            }
+            state.window.setAlphaValue(alpha);
+            return;
+        }
+
         let is_badge = message.chars().count() <= 2;
         let screen_h = primary_screen_height(self.mtm);
         let msg_ns = NSString::from_str(message);
@@ -1409,39 +1428,52 @@ impl FlashMessageManager {
             NSSize::new(width, 64.0)
         };
 
-        let padding = 20.0;
         let frame = NSRect::new(
             NSPoint::new(
-                top_right_abs_cg.x - size.width - padding,
-                screen_h - (top_right_abs_cg.y + size.height + padding),
+                top_right_abs_cg.x - size.width - PADDING,
+                screen_h - (top_right_abs_cg.y + size.height + PADDING),
             ),
             size,
         );
-        let state = FlashState {
-            opacity,
+        let flash_state = FlashState {
             message: msg_ns,
             is_badge,
         };
 
-        if let Some((window, view)) = &self.window {
-            view.set_state(state);
-            if window.frame() != frame {
-                window.setFrame_display(frame, true);
+        if let Some(state) = &mut self.active {
+            state.view.set_state(flash_state);
+            if state.window.frame() != frame {
+                state.window.setFrame_display(frame, true);
             }
-            window.orderFront(None::<&AnyObject>);
+            state.window.setAlphaValue(alpha);
+            state.window.orderFront(None::<&AnyObject>);
+            state.message.clear();
+            state.message.push_str(message);
+            state.top_right = top_right_abs_cg;
+            state.size = size;
         } else {
             let window = make_overlay_window(self.mtm, frame, OverlayLevel::FlashMessage);
-            let view =
-                FlashMessageView::new(self.mtm, NSRect::new(NSPoint::new(0.0, 0.0), size), state);
+            let view = FlashMessageView::new(
+                self.mtm,
+                NSRect::new(NSPoint::new(0.0, 0.0), size),
+                flash_state,
+            );
             window.setContentView(Some(&view));
+            window.setAlphaValue(alpha);
             window.orderFront(None::<&AnyObject>);
-            self.window = Some((window, view));
+            self.active = Some(FlashWindowState {
+                window,
+                view,
+                message: message.to_string(),
+                top_right: top_right_abs_cg,
+                size,
+            });
         }
     }
 
     pub fn remove(&mut self) {
-        if let Some((window, _)) = self.window.take() {
-            window.orderOut(None::<&AnyObject>);
+        if let Some(state) = self.active.take() {
+            state.window.orderOut(None::<&AnyObject>);
         }
     }
 }

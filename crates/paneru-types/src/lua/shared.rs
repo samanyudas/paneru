@@ -749,6 +749,27 @@ mod tests {
     }
 
     #[test]
+    fn step_verbs_build_their_commands() {
+        let commands = run("
+            paneru.window.step_grow()
+            paneru.window.step_shrink()
+            paneru.window.vertical_step_grow()
+            paneru.window.vertical_step_shrink()
+        ")
+        .unwrap();
+
+        assert_eq!(
+            debug(&commands),
+            debug(&[
+                Command::Window(Operation::ResizeStep(ResizeDirection::Grow)),
+                Command::Window(Operation::ResizeStep(ResizeDirection::Shrink)),
+                Command::Window(Operation::ResizeVerticalStep(ResizeDirection::Grow)),
+                Command::Window(Operation::ResizeVerticalStep(ResizeDirection::Shrink)),
+            ])
+        );
+    }
+
+    #[test]
     fn defaults_match_the_documented_behaviour() {
         let commands = run(r#"
             paneru.window.resize()

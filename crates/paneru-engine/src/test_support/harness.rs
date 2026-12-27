@@ -501,3 +501,12 @@ macro_rules! assert_not_on_workspace {
         );
     }};
 }
+
+/// Creates a bounded-1 reply channel for sending `Event::Apply` in integration
+/// tests without requiring `async-channel` as a dev-dependency of the root crate.
+pub fn apply_reply_channel() -> (
+    crate::events::Reply,
+    async_channel::Receiver<crate::types::wire::Response>,
+) {
+    async_channel::bounded(1)
+}

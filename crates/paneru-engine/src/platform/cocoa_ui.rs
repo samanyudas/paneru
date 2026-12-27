@@ -46,11 +46,10 @@ pub(crate) fn cg_abs_to_cocoa(frame: NSRect, primary_screen_height: f64) -> NSRe
 /// Height of the display at the global origin (the main display, whose Cocoa
 /// frame origin is `(0, 0)`). The CG-Cocoa Y-flip is anchored to this display;
 /// `NSScreen::screens()[0]` is not reliably the main display.
-pub(crate) fn primary_screen_height(mtm: MainThreadMarker) -> f64 {
-    let screens = NSScreen::screens(mtm);
+pub(crate) fn primary_screen_height_from(screens: &objc2_foundation::NSArray<NSScreen>) -> f64 {
     let mut fallback = 0.0;
     let mut first = true;
-    for screen in &screens {
+    for screen in screens {
         let frame = screen.frame();
         if first {
             fallback = frame.size.height;
@@ -61,6 +60,13 @@ pub(crate) fn primary_screen_height(mtm: MainThreadMarker) -> f64 {
         }
     }
     fallback
+}
+
+/// Height of the display at the global origin (the main display, whose Cocoa
+/// frame origin is `(0, 0)`).
+pub(crate) fn primary_screen_height(mtm: MainThreadMarker) -> f64 {
+    let screens = NSScreen::screens(mtm);
+    primary_screen_height_from(&screens)
 }
 
 /// Converts a CG global integer rectangle into Cocoa screen coordinates.

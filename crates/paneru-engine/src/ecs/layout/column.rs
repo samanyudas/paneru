@@ -229,6 +229,10 @@ pub struct MaximizedColumn {
 }
 
 impl MaximizedColumn {
+    pub(crate) fn item(&self) -> &StackItem {
+        &self.item
+    }
+
     pub(crate) fn before(&self) -> &Before {
         &self.before
     }

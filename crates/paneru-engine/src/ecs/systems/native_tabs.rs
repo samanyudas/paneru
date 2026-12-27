@@ -5,10 +5,11 @@ use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Added, Has, With, Without};
 use bevy::ecs::system::{Commands, Local, Populated, Query, Res, Single};
+use bevy::math::IRect;
 use tracing::{debug, error, trace};
 
 use crate::config::Config;
-use crate::ecs::layout::{Column, LayoutStrip};
+use crate::ecs::layout::{Column, DisplayViewports, LayoutStrip, PARKED_STRIP_SLIVER};
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, MissionControlActive, Position,
     RepositionMarker, ResizeMarker, SpawnCommandsExt, SpawnWindowTrigger, Unmanaged,
@@ -68,49 +69,47 @@ impl ColumnTopCandidate {
     }
 }
 
-/// Folds a background native tab that ended up in a column of its own back into
-/// the column of the tab that is actually showing.
-///
-/// [`detect_tabbed_windows`] catches this when the tab window is created, but
-/// only when the app has already stopped showing the sibling by then. Ghostty
-/// does not always oblige, and the leftover column is a slot in the strip that
-/// can never show anything: focus lands in it, the strip scrolls to it, and
-/// there is nothing there.
-///
-/// Deliberately narrow. Two managed windows of one app share a frame exactly
-/// only when they share a column, which is what this is repairing, and
-/// [`app_shows_window`] is what tells a background tab from a window the user
-/// can see.
-pub fn regroup_stray_native_tabs(
-    windows: SettledWindows,
-    apps: Query<&Application>,
-    mut workspaces: Query<(&mut LayoutStrip, Has<ActiveWorkspaceMarker>)>,
-    window_manager: Res<WindowManager>,
-    mission_control: Res<MissionControlActive>,
-    mut last_snapshot: Local<Vec<ColumnTopCandidate>>,
-    mut commands: Commands,
-) {
-    if mission_control.0 {
-        return;
-    }
-    let Some(mut strip) = workspaces
-        .iter_mut()
-        .find_map(|(strip, active)| active.then_some(strip))
-    else {
-        return;
-    };
+/// Whether a window frame sits clamped on an off-screen display sliver or the
+/// bottom parked row, where unrelated same-size columns collide intentionally.
+fn is_offscreen_sliver(
+    position: Origin,
+    bounds: Size,
+    h_pad: i32,
+    viewport: IRect,
+    config: &Config,
+) -> bool {
+    let sliver = config.sliver_width();
+    let (_, pad_right, _, pad_left) = config.edge_padding();
+    let right_sliver_x = viewport.max.x - sliver + pad_right - h_pad;
+    let left_sliver_max_x = viewport.min.x + sliver - pad_left + h_pad;
+    let park_row = viewport.max.y - PARKED_STRIP_SLIVER;
+    position.x >= right_sliver_x - 1
+        || position.x + bounds.x <= left_sliver_max_x + 1
+        || position.y >= park_row - 1
+}
 
-    // Column tops only: a window sharing a column is already grouped, and
-    // stacked siblings never share a frame. Only a column of its own can be a
-    // stray: pulling a window out of a stack or an existing tab group would
-    // break a grouping the user set up.
-    let candidates = strip
+fn collect_onscreen_column_tops(
+    strip: &LayoutStrip,
+    windows: &SettledWindows,
+    viewport: IRect,
+    config: &Config,
+) -> Vec<ColumnTopCandidate> {
+    strip
         .columns()
         .filter_map(|column| {
             let is_single = matches!(column, Column::Single(_));
             let entity = column.top()?;
             let (_, window, Position(position), Bounds(bounds), child) =
                 windows.get(entity).ok()?;
+            if is_offscreen_sliver(
+                *position,
+                *bounds,
+                window.horizontal_padding(),
+                viewport,
+                config,
+            ) {
+                return None;
+            }
             Some(ColumnTopCandidate {
                 entity,
                 window_id: window.id(),
@@ -120,7 +119,63 @@ pub fn regroup_stray_native_tabs(
                 is_single,
             })
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+/// Folds a background native tab that ended up in a column of its own back into
+/// the column of the tab that is actually showing.
+///
+/// [`detect_tabbed_windows`] catches this when the tab window is created, but
+/// only when the app has already stopped showing the sibling by then. Ghostty
+/// does not always oblige, and the leftover column is a slot in the strip that
+/// can never show anything: focus lands in it, the strip scrolls to it, and
+/// there is nothing there.
+///
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct NativeTabRegroupEnv<'w, 's> {
+    apps: Query<'w, 's, &'static Application>,
+    displays: DisplayViewports<'w, 's>,
+    config: Res<'w, Config>,
+    window_manager: Res<'w, WindowManager>,
+    mission_control: Res<'w, MissionControlActive>,
+}
+
+/// Deliberately narrow. Two managed windows of one app share a frame exactly
+/// only when they share a column, which is what this is repairing, and
+/// [`app_shows_window`] is what tells a background tab from a window the user
+/// can see.
+pub fn regroup_stray_native_tabs(
+    windows: SettledWindows,
+    mut workspaces: Query<(
+        &mut LayoutStrip,
+        Option<&ChildOf>,
+        Has<ActiveWorkspaceMarker>,
+    )>,
+    env: NativeTabRegroupEnv,
+    mut last_snapshot: Local<Vec<ColumnTopCandidate>>,
+    mut commands: Commands,
+) {
+    if env.mission_control.0 {
+        return;
+    }
+    let Some((mut strip, parent)) = workspaces
+        .iter_mut()
+        .find_map(|(strip, parent, active)| active.then_some((strip, parent)))
+    else {
+        return;
+    };
+    let Some(viewport) = parent
+        .and_then(|parent| env.displays.get(parent.parent()).ok())
+        .map(|(display, dock)| display.actual_display_bounds(dock, &env.config))
+    else {
+        return;
+    };
+
+    // Column tops only: a window sharing a column is already grouped, and
+    // stacked siblings never share a frame. Only a column of its own can be a
+    // stray: pulling a window out of a stack or an existing tab group would
+    // break a grouping the user set up.
+    let candidates = collect_onscreen_column_tops(&strip, &windows, viewport, &env.config);
 
     if *last_snapshot == candidates {
         return;
@@ -143,7 +198,7 @@ pub fn regroup_stray_native_tabs(
         return;
     }
 
-    let Some(on_screen) = window_manager.windows_on_screen() else {
+    let Some(on_screen) = env.window_manager.windows_on_screen() else {
         return;
     };
 
@@ -160,7 +215,8 @@ pub fn regroup_stray_native_tabs(
                 return false;
             }
             let ax_window_ids = ax_windows.entry(candidate.app).or_insert_with(|| {
-                apps.get(candidate.app)
+                env.apps
+                    .get(candidate.app)
                     .map(|app| app.ax_window_ids())
                     .unwrap_or_default()
             });
