@@ -810,6 +810,21 @@ fn test_query_state_reports_a_tiled_windows_width_share() {
         .collect();
     assert!(shares.contains(&(1, Some(0.3))), "{shares:?}");
 
+    // Non-finite or non-positive shares are omitted so JSON / MessagePack
+    // clients never receive NaN or Infinity.
+    let world = harness.world();
+    world
+        .entity_mut(entity)
+        .insert(crate::ecs::WidthRatio(f64::INFINITY));
+    let state = extract_query_state(world).expect("query state extraction");
+    let non_finite = state
+        .virtual_workspaces
+        .iter()
+        .flat_map(|workspace| &workspace.windows)
+        .find(|window| window.window_id == 1)
+        .expect("window 1 present");
+    assert_eq!(non_finite.width_share, None);
+
     harness.mock_state.focus_window(1);
     harness.advance(std::time::Duration::from_millis(500));
     harness.world().write_message(Event::Command {

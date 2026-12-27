@@ -136,8 +136,12 @@ pub(in crate::ecs) fn spawn_window_trigger(
         let margins = window.margins();
         let position = Position(frame.min);
         let bounds = Bounds(frame.size());
-        let width_ratio =
-            WidthRatio(f64::from(frame.width()) / f64::from(display.bounds().width()));
+        let display_width = display.bounds().width();
+        let width_ratio = WidthRatio(if display_width > 0 {
+            f64::from(frame.width()) / f64::from(display_width)
+        } else {
+            0.5
+        });
         let layout_position = LayoutPosition::default();
 
         let title = window.title().unwrap_or_default();

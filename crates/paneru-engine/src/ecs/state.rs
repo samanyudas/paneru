@@ -868,7 +868,8 @@ fn build_query_window_state(
         width_share: strip
             .contains(entity)
             .then(|| params.windows.width_ratio(entity))
-            .flatten(),
+            .flatten()
+            .filter(|share| share.is_finite() && *share > 0.0),
     })
 }
 
