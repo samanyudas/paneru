@@ -207,7 +207,7 @@ pub fn gather_displays(window_manager: Res<WindowManager>, mut commands: Command
         }
         .id();
 
-        commands.trigger(ReadDisplayProperties(entity));
+        commands.trigger(ReadDisplayProperties(entity, false));
 
         for id in workspaces {
             let active = active_space == Some(id);

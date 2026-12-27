@@ -506,6 +506,7 @@ fn toggle_maximize(
 pub struct RestoredFrame {
     pub size: Size,
     pub anchor: WidthAnchor,
+    pub width_share: f64,
 }
 
 /// Ends maximize for tiled window `entity` of `strip`, whose viewport is
@@ -544,6 +545,7 @@ pub fn restore_tiled(
     Some(RestoredFrame {
         size,
         anchor: restored.anchor.in_viewport(viewport),
+        width_share: restored.width.share(),
     })
 }
 

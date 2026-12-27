@@ -316,3 +316,139 @@ fn a_cross_display_titlebar_drag_uses_the_width_share() {
     );
     assert_eq!(width_share(2, harness.world()), 0.3);
 }
+
+/// Dropping a narrower window into a wider column on the same display adopts
+/// that column's width share, so toggling maximize or narrowing the display
+/// keeps both windows at the joined column's share.
+#[test]
+fn dropping_into_a_column_on_the_same_display_adopts_its_width_share() {
+    let mut harness = three_columns();
+    harness.mock_state.focus_window(0);
+    harness.advance(ms(500));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::SetWidth(0.5)),
+    });
+    harness.advance(ms(500));
+
+    harness.mock_state.focus_window(1);
+    harness.advance(ms(500));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::SetWidth(0.25)),
+    });
+    harness.advance(ms(500));
+    assert_eq!(width_share(0, harness.world()), 0.5);
+    assert_eq!(width_share(1, harness.world()), 0.25);
+
+    let into_col0 = middle_of(harness.world(), 0, 500);
+    press_and_drag(&mut harness, 1, into_col0);
+    release(&mut harness, into_col0);
+    harness.advance(SETTLE);
+
+    assert_eq!(layout(harness.world()), vec![vec![0, 1], vec![2]]);
+    assert_eq!(frame(harness.world(), 0).width(), TEST_DISPLAY_WIDTH / 2);
+    assert_eq!(frame(harness.world(), 1).width(), TEST_DISPLAY_WIDTH / 2);
+    assert_eq!(width_share(0, harness.world()), 0.5);
+    assert_eq!(width_share(1, harness.world()), 0.5);
+
+    // Toggle maximize on then off on the dropped window: it must restore to
+    // the joined column's 0.5 share, not its pre-drop 0.25 share.
+    harness.mock_state.focus_window(1);
+    harness.advance(ms(500));
+    for _ in 0..2 {
+        harness.world().write_message(Event::Command {
+            command: Command::Window(Operation::Maximize),
+        });
+        harness.advance(ms(500));
+    }
+    assert_eq!(frame(harness.world(), 1).width(), TEST_DISPLAY_WIDTH / 2);
+    assert_eq!(width_share(1, harness.world()), 0.5);
+
+    // Narrow the display: both windows in the column scale to 0.5 of 768 px.
+    harness
+        .mock_state
+        .set_display_bounds(TEST_DISPLAY_ID, IRect::new(0, 0, 768, TEST_DISPLAY_HEIGHT));
+    harness.world().write_message(Event::DisplayConfigured {
+        display_id: TEST_DISPLAY_ID,
+    });
+    harness.advance(ms(3000));
+    assert_eq!(frame(harness.world(), 0).width(), 384);
+    assert_eq!(frame(harness.world(), 1).width(), 384);
+}
+
+/// Dropping a window into a maximized column restores that column first and
+/// gives the dropped window the restored column's share rather than 1.0.
+#[test]
+fn dropping_into_a_maximized_column_adopts_its_restored_width_share() {
+    let mut harness = three_columns();
+    harness.mock_state.focus_window(0);
+    harness.advance(ms(500));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::SetWidth(0.5)),
+    });
+    harness.advance(ms(500));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::Maximize),
+    });
+    harness.advance(ms(500));
+
+    harness.mock_state.focus_window(1);
+    harness.advance(ms(500));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::SetWidth(0.25)),
+    });
+    harness.advance(ms(500));
+
+    let into_col0 = middle_of(harness.world(), 0, 500);
+    press_and_drag(&mut harness, 1, into_col0);
+    release(&mut harness, into_col0);
+    harness.advance(SETTLE);
+
+    assert_eq!(layout(harness.world()), vec![vec![0, 1], vec![2]]);
+    assert_eq!(width_share(0, harness.world()), 0.5);
+    assert_eq!(width_share(1, harness.world()), 0.5);
+    assert_eq!(frame(harness.world(), 0).width(), TEST_DISPLAY_WIDTH / 2);
+    assert_eq!(frame(harness.world(), 1).width(), TEST_DISPLAY_WIDTH / 2);
+}
+
+/// When macOS native tiling undoes a column drop, the dropped window regains
+/// its pre-drop `WidthRatio` as well as its pre-drop column and size.
+#[test]
+fn undoing_a_column_drop_restores_the_dropped_windows_width_share() {
+    let mut harness = three_columns();
+    harness.mock_state.focus_window(0);
+    harness.advance(ms(500));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::SetWidth(0.5)),
+    });
+    harness.advance(ms(500));
+
+    harness.mock_state.focus_window(1);
+    harness.advance(ms(500));
+    harness.world().write_message(Event::Command {
+        command: Command::Window(Operation::SetWidth(0.25)),
+    });
+    harness.advance(ms(500));
+
+    let into_col0 = middle_of(harness.world(), 0, 500);
+    press_and_drag(&mut harness, 1, into_col0);
+    release(&mut harness, into_col0);
+    harness.advance(ms(250));
+    assert_eq!(layout(harness.world()), vec![vec![0, 1], vec![2]]);
+    assert_eq!(width_share(1, harness.world()), 0.5);
+
+    harness
+        .mock_state
+        .update_window(1, |window| window.frame = IRect::new(341, 20, 682, 768));
+    harness
+        .world()
+        .write_message(Event::WindowMoved { window_id: 1 });
+    harness
+        .world()
+        .write_message(Event::WindowResized { window_id: 1 });
+    harness.advance(FRAME);
+    harness.advance(SETTLE);
+
+    assert_eq!(layout(harness.world()), vec![vec![0], vec![1], vec![2]]);
+    assert_eq!(width_share(0, harness.world()), 0.5);
+    assert_eq!(width_share(1, harness.world()), 0.25);
+}

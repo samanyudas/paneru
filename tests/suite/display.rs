@@ -5798,3 +5798,91 @@ fn left_dock_toggle_keeps_a_half_width_windows_share() {
         assert_eq!(width, viewport / 2, "half of a {viewport} px viewport");
     }
 }
+
+/// Repeated `ScreenUnlocked` reconciles on an unfocused display whose live
+/// menu bar height, notch height, or menu bar override exceeds the scan value
+/// must keep its strips pinned to the top inset instead of drifting downward.
+#[test]
+fn repeated_screen_unlocks_do_not_drift_unfocused_display_with_tall_menubar_or_notch() {
+    let mut harness = harness_with_display_above();
+    // Live menu bar height is 50 px against the 20 px scan default.
+    harness
+        .mock_state
+        .os_set_display_menubar_height(EXT_DISPLAY_ID, 50);
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        window_command(Operation::Focus(Direction::First)),
+    ]);
+    harness.advance(Duration::from_millis(500));
+
+    let expected_top = -EXT_DISPLAY_HEIGHT + 50;
+    let expected_height = EXT_DISPLAY_HEIGHT - 50;
+    let initial = harness.mock_state.create_window(100).frame();
+    assert_eq!(initial.min.y, expected_top);
+    assert_eq!(initial.height(), expected_height);
+
+    // Also attach a notch and override on the unfocused display, which
+    // `move_display` must carry across reconciles.
+    {
+        let world = harness.world();
+        let mut query = world.query::<&mut Display>();
+        let mut ext = query
+            .iter_mut(world)
+            .find(|display| display.id() == EXT_DISPLAY_ID)
+            .expect("external display");
+        ext.set_notch_height(50);
+        ext.set_menubar_height_override(Some(50));
+    }
+
+    for unlock in 1..=3 {
+        harness.world().write_message(Event::ScreenUnlocked);
+        harness.advance(Duration::from_secs(3));
+        let frame = harness.mock_state.create_window(100).frame();
+        assert_eq!(
+            frame.min.y, expected_top,
+            "unlock {unlock}: unfocused display must not drift downward"
+        );
+        assert_eq!(
+            frame.height(),
+            expected_height,
+            "unlock {unlock}: unfocused display height must stay intact"
+        );
+        let world = harness.world();
+        let ext = world
+            .query::<&Display>()
+            .iter(world)
+            .find(|display| display.id() == EXT_DISPLAY_ID)
+            .expect("external display");
+        assert_eq!(ext.notch_height(), 50);
+        assert_eq!(ext.menubar_height_override(), Some(50));
+    }
+}
+
+/// A real menu bar inset change discovered during a display reconcile shifts
+/// unfocused strips once (via rebase), not twice (via rebase + `ViewportMoved`).
+#[test]
+fn real_menubar_height_change_during_reconcile_shifts_once() {
+    let mut harness = harness_with_display_above();
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        window_command(Operation::Focus(Direction::First)),
+    ]);
+    harness.advance(Duration::from_millis(500));
+
+    let before = harness.mock_state.create_window(100).frame();
+    assert_eq!(before.min.y, -EXT_DISPLAY_HEIGHT + TEST_MENUBAR_HEIGHT);
+
+    harness
+        .mock_state
+        .os_set_display_menubar_height(EXT_DISPLAY_ID, 50);
+    harness.world().write_message(Event::ScreenUnlocked);
+    harness.advance(Duration::from_secs(3));
+
+    let after = harness.mock_state.create_window(100).frame();
+    assert_eq!(
+        after.min.y,
+        -EXT_DISPLAY_HEIGHT + 50,
+        "a +30 px menu bar growth during reconcile must shift once, not twice"
+    );
+    assert_eq!(after.height(), EXT_DISPLAY_HEIGHT - 50);
+}

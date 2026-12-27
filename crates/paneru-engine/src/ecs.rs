@@ -1332,8 +1332,14 @@ pub struct Initializing;
 #[derive(BevyEvent)]
 pub struct SpawnWindowTrigger(pub Vec<Window>);
 
+/// Reads AppKit/SkyLight/Config properties (menu bar height, notch, name,
+/// Dock position) for display `.0`. When `.1` is `true` (standalone refreshes
+/// such as `ScreenParametersChanged` or `MenuBarHiddenChanged`), a change in
+/// `Display::bounds()` records [`ViewportMoved`] so strips shift immediately.
+/// Startup and reconcile callers pass `false` because they sync or rebase
+/// every strip against the updated `Display::bounds()` directly.
 #[derive(BevyEvent)]
-pub struct ReadDisplayProperties(pub Entity);
+pub struct ReadDisplayProperties(pub Entity, pub(crate) bool);
 
 /// Records where the Dock sits on a display, and lays out that display's
 /// strips again when it moved, so tiled and maximized windows fit the new

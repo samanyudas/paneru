@@ -103,7 +103,7 @@ pub(crate) fn shown_strip<'a>(
 pub struct DisplayMoves<'w, 's> {
     pub strips: MovableStrips<'w, 's>,
     pub displays: DisplaysWithDocks<'w, 's>,
-    width_ratios: Query<'w, 's, &'static WidthRatio>,
+    pub(crate) width_ratios: Query<'w, 's, &'static WidthRatio>,
     window_manager: Res<'w, WindowManager>,
     config: Res<'w, Config>,
 }
@@ -1525,7 +1525,7 @@ fn add_display(
     // spawned strips onto the final viewport origin.
     let initial_viewport = display.actual_display_bounds(None, config);
     let display_entity = commands.spawn(display).id();
-    commands.trigger(ReadDisplayProperties(display_entity));
+    commands.trigger(ReadDisplayProperties(display_entity, false));
 
     reparent_existing_workspaces(
         workspace_ids,
@@ -1617,10 +1617,15 @@ fn move_display(
         error!("Unable to find moved display!");
         return;
     };
-    // A scan has no name, which only AppKit reads, in `ReadDisplayProperties`.
+    // A scan has no name, notch height, or configured menu bar override,
+    // which only AppKit and Config populate in `ReadDisplayProperties`.
     let name = moved_display.name().or(display.name()).map(str::to_owned);
+    let notch_height = display.notch_height();
+    let menubar_height_override = display.menubar_height_override();
     *display = moved_display.with_name(name);
-    commands.trigger(ReadDisplayProperties(display_entity));
+    display.set_notch_height(notch_height);
+    display.set_menubar_height_override(menubar_height_override);
+    commands.trigger(ReadDisplayProperties(display_entity, false));
 
     // A new resolution or scaling keeps the display, and its strips keep the
     // share of the viewport each window had, as on a display swap. Later
@@ -1748,7 +1753,7 @@ fn screen_parameters_handler(
     }
     if read {
         for entity in displays {
-            commands.trigger(ReadDisplayProperties(entity));
+            commands.trigger(ReadDisplayProperties(entity, true));
         }
     }
 }
@@ -1863,7 +1868,8 @@ fn read_display_properties_trigger(
     }
 
     let new_bounds = display.bounds();
-    if new_bounds != old_bounds
+    if trigger.event().1
+        && new_bounds != old_bounds
         && strips.iter().any(|child_of| child_of.parent() == entity)
         && let Ok(mut entity_commands) = commands.get_entity(entity)
     {
