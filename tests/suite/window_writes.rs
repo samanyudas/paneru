@@ -914,6 +914,44 @@ fn two_front_switches_in_one_frame_leave_one_question() {
     assert_eq!(waiting, 1, "only the newest front switch keeps a question");
 }
 
+/// A delayed `FrontSwitchQuestion` answer sampled an earlier moment on the
+/// writer thread; it must not be cached into `ConfirmedAppFocus` to override a
+/// newer `WindowFocused` notification arriving in the same frame.
+#[test]
+fn a_delayed_front_switch_answer_does_not_override_newer_window_focus() {
+    let mut harness = harness();
+    harness.mock_state.focus_window_unreported(0);
+    hold_slow_app_reads(&mut harness);
+    harness.mock_state.activate_app(SLOW_APP);
+
+    run_frames(&mut harness, 2);
+    let waiting = {
+        let world = harness.world();
+        world
+            .query::<&crate::ecs::FrontSwitchQuestion>()
+            .iter(world)
+            .count()
+    };
+    assert_eq!(waiting, 1, "the front switch question waits for SLOW_APP");
+
+    // Let the pending front-switch question resolve with window 0 on the writer
+    // thread without advancing a frame, then move focus to window 2 before the
+    // next frame drains both the deferred answer and WindowFocused(2).
+    release_slow_app(&mut harness);
+    assert!(harness.mock_state.flush_writes(FLUSH));
+
+    harness.mock_state.focus_window_unreported(2);
+    harness
+        .world()
+        .write_message(Event::WindowFocused { window_id: 2 });
+    harness.advance(Duration::from_secs(2));
+
+    assert!(
+        has::<crate::ecs::FocusedMarker>(harness.world(), 2),
+        "delayed front-switch answer for window 0 must not redirect newer WindowFocused(2)"
+    );
+}
+
 /// A newer `WindowFocused` notification in the same frame supersedes even a
 /// ready deferred `WindowFocusQuestion`, so the older answer never mutates
 /// focus history or active focus while the newer notification is pending.
