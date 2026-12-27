@@ -171,7 +171,8 @@ paneru subscribe --json
 `subscribe` keeps its channel open and writes one JSON event per line. The stream
 is intended for integrations such as SketchyBar, so it emits changes that are
 useful for keeping a bar in sync: focus changes, native or virtual workspace
-changes, managed window-list changes, window title changes, and display changes.
+changes, managed window-list changes, window title changes, and
+display changes.
 Paneru coalesces duplicate internal events from the same ECS tick and skips
 events whose relevant state has not changed since the last emitted event.
 Consumers should parse each line independently and then call
@@ -287,3 +288,7 @@ does not stop later operations. An empty batch returns an empty list.
 
 The reply reports processing of the batch. Window motion and deferred system
 work can continue after it arrives. Subscribe for changes to the shared layout.
+
+Send `"AwaitLayout"` to wait until layout motion is idle (up to two seconds).
+Paneru replies with `"LayoutWaitComplete"` both when motion settles and when the
+two-second timeout expires.

@@ -5,7 +5,9 @@ use objc2_core_graphics::CGDirectDisplayID;
 use stdext::function_name;
 use tracing::{Level, instrument};
 
-use super::skylight::{CGDisplayCreateUUIDFromDisplayID, CGDisplayGetDisplayIDFromUUID};
+use super::skylight::{
+    CGDisplayCreateUUIDFromDisplayID, CGDisplayGetDisplayIDFromUUID, SLSGetDisplayMenubarHeight,
+};
 use crate::{
     config::Config,
     ecs::DockPosition,
@@ -148,6 +150,16 @@ impl Display {
         self.id
     }
 
+    /// Queries `SkyLight` for the display's current system menu bar height
+    /// (returns `0` when menu bar auto-hide is enabled).
+    pub fn system_menubar_height(id: CGDirectDisplayID) -> i32 {
+        let mut menubar_height: u32 = 0;
+        // SAFETY: `id` is a `CGDirectDisplayID` and `&raw mut menubar_height` is a valid
+        // writable `u32` out-pointer.
+        unsafe { SLSGetDisplayMenubarHeight(id, &raw mut menubar_height) };
+        menubar_height.cast_signed()
+    }
+
     /// Where the Dock sits on this display by the Dock's own frame. A shown
     /// Dock lies inside one display, 10 points from the edge it holds to,
     /// and macOS reserves the space up to 4 points short of its inner edge,
@@ -201,14 +213,30 @@ impl Display {
         self.bounds
     }
 
+    pub fn raw_menubar_height(&self) -> i32 {
+        self.menubar_height
+    }
+
+    pub fn set_menubar_height(&mut self, height: i32) {
+        self.menubar_height = height;
+    }
+
     pub fn menubar_height(&self) -> i32 {
         self.menubar_height_override
             .unwrap_or(self.menubar_height)
             .max(self.notch_height)
     }
 
+    pub fn menubar_height_override(&self) -> Option<i32> {
+        self.menubar_height_override
+    }
+
     pub fn set_menubar_height_override(&mut self, height: Option<i32>) {
         self.menubar_height_override = height;
+    }
+
+    pub fn notch_height(&self) -> i32 {
+        self.notch_height
     }
 
     pub fn set_notch_height(&mut self, height: i32) {
@@ -252,5 +280,28 @@ impl Display {
         viewport.max.y -= pad_bottom;
 
         viewport
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locate_dock_ignores_menubar_height_override() {
+        let mut display = Display::new(1, IRect::new(0, 0, 3008, 1692), 31);
+        display.set_menubar_height_override(Some(0));
+
+        // Visible frame excludes only the 31px OS menu bar -> Dock is hidden,
+        // even though the config overrides menubar_height to 0.
+        let hidden_visible = IRect::new(0, 0, 3008, 1661);
+        assert_eq!(display.locate_dock(&hidden_visible), DockPosition::Hidden);
+
+        // Visible frame excludes both the 31px OS menu bar and a 90px bottom Dock.
+        let bottom_visible = IRect::new(0, 90, 3008, 1661);
+        assert_eq!(
+            display.locate_dock(&bottom_visible),
+            DockPosition::Bottom(90)
+        );
     }
 }

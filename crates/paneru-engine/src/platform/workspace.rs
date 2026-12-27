@@ -97,7 +97,16 @@ define_class!(
 
         #[unsafe(method(didUnlockScreen:))]
         fn screen_unlocked(&self, _: &NSNotification) {
+            info!("screen unlocked");
             crate::manager::set_screen_locked_hint(false);
+            _ = self.ivars().events.send(Event::ScreenUnlocked);
+        }
+
+        #[unsafe(method(didWakeScreens:))]
+        fn screens_woke(&self, _: &NSNotification) {
+            info!("screens woke");
+            crate::manager::invalidate_screen_lock_cache();
+            _ = self.ivars().events.send(Event::ScreenUnlocked);
         }
 
         #[unsafe(method(sessionDidResignActive:))]
@@ -107,7 +116,9 @@ define_class!(
 
         #[unsafe(method(sessionDidBecomeActive:))]
         fn session_became_active(&self, _: &NSNotification) {
+            info!("session became active");
             crate::manager::invalidate_screen_lock_cache();
+            _ = self.ivars().events.send(Event::ScreenUnlocked);
         }
 
         #[unsafe(method(didChangeMenuBarHiding:))]
@@ -251,6 +262,10 @@ impl WorkspaceObserver {
                     "NSWorkspaceDidUnhideApplicationNotification",
                 ),
                 (sel!(didWake:), "NSWorkspaceDidWakeNotification"),
+                (
+                    sel!(didWakeScreens:),
+                    "NSWorkspaceScreensDidWakeNotification",
+                ),
                 (
                     sel!(sessionDidResignActive:),
                     "NSWorkspaceSessionDidResignActiveNotification",

@@ -281,6 +281,9 @@ pub fn detect_tabbed_windows(
         return;
     };
 
+    let mut on_screen: Option<Vec<WinID>> = None;
+    let mut ax_windows: EntityHashMap<Vec<WinID>> = EntityHashMap::default();
+
     for (entity, Position(position), Bounds(bounds), child) in created {
         let Ok((app_entity, app)) = apps.get(child.parent()) else {
             continue;
@@ -301,10 +304,13 @@ pub fn detect_tabbed_windows(
             continue;
         }
 
-        let on_screen = window_manager.windows_on_screen().unwrap_or_default();
-        let ax_window_ids = app.ax_window_ids();
+        let on_screen =
+            on_screen.get_or_insert_with(|| window_manager.windows_on_screen().unwrap_or_default());
+        let ax_window_ids = ax_windows
+            .entry(app_entity)
+            .or_insert_with(|| app.ax_window_ids());
         // A leader the app has stopped showing is the tab this one replaced.
-        let hidden_leader = |leader_id| !app_shows_window(&ax_window_ids, &on_screen, leader_id);
+        let hidden_leader = |leader_id| !app_shows_window(ax_window_ids, on_screen, leader_id);
 
         // Now check whether any of these found windows have the same position?
         let tabbed = same_size

@@ -22,7 +22,7 @@ use crate::ecs::tile_overrides::TileOverrides;
 use crate::ecs::{
     AboveOrdinaryCheck, ActiveDisplayMarker, ActiveWorkspaceMarker, AwaitsTitleMatch, Bounds,
     DockPosition, FloatsWhenRestored, FocusedMarker, Initializing, LaunchWindows, LayoutPosition,
-    OpenedHidden, Position, PreLaunchFrame, RepositionMarker, RestoreWindowState,
+    OpenedHidden, Position, PreLaunchFrame, RepositionMarker, ResizeMarker, RestoreWindowState,
     SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, SpawnWindowTrigger, Unmanaged,
     VerifyWindowSize, WidthRatio, WindowProperties,
 };
@@ -50,7 +50,12 @@ type WindowDefaultsQueries<'w, 's> = ParamSet<
     's,
     (
         AddedWindowDefaults<'static, 'static>,
-        Query<'static, 'static, &'static Bounds, With<FocusedMarker>>,
+        Query<
+            'static,
+            'static,
+            (&'static Bounds, Option<&'static ResizeMarker>),
+            With<FocusedMarker>,
+        >,
     ),
 >;
 
@@ -59,6 +64,21 @@ pub(in crate::ecs) struct SpawnResources<'w> {
     launch_windows: Option<Res<'w, LaunchWindows>>,
     initializing: Option<Res<'w, Initializing>>,
     restore: Option<Res<'w, crate::ecs::restore::SessionRestore>>,
+}
+
+fn log_spawned_window(window_id: WinID, window: &Window) {
+    if tracing::enabled!(Level::DEBUG) {
+        let title = window.title().unwrap_or_default();
+        let role = window.role().unwrap_or_default();
+        let subrole = window.subrole().unwrap_or_default();
+        let element = window
+            .element()
+            .map(|element| format!("{element}"))
+            .unwrap_or_default();
+        debug!(
+            "created {window_id} title: {title} role: {role} subrole: {subrole} element: {element}",
+        );
+    }
 }
 
 /// Handles the event when a new window is created. It adds the window to the manager and sets focus.
@@ -102,18 +122,7 @@ pub(in crate::ecs) fn spawn_window_trigger(
             continue;
         };
 
-        if tracing::enabled!(Level::DEBUG) {
-            let title = window.title().unwrap_or_default();
-            let role = window.role().unwrap_or_default();
-            let subrole = window.subrole().unwrap_or_default();
-            let element = window
-                .element()
-                .map(|element| format!("{element}"))
-                .unwrap_or_default();
-            debug!(
-                "created {window_id} title: {title} role: {role} subrole: {subrole} element: {element}",
-            );
-        }
+        log_spawned_window(window_id, &window);
 
         if app.observe_window(&window).is_err() {
             warn!("Error observing window {window_id}.");
@@ -191,7 +200,12 @@ pub(in crate::ecs) fn spawn_window_trigger(
         }));
     }
 
-    if resources.initializing.is_none() && resources.restore.is_some() {
+    if resources.initializing.is_none()
+        && resources
+            .restore
+            .as_deref()
+            .is_some_and(crate::ecs::restore::SessionRestore::has_pending_windows)
+    {
         commands.trigger(RestoreWindowState);
     }
 }
@@ -206,11 +220,12 @@ pub(in crate::ecs) fn apply_window_defaults(
     mut commands: Commands,
 ) {
     let tiling_width = f64::from(active_display.actual_bounds(&config).width());
-    let focused_ratio = windows
-        .p1()
-        .single()
-        .ok()
-        .map(|bounds| f64::from(bounds.0.x) / tiling_width);
+    let focused_ratio = (tiling_width > 0.0).then_some(()).and_then(|()| {
+        let focused = windows.p1();
+        let (bounds, resize) = focused.single().ok()?;
+        let width = resize.map_or(bounds.0.x, |marker| marker.0.x);
+        Some(f64::from(width) / tiling_width)
+    });
     for (entity, ref mut window, mut position, mut bounds, mut width_ratio, child) in windows.p0() {
         let Ok((_, app)) = apps.get(child.parent()) else {
             continue;
@@ -242,13 +257,12 @@ pub(in crate::ecs) fn apply_window_defaults(
         window.set_padding(WindowPadding::Vertical(vpadding));
         window.set_padding(WindowPadding::Horizontal(hpadding));
         let display_width = f64::from(active_display.bounds().width());
-        if let Ok(frame) = window.update_frame() {
-            position.0 = frame.min;
-            bounds.bypass_change_detection().0 = frame.size();
-            width_ratio.0 = f64::from(frame.width()) / display_width;
-        }
+        let frame = window.frame();
+        position.0 = frame.min;
+        bounds.bypass_change_detection().0 = frame.size();
+        width_ratio.0 = f64::from(frame.width()) / display_width;
 
-        // Apply configured width AFTER update_frame so it isn't overwritten.
+        // Apply configured width AFTER set_padding so it isn't overwritten.
         // A rule's width is a share of the tiling area, as the preset widths
         // are, while WidthRatio and commit_window_frame keep the display's raw
         // bounds. (miri#464)
@@ -256,22 +270,24 @@ pub(in crate::ecs) fn apply_window_defaults(
         // window on an inactive display stays put.
         if let Some(width) = properties.width_ratio(focused_ratio) {
             let new_width = round_px(tiling_width * width);
-            let height = window.frame().height();
-            window.resize(Size::new(new_width, height));
-            // Re-read the actual OS size: the app may enforce a minimum width
-            // that differs from our request.
-            if let Ok(frame) = window.update_frame() {
-                position.0 = frame.min;
-                bounds.bypass_change_detection().0 = frame.size();
-                width_ratio.0 = f64::from(frame.width()) / display_width;
-            } else {
-                // The app has not taken the resize yet: keep the requested
-                // width, and check the size it takes once the write lands.
-                bounds.bypass_change_detection().0 = Size::new(new_width, height);
-                width_ratio.0 = f64::from(new_width) / display_width;
-                commands
-                    .entity(entity)
-                    .try_insert(VerifyWindowSize::default());
+            if new_width > 0 {
+                let height = window.frame().height();
+                window.resize(Size::new(new_width, height));
+                // Re-read the actual OS size: the app may enforce a minimum width
+                // that differs from our request.
+                if let Ok(frame) = window.update_frame() {
+                    position.0 = frame.min;
+                    bounds.bypass_change_detection().0 = frame.size();
+                    width_ratio.0 = f64::from(frame.width()) / display_width;
+                } else {
+                    // The app has not taken the resize yet: keep the requested
+                    // width, and check the size it takes once the write lands.
+                    bounds.bypass_change_detection().0 = Size::new(new_width, height);
+                    width_ratio.0 = f64::from(new_width) / display_width;
+                    commands
+                        .entity(entity)
+                        .try_insert(VerifyWindowSize::default());
+                }
             }
         }
     }
@@ -953,6 +969,7 @@ pub(in crate::ecs) fn apply_window_positions(
         }
 
         if crate::ecs::restore::matches_startup_restore_state(
+            entity,
             window,
             app,
             env.restore.as_deref(),

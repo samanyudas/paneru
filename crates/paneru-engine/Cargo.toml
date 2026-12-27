@@ -51,7 +51,7 @@ mlua = { version = "0.12", default-features = false, optional = true, features =
   "async",
 ] }
 mockall = "0.15"
-notify = { version = "8.2", features = ["macos_fsevent"] }
+notify = { version = "9.0", features = ["macos_fsevent"] }
 num_enum = "0.7"
 objc2 = { version = "0.6", features = ["catch-all", "exception"] }
 objc2-app-kit = { version = "0.3", features = [

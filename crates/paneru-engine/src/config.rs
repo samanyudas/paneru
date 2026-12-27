@@ -208,7 +208,7 @@ impl Config {
         config
             .bindings
             .values()
-            .flat_map(|binds| binds.all())
+            .flat_map(schema::OneOrMore::all)
             .find_map(|bind| {
                 (bind.code == keycode && bind.modifiers.matches(mask))
                     .then_some(bind.command.clone())

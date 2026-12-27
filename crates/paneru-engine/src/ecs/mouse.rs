@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 use tracing::{debug, trace};
 
 use super::{
-    DragReleasedOutsideMarker, FrontSwitchQuestion, MouseHeldMarker, Timeout, WindowFocusQuestion,
+    DragReleasedOutsideMarker, FrontSwitchQuestion, MouseHeldMarker, Timeout, Unmanaged,
+    WindowFocusQuestion,
 };
 use crate::config::Config;
 use crate::ecs::drag::DragState;
-use crate::ecs::focus::PendingFocusLayout;
+use crate::ecs::focus::{PendingFocusLayout, PromoteFloatingLayer};
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::params::{GlobalState, WindowCtx, Windows};
 use crate::ecs::{
@@ -324,6 +325,15 @@ fn mouse_down_trigger(
         else {
             continue;
         };
+
+        // Clicking a floating window raises it in macOS even if FFM already
+        // focused it without raising, so mark the floating layer in front.
+        if matches!(
+            ctx.windows.get_managed(entity),
+            Some((_, _, Some(Unmanaged::Floating)))
+        ) {
+            ctx.commands.trigger(PromoteFloatingLayer(None));
+        }
 
         // Stop the scroll of the clicked window's strip, which the mouse-up
         // reshuffle then places. A strip settling on another display keeps

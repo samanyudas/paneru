@@ -234,27 +234,6 @@ fn toggle_focused_window_managed(env: &mut ManageWindowEnv, commands: &mut Comma
             entity_commands.try_insert(Unmanaged::Floating);
         }
     }
-
-    // Going floating -> managed only flips the component. Nothing else in
-    // the pipeline reinserts the window into a strip, so if it had been
-    // stripped of membership (spawn-floating path in window_unmanaged_trigger
-    // strip.removes; orphan rescue in find_orphaned_workspaces despawns the
-    // strip) the toggle is invisible — the window stays where it floated
-    // and the user thinks the keybind is broken. Append to the active
-    // strip and reshuffle so the layout pipeline tiles it.
-    if was_unmanaged
-        && !env
-            .workspaces
-            .iter()
-            .any(|(strip, _, _, _)| strip.contains(entity))
-        && let Some(mut strip) = env
-            .workspaces
-            .iter_mut()
-            .find_map(|(strip, active, _, _)| active.then_some(strip))
-    {
-        strip.append(entity);
-        commands.reshuffle_around(entity);
-    }
 }
 
 /// Copies a `[windows]` configuration rule for the focused window to the

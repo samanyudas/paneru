@@ -8,7 +8,7 @@ use bevy::ecs::message::MessageReader;
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Added, Changed, Has, With, Without};
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
-use bevy::ecs::schedule::common_conditions::{not, resource_exists};
+use bevy::ecs::schedule::common_conditions::{not, on_message, resource_exists};
 use bevy::ecs::system::{
     Commands, Local, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
 };
@@ -136,7 +136,9 @@ impl Plugin for WorkspaceEventsPlugin {
 
         app.add_systems(
             PreUpdate,
-            refuse_virtual_workspace_commands.in_set(super::PreUpdateSet::Dispatch),
+            refuse_virtual_workspace_commands
+                .run_if(on_message::<Event>)
+                .in_set(super::PreUpdateSet::Dispatch),
         );
         app.add_systems(
             PreUpdate,
@@ -154,9 +156,8 @@ impl Plugin for WorkspaceEventsPlugin {
                     .run_if(reap_workspaces)
                     .run_if(not(resource_exists::<Initializing>))
                     .run_if(not(resource_exists::<super::restore::SessionRestore>)),
-                workspace_change_handler,
-                workspace_created_handler
-                    .run_if(bevy::ecs::schedule::common_conditions::on_message::<Event>),
+                workspace_change_handler.run_if(on_message::<Event>),
+                workspace_created_handler.run_if(on_message::<Event>),
             )
                 .in_set(super::UpdateSet::Events),
         );
@@ -168,7 +169,7 @@ impl Plugin for WorkspaceEventsPlugin {
             PostUpdate,
             (
                 workspace_destroyed_handler
-                    .run_if(bevy::ecs::schedule::common_conditions::on_message::<Event>)
+                    .run_if(on_message::<Event>)
                     .in_set(super::PostUpdateSet::Bookkeeping),
                 flash_workspace_on_activation
                     .in_set(super::PostUpdateSet::Ui)
@@ -823,9 +824,15 @@ fn find_fullscreen_return_strip(
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn workspace_created_handler(
     mut messages: MessageReader<Event>,
-    displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
+    displays: Query<(
+        &Display,
+        Entity,
+        Option<&DockPosition>,
+        Has<ActiveDisplayMarker>,
+    )>,
     workspaces: Query<&LayoutStrip>,
     window_manager: Res<WindowManager>,
+    config: Res<Config>,
     mut display_homes: ResMut<crate::ecs::display_homes::DisplayHomes>,
     mut commands: Commands,
 ) {
@@ -847,15 +854,15 @@ fn workspace_created_handler(
             .find(|(_, spaces)| spaces.contains(space_id))
             .map(|(d, _)| d.id());
         let owner = target_display_id
-            .and_then(|id| displays.iter().find(|(d, _, _)| d.id() == id))
-            .or_else(|| displays.iter().find(|(_, _, active)| *active));
-        let Some((target_disp, display_entity, _)) = owner else {
+            .and_then(|id| displays.iter().find(|(d, _, _, _)| d.id() == id))
+            .or_else(|| displays.iter().find(|(_, _, _, active)| *active));
+        let Some((target_disp, display_entity, dock, _)) = owner else {
             continue;
         };
         let disp_id = target_disp.id();
         debug!("Workspace create {space_id} on display {disp_id}");
         let strip = LayoutStrip::new(*space_id, 0);
-        let origin = target_disp.bounds().min;
+        let origin = target_disp.actual_display_bounds(dock, &config).min;
         commands.spawn_layout_strip(strip, origin, display_entity, false);
     }
 }
@@ -1085,25 +1092,25 @@ pub(crate) fn cleanup_unordered_windows(
     }
 }
 
-/// Removes previuos `ActiveWorkspaceMarker`'s when a new one is inserted.
+/// Removes previous `ActiveWorkspaceMarker`s when a new one is inserted.
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn cleanup_active_workspace_marker(
     trigger: On<Add<ActiveWorkspaceMarker>>,
-    workspaces: Query<(Entity, Has<ActiveWorkspaceMarker>), With<LayoutStrip>>,
+    workspaces: Query<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>,
     mut commands: Commands,
 ) {
-    workspaces.iter().for_each(|(entity, marker)| {
-        if entity == trigger.entity
+    if let Ok(mut entity_commands) = commands.get_entity(trigger.entity) {
+        // Mark the currently selected VW with selected marker. This also removes the previously
+        // selected markers from other VWs on the same workspace.
+        entity_commands.try_insert(SelectedVirtualMarker);
+    }
+    for entity in &workspaces {
+        if entity != trigger.entity
             && let Ok(mut entity_commands) = commands.get_entity(entity)
         {
-            // Mark the currently selected VW with selected marker. This also removes the previously
-            // selected markers from other VW's on the same workspace.
-            entity_commands.try_insert(SelectedVirtualMarker);
-        } else if marker && let Ok(mut entity_commands) = commands.get_entity(entity) {
-            // Remove the active marker from any other workspace.
             entity_commands.try_remove::<ActiveWorkspaceMarker>();
         }
-    });
+    }
 }
 
 fn flash_workspace_on_activation(
@@ -1162,30 +1169,28 @@ fn flash_workspace_on_activation(
     }
 }
 
-/// Removes previuos `SelectedVirtualMarker`'s when a new one is inserted.
+/// Removes previous `SelectedVirtualMarker`s on the same workspace when a new
+/// one is inserted.
 #[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
 fn cleanup_selected_space_marker(
     trigger: On<Add<SelectedVirtualMarker>>,
-    workspaces: Query<(Entity, &LayoutStrip, Has<SelectedVirtualMarker>)>,
+    workspaces: Query<(Entity, &LayoutStrip), With<SelectedVirtualMarker>>,
     mut commands: Commands,
 ) {
-    let Ok(workspace_id) = workspaces
-        .get(trigger.entity)
-        .map(|(_, strip, _)| strip.id())
-    else {
+    let Ok((_, strip)) = workspaces.get(trigger.entity) else {
         return;
     };
+    let workspace_id = strip.id();
 
     // Remove the marker from other strips on the same workspace.
-    workspaces.iter().for_each(|(entity, strip, marker)| {
-        if marker
-            && entity != trigger.entity
+    for (entity, strip) in &workspaces {
+        if entity != trigger.entity
             && strip.id() == workspace_id
             && let Ok(mut entity_commands) = commands.get_entity(entity)
         {
             entity_commands.try_remove::<SelectedVirtualMarker>();
         }
-    });
+    }
 }
 
 /// Each native Space has one strip, so the virtual workspace commands do

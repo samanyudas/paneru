@@ -347,6 +347,7 @@ struct MockStateInner {
     /// below, the lowest ID on top, so overlapping windows resolve the same
     /// way on every run.
     raised: Vec<WinID>,
+    focused_without_raise: Vec<(WinID, WinID)>,
     event_queue: VecDeque<Event>,
     /// Windows that are gone but which the app's AX window list still reports,
     /// modelling the lag real apps show right after a window closes.
@@ -356,6 +357,7 @@ struct MockStateInner {
     /// still waking up that answers the next read as an invalid element.
     unanswered_role_reads: HashMap<WinID, u32>,
     dock_frame: Option<crate::manager::DockFrame>,
+    display_menubar_heights: HashMap<u32, i32>,
     /// Windows the app keeps out of its accessibility window list while the
     /// window server still reports them on screen: a background native tab.
     background_tabs: HashSet<WinID>,
@@ -793,11 +795,13 @@ impl MockState {
             posted_presses: Vec::new(),
             cancelled_presses: Vec::new(),
             raised: Vec::new(),
+            focused_without_raise: Vec::new(),
             event_queue: VecDeque::new(),
             stale_window_ids: HashMap::new(),
             unordered_windows: HashSet::new(),
             unanswered_role_reads: HashMap::new(),
             dock_frame: None,
+            display_menubar_heights: HashMap::new(),
             background_tabs: HashSet::new(),
             held_deminimize: HashSet::new(),
             raise_count: 0,
@@ -831,6 +835,12 @@ impl MockState {
     /// The windows raised since this was last called, in the order they were.
     pub fn take_raised(&self) -> Vec<WinID> {
         std::mem::take(&mut self.inner.force_write().raised)
+    }
+
+    /// `(target, currently_focused)` pairs passed to `focus_without_raise`
+    /// since this was last called, in order.
+    pub fn take_focused_without_raise(&self) -> Vec<(WinID, WinID)> {
+        std::mem::take(&mut self.inner.force_write().focused_without_raise)
     }
 
     pub fn set_window_unordered(&self, window_id: WinID, unordered: bool) {
@@ -1451,6 +1461,15 @@ impl MockState {
     /// Shows the Dock as `frame`, without telling the engine.
     pub fn os_set_dock_frame(&self, frame: Option<crate::manager::DockFrame>) {
         self.inner.force_write().dock_frame = frame;
+    }
+
+    /// Sets the live system menu bar height reported for `display_id`, without
+    /// telling the engine.
+    pub fn os_set_display_menubar_height(&self, display_id: u32, height: i32) {
+        self.inner
+            .force_write()
+            .display_menubar_heights
+            .insert(display_id, height);
     }
 
     /// Leaves the next `reads` role reads of a window unanswered.
@@ -2249,7 +2268,11 @@ impl MockState {
         // window that had actually been focused.
         let s = self.clone();
         mw.expect_focus_without_raise()
-            .returning(move |_psn, _focused, _focused_psn| {
+            .returning(move |_psn, focused, _focused_psn| {
+                s.inner
+                    .force_write()
+                    .focused_without_raise
+                    .push((id, focused.id()));
                 s.set_focused_window(id);
             });
         let s = self.clone();
@@ -2502,6 +2525,15 @@ impl MockState {
         let s = self.clone();
         wm.expect_dock_frame()
             .returning(move || s.inner.force_read().dock_frame);
+
+        let s = self.clone();
+        wm.expect_display_menubar_height().returning(move |id| {
+            s.inner
+                .force_read()
+                .display_menubar_heights
+                .get(&id)
+                .copied()
+        });
 
         let s = self.clone();
         wm.expect_active_display_id()

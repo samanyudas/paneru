@@ -5745,3 +5745,85 @@ fn test_float_ignores_window_before_its_app_reports_new_focus() {
         })
         .run(commands);
 }
+
+/// A resize keeps the window's center. Pressed while Center is still sliding
+/// the strip, it must keep the center the window is sliding to, so the result
+/// matches a resize pressed after the strip settles. (#28 / 17d73444)
+#[test]
+fn test_resize_during_center_animation_keeps_the_centered_position() {
+    for center_duration in [Duration::from_secs(3), Duration::from_millis(40)] {
+        let config: Config = (
+            MainOptions {
+                preset_column_widths: vec![0.25, 0.5, 0.75],
+                animation_speed: Some(8.0),
+                ..Default::default()
+            },
+            vec![],
+        )
+            .into();
+        let mut harness = TestHarness::new().with_config(config).with_windows(3);
+        harness.run(vec![
+            Event::MenuOpened { window_id: 0 },
+            Event::Command {
+                command: Command::Window(Operation::Focus(Direction::First)),
+            },
+        ]);
+        harness.world().write_message(Event::Command {
+            command: Command::Window(Operation::Center),
+        });
+        harness.advance(center_duration);
+        harness.world().write_message(Event::Command {
+            command: Command::Window(Operation::Resize(ResizeDirection::Grow)),
+        });
+        harness.advance(Duration::from_secs(3));
+
+        let frame = harness.mock_state.create_window(0).frame();
+        assert_eq!(
+            (frame.min.x, frame.max.x),
+            (256, 768),
+            "resize {center_duration:?} into the Center animation"
+        );
+    }
+}
+
+/// Spawning with `complement_focused` while the focused window has an in-flight
+/// `ResizeMarker` complements its target width rather than its mid-animation frame.
+#[test]
+fn complement_focused_uses_in_flight_resize_target() {
+    use crate::ecs::ResizeMarker;
+
+    let mut params = WindowParams::new(".*", None);
+    params.width = Some(InitialWindowWidth::Mode(
+        InitialWindowWidthMode::ComplementFocused,
+    ));
+    let options = MainOptions {
+        padding_left: Some(25),
+        padding_right: Some(25),
+        ..MainOptions::default()
+    };
+    let config: Config = (options, vec![params]).into();
+    let target_width = 600;
+
+    TestHarness::new()
+        .with_windows(1)
+        .with_focused_window(0)
+        .on_iteration(0, move |world, state| {
+            world.insert_resource(config.clone());
+            let focused = find_window_entity(0, world);
+            world
+                .entity_mut(focused)
+                .insert(ResizeMarker(crate::manager::Size::new(target_width, 748)));
+            let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+            let window = state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
+            world.trigger(SpawnWindowTrigger(vec![window]));
+        })
+        .on_iteration(1, move |world, _state| {
+            assert_window_size!(world, 1, TEST_DISPLAY_WIDTH - 50 - target_width, 748);
+        })
+        .run(vec![
+            Event::MenuOpened { window_id: 0 },
+            Event::Command {
+                command: Command::PrintState,
+            },
+        ]);
+}

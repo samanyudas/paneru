@@ -1556,7 +1556,7 @@ impl<S: FocusSink> FocusDispatcher<S> {
         currently_focused_id: WinID,
         focused_psn: ProcessSerialNumber,
     ) {
-        if focused_psn != psn {
+        if focused_psn != psn || currently_focused_id == window_id {
             self.focus_immediate(psn, window_id);
             return;
         }

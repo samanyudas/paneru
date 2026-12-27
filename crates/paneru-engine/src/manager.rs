@@ -49,11 +49,11 @@ pub use process::{Process, ProcessApi};
 use skylight::{
     SLSCopyActiveMenuBarDisplayIdentifier, SLSCopyManagedDisplaySpaces,
     SLSCopyWindowsWithOptionsAndTags, SLSFindWindowAndOwner, SLSGetConnectionIDForPSN,
-    SLSGetCurrentCursorLocation, SLSGetDisplayMenubarHeight, SLSGetSpaceManagementMode,
-    SLSMainConnectionID, SLSManagedDisplayGetCurrentSpace, SLSNewConnection, SLSSpaceGetType,
-    SLSWindowIsOrderedIn, SLSWindowIteratorAdvance, SLSWindowIteratorGetAttributes,
-    SLSWindowIteratorGetBounds, SLSWindowIteratorGetParentID, SLSWindowIteratorGetTags,
-    SLSWindowIteratorGetWindowID, SLSWindowQueryResultCopyWindows, SLSWindowQueryWindows,
+    SLSGetCurrentCursorLocation, SLSGetSpaceManagementMode, SLSMainConnectionID,
+    SLSManagedDisplayGetCurrentSpace, SLSNewConnection, SLSSpaceGetType, SLSWindowIsOrderedIn,
+    SLSWindowIteratorAdvance, SLSWindowIteratorGetAttributes, SLSWindowIteratorGetBounds,
+    SLSWindowIteratorGetParentID, SLSWindowIteratorGetTags, SLSWindowIteratorGetWindowID,
+    SLSWindowQueryResultCopyWindows, SLSWindowQueryWindows,
 };
 pub use window_writer::Answer;
 pub(crate) use windows::forget_enhanced_ui_state;
@@ -183,6 +183,9 @@ pub trait WindowManagerApi: Send + Sync {
     /// The Dock as the Dock itself shows it, or `None` when it cannot be read,
     /// as while the screen is locked.
     fn dock_frame(&self) -> Option<DockFrame>;
+    /// The system menu bar height for `display_id` (`0` when auto-hidden), or
+    /// `None` when the backend does not supply live updates.
+    fn display_menubar_height(&self, display_id: CGDirectDisplayID) -> Option<i32>;
     fn quit(&self) -> Result<()>;
     fn setup_config_watcher(&self, path: &Path) -> Result<Box<dyn Watcher>>;
     /// Returns the current cursor position in absolute CG coordinates.
@@ -510,16 +513,13 @@ impl WindowManagerApi for WindowManagerOS {
             .filter_map(|(id, uuid_str, _)| {
                 let workspaces = spaces_by_display.remove(&id)?;
                 let bounds = CGDisplayBounds(id);
-                let mut menubar_height: u32 = 0;
-                // SAFETY: `id` is an active `CGDirectDisplayID` and `&raw mut menubar_height` is a
-                // valid writable `u32` out-pointer.
-                unsafe { SLSGetDisplayMenubarHeight(id, &raw mut menubar_height) };
+                let menubar_height = Display::system_menubar_height(id);
                 debug!("menubar height: {menubar_height}");
                 let uuid = (!uuid_str.is_empty()).then(|| {
                     fresh_uuids.insert(id, uuid_str.clone());
                     uuid_str
                 });
-                let display = Display::new(id, irect_from(bounds), menubar_height.cast_signed())
+                let display = Display::new(id, irect_from(bounds), menubar_height)
                     .with_uuid(uuid)
                     .with_builtin(CGDisplayIsBuiltin(id))
                     .with_backing_scale(display_backing_scale(id));
@@ -723,6 +723,10 @@ impl WindowManagerApi for WindowManagerOS {
             .and_then(DockFrame::shown)
     }
 
+    fn display_menubar_height(&self, display_id: CGDirectDisplayID) -> Option<i32> {
+        Some(Display::system_menubar_height(display_id))
+    }
+
     fn quit(&self) -> Result<()> {
         self.event_sender.send(Event::Exit)
     }
@@ -752,7 +756,7 @@ impl WindowManagerApi for WindowManagerOS {
         let symlink = symlink_target(path);
 
         let mut watcher = if let Some(symlink) = symlink {
-            let setup = setup.with_follow_symlinks(true);
+            let setup = setup.with_follow_symlinks(true).with_compare_contents(true);
             let mut watcher = notify::PollWatcher::new(config_handler, setup)?;
             debug!("watching symlink target {} for changes.", symlink.display());
             watcher.watch(&symlink, RecursiveMode::NonRecursive)?;

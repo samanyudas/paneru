@@ -302,6 +302,7 @@ fn apply_column_width_resize(
 pub(super) struct ResizeRunEnv<'w, 's> {
     engine_work: WidthWork<'w, 's>,
     runs: Query<'w, 's, &'static WidthRun>,
+    strips: StripPositions<'w, 's>,
     interrupted: Res<'w, WidthBatchInterrupted>,
     time: Res<'w, Time>,
     layout_ops_processed: MessageWriter<'w, crate::ecs::layout_ops::LayoutOpsProcessed>,
@@ -358,9 +359,26 @@ pub(super) fn resize_window(
     let Some(frame) = window_ctx.windows.frame(entity) else {
         return;
     };
-    let frame = restored.map_or(frame, |restored| {
-        IRect::from_corners(frame.min, frame.min + restored.size)
-    });
+    // A resize during a strip animation (such as Center) keeps the center the
+    // window is sliding to; a resize replacing one still running keeps the
+    // center on screen because the width is also still changing.
+    let settled_origin = if restored.is_some() || window_ctx.windows.is_resizing(entity) {
+        frame.min
+    } else if let Ok((_, Some(strip_dest))) =
+        run_env.strips.get(active_display.active_strip_entity())
+        && let Some(slot) = window_ctx.windows.layout_position(entity)
+    {
+        strip_dest.0 + slot.0
+    } else {
+        window_ctx
+            .windows
+            .moving_frame(entity)
+            .map_or(frame.min, |moving| moving.min)
+    };
+    let frame = restored.map_or_else(
+        || IRect::from_corners(settled_origin, settled_origin + frame.size()),
+        |restored| IRect::from_corners(frame.min, frame.min + restored.size),
+    );
     let viewport = active_display.actual_bounds(&window_ctx.config);
     // Pending resizes count, so a quick second press moves on to the next preset.
     let width = if restored.is_some() {

@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::time::Duration;
 
 use bevy::app::{App, Plugin, Update};
-use bevy::ecs::change_detection::DetectChangesMut;
+use bevy::ecs::change_detection::{DetectChanges, DetectChangesMut, Ref};
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
@@ -124,7 +124,7 @@ pub(crate) struct RemovableStrip {
 /// removing a column left of focus.
 pub(crate) type RemovableStrips<'w, 's> = Query<'w, 's, RemovableStrip, Without<Window>>;
 
-type ReshuffleRequests<'w, 's> = Query<
+type ReshuffleRequests<'w, 's> = Populated<
     'w,
     's,
     (
@@ -133,6 +133,7 @@ type ReshuffleRequests<'w, 's> = Query<
         Has<RefitAfterRemoval>,
         Option<&'static PlaceAfterArrival>,
         Option<&'static WidthRun>,
+        Option<Ref<'static, ResizeMarker>>,
     ),
     With<ReshuffleAroundMarker>,
 >;
@@ -1126,16 +1127,13 @@ pub(super) fn relayout_on_stack_layout_change(
 /// Lays a display's strips out again when its usable area changed, such as
 /// when its Dock moved.
 pub(super) fn relayout_on_viewport_move(
-    moved: Query<(Entity, &ViewportMoved)>,
+    moved: Populated<(Entity, &ViewportMoved)>,
     config: Res<Config>,
     mut strips: ViewportStrips,
     displays: DisplayViewports,
     sizing: ColumnSizing,
     mut commands: Commands,
 ) {
-    if moved.is_empty() {
-        return;
-    }
     let shift = |display| moved.get(display).ok().map(|(_, moved)| moved.0);
     follow_viewport(
         &mut strips,
@@ -1318,6 +1316,7 @@ struct ReshuffleInput<'a> {
     refit: bool,
     arrival: Option<&'a PlaceAfterArrival>,
     width_run: Option<&'a WidthRun>,
+    resize_replaced: bool,
 }
 
 fn compute_reshuffled_origin(
@@ -1348,7 +1347,16 @@ fn compute_reshuffled_origin(
         && input.arrival.is_none()
         && let Some(current_frame) = windows.frame(input.entity)
     {
-        desired_min.x = IRect::from_center_size(current_frame.center(), size).min.x;
+        // A resize during a strip animation keeps the center where the window
+        // is sliding to; a resize replacing one still running keeps the
+        // center on screen because the width is also still changing.
+        let anchor_origin = if input.resize_replaced {
+            current_frame.min
+        } else {
+            input.frame.min
+        };
+        let anchor_frame = IRect::from_corners(anchor_origin, anchor_origin + current_frame.size());
+        desired_min.x = IRect::from_center_size(anchor_frame.center(), size).min.x;
     }
     let clamped_min = clamp_origin_to_viewport(desired_min, size, display_bounds);
     let mut strip_position = (clamped_min - input.slot).with_y(display_bounds.min.y);
@@ -1414,7 +1422,7 @@ pub(in crate::ecs) fn reshuffle_layout_strip(
     config: Res<Config>,
     mut commands: Commands,
 ) {
-    for (entity, slot, refit, arrival, width_run) in markers {
+    for (entity, slot, refit, arrival, width_run, resize_marker) in markers {
         if let Ok(mut cmd) = commands.get_entity(entity) {
             cmd.try_remove::<(ReshuffleAroundMarker, RefitAfterRemoval, PlaceAfterArrival)>();
         }
@@ -1482,6 +1490,9 @@ pub(in crate::ecs) fn reshuffle_layout_strip(
             refit,
             arrival,
             width_run,
+            resize_replaced: resize_marker
+                .as_ref()
+                .is_some_and(|marker| marker.added() != marker.last_changed()),
         };
         if let Some(strip_position) =
             compute_reshuffled_origin(&input, &ctx, content, &windows, &config)
@@ -1532,7 +1543,7 @@ type StripPositionParam<'w, 's> = ParamSet<
 
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(crate) fn ensure_visible_in_strip(
-    mut markers: Query<(
+    mut markers: Populated<(
         Entity,
         &LayoutPosition,
         &EnsureVisibleMarker,

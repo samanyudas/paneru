@@ -562,6 +562,10 @@ fn a_config_file_reloads_once_however_a_program_saves_it() {
         ("hard-link", vec![removed, created]),
         ("symlink-target", vec![metadata(MetadataKind::WriteTime)]),
         ("symlink-target-back", vec![Create(CreateKind::Any)]),
+        (
+            "poll-watcher-v9",
+            vec![Modify(ModifyKind::Data(DataChange::Any))],
+        ),
     ] {
         assert_eq!(reloaded(name, true, &kinds), 1, "{name}");
     }
