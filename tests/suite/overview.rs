@@ -40,6 +40,7 @@ struct Screen {
     photos: Vec<WinID>,
     live: Vec<WinID>,
     cleared: usize,
+    keyboard: usize,
 }
 
 type Log = Rc<RefCell<Screen>>;
@@ -53,6 +54,10 @@ impl OverviewScreen for RecordingScreen {
 
     fn reduces_motion(&self) -> bool {
         self.0.borrow().reduced
+    }
+
+    fn take_keyboard(&mut self) {
+        self.0.borrow_mut().keyboard += 1;
     }
 
     fn show(&mut self, scene: &Scene, motion: Motion) {
@@ -141,6 +146,30 @@ fn two_displays() -> (TestHarness, Log) {
             .with_workspace_window(10, EXT_WORKSPACE_ID, |_| {})
             .with_workspace_window(11, EXT_WORKSPACE_ID, |_| {}),
     )
+}
+
+const OTHER_DESKTOP: WorkspaceId = 77;
+
+/// As [`harness`] with three windows, on a display with another desktop that
+/// has windows 10 and 11.
+fn two_desktops() -> (TestHarness, Log) {
+    let bounds = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    let mut harness = TestHarness::new().with_windows(3);
+    let desktops = vec![TEST_WORKSPACE_ID, OTHER_DESKTOP];
+    let state = &mut harness.mock_state;
+    state.add_display(TEST_DISPLAY_ID, bounds, desktops);
+    install(
+        harness
+            .with_workspace_window(10, OTHER_DESKTOP, |_| {})
+            .with_workspace_window(11, OTHER_DESKTOP, |_| {}),
+    )
+}
+
+/// Swipes to desktop `space`, before macOS tells of it.
+fn go_to(harness: &mut TestHarness, space: WorkspaceId) {
+    let state = &harness.mock_state;
+    state.activate_workspace(TEST_DISPLAY_ID, space, false);
+    harness.advance(ONE_FRAME);
 }
 
 fn is_open(harness: &mut TestHarness) -> bool {
@@ -648,13 +677,80 @@ fn a_new_title_shows_on_the_card() {
     assert_eq!(card(&shown(&log), 1).title, "Renamed");
 }
 
+/// The overview stays open when its display goes to another desktop, and
+/// shows the windows there. macOS may focus one of them a little later.
+#[test]
+fn it_shows_the_windows_of_another_desktop() {
+    let (mut harness, log) = two_desktops();
+    harness.run(vec![overview()]);
+    let strip = cards(&shown(&log))[0].1.clone();
+    assert_eq!(sorted(strip.clone()), [0, 1, 2]);
+
+    go_to(&mut harness, OTHER_DESKTOP);
+    assert!(is_open(&mut harness));
+    let there = cards(&shown(&log))[0].1.clone();
+    assert_eq!(sorted(there.clone()), [10, 11]);
+    assert_eq!(selected(&mut harness), Some(there[0]));
+
+    harness.run(vec![Event::SpaceChanged]);
+    assert_eq!(cards(&shown(&log))[0].1, there);
+    harness.run(vec![focus(Direction::Last), Event::Overview(Input::Pick)]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_focused!(harness.world(), there[1]);
+
+    harness.run(vec![overview()]);
+    go_to(&mut harness, TEST_WORKSPACE_ID);
+    assert_eq!(cards(&shown(&log))[0].1, strip);
+    let back = selected(&mut harness);
+    assert!(back.is_some_and(|window| strip.contains(&window)));
+}
+
+/// It closes on a desktop with no windows, after it gave them time to come.
+#[test]
+fn it_closes_on_an_empty_desktop() {
+    let (mut harness, log) = harness("", 3);
+    let bounds = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    let desktops = vec![TEST_WORKSPACE_ID, OTHER_DESKTOP];
+    let state = &mut harness.mock_state;
+    state.add_display(TEST_DISPLAY_ID, bounds, desktops);
+    harness.run(vec![overview()]);
+    let before = shown(&log);
+
+    go_to(&mut harness, OTHER_DESKTOP);
+    assert!(is_open(&mut harness));
+    assert_eq!(shown(&log), before);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+}
+
+/// Another app that takes the keyboard closes the overview, unless macOS gave
+/// it the keyboard because of a change of desktop.
+#[test]
+fn it_keeps_the_keyboard_only_over_a_change_of_desktop() {
+    let (mut harness, log) = two_desktops();
+    harness.run(vec![overview()]);
+    harness
+        .world()
+        .write_message(Event::Overview(Input::LostKeyboard));
+    harness.advance(ONE_FRAME);
+    go_to(&mut harness, OTHER_DESKTOP);
+    assert_eq!(log.borrow().keyboard, 1);
+    harness.advance(SETTLE);
+    assert!(is_open(&mut harness));
+
+    harness.run(vec![Event::Overview(Input::LostKeyboard)]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_eq!(log.borrow().keyboard, 1);
+}
+
 /// Mission Control, a Space change or a display change takes it down at once.
 #[test]
 fn it_gives_way_when_the_desktop_changes() {
     for event in [
         Event::MissionControlShowAllWindows,
         Event::MissionControlShowDesktop,
-        Event::SpaceChanged,
         Event::DisplayRemoved { display_id: 77 },
     ] {
         let (mut harness, log) = harness("[options]\nanimation_speed = 20.0\n", 3);

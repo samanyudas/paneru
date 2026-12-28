@@ -138,14 +138,14 @@ define_class!(
             true
         }
 
-        /// Another app or window took the keyboard, such as Spotlight, so the
-        /// overview would be in its way.
+        /// Another app or window took the keyboard: Spotlight, which the
+        /// overview would be in the way of, or an app on another desktop.
         #[unsafe(method(resignKeyWindow))]
         fn resign_key(&self) {
             // SAFETY: calls the method this one overrides.
             let () = unsafe { msg_send![super(self), resignKeyWindow] };
             if !self.ivars().done.get() {
-                send(&self.ivars().events, Input::Close);
+                send(&self.ivars().events, Input::LostKeyboard);
             }
         }
     }

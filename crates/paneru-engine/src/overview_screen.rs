@@ -13,7 +13,7 @@ use objc2::{MainThreadMarker, MainThreadOnly as _};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameDarkAqua, NSColor, NSPanel,
     NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWorkspace,
+    NSVisualEffectView, NSWindowCollectionBehavior, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGDirectDisplayID};
@@ -387,6 +387,13 @@ impl Panel {
             &NSColor::clearColor(),
             true,
         );
+        // Also on a desktop that slides in, so it never leaves the screen.
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle
+                | NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenNone,
+        );
         let content = window.contentView()?;
         content.addSubview(&blurred_desktop(mtm, content.bounds()));
         // Above the blur, as a view's own layers are below its subviews.
@@ -398,20 +405,7 @@ impl Panel {
         // The blur of a white window is too bright for white text on glass.
         canvas.setBackgroundColor(Some(&color(0.0, 0.0, 0.0, 0.2)));
         let size = row.bounds.size().as_dvec2();
-        let whole = CGRect::new(CGPoint::ZERO, CGSize::new(size.x, size.y));
-        let strip = plain(whole);
-        let shelf = plain(whole);
-        let place = row.screen.size();
-        let screen = plain(CGRect::new(CGPoint::ZERO, CGSize::new(place.x, place.y)));
-        screen.setCornerRadius(card::RADIUS + 4.0);
-        screen.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.12)));
-        screen.setBorderWidth(1.0);
-        screen.setBorderColor(Some(&color(1.0, 1.0, 1.0, 0.22)));
-        screen.setZPosition(-1.0);
-        strip.addSublayer(&screen);
-        for layer in [&strip, &shelf] {
-            canvas.addSublayer(layer);
-        }
+        let [strip, shelf, screen] = Self::holders(&canvas, size, row.screen.size());
         Some(Self {
             window,
             canvas,
@@ -423,6 +417,51 @@ impl Panel {
             map: None,
             cards: HashMap::new(),
         })
+    }
+
+    /// The layers that hold the strip's cards and the shelf's in `canvas`, and
+    /// the sheet of glass in the first, which is as large as `place`.
+    fn holders(canvas: &CALayer, size: DVec2, place: DVec2) -> [Retained<CALayer>; 3] {
+        let whole = CGRect::new(CGPoint::ZERO, CGSize::new(size.x, size.y));
+        let strip = plain(whole);
+        let shelf = plain(whole);
+        let screen = plain(CGRect::new(CGPoint::ZERO, CGSize::new(place.x, place.y)));
+        screen.setCornerRadius(card::RADIUS + 4.0);
+        screen.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.12)));
+        screen.setBorderWidth(1.0);
+        screen.setBorderColor(Some(&color(1.0, 1.0, 1.0, 0.22)));
+        screen.setZPosition(-1.0);
+        strip.addSublayer(&screen);
+        for layer in [&strip, &shelf] {
+            canvas.addSublayer(layer);
+        }
+        [strip, shelf, screen]
+    }
+
+    /// Fades out all it shows, and starts over with nothing on a sheet of
+    /// glass as large as `place`.
+    fn clear(&mut self, place: DVec2, motion: Motion) {
+        let mut old = Self::holders(&self.canvas, self.size, place);
+        let holders = [&mut self.strip, &mut self.shelf, &mut self.screen];
+        for (now, new) in holders.into_iter().zip(&mut old) {
+            std::mem::swap(now, new);
+        }
+        let map = self.map.take().map(|map| map.layer);
+        let old = old.into_iter().chain(map).collect::<Vec<_>>();
+        self.cards.clear();
+        let gone = old.clone();
+        transact(
+            || {
+                for layer in &old {
+                    fade_layer(layer, None, 0.0, &PART, motion);
+                }
+            },
+            Some(Box::new(move || {
+                for layer in &gone {
+                    layer.removeFromSuperlayer();
+                }
+            })),
+        );
     }
 
     /// Where the strip layer is with its row panned by `pan`.
@@ -454,6 +493,13 @@ impl Panel {
         opening: bool,
         marking: Motion,
     ) {
+        // None of its windows are the same: the display is on another desktop.
+        let known = |card: &CardScene| self.cards.contains_key(&card.window);
+        let turned = !self.cards.is_empty() && !row.cards.iter().any(known);
+        if turned {
+            self.clear(row.screen.size(), marking);
+        }
+        let motion = if turned { Motion::Instant } else { motion };
         self.cards.retain(|window, card| {
             let keep = row.cards.iter().any(|shown| shown.window == *window);
             if !keep {
@@ -496,6 +542,12 @@ impl Panel {
             self.cards.insert(scene.window, card);
         }
         self.show_map(row, selected, icons, marking);
+        if turned {
+            let map = self.map.as_ref().map(|map| &map.layer);
+            for layer in [&self.strip, &self.shelf].into_iter().chain(map) {
+                fade_layer(layer, Some(0.0), 1.0, &PART, marking);
+            }
+        }
     }
 
     fn show_map(&mut self, row: &RowScene, selected: Option<WinID>, icons: &Icons, motion: Motion) {
@@ -590,6 +642,12 @@ impl OverviewScreen for OverviewScreenOS {
 
     fn reduces_motion(&self) -> bool {
         NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    }
+
+    fn take_keyboard(&mut self) {
+        if let Some(keys) = &self.keys {
+            keys.take_keyboard();
+        }
     }
 
     fn show(&mut self, scene: &Scene, motion: Motion) {

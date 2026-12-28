@@ -54,12 +54,20 @@ const COAST_END: f64 = 8.0;
 /// one by about 3 % at a time.
 const COAST_LEFT: f64 = 30.0;
 
+/// How long the windows and the focus of another desktop may take to come.
+const TURN: Duration = Duration::from_millis(800);
+/// How long the overview goes on without the keyboard. macOS can take it for a
+/// change of desktop before it tells of that.
+const UNKEYED: Duration = Duration::from_millis(250);
+
 /// Something the user did to the overview.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
     /// A swipe up asks for the overview. It stays open if it is.
     Open,
     Close,
+    /// Another app or window took the keyboard.
+    LostKeyboard,
     /// Moves the selection to the next card that way.
     Step(Direction),
     /// Focuses the selected window.
@@ -128,6 +136,8 @@ pub trait OverviewScreen {
     fn may_photograph(&self) -> bool;
     /// Whether the user asked macOS for less motion.
     fn reduces_motion(&self) -> bool;
+    /// Takes the keyboard back for an overview that stays open.
+    fn take_keyboard(&mut self);
     /// Shows `scene`. The first one opens the overview, with each card
     /// starting where its window is.
     fn show(&mut self, scene: &Scene, motion: Motion);
@@ -170,6 +180,14 @@ struct Session {
     /// The row went to its card before the scroll had coasted to its end, so
     /// the rest of that scroll does nothing.
     landed: bool,
+    /// When a display last went to another desktop, while its windows and its
+    /// focus may still come.
+    turned: Option<Duration>,
+    /// The selected window stayed on the other desktop, and the user chose no
+    /// other one yet, so the selection goes where macOS puts the focus.
+    follows_focus: bool,
+    /// When another app or window took the keyboard.
+    unkeyed: Option<Duration>,
     /// Frames left before a picked window has its place and the cards can
     /// head for it.
     leaving: Option<u8>,
@@ -192,9 +210,9 @@ impl Overview {
 
     /// Whether the overview needs another frame without another event.
     pub fn needs_frame(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|session| session.leaving.is_some() || session.scrolled.is_some())
+        // An open one looks at which desktop is there on every frame: macOS
+        // tells of another one only a third of a second after it is there.
+        self.session.is_some()
     }
 
     pub fn selected(&self) -> Option<WinID> {
@@ -330,6 +348,7 @@ impl Desk<'_, '_> {
                 .collect();
                 Some(Content {
                     display: display.id(),
+                    space: strip.id(),
                     bounds: display.physical_bounds(),
                     area: display.actual_display_bounds(dock, &self.config),
                     columns,
@@ -409,8 +428,6 @@ fn unseats(event: &Event) -> bool {
         Event::MissionControlShowAllWindows
             | Event::MissionControlShowFrontWindows
             | Event::MissionControlShowDesktop
-            | Event::SpaceChanged
-            | Event::SpaceCurrentChanged { .. }
             | Event::DisplayAdded { .. }
             | Event::DisplayRemoved { .. }
             | Event::DisplayMoved { .. }
@@ -463,6 +480,9 @@ fn drive(
                 generation,
                 result,
             } => overview.receive(*window_id, *generation, result, screen),
+            Event::SpaceChanged | Event::SpaceCurrentChanged { .. } => {
+                overview.turn(screen, desk.time.elapsed());
+            }
             Event::OverviewReady => screen.ready(),
             Event::WindowTitleChanged { .. } => retitled = true,
             _ => {}
@@ -495,6 +515,9 @@ impl Overview {
             previews: desk.config.overview_previews() && screen.may_photograph(),
             scrolled: None,
             landed: false,
+            turned: None,
+            follows_focus: false,
+            unkeyed: None,
             leaving: None,
         };
         let motion = motion(&desk.config, screen);
@@ -507,6 +530,15 @@ impl Overview {
     pub(super) fn close(&mut self, screen: &mut dyn OverviewScreen, motion: Motion) {
         if let Some(session) = self.session.take() {
             screen.hide(&session.scene, motion);
+        }
+    }
+
+    /// A display went to another desktop. An overview that is leaving has
+    /// nowhere to send its cards then.
+    fn turn(&mut self, screen: &mut dyn OverviewScreen, now: Duration) {
+        match &mut self.session {
+            Some(session) if session.leaving.is_none() => session.turned = Some(now),
+            _ => self.close(screen, Motion::Instant),
         }
     }
 
@@ -528,8 +560,15 @@ impl Overview {
     ) -> Option<WinID> {
         let session = self.session.as_mut()?;
         let point = |point: &CGPoint| DVec2::new(point.x, point.y);
+        if *input != Input::LostKeyboard {
+            session.follows_focus = false;
+        }
         let picked = match input {
             Input::Open => return None,
+            Input::LostKeyboard => {
+                session.unkeyed = Some(desk.time.elapsed());
+                return None;
+            }
             Input::Step(direction) => {
                 let from = session.scene.selected?;
                 let to = session.rows.step(from, direction)?;
@@ -631,8 +670,35 @@ impl Overview {
         {
             session.select(selected, screen, desk);
         }
+        let now = desk.time.elapsed();
         let contents = desk.contents();
+        let row_of = |display| contents.iter().find(|row| row.display == display);
+        let shown = || session.contents.iter().filter(|row| !row.is_empty());
+        let moved = shown().any(|was| row_of(was.display).is_none_or(|row| row.space != was.space));
+        let since = session.turned.or(moved.then_some(now));
+        // The windows of the other desktop are not all known at once.
+        let bare = shown().any(|was| row_of(was.display).is_none_or(Content::is_empty));
+        session.turned = since.filter(|at| now < *at + TURN);
+        let turning = session.turned.is_some();
+        if turning && session.unkeyed.take().is_some() {
+            screen.take_keyboard();
+        }
+        if session.unkeyed.is_some_and(|at| now >= at + UNKEYED) {
+            self.leave(screen, desk);
+            return;
+        }
+        if turning && bare {
+            return;
+        }
+        let focused = desk.focused();
         if contents == session.contents {
+            if session.follows_focus
+                && focused != session.scene.selected
+                && let Some(focused) = focused.filter(|window| session.rows.contains(*window))
+            {
+                session.select(focused, screen, desk);
+            }
+            session.follows_focus &= turning;
             // Not on every frame: a title that an app is too busy to give is
             // asked for again each time.
             if retitled {
@@ -643,12 +709,23 @@ impl Overview {
         let before = std::mem::replace(&mut session.rows, Rows::new(&contents));
         session.contents = contents;
         session.rows.keep_pans(&before);
-        // A selected window that closed hands the selection to its neighbour.
-        let selected = before
-            .by_interest(session.scene.selected)
+        let selected = session.scene.selected;
+        let rows = &session.rows;
+        // One left on another desktop hands it to the window with the focus
+        // here, or to the first one of the same display.
+        let gone = turning && !selected.is_some_and(|window| rows.contains(window));
+        session.follows_focus |= gone;
+        let here = gone.then(|| {
+            let first = selected.and_then(|window| rows.first_beside(&before, window));
+            focused.into_iter().chain(first)
+        });
+        // One that closed hands it to its neighbour.
+        let selected = here
             .into_iter()
-            .chain(session.rows.by_interest(None))
-            .find(|window| session.rows.contains(*window));
+            .flatten()
+            .chain(before.by_interest(selected))
+            .chain(rows.by_interest(None))
+            .find(|window| rows.contains(*window));
         let Some(selected) = selected else {
             self.close(screen, Motion::Instant);
             return;

@@ -8,7 +8,7 @@ use bevy::math::{DVec2, IRect, IVec2};
 use objc2_core_graphics::CGDirectDisplayID;
 
 use crate::commands::{Direction, display_in_direction};
-use crate::platform::WinID;
+use crate::platform::{WinID, WorkspaceId};
 
 /// The strip is drawn at this share of its size.
 pub const SCALE: f64 = 0.43;
@@ -71,6 +71,8 @@ impl DRect {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Content {
     pub display: CGDirectDisplayID,
+    /// The desktop it shows.
+    pub space: WorkspaceId,
     pub bounds: IRect,
     /// The part of `bounds` that windows tile in.
     pub area: IRect,
@@ -82,6 +84,10 @@ pub struct Content {
 }
 
 impl Content {
+    pub fn is_empty(&self) -> bool {
+        self.columns.is_empty() && self.floating.is_empty()
+    }
+
     /// The place of `window`, in global points.
     pub fn place(&self, window: WinID) -> Option<IRect> {
         self.columns
@@ -476,6 +482,13 @@ impl Rows {
         })
     }
 
+    /// The first window on the display where `before` shows `window`.
+    pub fn first_beside(&self, before: &Self, window: WinID) -> Option<WinID> {
+        let (old, ..) = before.find(window)?;
+        let row = self.0.iter().find(|row| row.display == old.display)?;
+        row.cards().next().map(|card| card.window)
+    }
+
     /// Has every row show a card in the middle: `selected` in its own.
     pub fn centre(&mut self, selected: WinID) {
         for row in &mut self.0 {
@@ -558,6 +571,7 @@ mod tests {
     fn content(columns: Vec<Vec<(WinID, IRect)>>, floating: Vec<(WinID, IRect)>) -> Content {
         Content {
             display: 1,
+            space: 1,
             bounds: DISPLAY,
             area: IRect::new(0, 30, 1440, 830),
             columns,
