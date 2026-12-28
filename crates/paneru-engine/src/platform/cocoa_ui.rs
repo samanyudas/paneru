@@ -4,9 +4,9 @@ use bevy::math::IRect;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly as _};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSFloatingWindowLevel, NSPanel, NSScreen, NSView,
-    NSViewLayerContentsRedrawPolicy, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
-    NSWindowLevel, NSWindowStyleMask,
+    NSBackingStoreType, NSColor, NSFloatingWindowLevel, NSPanel, NSScreen,
+    NSScreenSaverWindowLevel, NSView, NSViewLayerContentsRedrawPolicy, NSWindowAnimationBehavior,
+    NSWindowCollectionBehavior, NSWindowLevel, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -23,6 +23,8 @@ pub(crate) enum OverlayLevel {
     DimOverlay,
     /// Transient flash notifications: topmost Paneru overlay.
     FlashMessage,
+    /// The window overview: above the menu bar and the Dock too.
+    Overview,
 }
 
 impl OverlayLevel {
@@ -32,6 +34,7 @@ impl OverlayLevel {
             Self::StripCover => NSFloatingWindowLevel - 1,
             Self::DimOverlay => NSFloatingWindowLevel,
             Self::FlashMessage => NSFloatingWindowLevel + 1,
+            Self::Overview => NSScreenSaverWindowLevel,
         }
     }
 }

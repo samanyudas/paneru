@@ -31,6 +31,7 @@ pub mod manager;
 pub mod menubar;
 pub mod miri_ax_probe;
 pub mod overlay;
+pub mod overview_screen;
 pub mod parent_watch;
 pub mod pasteboard;
 pub mod platform;

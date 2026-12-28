@@ -311,7 +311,10 @@ impl TryFrom<&Event> for LuaEvent {
             | E::SlicePress { .. }
             | E::ScriptState { .. }
             | E::CheatSheetHold { .. }
-            | E::SpaceCurrentChanged { .. } => return Err(NotMarshallable),
+            | E::SpaceCurrentChanged { .. }
+            | E::Overview(_)
+            | E::OverviewPhoto { .. }
+            | E::OverviewReady => return Err(NotMarshallable),
         })
     }
 }

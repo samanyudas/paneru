@@ -258,6 +258,7 @@ pub struct FrameActivity<'w, 's> {
     shown_space: Option<Res<'w, crate::ecs::shown_space::ShownSpaceCheck>>,
     dim_state: Option<Res<'w, crate::ecs::focus::WindowDimState>>,
     pending_same_app_focus: Option<Res<'w, crate::ecs::focus::PendingSameAppFocus>>,
+    overview: Option<Res<'w, crate::ecs::overview::Overview>>,
     window_manager: Option<Res<'w, WindowManager>>,
 }
 
@@ -282,6 +283,10 @@ impl FrameActivity<'_, '_> {
             || !self.width_settlements.is_empty()
             || !self.drag_edges.is_empty()
             || self.slice_press.is_some()
+            || self
+                .overview
+                .as_ref()
+                .is_some_and(|overview| overview.needs_frame())
             || self
                 .shown_space
                 .as_ref()

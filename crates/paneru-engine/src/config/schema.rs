@@ -128,6 +128,8 @@ pub(super) struct InnerConfig {
     pub(super) swipe: Option<swipe::SwipeOptions>,
     pub(super) padding: Option<padding::PaddingOptions>,
     pub(super) restore: Option<RestoreOptions>,
+    #[serde(default)]
+    pub(super) overview: OverviewOptions,
 }
 
 impl InnerConfig {
@@ -235,6 +237,20 @@ pub struct RestoreOptions {
     pub enabled: Option<bool>,
     pub startup_grace_ms: Option<u64>,
     pub missing_windows: Option<MissingWindowBehavior>,
+}
+
+/// The `[overview]` table: what the window overview shows on its cards.
+#[derive(Clone, Debug, Deserialize, Default)]
+#[cfg_attr(test, derive(serde::Serialize))]
+pub struct OverviewOptions {
+    /// Show pictures of the windows on their cards. Needs the Screen
+    /// Recording permission, which the engine never asks for. Default: false,
+    /// so the cards show app icons and nothing is captured.
+    pub previews: Option<bool>,
+
+    /// How many of those pictures are live, starting with the selected window
+    /// and the ones next to it. The others are still. Default: 4.
+    pub live_previews: Option<usize>,
 }
 
 /// `MainOptions` represents the primary configuration options for the window manager.

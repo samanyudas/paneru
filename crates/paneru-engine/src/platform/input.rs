@@ -3,7 +3,7 @@ use core::ptr::NonNull;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_app_kit::{NSEvent, NSEventType};
+use objc2_app_kit::{NSEvent, NSEventPhase, NSEventType};
 use objc2_core_foundation::{
     CFAbsoluteTimeGetCurrent, CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopTimer,
     CFRunLoopTimerContext, kCFRunLoopCommonModes,
@@ -77,14 +77,19 @@ const GESTURE_MOMENTUM_MAX_SUPPRESS: Duration = Duration::from_millis(2500);
 const POST_SWIPE_SCROLL_GRACE: Duration = Duration::from_millis(120);
 
 mod cheat_sheet_hold;
+mod overview;
 mod swipe;
 #[cfg(test)]
 mod tests;
 
 use self::cheat_sheet_hold::{CHEAT_SHEET_HOLD_DELAY, CheatSheetHoldTracker, HoldAction};
-use self::swipe::{SwipeAccumulator, SwipeMovement, SwipeSample, SwipeSampleOutcome, Touch};
+use self::overview::{OverviewTap, Verdict as OverviewVerdict};
+pub(crate) use self::overview::{key_input as overview_key_input, set_overview_open};
+use self::swipe::{
+    SwipeAccumulator, SwipeAxis, SwipeMovement, SwipeSample, SwipeSampleOutcome, Touch,
+};
 #[cfg(test)]
-use self::swipe::{SwipeAxis, SwipeState, physical_swipe_distance_cm};
+use self::swipe::{SwipeState, physical_swipe_distance_cm};
 /// `kCGScrollPhaseBegan` and `kCGScrollPhaseMayBegin` from `CGEventTypes.h`.
 const CG_SCROLL_PHASE_BEGAN: i64 = 1;
 const CG_SCROLL_PHASE_MAY_BEGIN: i64 = 128;
@@ -281,6 +286,9 @@ pub(super) struct InputHandler {
     slice_tap: SliceTap,
     /// Tracks finger motion since the last swipe sent to the ECS.
     swipe_accumulator: SwipeAccumulator<Retained<AnyObject>>,
+    overview: OverviewTap,
+    /// Tracks the fingers of the swipe that opens and closes the overview.
+    overview_swipe: SwipeAccumulator<Retained<AnyObject>>,
     /// Tracks clean Control+Option holds for the shortcut cheat sheet.
     cheat_sheet_hold: CheatSheetHoldTracker,
     /// Active one-shot hold timer while waiting for the 500 ms hold delay.
@@ -329,6 +337,8 @@ impl InputHandler {
             config,
             slice_tap: SliceTap::default(),
             swipe_accumulator: SwipeAccumulator::default(),
+            overview: OverviewTap::default(),
+            overview_swipe: SwipeAccumulator::default(),
             cheat_sheet_hold: CheatSheetHoldTracker::default(),
             cheat_sheet_hold_timer: None,
             pinned_self: None,
@@ -413,6 +423,8 @@ impl InputHandler {
         self.slice_tap.reset();
         double_click_tap::reset();
         self.clear_swipe_on_tap_reset();
+        self.overview = OverviewTap::default();
+        self.overview_swipe = SwipeAccumulator::default();
         self.reset_cheat_sheet_hold();
     }
 
@@ -532,7 +544,77 @@ impl InputHandler {
         let keycode = CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode);
         let repeat =
             CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventAutorepeat) != 0;
-        self.handle_keypress(keycode, flags, repeat)
+        match self
+            .overview
+            .key(keycode, get_binding_modifiers(flags), repeat)
+        {
+            OverviewVerdict::Ignore => self.handle_keypress(keycode, flags, repeat),
+            OverviewVerdict::Pass => false,
+            OverviewVerdict::Swallow => true,
+            OverviewVerdict::Send(input) => self.send_overview(input),
+            OverviewVerdict::Shortcut { system } => {
+                self.handle_keypress(keycode, flags, repeat) || !system
+            }
+        }
+    }
+
+    /// Hands the overview `input`, which its event always goes to.
+    fn send_overview(&self, input: crate::ecs::overview::Input) -> bool {
+        if let Some(events) = &self.events
+            && let Err(err) = events.send(Event::Overview(input))
+        {
+            error!("error sending overview input: {err}");
+        }
+        true
+    }
+
+    fn overview_swipe_fingers(&self) -> Option<usize> {
+        self.config
+            .overview_swipe_fingers()
+            .filter(|fingers| *fingers >= GESTURE_MINIMAL_FINGERS)
+    }
+
+    /// Follows the swipe that opens and closes the overview. Returns true to
+    /// keep the event from macOS and the apps, once the swipe is one.
+    fn handle_overview_swipe(&mut self, event: &CGEvent) -> bool {
+        let Some(fingers) = self.overview_swipe_fingers() else {
+            self.overview_swipe = SwipeAccumulator::default();
+            return false;
+        };
+        let now = Instant::now();
+        objc2::rc::autoreleasepool(|_| {
+            let Some(event) = NSEvent::eventWithCGEvent(event)
+                .filter(|event| event.r#type() == NSEventType::Gesture)
+            else {
+                return false;
+            };
+            if event
+                .phase()
+                .intersects(NSEventPhase::Ended | NSEventPhase::Cancelled)
+            {
+                self.overview_swipe.end(now);
+                return false;
+            }
+            let touches = Touch::sample(&event.allTouches());
+            // As in `handle_swipe`, no touches at all is a phase event between
+            // two samples and not a lift.
+            if touches.raw_count == 0 {
+                return self.overview_swipe.is_active_along(SwipeAxis::Vertical);
+            }
+            let ours = self.overview_swipe.is_active_along(SwipeAxis::Vertical);
+            if touches.active.len() < fingers {
+                self.overview_swipe.end(now);
+                return ours && touches.any_lifted;
+            }
+            let samples = touches.active.into_iter().map(SwipeSample::from).collect();
+            let outcome = self
+                .overview_swipe
+                .sample(samples, fingers, true, now, same_touch);
+            if let Some(input) = self.overview.swiped(&outcome, fingers) {
+                self.send_overview(input);
+            }
+            self.overview_swipe.is_active_along(SwipeAxis::Vertical)
+        })
     }
 
     fn reset_cheat_sheet_hold(&mut self) {
@@ -723,6 +805,13 @@ impl InputHandler {
             return false;
         }
 
+        match self.overview.pointer(event_type, event) {
+            OverviewVerdict::Swallow => return true,
+            OverviewVerdict::Pass => return false,
+            OverviewVerdict::Send(input) => return self.send_overview(input),
+            OverviewVerdict::Ignore | OverviewVerdict::Shortcut { .. } => {}
+        }
+
         if event_type == CGEventType::OtherMouseDown {
             self.interrupt_cheat_sheet_hold(CGEvent::flags(Some(event)));
             return false;
@@ -802,7 +891,7 @@ impl InputHandler {
             // KeyDown, ScrollWheel, and swipe return their own intercept flag directly.
             CGEventType::KeyDown => return self.handle_key_down(event, flags),
             CGEventType::ScrollWheel => return self.handle_scroll_wheel(event),
-            _ => return self.handle_swipe(event, flags),
+            _ => return self.handle_overview_swipe(event) || self.handle_swipe(event, flags),
         };
         if let Err(err) = result {
             error!("error sending event: {err}");
@@ -977,9 +1066,11 @@ impl InputHandler {
         const NS_EVENT_PHASE_CANCELLED: usize = 1 << 4; // 16
 
         let now = Instant::now();
-        let Some(configured_fingers) = self.configured_swipe_fingers() else {
-            // No valid gesture is configured, so cancel any stale active swipe
-            // and leave native macOS gestures alone.
+        let fingers = self.configured_swipe_fingers();
+        let Some(configured_fingers) = fingers.filter(|_| !overview::is_open()) else {
+            // No valid gesture is configured, or the overview covers the
+            // strip, so cancel any stale active swipe and leave native macOS
+            // gestures alone.
             self.cancel_disabled_swipe(now);
             return false;
         };
@@ -1037,13 +1128,7 @@ impl InputHandler {
             let samples = touch_batch
                 .active
                 .into_iter()
-                .map(|finger| SwipeSample {
-                    identity: finger.identity,
-                    x: finger.x,
-                    y: finger.y,
-                    device_width_points: finger.device_width_points,
-                    device_height_points: finger.device_height_points,
-                })
+                .map(SwipeSample::from)
                 .collect();
 
             if !self.swipe_accumulator.is_active() && any_began {
@@ -1072,10 +1157,7 @@ impl InputHandler {
                 configured_fingers,
                 vertical_enabled,
                 now,
-                |previous, current| {
-                    // SAFETY: NSTouch identities conform to NSObject and answer isEqual:.
-                    unsafe { msg_send![&**previous, isEqual: &**current] }
-                },
+                same_touch,
             );
             self.dispatch_swipe_outcome(
                 outcome,
@@ -1201,11 +1283,12 @@ impl InputHandler {
                 if repeat
                     && matches!(
                         command,
-                        Command::Window(
-                            Operation::FocusPrevious
-                                | Operation::FocusBack
-                                | Operation::FocusForward
-                        )
+                        Command::Overview
+                            | Command::Window(
+                                Operation::FocusPrevious
+                                    | Operation::FocusBack
+                                    | Operation::FocusForward
+                            )
                     )
                 {
                     return Some(());
@@ -1219,6 +1302,12 @@ impl InputHandler {
             })
             .is_some()
     }
+}
+
+/// Whether two touches are the same finger.
+fn same_touch(previous: &Retained<AnyObject>, current: &Retained<AnyObject>) -> bool {
+    // SAFETY: NSTouch identities conform to NSObject and answer isEqual:.
+    unsafe { msg_send![&**previous, isEqual: &**current] }
 }
 
 /// Whether a pointer or scroll event should interrupt an active Control+Option

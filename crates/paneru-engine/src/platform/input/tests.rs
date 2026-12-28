@@ -2401,3 +2401,222 @@ mod cheat_sheet_hold_tests {
         );
     }
 }
+
+/// What the tap does with input while the window overview is open. (miri#809)
+mod overview_tests {
+    use objc2_core_foundation::CGPoint;
+    use objc2_core_graphics::{CGMouseButton, CGScrollEventUnit};
+
+    use super::super::overview::set_overview_open;
+    use super::*;
+    use crate::commands::{Direction, Reach, Side};
+    use crate::ecs::overview::Input;
+
+    const RETURN: u16 = 36;
+    const ESCAPE: u16 = 53;
+    const RIGHT: u16 = 124;
+    const A: u16 = 0;
+    const L: u16 = 0x25;
+
+    /// Closes the overview again for the next test on this thread.
+    struct Open;
+
+    impl Open {
+        fn new() -> Self {
+            set_overview_open(true);
+            Self
+        }
+    }
+
+    impl Drop for Open {
+        fn drop(&mut self) {
+            set_overview_open(false);
+        }
+    }
+
+    fn handler() -> (InputHandler, std::sync::mpsc::Receiver<Event>) {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let (sender, receiver) = EventSender::new();
+        let config = Config::try_from("[bindings]\nwindow_focus_east = \"ctrl + alt - l\"\n")
+            .expect("valid test config");
+        let trust =
+            crate::manager::AccessibilityTrust::for_test(Arc::new(AtomicBool::new(false)), || true);
+        (InputHandler::new(sender, config, trust), receiver)
+    }
+
+    /// Whether the tap keeps a press of `key` from macOS and the apps.
+    fn press(handler: &mut InputHandler, key: u16, flags: CGEventFlags, repeat: bool) -> bool {
+        let event = CGEvent::new_keyboard_event(None, key, true).expect("an event");
+        CGEvent::set_flags(Some(&event), flags);
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::KeyboardEventAutorepeat,
+            repeat.into(),
+        );
+        handler.input_handler(CGEventType::KeyDown, &event)
+    }
+
+    fn mouse(handler: &mut InputHandler, kind: CGEventType) -> bool {
+        let at = CGPoint::new(30.0, 40.0);
+        let event =
+            CGEvent::new_mouse_event(None, kind, at, CGMouseButton::Left).expect("an event");
+        handler.input_handler(kind, &event)
+    }
+
+    fn scroll(handler: &mut InputHandler, x: i32, y: i32, phase: i64, momentum: i64) -> bool {
+        let event = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, y, x, 0)
+            .expect("an event");
+        for (field, value) in [
+            (CGEventField::ScrollWheelEventScrollPhase, phase),
+            (CGEventField::ScrollWheelEventMomentumPhase, momentum),
+        ] {
+            CGEvent::set_integer_value_field(Some(&event), field, value);
+        }
+        handler.input_handler(CGEventType::ScrollWheel, &event)
+    }
+
+    fn sent(receiver: &std::sync::mpsc::Receiver<Event>) -> Vec<Input> {
+        std::iter::from_fn(|| receiver.try_recv().ok())
+            .map(|event| match event {
+                Event::Overview(input) => input,
+                other => panic!("the overview takes all input, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_closed_overview_takes_nothing() {
+        let (mut handler, receiver) = handler();
+        for key in [RETURN, ESCAPE, RIGHT, A] {
+            assert!(!press(&mut handler, key, CGEventFlags::empty(), false));
+            assert!(!press(&mut handler, key, CGEventFlags::empty(), true));
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn its_keys_go_to_it_and_typing_goes_nowhere() {
+        let (mut handler, receiver) = handler();
+        let _open = Open::new();
+        let none = CGEventFlags::empty();
+        for key in [RIGHT, A, RETURN, ESCAPE] {
+            assert!(press(&mut handler, key, none, false));
+        }
+        assert!(press(&mut handler, A, CGEventFlags::MaskShift, false));
+        // The arrows repeat while they are held. Return and Escape do not.
+        assert!(press(&mut handler, RIGHT, none, true));
+        assert!(press(&mut handler, RETURN, none, true));
+        assert_eq!(
+            sent(&receiver),
+            [
+                Input::Step(Direction::East),
+                Input::Pick,
+                Input::Close,
+                Input::Step(Direction::East),
+            ]
+        );
+    }
+
+    /// The key that closed the overview may still be held. Its repeats must
+    /// not type a new line or cancel something in the app below.
+    #[test]
+    fn a_held_return_or_escape_does_not_reach_the_app_after_it_closes() {
+        for key in [RETURN, ESCAPE] {
+            let (mut handler, receiver) = handler();
+            let none = CGEventFlags::empty();
+            {
+                let _open = Open::new();
+                assert!(press(&mut handler, key, none, false));
+            }
+            assert!(press(&mut handler, key, none, true));
+            assert!(press(&mut handler, key, none, true));
+            assert_eq!(sent(&receiver).len(), 1);
+            // A fresh press is the app's.
+            assert!(!press(&mut handler, key, none, false));
+            assert!(!press(&mut handler, key, none, true));
+        }
+    }
+
+    /// A bound shortcut still runs, and one of macOS's, such as Command-Tab,
+    /// still gets there.
+    #[test]
+    fn shortcuts_still_work() {
+        let (mut handler, receiver) = handler();
+        let _open = Open::new();
+        let control_option = CGEventFlags::MaskControl | CGEventFlags::MaskAlternate;
+        assert!(press(&mut handler, L, control_option, false));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::Command {
+                command: Command::Window(Operation::FocusStep(Side::East, Reach::Display)),
+            })
+        ));
+        assert!(!press(&mut handler, 48, CGEventFlags::MaskCommand, false));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    /// The whole click is the overview's, also when the press closed it.
+    #[test]
+    fn a_click_does_not_reach_the_app_below() {
+        let (mut handler, receiver) = handler();
+        {
+            let _open = Open::new();
+            assert!(!mouse(&mut handler, CGEventType::MouseMoved));
+            assert!(mouse(&mut handler, CGEventType::RightMouseDown));
+            assert!(mouse(&mut handler, CGEventType::LeftMouseDown));
+        }
+        assert!(mouse(&mut handler, CGEventType::RightMouseDragged));
+        assert!(mouse(&mut handler, CGEventType::RightMouseUp));
+        assert!(mouse(&mut handler, CGEventType::LeftMouseDragged));
+        assert!(mouse(&mut handler, CGEventType::LeftMouseUp));
+        assert_eq!(sent(&receiver), [Input::Click(CGPoint::new(30.0, 40.0))]);
+        _ = mouse(&mut handler, CGEventType::LeftMouseDown);
+        assert!(matches!(receiver.try_recv(), Ok(Event::MouseDown { .. })));
+    }
+
+    #[test]
+    fn a_scroll_pans_it_and_its_momentum_ends_with_it() {
+        let (mut handler, receiver) = handler();
+        {
+            let _open = Open::new();
+            assert!(scroll(&mut handler, -30, 4, CG_SCROLL_PHASE_BEGAN, 0));
+            assert!(scroll(&mut handler, 0, -10, 0, 0));
+        }
+        let deltas = sent(&receiver)
+            .into_iter()
+            .map(|input| match input {
+                Input::Pan { delta, .. } => delta,
+                other => panic!("expected a pan, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(deltas.len(), 2);
+        assert!((deltas[0] - 30.0).abs() < 1e-9 && (deltas[1] - 10.0).abs() < 1e-9);
+        // The rest of that scroll, and its momentum, are not the app's.
+        assert!(scroll(&mut handler, -30, 0, 2, 0));
+        assert!(scroll(&mut handler, -30, 0, 0, 2));
+        assert!(!scroll(&mut handler, -30, 0, CG_SCROLL_PHASE_BEGAN, 0));
+    }
+
+    fn vertical(distance: f64, just_committed: bool) -> SwipeSampleOutcome {
+        SwipeSampleOutcome::Movement {
+            movement: SwipeMovement::Vertical(4.0 * distance),
+            just_committed,
+        }
+    }
+
+    #[test]
+    fn a_swipe_up_opens_it_and_one_down_closes_it() {
+        let mut tap = OverviewTap::default();
+        assert_eq!(tap.swiped(&vertical(-0.04, true), 4), None);
+        assert_eq!(tap.swiped(&vertical(-0.04, false), 4), Some(Input::Open));
+        // The rest of the way up does nothing once it is open.
+        let _open = Open::new();
+        assert_eq!(tap.swiped(&vertical(-0.2, false), 4), None);
+        // A new swipe starts from nothing.
+        assert_eq!(tap.swiped(&vertical(0.04, true), 4), None);
+        assert_eq!(tap.swiped(&vertical(0.04, false), 4), Some(Input::Close));
+        assert_eq!(tap.swiped(&SwipeSampleOutcome::Pending, 4), None);
+    }
+}

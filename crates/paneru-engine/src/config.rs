@@ -61,8 +61,8 @@ pub(crate) use self::keymap::{format_modifiers, prime_virtual_keymap, resolve_ch
 pub use self::schema::{
     AutoCenter, DisplayLayoutPolicy, DisplayTarget, FocusOnClose, InitialWindowWidth,
     InitialWindowWidthMode, Keybinding, MainOptions, MaximizedWindowSide, MissingWindowBehavior,
-    RestoreOptions, StackLayout, StackLimit, WindowParams, default_preset_column_widths,
-    default_preset_stack_heights,
+    OverviewOptions, RestoreOptions, StackLayout, StackLimit, WindowParams,
+    default_preset_column_widths, default_preset_stack_heights,
 };
 use self::schema::{InnerConfig, sanitize_presets};
 
@@ -343,6 +343,27 @@ impl Config {
             .and_then(|swipe| swipe.gesture.as_ref())
             .and_then(|gesture| gesture.fingers_count)
             .or(config.options.swipe_gesture_fingers)
+    }
+
+    /// How many fingers swipe the window overview open and closed. `None`
+    /// when the strip swipe uses the same number.
+    pub fn overview_swipe_fingers(&self) -> Option<usize> {
+        self.inner()
+            .swipe
+            .as_ref()
+            .and_then(|swipe| swipe.gesture.as_ref())
+            .and_then(|gesture| gesture.overview_fingers)
+            .filter(|fingers| Some(*fingers) != self.swipe_gesture_fingers())
+    }
+
+    /// Whether the cards of the window overview show pictures of the windows.
+    pub fn overview_previews(&self) -> bool {
+        self.inner().overview.previews.unwrap_or(false)
+    }
+
+    /// How many pictures in the window overview are live.
+    pub fn overview_live_previews(&self) -> usize {
+        self.inner().overview.live_previews.unwrap_or(4)
     }
 
     pub fn swipe_gesture_paging(&self) -> bool {

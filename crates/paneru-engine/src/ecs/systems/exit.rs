@@ -13,6 +13,7 @@ use tracing::{info, warn};
 
 use crate::ecs::drag::DragOverlayHandle;
 use crate::ecs::layout::LayoutStrip;
+use crate::ecs::overview::{Motion, Overview, OverviewScreenHandle};
 use crate::ecs::{OpenedHidden, PreLaunchFrame, Unmanaged};
 use crate::manager::{Display, WINDOW_CONFLICT_EXIT_CODE, Window, WindowManager};
 use crate::overlay::OverlayManager;
@@ -32,6 +33,8 @@ pub struct ExitOverlays<'w> {
     overlay_mgr: Option<NonSendMut<'w, OverlayManager>>,
     drag_overlay: Option<NonSendMut<'w, DragOverlayHandle>>,
     covers: Option<NonSendMut<'w, crate::ecs::strip_cover::CoverScreenHandle>>,
+    overview: Option<ResMut<'w, Overview>>,
+    overview_screen: Option<NonSendMut<'w, OverviewScreenHandle>>,
     conflict: Option<Res<'w, crate::ecs::conflict::WindowConflictGuard>>,
 }
 
@@ -53,7 +56,7 @@ const CONFLICT_FINISH_GRACE: Duration =
     FINISH_GRACE.saturating_add(crate::manager::app::AX_MESSAGING_TIMEOUT.saturating_mul(2));
 
 /// Restores user-visible window state before Paneru shuts down: clears any
-/// brightness dim, removes the drag overlay and the dim/border overlay window,
+/// brightness dim, closes the window overview, removes the drag overlay and the dim/border overlay window,
 /// and puts every tiled window where [`exit_frame`] says, so none is left
 /// parked off-screen. A window in a strip stays on that strip's display.
 /// Hidden apps' windows still hold tiled frames, so they are restored too;
@@ -92,6 +95,10 @@ pub fn cleanup_on_exit(
         for display in covers.0.shown() {
             covers.0.hide(display);
         }
+    }
+    if let (Some(overview), Some(screen)) = (&mut overlays.overview, &mut overlays.overview_screen)
+    {
+        overview.close(&mut *screen.0, Motion::Instant);
     }
     // First, because restoring windows below goes through slow
     // accessibility calls, and a drag line or symbol must not stay on

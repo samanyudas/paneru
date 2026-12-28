@@ -767,6 +767,7 @@ fn swipe_options_to_lua(lua: &Lua, config: &Config) -> mlua::Result<Table> {
         paging: _,
         page_distance_cm: _,
         window_landing: _,
+        overview_fingers: _,
         target: _,
         haptics: _,
     } = GestureOptions::default();
@@ -781,6 +782,7 @@ fn swipe_options_to_lua(lua: &Lua, config: &Config) -> mlua::Result<Table> {
     gesture.set("paging", config.swipe_gesture_paging())?;
     gesture.set("page_distance_cm", config.swipe_gesture_page_distance_cm())?;
     gesture.set("window_landing", config.swipe_gesture_window_landing())?;
+    gesture.set("overview_fingers", config.overview_swipe_fingers())?;
     let target_str = match config.swipe_gesture_target() {
         crate::config::swipe::SwipeTarget::Pointer => "pointer",
         crate::config::swipe::SwipeTarget::Focused => "focused",
@@ -812,9 +814,9 @@ fn swipe_options_to_lua(lua: &Lua, config: &Config) -> mlua::Result<Table> {
 ///
 /// Uses exhaustive destructuring of the option structs (without `..`) so adding a
 /// new field to `MainOptions`, `PaddingOptions`, `SwipeOptions`, `GestureOptions`,
-/// `ScrollOptions`, or `RestoreOptions` fails to compile until handled here.
+/// `ScrollOptions`, `OverviewOptions`, or `RestoreOptions` fails to compile until handled here.
 fn config_to_lua_table(lua: &Lua, config: &Config) -> mlua::Result<Table> {
-    use crate::config::{RestoreOptions, padding::PaddingOptions};
+    use crate::config::{OverviewOptions, RestoreOptions, padding::PaddingOptions};
 
     let root = lua.create_table()?;
     root.set("default_workspaces", config.default_workspaces())?;
@@ -834,6 +836,15 @@ fn config_to_lua_table(lua: &Lua, config: &Config) -> mlua::Result<Table> {
     padding.set("left", left)?;
     root.set("padding", padding)?;
     root.set("swipe", swipe_options_to_lua(lua, config)?)?;
+
+    let OverviewOptions {
+        previews: _,
+        live_previews: _,
+    } = OverviewOptions::default();
+    let overview = lua.create_table()?;
+    overview.set("previews", config.overview_previews())?;
+    overview.set("live_previews", config.overview_live_previews())?;
+    root.set("overview", overview)?;
 
     let decorations = lua.create_table()?;
     decorations.set("workspace_menu_status", config.workspace_menu_status())?;
@@ -905,7 +916,7 @@ fn merge_lua_tables(dst: &Table, src: &Table) -> mlua::Result<()> {
 mod tests {
     use super::*;
     use crate::config::{
-        MainOptions, RestoreOptions,
+        MainOptions, OverviewOptions, RestoreOptions,
         padding::PaddingOptions,
         swipe::{GestureOptions, ScrollOptions, SwipeOptions},
     };
@@ -948,6 +959,7 @@ mod tests {
             paging = true
             page_distance_cm = 3.0
             haptics = false
+            overview_fingers = 4
 
             [swipe.scroll]
             modifier = "alt"
@@ -992,6 +1004,9 @@ mod tests {
 
         let restore_table: Table = root.get("restore").unwrap();
         assert_all_fields_present::<RestoreOptions>(&restore_table, "paneru.config.restore");
+
+        let overview_table: Table = root.get("overview").unwrap();
+        assert_all_fields_present::<OverviewOptions>(&overview_table, "paneru.config.overview");
 
         let defaults = config_to_lua_table(&lua, &Config::default()).unwrap();
         let swipe: Table = defaults.get("swipe").unwrap();

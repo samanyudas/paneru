@@ -324,7 +324,12 @@ impl TestHarness {
             );
         }
         for (iteration, command) in commands.into_iter().enumerate() {
-            self.app.world_mut().write_message::<Event>(command);
+            let world = self.app.world_mut();
+            let open = world.resource::<crate::ecs::overview::Overview>().is_open();
+            // As the event pump does before the engine sees the event.
+            for event in crate::ecs::overview::redirect(open, vec![command]) {
+                world.write_message::<Event>(event);
+            }
             self.advance(COMMAND_WINDOW);
 
             if let Some(mut verifier) = self.verifiers.remove(&iteration) {

@@ -540,8 +540,9 @@ fn prop_argv_round_trip_and_unknown_binding_tolerance() {
     let mult = usize::try_from(prop_multiplier()).unwrap_or(1);
     // Randomized valid commands must survive `to_argv -> parse_command` identically.
     for i in 0..(250 * mult) {
-        let cmd = match rng.usize(18) {
+        let cmd = match rng.usize(19) {
             0 => Command::PrintState,
+            17 => Command::Overview,
             1 => Command::Quit,
             2 => Command::Restart,
             3 => Command::MenuBar(rng.bool()),
@@ -2839,6 +2840,7 @@ fn prop_argv_parser_totality_and_canonical_round_trip() {
         "printstate",
         "showmenu",
         "hidemenu",
+        "overview",
         "focus",
         "swap",
         "center",

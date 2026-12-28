@@ -1,0 +1,670 @@
+//! The window overview: one row of cards on every display, for the windows of
+//! the strip it shows and its floating windows (miri#809).
+//!
+//! The real windows stay where they are. A card shows its window's app icon
+//! and title, and, when `[overview].previews` is on and macOS allows it, a
+//! picture of the window. While the overview is open the event tap sends it
+//! the keyboard, the pointer and the trackpad as [`Input`], and
+//! [`redirect`] turns window commands into steps between its cards.
+
+use bevy::app::{App, PostUpdate};
+use bevy::ecs::change_detection::DetectChanges as _;
+use bevy::ecs::entity::Entity;
+use bevy::ecs::message::MessageReader;
+use bevy::ecs::query::Has;
+use bevy::ecs::resource::Resource;
+use bevy::ecs::schedule::IntoScheduleConfigs as _;
+use bevy::ecs::schedule::SystemCondition as _;
+use bevy::ecs::schedule::common_conditions::on_message;
+use bevy::ecs::system::{Commands, NonSendMut, Query, Res, ResMut, SystemParam};
+use bevy::math::{DVec2, IRect, IVec2};
+use objc2_core_foundation::CGPoint;
+use objc2_core_graphics::CGDirectDisplayID;
+use tracing::debug;
+
+use crate::commands::{Command, Direction, Operation, visible_floating_entities};
+use crate::config::Config;
+use crate::ecs::display::shown_strip;
+use crate::ecs::drag::DragState;
+use crate::ecs::layout::{Column, LayoutStrip};
+use crate::ecs::params::Windows;
+use crate::ecs::slice_photos::{Photo, PhotoError};
+use crate::ecs::{
+    DockPosition, Initializing, MissionControlActive, Position, PostUpdateSet, RepositionMarker,
+    SelectedVirtualMarker, SendMessageTrigger,
+};
+use crate::events::Event;
+use crate::manager::{Application, Display, WindowManager};
+use crate::platform::{Pid, WinID};
+
+pub mod layout;
+
+use layout::{Content, DRect, Map, Rows};
+
+/// Something the user did to the overview.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Input {
+    /// A swipe up asks for the overview. It stays open if it is.
+    Open,
+    Close,
+    /// Moves the selection to the next card that way.
+    Step(Direction),
+    /// Focuses the selected window.
+    Pick,
+    /// Focuses this window: `VoiceOver` pressed its card.
+    PickWindow(WinID),
+    /// Selects this window: `VoiceOver` moved to its card.
+    Select(WinID),
+    /// Focuses the window whose card or map icon is there, or closes the
+    /// overview when none is.
+    Click(CGPoint),
+    /// Moves the row under `point` left by `delta` points.
+    Pan {
+        point: CGPoint,
+        delta: f64,
+    },
+}
+
+/// One window's card, as the screen draws it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardScene {
+    pub window: WinID,
+    pub pid: Pid,
+    pub title: String,
+    pub app: String,
+    /// From the top left corner of the display, with no pan.
+    pub frame: DRect,
+    pub floating: bool,
+    /// The window's own place, in global points: a tiled one's place in the
+    /// strip, also off the display.
+    pub real: IRect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowScene {
+    pub display: CGDirectDisplayID,
+    pub bounds: IRect,
+    /// What the display shows now, at the strip's scale, with no pan.
+    pub screen: DRect,
+    pub map: Option<Map>,
+    pub pan: f64,
+    pub cards: Vec<CardScene>,
+}
+
+/// Everything the overview shows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scene {
+    pub rows: Vec<RowScene>,
+    pub selected: Option<WinID>,
+}
+
+/// How the overview gets from one scene to the next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Motion {
+    Instant,
+    /// A spring, at `[options].animation_speed`.
+    Spring(f64),
+}
+
+/// Draws the overview and takes its pictures. The OS side of this module.
+pub trait OverviewScreen {
+    /// Whether macOS lets the engine take pictures. It never asks the user.
+    fn may_photograph(&self) -> bool;
+    /// Whether the user asked macOS for less motion.
+    fn reduces_motion(&self) -> bool;
+    /// Shows `scene`. The first one opens the overview, with each card
+    /// starting where its window is.
+    fn show(&mut self, scene: &Scene, motion: Motion);
+    /// Takes the overview down, with each card ending where its window is in
+    /// `scene`, and lets go of every picture.
+    fn hide(&mut self, scene: &Scene, motion: Motion);
+    /// Takes a still picture of a window, `size` in points. It answers with
+    /// [`Event::OverviewPhoto`].
+    fn photograph(
+        &mut self,
+        window: WinID,
+        size: IVec2,
+        display: CGDirectDisplayID,
+        generation: u32,
+    );
+    /// Puts a still picture on a card.
+    fn set_photo(&mut self, window: WinID, photo: &Photo);
+    /// Makes the pictures of exactly these windows live.
+    fn set_live(&mut self, windows: &[WinID]);
+    /// Lets go of every picture, so the cards show app icons.
+    fn clear_photos(&mut self);
+    /// Something that [`Event::OverviewReady`] announced can be used.
+    fn ready(&mut self);
+}
+
+/// Without this resource there is no overview, as in tests that need none.
+pub struct OverviewScreenHandle(pub Box<dyn OverviewScreen>);
+
+#[derive(Debug)]
+struct Session {
+    contents: Vec<Content>,
+    rows: Rows,
+    scene: Scene,
+    /// Names the pictures asked for since the overview opened.
+    generation: u32,
+    /// Whether the cards show pictures.
+    previews: bool,
+    /// Frames left before a picked window has its place and the cards can
+    /// head for it.
+    leaving: Option<u8>,
+}
+
+/// The overview, when it is open.
+#[derive(Debug, Default, Resource)]
+pub struct Overview {
+    session: Option<Session>,
+    generation: u32,
+}
+
+impl Overview {
+    /// Whether the overview takes the user's input.
+    pub fn is_open(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.leaving.is_none())
+    }
+
+    /// Whether the overview needs another frame without another event.
+    pub fn needs_frame(&self) -> bool {
+        self.session.is_some() && !self.is_open()
+    }
+
+    pub fn selected(&self) -> Option<WinID> {
+        self.session.as_ref()?.scene.selected
+    }
+}
+
+pub fn register(app: &mut App) {
+    app.init_resource::<Overview>().add_systems(
+        PostUpdate,
+        drive.in_set(PostUpdateSet::Ui).run_if(
+            on_message::<Event>.or_else(|overview: Res<Overview>| overview.session.is_some()),
+        ),
+    );
+}
+
+/// Turns the window commands in a batch of events into overview input while
+/// the overview is open, and drops those that mean nothing there, so none of
+/// them reaches the windows below it.
+pub fn redirect(mut open: bool, events: Vec<Event>) -> Vec<Event> {
+    events
+        .into_iter()
+        .filter_map(|event| {
+            let Event::Command { command } = &event else {
+                return Some(event);
+            };
+            match command {
+                Command::Overview => {
+                    open = !open;
+                    Some(event)
+                }
+                Command::Window(operation) if open => input_for(operation).map(Event::Overview),
+                Command::Mouse(_) if open => None,
+                _ => Some(event),
+            }
+        })
+        .collect()
+}
+
+fn input_for(operation: &Operation) -> Option<Input> {
+    match operation {
+        Operation::Focus(direction) | Operation::FocusOrVirtual(direction) => {
+            Some(Input::Step(direction.clone()))
+        }
+        Operation::FocusStep(side, _) => Some(Input::Step(side.direction())),
+        Operation::FocusEdge(side, _) => Some(Input::Step(side.end())),
+        Operation::FocusId(window) => Some(Input::PickWindow(*window)),
+        _ => None,
+    }
+}
+
+type Displays<'w, 's> = Query<'w, 's, (&'static Display, Option<&'static DockPosition>)>;
+type Strips<'w, 's> = Query<'w, 's, (Entity, &'static LayoutStrip, Has<SelectedVirtualMarker>)>;
+
+/// What the overview reads of the engine.
+#[derive(SystemParam)]
+struct Desk<'w, 's> {
+    displays: Displays<'w, 's>,
+    strips: Strips<'w, 's>,
+    origins: Query<'w, 's, (&'static Position, Option<&'static RepositionMarker>)>,
+    windows: Windows<'w, 's>,
+    apps: Query<'w, 's, &'static Application>,
+    window_manager: Res<'w, WindowManager>,
+    config: Res<'w, Config>,
+    initializing: Option<Res<'w, Initializing>>,
+    mission_control: Res<'w, MissionControlActive>,
+    drag: Option<Res<'w, DragState>>,
+}
+
+impl Desk<'_, '_> {
+    fn can_open(&self) -> bool {
+        self.initializing.is_none()
+            && !self.mission_control.0
+            && !self.drag.as_ref().is_some_and(|drag| drag.holds_window())
+            && !self.window_manager.screen_locked()
+    }
+
+    /// The windows of every display that shows a strip, left to right. A
+    /// display that shows a full-screen app is left alone.
+    fn contents(&self) -> Vec<Content> {
+        let focused = self.windows.focused().map(|(_, entity)| entity);
+        let placed = |entity| {
+            let window = self.windows.get(entity)?;
+            Some((window.id(), self.windows.moving_frame(entity)?))
+        };
+        // Of native tabs, only the one in front is a window on screen.
+        let front = |tabs: &mut dyn Iterator<Item = Entity>| {
+            let mut tabs = tabs.peekable();
+            let first = tabs.peek().copied();
+            tabs.find(|tab| Some(*tab) == focused).or(first)
+        };
+        let mut contents = self
+            .displays
+            .iter()
+            .filter(|(display, _)| !self.window_manager.is_fullscreen_space(display.id()))
+            .filter_map(|(display, dock)| {
+                let strip = shown_strip(&self.window_manager, display.id(), self.strips.iter())?;
+                let (position, moving) = self.origins.get(strip).ok()?;
+                let origin = moving.map_or(position.0, |moving| moving.0);
+                let (_, strip, _) = self.strips.get(strip).ok()?;
+                if strip.is_fullscreen() {
+                    return None;
+                }
+                let tiled = |entity| {
+                    let (window, frame) = placed(entity)?;
+                    let min = origin + self.windows.layout_position(entity)?.0;
+                    Some((window, IRect::from_corners(min, min + frame.size())))
+                };
+                let columns = strip
+                    .columns()
+                    .map(|column| match column {
+                        Column::Stack(items) => items
+                            .iter()
+                            .filter_map(|item| front(&mut item.window_iter()).and_then(tiled))
+                            .collect::<Vec<_>>(),
+                        column => front(&mut column.window_iter())
+                            .and_then(tiled)
+                            .into_iter()
+                            .collect(),
+                    })
+                    .filter(|windows| !windows.is_empty())
+                    .collect();
+                let floating = visible_floating_entities(
+                    &self.windows,
+                    &self.window_manager,
+                    strip.id(),
+                    display.bounds(),
+                )
+                .into_iter()
+                .filter(|entity| !self.app_of(*entity).is_some_and(|app| app.is_hidden()))
+                .filter_map(placed)
+                .collect();
+                Some(Content {
+                    display: display.id(),
+                    bounds: display.physical_bounds(),
+                    area: display.actual_display_bounds(dock, &self.config),
+                    columns,
+                    floating,
+                })
+            })
+            .collect::<Vec<_>>();
+        contents.sort_by_key(|content| {
+            let min = content.bounds.min;
+            (min.x, min.y, content.display)
+        });
+        contents
+    }
+
+    fn app_of(&self, window: Entity) -> Option<&Application> {
+        self.apps.get(self.windows.parent(window)?).ok()
+    }
+
+    fn focused(&self) -> Option<WinID> {
+        self.windows.focused().map(|(window, _)| window.id())
+    }
+
+    /// The cards of `rows`, for the windows that `contents` still has.
+    fn scene(&self, contents: &[Content], rows: &Rows, selected: Option<WinID>) -> Scene {
+        let card = |card: &layout::Card, floating| {
+            let (window, entity) = self.windows.find(card.window)?;
+            let app = self.app_of(entity);
+            Some(CardScene {
+                window: card.window,
+                pid: app.map_or(0, |app| app.pid()),
+                title: window.title().unwrap_or_default(),
+                app: app.map(|app| app.name().to_string()).unwrap_or_default(),
+                frame: card.frame,
+                floating,
+                real: contents
+                    .iter()
+                    .find_map(|content| content.place(card.window))?,
+            })
+        };
+        let rows = rows
+            .0
+            .iter()
+            .map(|row| {
+                let strip = row.columns.iter().flatten();
+                RowScene {
+                    display: row.display,
+                    bounds: row.bounds,
+                    screen: row.screen,
+                    map: row.map.clone(),
+                    pan: row.pan,
+                    cards: strip
+                        .filter_map(|tiled| card(tiled, false))
+                        .chain(row.shelf.iter().filter_map(|float| card(float, true)))
+                        .collect(),
+                }
+            })
+            .collect();
+        Scene { rows, selected }
+    }
+}
+
+/// How the overview moves: at once when window movement is not animated or
+/// the user asked macOS for less motion.
+fn motion(config: &Config, screen: &dyn OverviewScreen) -> Motion {
+    if config.has_animation_speed() && !screen.reduces_motion() {
+        Motion::Spring(config.animation_speed())
+    } else {
+        Motion::Instant
+    }
+}
+
+/// Whether `event` means the desktop changed under the overview so that it no
+/// longer shows what is there.
+fn unseats(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::MissionControlShowAllWindows
+            | Event::MissionControlShowFrontWindows
+            | Event::MissionControlShowDesktop
+            | Event::SpaceChanged
+            | Event::SpaceCurrentChanged { .. }
+            | Event::DisplayAdded { .. }
+            | Event::DisplayRemoved { .. }
+            | Event::DisplayMoved { .. }
+            | Event::DisplayResized { .. }
+            | Event::DisplayConfigured { .. }
+            | Event::SystemWoke { .. }
+            | Event::ScreenUnlocked
+    )
+}
+
+/// Opens, updates and closes the overview.
+fn drive(
+    mut messages: MessageReader<Event>,
+    mut overview: ResMut<Overview>,
+    screen: Option<NonSendMut<OverviewScreenHandle>>,
+    desk: Desk,
+    mut commands: Commands,
+) {
+    let Some(mut screen) = screen else {
+        messages.clear();
+        return;
+    };
+    let screen = &mut *screen.0;
+    let mut retitled = false;
+    for event in messages.read() {
+        if unseats(event) {
+            overview.close(screen, Motion::Instant);
+            continue;
+        }
+        match event {
+            Event::Command {
+                command: Command::Overview,
+            } => {
+                if overview.is_open() {
+                    overview.leave(screen, &desk);
+                } else {
+                    overview.open(screen, &desk);
+                }
+            }
+            Event::Overview(Input::Open) if !overview.is_open() => overview.open(screen, &desk),
+            Event::Overview(input) if overview.is_open() => {
+                if let Some(window) = overview.take(input, screen, &desk) {
+                    commands.trigger(SendMessageTrigger(Event::Command {
+                        command: Command::Window(Operation::FocusId(window)),
+                    }));
+                }
+            }
+            Event::OverviewPhoto {
+                window_id,
+                generation,
+                result,
+            } => overview.receive(*window_id, *generation, result, screen),
+            Event::OverviewReady => screen.ready(),
+            Event::WindowTitleChanged { .. } => retitled = true,
+            _ => {}
+        }
+    }
+    overview.follow(screen, &desk, retitled);
+}
+
+impl Overview {
+    fn open(&mut self, screen: &mut dyn OverviewScreen, desk: &Desk) {
+        // One that is still leaving gives way at once.
+        self.close(screen, Motion::Instant);
+        if !desk.can_open() {
+            return;
+        }
+        let contents = desk.contents();
+        let mut rows = Rows::new(&contents);
+        let first = rows.by_interest(None).first().copied();
+        let Some(selected) = desk.focused().filter(|id| rows.contains(*id)).or(first) else {
+            debug!("no window to show in the overview");
+            return;
+        };
+        rows.reveal(selected);
+        self.generation = self.generation.wrapping_add(1);
+        let session = Session {
+            scene: desk.scene(&contents, &rows, Some(selected)),
+            contents,
+            rows,
+            generation: self.generation,
+            previews: desk.config.overview_previews() && screen.may_photograph(),
+            leaving: None,
+        };
+        let motion = motion(&desk.config, screen);
+        screen.show(&session.scene, motion);
+        session.photograph(None, screen);
+        session.set_live(screen, &desk.config);
+        self.session = Some(session);
+    }
+
+    pub(super) fn close(&mut self, screen: &mut dyn OverviewScreen, motion: Motion) {
+        if let Some(session) = self.session.take() {
+            screen.hide(&session.scene, motion);
+        }
+    }
+
+    /// Closes the overview with each card heading for where its window is now.
+    fn leave(&mut self, screen: &mut dyn OverviewScreen, desk: &Desk) {
+        if let Some(session) = self.session.as_mut() {
+            session.scene = desk.scene(&desk.contents(), &session.rows, session.scene.selected);
+        }
+        let motion = motion(&desk.config, screen);
+        self.close(screen, motion);
+    }
+
+    /// Handles one input, and returns the window to focus if it picked one.
+    fn take(
+        &mut self,
+        input: &Input,
+        screen: &mut dyn OverviewScreen,
+        desk: &Desk,
+    ) -> Option<WinID> {
+        let session = self.session.as_mut()?;
+        let point = |point: &CGPoint| DVec2::new(point.x, point.y);
+        let picked = match input {
+            Input::Open => return None,
+            Input::Step(direction) => {
+                let from = session.scene.selected?;
+                let to = session.rows.step(from, direction)?;
+                session.select(to, screen, desk);
+                return None;
+            }
+            Input::Select(window) => {
+                if session.rows.contains(*window) && session.scene.selected != Some(*window) {
+                    session.select(*window, screen, desk);
+                }
+                return None;
+            }
+            Input::Pan { point: at, delta } => {
+                session.rows.pan(point(at), *delta);
+                session.show(screen, desk, Motion::Instant);
+                return None;
+            }
+            Input::Close => None,
+            Input::Pick => session.scene.selected,
+            Input::PickWindow(window) => Some(*window),
+            Input::Click(at) => session.rows.hit(point(at)),
+        };
+        if picked.is_some() {
+            // The strip moves to a picked window. The cards head for where
+            // that takes their windows, which the engine knows two frames on.
+            session.leaving = Some(2);
+        } else {
+            self.leave(screen, desk);
+        }
+        picked
+    }
+
+    fn receive(
+        &mut self,
+        window: WinID,
+        generation: u32,
+        result: &Result<Photo, PhotoError>,
+        screen: &mut dyn OverviewScreen,
+    ) {
+        let Some(session) = self
+            .session
+            .as_mut()
+            .filter(|session| session.generation == generation && session.previews)
+        else {
+            return;
+        };
+        match result {
+            Ok(photo) if session.rows.contains(window) => screen.set_photo(window, photo),
+            Err(PhotoError::Refused) => session.drop_photos(screen),
+            _ => {}
+        }
+    }
+
+    /// Keeps an open overview in step with the windows, their titles if one is
+    /// `retitled`, and the settings, and finishes one that is leaving.
+    fn follow(&mut self, screen: &mut dyn OverviewScreen, desk: &Desk, retitled: bool) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if let Some(frames) = session.leaving {
+            session.leaving = Some(frames.saturating_sub(1));
+            if frames == 0 {
+                self.leave(screen, desk);
+            }
+            return;
+        }
+        if desk.config.is_changed() {
+            let previews = desk.config.overview_previews() && screen.may_photograph();
+            if session.previews && !previews {
+                session.drop_photos(screen);
+            } else if previews && !session.previews {
+                session.previews = true;
+                session.photograph(None, screen);
+            }
+            session.set_live(screen, &desk.config);
+        }
+        let contents = desk.contents();
+        if contents == session.contents {
+            // Not on every frame: a title that an app is too busy to give is
+            // asked for again each time.
+            if retitled {
+                session.show(screen, desk, Motion::Instant);
+            }
+            return;
+        }
+        let before = std::mem::replace(&mut session.rows, Rows::new(&contents));
+        session.contents = contents;
+        for row in &mut session.rows.0 {
+            if let Some(old) = before.0.iter().find(|old| old.display == row.display) {
+                row.pan_by(old.pan);
+            }
+        }
+        // A selected window that closed hands the selection to its neighbour.
+        let selected = before
+            .by_interest(session.scene.selected)
+            .into_iter()
+            .chain(session.rows.by_interest(None))
+            .find(|window| session.rows.contains(*window));
+        let Some(selected) = selected else {
+            self.close(screen, Motion::Instant);
+            return;
+        };
+        session.scene.selected = Some(selected);
+        session.rows.reveal(selected);
+        let motion = motion(&desk.config, screen);
+        session.show(screen, desk, motion);
+        session.photograph(Some(&before), screen);
+        session.set_live(screen, &desk.config);
+    }
+}
+
+impl Session {
+    fn show(&mut self, screen: &mut dyn OverviewScreen, desk: &Desk, motion: Motion) {
+        self.scene = desk.scene(&self.contents, &self.rows, self.scene.selected);
+        screen.show(&self.scene, motion);
+    }
+
+    fn select(&mut self, window: WinID, screen: &mut dyn OverviewScreen, desk: &Desk) {
+        self.scene.selected = Some(window);
+        self.rows.reveal(window);
+        let motion = motion(&desk.config, screen);
+        self.show(screen, desk, motion);
+        self.set_live(screen, &desk.config);
+    }
+
+    /// Asks for a picture of every window that `before` did not show, the
+    /// ones nearest the selection first.
+    fn photograph(&self, before: Option<&Rows>, screen: &mut dyn OverviewScreen) {
+        if !self.previews {
+            return;
+        }
+        for window in self.rows.by_interest(self.scene.selected) {
+            if before.is_some_and(|before| before.contains(window)) {
+                continue;
+            }
+            let found = self.scene.rows.iter().find_map(|row| {
+                let card = row.cards.iter().find(|card| card.window == window)?;
+                Some((row.display, card))
+            });
+            if let Some((display, card)) = found {
+                let real = card.real.size().as_dvec2().max(DVec2::ONE);
+                let card = card.frame.size();
+                // As large as the card shows it, and no larger.
+                let scale = (card.x / real.x).max(card.y / real.y).min(1.0);
+                let size = (real * scale).round().as_ivec2().max(IVec2::ONE);
+                screen.photograph(window, size, display, self.generation);
+            }
+        }
+    }
+
+    fn set_live(&self, screen: &mut dyn OverviewScreen, config: &Config) {
+        if self.previews {
+            let mut windows = self.rows.by_interest(self.scene.selected);
+            windows.truncate(config.overview_live_previews());
+            screen.set_live(&windows);
+        }
+    }
+
+    fn drop_photos(&mut self, screen: &mut dyn OverviewScreen) {
+        self.previews = false;
+        screen.set_live(&[]);
+        screen.clear_photos();
+    }
+}

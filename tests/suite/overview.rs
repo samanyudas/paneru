@@ -1,0 +1,689 @@
+//! The window overview: one row of cards on every display (miri#809).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use bevy::math::{IRect, IVec2};
+use objc2_core_foundation::CGPoint;
+use objc2_core_graphics::CGDirectDisplayID;
+
+use super::*;
+use crate::commands::{Command, Direction, Operation, Reach, Side};
+use crate::config::Config;
+use crate::ecs::Unmanaged;
+use crate::ecs::overview::{
+    CardScene, Input, Motion, Overview, OverviewScreen, OverviewScreenHandle, Scene,
+};
+use crate::ecs::slice_photos::{Digest, Photo, PhotoError};
+use crate::events::Event;
+use crate::platform::WinID;
+use paneru_engine::{assert_focused, assert_on_workspace};
+
+const SETTLE: Duration = Duration::from_secs(2);
+const ONE_FRAME: Duration = Duration::from_millis(20);
+const NO_WINDOWS: [WinID; 0] = [];
+const PREVIEWS: &str = "[overview]\npreviews = true\n";
+const EXT_BOUNDS: IRect = IRect {
+    min: IVec2::new(TEST_DISPLAY_WIDTH, 0),
+    max: IVec2::new(TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH, EXT_DISPLAY_HEIGHT),
+};
+
+/// What the engine asked of the overview's screen.
+#[derive(Default)]
+struct Screen {
+    denied: bool,
+    reduced: bool,
+    shown: Vec<(Scene, Motion)>,
+    hidden: Vec<(Scene, Motion)>,
+    asked: Vec<(WinID, u32)>,
+    photos: Vec<WinID>,
+    live: Vec<WinID>,
+    cleared: usize,
+}
+
+type Log = Rc<RefCell<Screen>>;
+
+struct RecordingScreen(Log);
+
+impl OverviewScreen for RecordingScreen {
+    fn may_photograph(&self) -> bool {
+        !self.0.borrow().denied
+    }
+
+    fn reduces_motion(&self) -> bool {
+        self.0.borrow().reduced
+    }
+
+    fn show(&mut self, scene: &Scene, motion: Motion) {
+        self.0.borrow_mut().shown.push((scene.clone(), motion));
+    }
+
+    /// Like the real one, it stops every stream and drops every picture.
+    fn hide(&mut self, scene: &Scene, motion: Motion) {
+        let mut screen = self.0.borrow_mut();
+        screen.hidden.push((scene.clone(), motion));
+        screen.live.clear();
+        screen.photos.clear();
+    }
+
+    fn photograph(
+        &mut self,
+        window: WinID,
+        size: IVec2,
+        _display: CGDirectDisplayID,
+        generation: u32,
+    ) {
+        assert!(size.cmpgt(IVec2::ZERO).all(), "a picture has a size");
+        self.0.borrow_mut().asked.push((window, generation));
+    }
+
+    fn set_photo(&mut self, window: WinID, _photo: &Photo) {
+        self.0.borrow_mut().photos.push(window);
+    }
+
+    fn set_live(&mut self, windows: &[WinID]) {
+        self.0.borrow_mut().live = windows.to_vec();
+    }
+
+    fn clear_photos(&mut self) {
+        let mut screen = self.0.borrow_mut();
+        screen.cleared += 1;
+        screen.photos.clear();
+    }
+
+    fn ready(&mut self) {}
+}
+
+fn config(text: &str) -> Config {
+    Config::try_from(text).expect("a valid config")
+}
+
+fn overview() -> Event {
+    Event::Command {
+        command: Command::Overview,
+    }
+}
+
+fn focus(direction: Direction) -> Event {
+    window_command(Operation::Focus(direction))
+}
+
+fn install(mut harness: TestHarness) -> (TestHarness, Log) {
+    let log = Log::default();
+    harness
+        .world()
+        .insert_non_send(OverviewScreenHandle(Box::new(RecordingScreen(log.clone()))));
+    harness.run(vec![
+        Event::MenuOpened { window_id: 0 },
+        focus(Direction::First),
+    ]);
+    harness.advance(SETTLE);
+    (harness, log)
+}
+
+/// `count` 400-point columns on the 1024-point test display, the first
+/// focused, with a recording screen.
+fn harness(text: &str, count: i32) -> (TestHarness, Log) {
+    install(
+        TestHarness::new()
+            .with_config(config(text))
+            .with_windows(count),
+    )
+}
+
+/// As [`harness`] with three windows, beside a display with windows 10 and 11.
+fn two_displays() -> (TestHarness, Log) {
+    install(
+        TestHarness::new()
+            .with_display(EXT_DISPLAY_ID, EXT_BOUNDS, vec![EXT_WORKSPACE_ID])
+            .with_windows(3)
+            .with_workspace_window(10, EXT_WORKSPACE_ID, |_| {})
+            .with_workspace_window(11, EXT_WORKSPACE_ID, |_| {}),
+    )
+}
+
+fn is_open(harness: &mut TestHarness) -> bool {
+    harness.world().resource::<Overview>().is_open()
+}
+
+fn selected(harness: &mut TestHarness) -> Option<WinID> {
+    harness.world().resource::<Overview>().selected()
+}
+
+fn shown(log: &Log) -> Scene {
+    log.borrow().shown.last().expect("a scene").0.clone()
+}
+
+fn cards(scene: &Scene) -> Vec<(CGDirectDisplayID, Vec<WinID>)> {
+    let row = |row: &crate::ecs::overview::RowScene| {
+        let windows = row.cards.iter().map(|card| card.window).collect();
+        (row.display, windows)
+    };
+    scene.rows.iter().map(row).collect()
+}
+
+fn card(scene: &Scene, window: WinID) -> CardScene {
+    let mut cards = scene.rows.iter().flat_map(|row| &row.cards);
+    cards.find(|card| card.window == window).unwrap().clone()
+}
+
+fn frames(harness: &mut TestHarness, count: i32) -> Vec<IRect> {
+    (0..count)
+        .map(|id| window_frame(harness.world(), id))
+        .collect()
+}
+
+fn sorted(mut windows: Vec<WinID>) -> Vec<WinID> {
+    windows.sort_unstable();
+    windows
+}
+
+fn photo() -> Photo {
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
+    };
+    let space = CGColorSpace::new_device_rgb();
+    // SAFETY: a null buffer asks Core Graphics to allocate its own.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            1,
+            1,
+            8,
+            4,
+            space.as_deref(),
+            CGImageAlphaInfo::PremultipliedLast.0,
+        )
+    }
+    .expect("a bitmap context");
+    Photo {
+        digest: Digest(1),
+        image: CGBitmapContextCreateImage(Some(&context))
+            .expect("an image")
+            .into(),
+        edge_color: None,
+    }
+}
+
+fn answer(window_id: WinID, generation: u32, result: Result<Photo, PhotoError>) -> Event {
+    Event::OverviewPhoto {
+        window_id,
+        generation,
+        result,
+    }
+}
+
+/// The overview shows every window of the strip in strip order with its
+/// title, and moves none of them.
+#[test]
+fn it_shows_every_window_in_strip_order() {
+    let (mut harness, log) = harness("", 6);
+    let before = frames(&mut harness, 6);
+    let strip = {
+        let mut by_x = (0..6).collect::<Vec<WinID>>();
+        by_x.sort_by_key(|id| before[usize::try_from(*id).unwrap()].min.x);
+        by_x
+    };
+    harness.run(vec![overview()]);
+
+    assert!(is_open(&mut harness));
+    let scene = shown(&log);
+    assert_eq!(cards(&scene), [(TEST_DISPLAY_ID, strip.clone())]);
+    let first = strip[0];
+    assert_eq!(scene.selected, Some(first), "the focused window");
+    let card = card(&scene, first);
+    assert_ne!(card.title, "");
+    assert_eq!(card.real, before[usize::try_from(first).unwrap()]);
+    assert_eq!(frames(&mut harness, 6), before);
+}
+
+/// The cards keep the windows' places in the strip, also those of windows off
+/// the display, which macOS holds at its edge.
+#[test]
+fn cards_keep_the_places_of_windows_off_the_display() {
+    let (mut harness, log) = harness("", 6);
+    harness.run(vec![overview()]);
+
+    let scene = shown(&log);
+    let mut places = scene.rows[0].cards.iter().map(|card| card.real);
+    let first = places.next().unwrap();
+    for (place, index) in places.zip(1..) {
+        assert_eq!(place.min.x, first.min.x + index * first.width());
+    }
+}
+
+/// The shortcut that opened the overview closes it, and the focus stays.
+#[test]
+fn the_shortcut_closes_it_again() {
+    let (mut harness, log) = harness("", 3);
+    harness.run(vec![overview(), focus(Direction::East), overview()]);
+
+    assert!(!is_open(&mut harness));
+    assert_eq!(log.borrow().hidden.len(), 1);
+    harness.advance(SETTLE);
+    let first = cards(&shown(&log))[0].1[0];
+    assert_focused!(harness.world(), first);
+}
+
+/// Focus shortcuts step between cards. Other window shortcuts do nothing, so
+/// no window under the overview moves or gets the focus.
+#[test]
+fn window_shortcuts_only_step_between_cards() {
+    let (mut harness, log) = harness("", 4);
+    let before = frames(&mut harness, 4);
+    harness.run(vec![overview()]);
+    let strip = cards(&shown(&log))[0].1.clone();
+    harness.run(vec![
+        focus(Direction::East),
+        window_command(Operation::FocusStep(Side::East, Reach::Display)),
+        window_command(Operation::Swap(Direction::East)),
+        window_command(Operation::Center),
+        window_command(Operation::Manage),
+    ]);
+
+    assert_eq!(selected(&mut harness), Some(strip[2]));
+    assert_eq!(frames(&mut harness, 4), before);
+    assert_focused!(harness.world(), strip[0]);
+}
+
+/// Escape closes the overview and changes nothing.
+#[test]
+fn escape_leaves_everything_as_it_was() {
+    let (mut harness, log) = harness("", 6);
+    let before = frames(&mut harness, 6);
+    harness.run(vec![
+        overview(),
+        focus(Direction::Last),
+        Event::Overview(Input::Close),
+    ]);
+    harness.advance(SETTLE);
+
+    assert!(!is_open(&mut harness));
+    assert_eq!(frames(&mut harness, 6), before);
+    let first = cards(&shown(&log))[0].1[0];
+    assert_focused!(harness.world(), first);
+}
+
+/// Return focuses the selected window, and its card ends where the strip
+/// takes the window.
+#[test]
+fn return_focuses_the_selected_window() {
+    let (mut harness, log) = harness("", 6);
+    harness.run(vec![overview(), focus(Direction::Last)]);
+    let last = selected(&mut harness).unwrap();
+    harness.run(vec![Event::Overview(Input::Pick)]);
+    harness.advance(SETTLE);
+
+    assert!(!is_open(&mut harness));
+    assert_focused!(harness.world(), last);
+    let frame = window_frame(harness.world(), last);
+    assert!(frame.min.x >= 0 && frame.max.x <= TEST_DISPLAY_WIDTH);
+    let (scene, _) = log.borrow().hidden[0].clone();
+    assert_eq!(card(&scene, last).real, frame);
+}
+
+/// While a picked window gets its place the overview takes no more input.
+#[test]
+fn a_second_return_does_nothing() {
+    let (mut harness, log) = harness("", 3);
+    harness.run(vec![overview(), focus(Direction::East)]);
+    let target = selected(&mut harness).unwrap();
+    for _ in 0..2 {
+        harness.world().write_message(Event::Overview(Input::Pick));
+    }
+    harness.advance(SETTLE);
+
+    assert_eq!(log.borrow().hidden.len(), 1);
+    assert_focused!(harness.world(), target);
+}
+
+/// A click focuses the window whose card is there, and one beside every card
+/// closes the overview.
+#[test]
+fn a_click_picks_a_card_or_closes() {
+    let (mut harness, log) = harness("", 3);
+    harness.run(vec![overview()]);
+    let scene = shown(&log);
+    let target = cards(&scene)[0].1[1];
+    let centre = card(&scene, target).frame.center();
+    harness.run(vec![Event::Overview(Input::Click(CGPoint::new(
+        centre.x, centre.y,
+    )))]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_focused!(harness.world(), target);
+
+    harness.run(vec![
+        overview(),
+        Event::Overview(Input::Click(CGPoint::new(1.0, 700.0))),
+    ]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_focused!(harness.world(), target);
+}
+
+/// A row too long for its display pans to the selection, and a scroll pans
+/// it no farther than its ends.
+#[test]
+fn a_long_row_pans() {
+    let (mut harness, log) = harness("", 16);
+    harness.run(vec![overview()]);
+    let start = shown(&log).rows[0].pan;
+    assert!(start.abs() < 1e-9);
+    harness.run(vec![focus(Direction::Last)]);
+    let end = shown(&log).rows[0].pan;
+    assert!(end > 0.0);
+    let pan = |delta| {
+        Event::Overview(Input::Pan {
+            point: CGPoint::new(500.0, 400.0),
+            delta,
+        })
+    };
+    harness.run(vec![pan(1000.0)]);
+    assert!((shown(&log).rows[0].pan - end).abs() < 1e-9);
+    harness.run(vec![pan(-100.0)]);
+    assert!((shown(&log).rows[0].pan - (end - 100.0)).abs() < 1e-9);
+    harness.run(vec![pan(-100_000.0)]);
+    assert!(
+        shown(&log).rows[0].pan.abs() < 1e-9,
+        "the display shows the strip's start"
+    );
+    assert_eq!(log.borrow().shown.last().unwrap().1, Motion::Instant);
+}
+
+/// A floating window gets a card on the shelf.
+#[test]
+fn a_floating_window_is_on_the_shelf() {
+    let (mut harness, log) = harness("", 3);
+    let float = find_window_entity(2, harness.world());
+    harness
+        .world()
+        .entity_mut(float)
+        .insert(Unmanaged::Floating);
+    harness.advance(SETTLE);
+    harness.run(vec![overview(), focus(Direction::North)]);
+
+    let scene = shown(&log);
+    assert!(card(&scene, 2).floating);
+    assert!(!card(&scene, 0).floating);
+    assert_eq!(cards(&scene)[0].1.len(), 3);
+    assert_eq!(selected(&mut harness), Some(2));
+}
+
+/// Every display gets its own row, a step crosses to the next one, and a pick
+/// there strands no window.
+#[test]
+fn every_display_has_a_row() {
+    let (mut harness, log) = two_displays();
+    harness.run(vec![overview()]);
+    let rows = cards(&shown(&log));
+    assert_eq!(rows[0].0, TEST_DISPLAY_ID);
+    assert_eq!(sorted(rows[0].1.clone()), [0, 1, 2]);
+    assert_eq!(rows[1].0, EXT_DISPLAY_ID);
+    assert_eq!(sorted(rows[1].1.clone()), [10, 11]);
+
+    harness.run(vec![focus(Direction::Last), focus(Direction::East)]);
+    let target = rows[1].1[0];
+    assert_eq!(selected(&mut harness), Some(target));
+    harness.run(vec![Event::Overview(Input::Pick)]);
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), target);
+    for id in [10, 11] {
+        assert_on_workspace!(harness.world(), id, EXT_WORKSPACE_ID);
+    }
+    for id in 0..3 {
+        assert_on_workspace!(harness.world(), id, TEST_WORKSPACE_ID);
+    }
+}
+
+/// A display that shows a full-screen app keeps showing it.
+#[test]
+fn a_full_screen_display_is_left_alone() {
+    let (mut harness, log) = two_displays();
+    harness
+        .mock_state
+        .activate_workspace(EXT_DISPLAY_ID, 900, true);
+    harness.run(vec![overview()]);
+
+    let rows = cards(&shown(&log));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, TEST_DISPLAY_ID);
+}
+
+/// Without `previews`, or without macOS's permission, no window is ever
+/// photographed.
+#[test]
+fn it_takes_no_pictures_unless_it_may() {
+    for (text, denied) in [("", false), (PREVIEWS, true)] {
+        let (mut harness, log) = harness(text, 3);
+        log.borrow_mut().denied = denied;
+        harness.run(vec![overview(), focus(Direction::East), overview()]);
+
+        let screen = log.borrow();
+        assert_ne!(screen.shown.len(), 0);
+        assert!(screen.asked.is_empty(), "{:?}", screen.asked);
+        assert_eq!(screen.live, NO_WINDOWS);
+    }
+}
+
+/// With previews, every window is photographed once, and those nearest the
+/// selection are live, up to the limit, until the overview closes.
+#[test]
+fn it_photographs_each_window_and_streams_a_few() {
+    let (mut harness, log) = harness(PREVIEWS, 8);
+    harness.run(vec![overview()]);
+    let strip = cards(&shown(&log))[0].1.clone();
+    {
+        let screen = log.borrow();
+        let asked = screen.asked.iter().map(|(id, _)| *id).collect();
+        assert_eq!(sorted(asked), (0..8).collect::<Vec<_>>());
+        assert_eq!(screen.asked[0].0, strip[0], "the selection first");
+        assert_eq!(sorted(screen.live.clone()), sorted(strip[..4].to_vec()));
+    }
+    let (_, generation) = log.borrow().asked[0];
+    harness.run(vec![answer(strip[0], generation, Ok(photo()))]);
+    assert_eq!(log.borrow().photos, [strip[0]]);
+
+    harness.run(vec![focus(Direction::Last)]);
+    {
+        let screen = log.borrow();
+        assert_eq!(sorted(screen.live.clone()), sorted(strip[4..].to_vec()));
+        assert_eq!(screen.asked.len(), 8, "a step takes no new pictures");
+    }
+    harness.run(vec![Event::Overview(Input::Close)]);
+    assert_eq!(log.borrow().live, NO_WINDOWS);
+    // One that comes too late is dropped.
+    harness.run(vec![answer(strip[1], generation, Ok(photo()))]);
+    assert_eq!(log.borrow().photos, NO_WINDOWS);
+}
+
+#[test]
+fn the_user_sets_how_many_pictures_are_live() {
+    for count in [0, 2] {
+        let text = format!("{PREVIEWS}live_previews = {count}\n");
+        let (mut harness, log) = harness(&text, 5);
+        harness.run(vec![overview()]);
+        assert_eq!(log.borrow().live.len(), count);
+        assert_eq!(log.borrow().asked.len(), 5);
+    }
+}
+
+/// Turning previews off while the overview is open stops every stream and
+/// drops every picture at once, and turning them on takes pictures.
+#[test]
+fn the_switch_works_while_it_is_open() {
+    let (mut harness, log) = harness(PREVIEWS, 3);
+    harness.run(vec![overview()]);
+    let generation = log.borrow().asked[0].1;
+    harness.world().insert_resource(config(""));
+    harness.advance(ONE_FRAME);
+    assert!(is_open(&mut harness));
+    assert_eq!(log.borrow().cleared, 1);
+    assert_eq!(log.borrow().live, NO_WINDOWS);
+    harness.run(vec![answer(0, generation, Ok(photo()))]);
+    assert_eq!(log.borrow().photos, NO_WINDOWS, "a late picture is dropped");
+
+    harness.world().insert_resource(config(PREVIEWS));
+    harness.advance(ONE_FRAME);
+    assert_eq!(log.borrow().live.len(), 3);
+    assert_eq!(log.borrow().asked.len(), 6);
+}
+
+/// When macOS refuses a picture the cards go back to icons.
+#[test]
+fn a_refused_picture_ends_the_previews() {
+    let (mut harness, log) = harness(PREVIEWS, 3);
+    harness.run(vec![overview()]);
+    let (window, generation) = log.borrow().asked[0];
+    harness.run(vec![answer(window, generation, Err(PhotoError::Refused))]);
+
+    assert!(is_open(&mut harness));
+    assert_eq!(log.borrow().cleared, 1);
+    assert_eq!(log.borrow().live, NO_WINDOWS);
+}
+
+/// Nothing moves when the user turned window movement off, in Miri or in
+/// macOS.
+#[test]
+fn it_moves_only_when_windows_do() {
+    let quick = "[options]\nanimation_speed = 20.0\n";
+    for (text, reduced, wanted) in [
+        (quick, false, Motion::Spring(20.0)),
+        (quick, true, Motion::Instant),
+        ("", false, Motion::Instant),
+    ] {
+        let (mut harness, log) = harness(text, 3);
+        log.borrow_mut().reduced = reduced;
+        harness.run(vec![overview(), focus(Direction::East), overview()]);
+        let screen = log.borrow();
+        let motions = screen.shown.iter().chain(&screen.hidden);
+        for (_, motion) in motions {
+            assert_eq!(*motion, wanted, "{text:?} {reduced}");
+        }
+    }
+}
+
+/// Windows that open and close while the overview is open come and go, and
+/// the selection moves to a neighbour of a closed one.
+#[test]
+fn it_follows_windows_that_come_and_go() {
+    let (mut harness, log) = harness(PREVIEWS, 4);
+    harness.run(vec![overview(), focus(Direction::East)]);
+    let strip = cards(&shown(&log))[0].1.clone();
+    let closed = selected(&mut harness).unwrap();
+    assert_eq!(closed, strip[1]);
+    harness.mock_state.os_close_window(closed);
+    harness.advance(SETTLE);
+
+    let left = cards(&shown(&log))[0].1.clone();
+    assert_eq!(left, [strip[0], strip[2], strip[3]]);
+    let next = selected(&mut harness).unwrap();
+    assert!([strip[0], strip[2]].contains(&next), "{next}");
+    assert!(!log.borrow().live.contains(&closed));
+
+    let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let window = harness
+        .mock_state
+        .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 9, frame);
+    harness
+        .world()
+        .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
+    harness.advance(SETTLE);
+    assert!(cards(&shown(&log))[0].1.contains(&9));
+    let asked = log.borrow().asked.clone();
+    assert_eq!(asked.iter().filter(|(id, _)| *id == 9).count(), 1);
+    assert_eq!(asked.iter().filter(|(id, _)| *id == strip[0]).count(), 1);
+}
+
+#[test]
+fn it_closes_with_its_last_window() {
+    let (mut harness, log) = harness("", 1);
+    harness.run(vec![overview()]);
+    assert!(is_open(&mut harness));
+    harness.mock_state.os_close_window(0);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_eq!(log.borrow().hidden.len(), 1);
+
+    harness.run(vec![overview()]);
+    assert!(!is_open(&mut harness), "there is nothing to show");
+}
+
+/// A title that changes shows on its card.
+#[test]
+fn a_new_title_shows_on_the_card() {
+    let (mut harness, log) = harness("", 2);
+    harness.run(vec![overview()]);
+    let updates = log.borrow().shown.len();
+    harness.advance(SETTLE);
+    assert_eq!(log.borrow().shown.len(), updates, "nothing changed");
+    harness
+        .mock_state
+        .update_window(1, |window| window.title = "Renamed".into());
+    harness.run(vec![Event::WindowTitleChanged { window_id: 1 }]);
+    assert_eq!(card(&shown(&log), 1).title, "Renamed");
+}
+
+/// Mission Control, a Space change or a display change takes it down at once.
+#[test]
+fn it_gives_way_when_the_desktop_changes() {
+    for event in [
+        Event::MissionControlShowAllWindows,
+        Event::MissionControlShowDesktop,
+        Event::SpaceChanged,
+        Event::DisplayRemoved { display_id: 77 },
+    ] {
+        let (mut harness, log) = harness("[options]\nanimation_speed = 20.0\n", 3);
+        harness.run(vec![overview(), event.clone()]);
+        assert!(!is_open(&mut harness), "{event:?}");
+        assert_eq!(log.borrow().hidden[0].1, Motion::Instant, "{event:?}");
+    }
+}
+
+#[test]
+fn it_does_not_open_over_mission_control_or_a_locked_screen() {
+    let (mut harness, log) = harness("", 3);
+    harness.run(vec![Event::MissionControlShowAllWindows, overview()]);
+    assert!(!is_open(&mut harness));
+    harness.run(vec![Event::MissionControlExit]);
+    harness.mock_state.os_lock_screen(true);
+    harness.run(vec![overview()]);
+    assert!(!is_open(&mut harness));
+    assert_eq!(log.borrow().shown.len(), 0);
+}
+
+/// `VoiceOver` selects a card as it moves to it, and picks the one it presses.
+#[test]
+fn voiceover_selects_and_picks_cards() {
+    let (mut harness, log) = harness("", 4);
+    harness.run(vec![overview()]);
+    let strip = cards(&shown(&log))[0].1.clone();
+    harness.run(vec![Event::Overview(Input::Select(strip[2]))]);
+    assert_eq!(selected(&mut harness), Some(strip[2]));
+    harness.run(vec![Event::Overview(Input::PickWindow(strip[1]))]);
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), strip[1]);
+}
+
+/// Putting the windows back can take over a second, and the panels would cover
+/// them meanwhile.
+#[test]
+fn it_closes_before_the_engine_stops() {
+    let (mut harness, log) = harness("", 3);
+    harness.run(vec![overview()]);
+    assert!(is_open(&mut harness));
+
+    harness.world().write_message(bevy::app::AppExit::Success);
+    harness.advance(ONE_FRAME);
+
+    assert!(!is_open(&mut harness));
+    let log = log.borrow();
+    assert_eq!(
+        log.hidden
+            .iter()
+            .map(|(_, motion)| *motion)
+            .collect::<Vec<_>>(),
+        [Motion::Instant]
+    );
+}

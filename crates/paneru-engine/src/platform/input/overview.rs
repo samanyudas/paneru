@@ -1,0 +1,184 @@
+//! What the event tap does with the keyboard, the pointer and the trackpad
+//! while the window overview is open, so none of it reaches an app.
+
+use std::cell::Cell;
+
+use objc2_core_graphics::{CGEvent, CGEventField, CGEventType};
+
+use super::swipe::{SwipeMovement, SwipeSampleOutcome};
+use super::{CG_SCROLL_PHASE_BEGAN, CG_SCROLL_PHASE_MAY_BEGIN};
+use crate::commands::Direction;
+use crate::ecs::overview::Input;
+use crate::platform::Modifiers;
+
+thread_local! {
+    /// Whether the overview is up. The engine and the tap's callback both run
+    /// on the main thread.
+    static OPEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Tells the tap whether the overview takes the user's input.
+pub(crate) fn set_overview_open(open: bool) {
+    OPEN.set(open);
+}
+
+pub(super) fn is_open() -> bool {
+    OPEN.get()
+}
+
+/// The keys the overview answers to, by their virtual key codes.
+pub(crate) fn key_input(keycode: i64) -> Option<Input> {
+    Some(match keycode {
+        36 | 76 => Input::Pick,
+        53 => Input::Close,
+        115 => Input::Step(Direction::First),
+        119 => Input::Step(Direction::Last),
+        123 => Input::Step(Direction::West),
+        124 => Input::Step(Direction::East),
+        125 => Input::Step(Direction::South),
+        126 => Input::Step(Direction::North),
+        _ => return None,
+    })
+}
+
+/// What becomes of an event the tap saw.
+#[derive(Debug, PartialEq)]
+pub(super) enum Verdict {
+    /// Not the overview's. The tap goes on with it.
+    Ignore,
+    /// For macOS or the overview's own panel, but not for the engine.
+    Pass,
+    Swallow,
+    Send(Input),
+    /// A shortcut, if the user bound one. Anything else goes to macOS when
+    /// `system`, and is swallowed otherwise.
+    Shortcut {
+        system: bool,
+    },
+}
+
+/// A fraction of the trackpad's height, as a mean over the fingers, that a
+/// swipe goes before it opens or closes the overview: about 6 mm.
+const SWIPE_DISTANCE: f64 = 0.07;
+
+/// Whether a scroll event belongs to a scroll that began before it. One with
+/// no phase, from a mouse wheel, stands alone.
+fn continues_scroll(event: &CGEvent) -> bool {
+    let phase = |field| CGEvent::integer_value_field(Some(event), field);
+    let scroll = phase(CGEventField::ScrollWheelEventScrollPhase);
+    phase(CGEventField::ScrollWheelEventMomentumPhase) != 0
+        || !matches!(
+            scroll,
+            0 | CG_SCROLL_PHASE_BEGAN | CG_SCROLL_PHASE_MAY_BEGIN
+        )
+}
+
+#[derive(Debug, Default)]
+pub(super) struct OverviewTap {
+    /// The key the overview took last. macOS repeats it while it is held,
+    /// also after it closed the overview, and an app must not see that.
+    held_key: Option<i64>,
+    /// The overview took a press, so the drags and the release are its too.
+    pressed: bool,
+    /// The same for the right button.
+    right_pressed: bool,
+    /// The overview took the last scroll, so the rest of it and its momentum
+    /// are not for an app either.
+    scrolling: bool,
+    /// How far the fingers went since the swipe last did something. Up is
+    /// negative.
+    travel: f64,
+}
+
+impl OverviewTap {
+    pub(super) fn key(&mut self, keycode: i64, modifiers: Modifiers, repeat: bool) -> Verdict {
+        if !is_open() {
+            if repeat && self.held_key == Some(keycode) {
+                return Verdict::Swallow;
+            }
+            self.held_key = None;
+            return Verdict::Ignore;
+        }
+        self.held_key = Some(keycode);
+        let system = modifiers.intersects(Modifiers::CMD | Modifiers::CTRL);
+        let plain = !system && !modifiers.intersects(Modifiers::ALT | Modifiers::SHIFT);
+        match key_input(keycode) {
+            Some(Input::Step(direction)) if plain => Verdict::Send(Input::Step(direction)),
+            Some(_) if plain && repeat => Verdict::Swallow,
+            Some(input) if plain => Verdict::Send(input),
+            _ => Verdict::Shortcut { system },
+        }
+    }
+
+    pub(super) fn pointer(&mut self, kind: CGEventType, event: &CGEvent) -> Verdict {
+        match kind {
+            CGEventType::LeftMouseDragged if self.pressed => Verdict::Swallow,
+            CGEventType::LeftMouseUp if self.pressed => {
+                self.pressed = false;
+                Verdict::Swallow
+            }
+            CGEventType::RightMouseDragged if self.right_pressed => Verdict::Swallow,
+            CGEventType::RightMouseUp if self.right_pressed => {
+                self.right_pressed = false;
+                Verdict::Swallow
+            }
+            CGEventType::ScrollWheel if self.scrolling && !is_open() => {
+                self.scrolling = continues_scroll(event);
+                if self.scrolling {
+                    Verdict::Swallow
+                } else {
+                    Verdict::Ignore
+                }
+            }
+            _ if !is_open() => Verdict::Ignore,
+            CGEventType::LeftMouseDown => {
+                self.pressed = true;
+                Verdict::Send(Input::Click(CGEvent::location(Some(event))))
+            }
+            CGEventType::RightMouseDown => {
+                self.right_pressed = true;
+                Verdict::Swallow
+            }
+            CGEventType::OtherMouseDown => Verdict::Swallow,
+            CGEventType::MouseMoved => Verdict::Pass,
+            CGEventType::ScrollWheel => {
+                self.scrolling = true;
+                let points = |field| CGEvent::double_value_field(Some(event), field);
+                let down = points(CGEventField::ScrollWheelEventPointDeltaAxis1);
+                let right = points(CGEventField::ScrollWheelEventPointDeltaAxis2);
+                let delta = if right.abs() >= down.abs() {
+                    right
+                } else {
+                    down
+                };
+                Verdict::Send(Input::Pan {
+                    point: CGEvent::location(Some(event)),
+                    delta: -delta,
+                })
+            }
+            _ => Verdict::Ignore,
+        }
+    }
+
+    /// What a swipe of `fingers` fingers does once it moved: opens the
+    /// overview on the way up and closes it on the way down.
+    pub(super) fn swiped(&mut self, outcome: &SwipeSampleOutcome, fingers: usize) -> Option<Input> {
+        let SwipeSampleOutcome::Movement {
+            movement: SwipeMovement::Vertical(delta),
+            just_committed,
+        } = outcome
+        else {
+            return None;
+        };
+        if *just_committed {
+            self.travel = 0.0;
+        }
+        self.travel += delta / f64::from(u32::try_from(fingers).unwrap_or(u32::MAX));
+        if self.travel.abs() < SWIPE_DISTANCE {
+            return None;
+        }
+        let up = self.travel < 0.0;
+        self.travel = 0.0;
+        (up != is_open()).then_some(if up { Input::Open } else { Input::Close })
+    }
+}
