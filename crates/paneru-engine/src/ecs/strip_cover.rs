@@ -308,6 +308,19 @@ struct MorphReply {
     focused: bool,
 }
 
+/// A background capture reply waiting for [`resize::apply_morph_replies`] to
+/// apply onto an active [`CoverMorph`] after [`resize::cover_resizes`] resolves
+/// this frame's turns, aborts, and presented morph progress.
+#[derive(Debug)]
+pub(super) struct BackgroundCoverUpdate {
+    pub(super) display: CGDirectDisplayID,
+    pub(super) id: WinID,
+    pub(super) size: IVec2,
+    pub(super) photo: Photo,
+    pub(super) title_epoch: u64,
+    pub(super) focused: bool,
+}
+
 /// The pictures the engine keeps for the cover.
 #[derive(Resource, Debug, Default)]
 pub struct CoverPhotos {
@@ -339,6 +352,9 @@ pub struct CoverPhotos {
     /// Morph replies received in this frame's `Focus` pass, validated and
     /// applied once `cover_resizes` resolves the frame's turns and aborts.
     morph_replies: Vec<MorphReply>,
+    /// Background replies for displays covered by a [`CoverMorph`], validated
+    /// and applied in `Layout` after `cover_resizes` and `start_waiting_morphs`.
+    cover_updates: Vec<BackgroundCoverUpdate>,
     generation: u32,
     /// The generation value at the start of the current config epoch (advanced
     /// on every `Config` reload). Any `PhotoError::Refused` issued since then
@@ -472,6 +488,7 @@ impl CoverPhotos {
         self.morph_asked.retain(|asked| asked.subject != subject);
         if let CoverSubject::Window(id) = subject {
             self.morph_replies.retain(|reply| reply.id != id);
+            self.cover_updates.retain(|update| update.id != id);
         }
     }
 
@@ -486,6 +503,7 @@ impl CoverPhotos {
         self.asked = None;
         self.morph_asked.clear();
         self.morph_replies.clear();
+        self.cover_updates.clear();
     }
 
     /// Whether the engine may take pictures, as a test sees it.
@@ -529,6 +547,7 @@ impl CoverPhotos {
             && self.asked.is_none()
             && self.morph_asked.is_empty()
             && self.morph_replies.is_empty()
+            && self.cover_updates.is_empty()
     }
 }
 
@@ -804,6 +823,18 @@ fn reset_cover_config_epoch(config: Res<Config>, mut photos: ResMut<CoverPhotos>
     photos.config_reloaded = true;
 }
 
+/// Windows with their committed bounds and any pending resize target, used to
+/// reject stale-size cover capture replies.
+pub(super) type SizedWindows<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Window,
+        &'static Bounds,
+        Option<&'static ResizeMarker>,
+    ),
+>;
+
 /// Keeps each background picture that arrives for the ask it answers, and
 /// stages morph replies for [`resize::apply_morph_replies`] so they are
 /// validated against the frame's resolved turns and aborts before touching
@@ -813,7 +844,7 @@ fn keep_cover_photos(
     mut photos: ResMut<CoverPhotos>,
     mut morphs: Query<&mut CoverMorph>,
     mut screen: Option<NonSendMut<CoverScreenHandle>>,
-    (history, windows): (Res<FocusHistory>, Query<&Window>),
+    (history, windows): (Res<FocusHistory>, SizedWindows),
     config: Res<Config>,
     time: Res<Time>,
 ) {
@@ -910,9 +941,35 @@ fn keep_cover_photos(
     if !allowed(&photos) {
         return;
     }
-    let confirmed = history.confirmed().and_then(|it| windows.get(it).ok());
-    let confirmed = confirmed.map(|window| window.id());
-    apply_background_replies(replies, &mut photos, screen.as_deref_mut(), confirmed, now);
+    let confirmed = history
+        .confirmed()
+        .and_then(|it| windows.get(it).ok())
+        .map(|(window, ..)| window.id());
+    let morph_displays = morphs.iter().map(CoverMorph::display).collect::<Vec<_>>();
+    apply_background_replies(
+        replies,
+        &mut photos,
+        screen.as_deref_mut(),
+        &windows,
+        &morph_displays,
+        confirmed,
+        now,
+    );
+}
+
+/// Whether window `id` still exists and its resolved target size matches `size`.
+pub(super) fn window_matches_size(windows: &SizedWindows, id: WinID, size: IVec2) -> bool {
+    windows
+        .iter()
+        .find(|(window, ..)| window.id() == id)
+        .is_some_and(|(window, bounds, resize)| {
+            let cell = resize.map_or(bounds.0, |marker| marker.0);
+            let shown_target = window
+                .margins()
+                .shown(IRect::from_corners(IVec2::ZERO, cell))
+                .size();
+            close(shown_target, size)
+        })
 }
 
 /// A background picture that arrived, for the ask it answers, and the windows
@@ -925,6 +982,8 @@ fn apply_background_replies(
     replies: Vec<BackgroundReply>,
     photos: &mut CoverPhotos,
     mut screen: Option<&mut CoverScreenHandle>,
+    windows: &SizedWindows,
+    morph_displays: &[CGDirectDisplayID],
     confirmed: Option<WinID>,
     now: Duration,
 ) {
@@ -938,8 +997,23 @@ fn apply_background_replies(
         {
             continue;
         }
+        // Drop a stale-size background capture (for example after an uncovered
+        // resize) before it can overwrite the cache or install on a cover.
+        if let CoverSubject::Window(id) = asked.subject
+            && result.is_ok()
+            && !window_matches_size(windows, id, asked.size)
+        {
+            continue;
+        }
         if let (Some(screen), Ok(photo)) = (screen.as_deref_mut(), &result) {
-            show_on_covers(screen.0.as_mut(), &asked, photo, confirmed);
+            show_on_covers(
+                screen.0.as_mut(),
+                &asked,
+                photo,
+                morph_displays,
+                &mut photos.cover_updates,
+                confirmed,
+            );
         }
         apply_cover_reply(
             photos,
@@ -956,17 +1030,33 @@ fn apply_background_replies(
 /// cover that is up: the window gained or lost focus and looks another way.
 /// Focus that moved on since, to window `confirmed`, makes the picture stale:
 /// the cover keeps the one it shows until the refresh has another.
+/// Displays owned by a [`CoverMorph`] stage their update until `Layout` so
+/// `Stage::Waiting` and shrinking presented-width gates hold.
 fn show_on_covers(
     screen: &mut dyn CoverScreen,
     asked: &Asked,
     photo: &Photo,
+    morph_displays: &[CGDirectDisplayID],
+    cover_updates: &mut Vec<BackgroundCoverUpdate>,
     confirmed: Option<WinID>,
 ) {
     if let CoverSubject::Window(id) = asked.subject
         && asked.focused == (confirmed == Some(id))
     {
         for display in screen.shown() {
-            screen.replace_picture(display, id, asked.size, photo);
+            if morph_displays.contains(&display) {
+                cover_updates.retain(|update| !(update.display == display && update.id == id));
+                cover_updates.push(BackgroundCoverUpdate {
+                    display,
+                    id,
+                    size: asked.size,
+                    photo: photo.clone(),
+                    title_epoch: asked.title_epoch,
+                    focused: asked.focused,
+                });
+            } else {
+                screen.replace_picture(display, id, asked.size, photo);
+            }
         }
     }
 }
