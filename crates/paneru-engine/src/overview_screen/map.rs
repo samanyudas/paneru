@@ -4,7 +4,7 @@ use objc2::rc::Retained;
 use objc2_core_foundation::CGPoint;
 use objc2_quartz_core::CALayer;
 
-use super::icons::{Icons, icon_layer, set_icon};
+use super::icons::{Icon, Icons, icon_layer, set_icon};
 use super::{Motion, centre, color, flipped, move_layer, plain};
 use crate::ecs::overview::RowScene;
 use crate::ecs::overview::layout::{DRect, Map};
@@ -73,11 +73,8 @@ impl MapLayers {
         })
     }
 
-    /// Shows the icon of the app with process id `pid`, if there is one now.
-    pub(super) fn set_icon(&self, pid: Pid, icons: &Icons, motion: Motion) {
-        let Some(icon) = icons.get(pid) else {
-            return;
-        };
+    /// Shows `icon` for the app with process id `pid`.
+    pub(super) fn set_icon(&self, pid: Pid, icon: &Icon, motion: Motion) {
         for (_, layer) in self
             .apps
             .iter()

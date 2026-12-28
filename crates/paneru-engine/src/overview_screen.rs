@@ -121,6 +121,33 @@ impl OverviewScreenOS {
         std::mem::take(&mut self.unwanted).store(true, Ordering::Relaxed);
     }
 
+    /// Shows the icons that were made since the last call.
+    fn show_icons(&mut self) {
+        let arrived = self.icons.arrived();
+        if arrived.is_empty() || self.panels.is_empty() {
+            return;
+        }
+        let icons = arrived
+            .into_iter()
+            .filter_map(|pid| Some((pid, self.icons.get(pid)?)));
+        transact(
+            || {
+                for (pid, icon) in icons {
+                    for panel in self.panels.values() {
+                        let cards = panel.cards.values();
+                        for card in cards.filter(|card| card.scene.pid == pid) {
+                            card.set_icon(icon, self.motion);
+                        }
+                        if let Some(map) = &panel.map {
+                            map.set_icon(pid, icon, self.motion);
+                        }
+                    }
+                }
+            },
+            None,
+        );
+    }
+
     /// Shows the desktop picture that `display` had last, and gets the one it
     /// has now.
     fn load_wallpaper(&self, display: CGDirectDisplayID) {
@@ -578,8 +605,7 @@ impl OverviewScreen for OverviewScreenOS {
         }
         let cards = scene.rows.iter().flat_map(|row| &row.cards);
         let apps = cards.map(|card| card.pid).collect::<HashSet<_>>();
-        self.icons.keep(&apps);
-        self.icons.load(&apps);
+        self.icons.show(&apps);
         self.panels.retain(|display, panel| {
             let keep = scene.rows.iter().any(|row| row.display == *display);
             if !keep {
@@ -741,25 +767,7 @@ impl OverviewScreen for OverviewScreenOS {
 
     fn ready(&mut self) {
         self.live.poll();
-        for pid in self.icons.arrived() {
-            let Some(icon) = self.icons.get(pid) else {
-                continue;
-            };
-            transact(
-                || {
-                    for panel in self.panels.values() {
-                        let cards = panel.cards.values();
-                        for card in cards.filter(|card| card.scene.pid == pid) {
-                            card.set_icon(icon, self.motion);
-                        }
-                        if let Some(map) = &panel.map {
-                            map.set_icon(pid, &self.icons, self.motion);
-                        }
-                    }
-                },
-                None,
-            );
-        }
+        self.show_icons();
         while let Ok((display, picture)) = self.loaded.1.try_recv() {
             let old = match picture {
                 Some(picture) => self.wallpapers.insert(display, picture),

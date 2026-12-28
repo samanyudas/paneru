@@ -32,8 +32,6 @@ pub(super) struct Icon {
 // thread.
 unsafe impl Send for Icon {}
 
-type Made = (Pid, Icon);
-
 impl Icon {
     /// The icon of the app with process id `pid`. Asks macOS and waits.
     fn of(pid: Pid) -> Option<Self> {
@@ -53,67 +51,64 @@ impl Icon {
 }
 
 pub(super) struct Icons {
-    known: HashMap<Pid, Icon>,
-    /// The apps whose icon was asked for, also those that have none.
-    asked: HashSet<Pid>,
-    made: (Sender<Made>, Receiver<Made>),
-    events: EventSender,
+    /// The icon of each app macOS was asked about, or `None` if it has none.
+    known: HashMap<Pid, Option<Icon>>,
+    /// The apps macOS is still asked about.
+    waiting: HashSet<Pid>,
+    wanted: Sender<Pid>,
+    made: Receiver<(Pid, Option<Icon>)>,
 }
 
 impl Icons {
     pub(super) fn new(events: EventSender) -> Self {
+        Self::made_by(Icon::of, events)
+    }
+
+    /// Icons that one thread gets from `find`, one after the other. Each one
+    /// is announced with [`Event::OverviewReady`].
+    fn made_by(find: impl Fn(Pid) -> Option<Icon> + Send + 'static, events: EventSender) -> Self {
+        let (wanted, wishes) = channel::<Pid>();
+        let (answers, made) = channel();
+        std::thread::spawn(move || {
+            for pid in wishes {
+                if answers.send((pid, find(pid))).is_err() {
+                    return;
+                }
+                _ = events.send(Event::OverviewReady);
+            }
+        });
         Self {
             known: HashMap::new(),
-            asked: HashSet::new(),
-            made: channel(),
-            events,
+            waiting: HashSet::new(),
+            wanted,
+            made,
         }
     }
 
     pub(super) fn get(&self, pid: Pid) -> Option<&Icon> {
-        self.known.get(&pid)
+        self.known.get(&pid)?.as_ref()
     }
 
-    /// Lets go of the icon of every app but `apps`.
-    pub(super) fn keep(&mut self, apps: &HashSet<Pid>) {
+    /// Lets go of the icon of every app but `apps`, and has the missing ones
+    /// made.
+    pub(super) fn show(&mut self, apps: &HashSet<Pid>) {
         self.known.retain(|pid, _| apps.contains(pid));
-        self.asked.retain(|pid| apps.contains(pid));
-    }
-
-    /// Makes the icons of `apps` that were not asked for yet. Each one is
-    /// announced with [`Event::OverviewReady`].
-    pub(super) fn load(&mut self, apps: &HashSet<Pid>) {
-        let new = apps
-            .iter()
-            .copied()
-            .filter(|pid| self.asked.insert(*pid))
-            .collect::<Vec<_>>();
-        if new.is_empty() {
-            return;
-        }
-        let made = self.made.0.clone();
-        let events = self.events.clone();
-        std::thread::spawn(move || {
-            for pid in new {
-                if let Some(icon) = Icon::of(pid)
-                    && made.send((pid, icon)).is_ok()
-                {
-                    _ = events.send(Event::OverviewReady);
-                }
+        for pid in apps {
+            if !self.known.contains_key(pid) && self.waiting.insert(*pid) {
+                _ = self.wanted.send(*pid);
             }
-        });
+        }
     }
 
-    /// The apps whose icon was made since the last call.
+    /// The apps macOS answered for since the last call.
     pub(super) fn arrived(&mut self) -> Vec<Pid> {
-        let mut apps = Vec::new();
-        while let Ok((pid, icon)) = self.made.1.try_recv() {
-            if self.asked.contains(&pid) {
-                self.known.insert(pid, icon);
-                apps.push(pid);
-            }
-        }
-        apps
+        let made = self.made.try_iter();
+        made.map(|(pid, icon)| {
+            self.waiting.remove(&pid);
+            self.known.insert(pid, icon);
+            pid
+        })
+        .collect()
     }
 }
 
@@ -141,26 +136,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_icon_is_kept_while_its_app_is_shown_and_asked_for_once() {
-        let (events, _received) = EventSender::new();
-        let mut icons = Icons::new(events);
-        let icon = Icon {
-            image: blank(),
-            tint: [0.0; 3],
+    fn an_app_is_asked_about_once_and_its_icon_kept_while_it_is_shown() {
+        let (events, received) = EventSender::new();
+        let (asked, questions) = channel();
+        let (answer, answers) = channel::<()>();
+        let mut icons = Icons::made_by(
+            move |pid| {
+                asked.send(pid).unwrap();
+                answers.recv().ok()?;
+                (pid == 7).then(|| Icon {
+                    image: blank(),
+                    tint: [0.0; 3],
+                })
+            },
+            events,
+        );
+        let answered = |icons: &mut Icons| {
+            answer.send(()).unwrap();
+            let wait = std::time::Duration::from_secs(10);
+            received.recv_timeout(wait).expect("an announcement");
+            icons.arrived()
         };
-        // No process has a negative id, so macOS has no icon for these.
-        let shown = HashSet::from([-7, -8]);
-        icons.load(&shown);
-        assert_eq!(icons.asked, shown);
-        icons.made.0.send((-7, icon.clone())).unwrap();
-        assert_eq!(icons.arrived(), [-7]);
-        assert!(icons.get(-7).is_some() && icons.get(-8).is_none());
 
-        icons.keep(&HashSet::from([-8]));
-        assert!(icons.get(-7).is_none());
-        icons.made.0.send((-7, icon)).unwrap();
-        assert!(icons.arrived().is_empty(), "a closed app's icon stays away");
-        assert_eq!(icons.asked, HashSet::from([-8]));
+        // The app goes away and comes back before macOS answered.
+        icons.show(&HashSet::from([7]));
+        icons.show(&HashSet::new());
+        icons.show(&HashSet::from([7]));
+        assert_eq!(answered(&mut icons), [7]);
+        assert!(icons.get(7).is_some());
+
+        icons.show(&HashSet::from([7, 8]));
+        assert_eq!(answered(&mut icons), [8]);
+        icons.show(&HashSet::from([7, 8]));
+        assert!(icons.get(7).is_some() && icons.get(8).is_none());
+
+        icons.show(&HashSet::new());
+        assert!(icons.get(7).is_none());
+        drop((icons, answer));
+        assert_eq!(questions.iter().collect::<Vec<_>>(), [7, 8]);
     }
 
     fn blank() -> CFRetained<CGImage> {
