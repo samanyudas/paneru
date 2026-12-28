@@ -367,7 +367,7 @@ impl Config {
 
     /// Whether the cards of the window overview show pictures of the windows.
     pub fn overview_previews(&self) -> bool {
-        self.inner().overview.previews.unwrap_or(false)
+        self.inner().overview.previews.unwrap_or(true)
     }
 
     /// How many pictures in the window overview are live.

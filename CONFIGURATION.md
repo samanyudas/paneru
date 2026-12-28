@@ -577,17 +577,19 @@ While the overview is open:
 - A swipe down with `overview_fingers` fingers focuses the selected window, like Return.
 - Every other window binding does nothing, and no key, click or scroll reaches an app.
 
+The overview stays open when a display goes to another desktop, and shows the windows there. It closes on a desktop with no windows, unless another display has some.
+
 A display that shows a full-screen app keeps showing it. The overview is animated at `animation_speed`, and appears at once when that is unset or macOS's Reduce Motion is on.
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `previews` | Boolean | `false` | Show a picture of each window on its card. Needs macOS's Screen Recording permission, which Paneru never asks for here. Without it, the cards show app icons. Pictures stay in memory and are dropped when the overview closes. |
+| `previews` | Boolean | `true` | Show a picture of each window on its card, if macOS already allows Paneru Screen Recording. Paneru never asks for that here, and without it the cards show app icons. Pictures stay in memory and are dropped when the overview closes. |
 | `live_previews` | Integer | `4` | How many of the pictures move, the selected window and its neighbours first. The others are stills from when the overview opened. |
 
 **Example:**
 ```toml
 [overview]
-previews = true
+previews = false
 
 [swipe.gesture]
 fingers_count = 3

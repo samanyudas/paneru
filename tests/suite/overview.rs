@@ -24,6 +24,7 @@ const SETTLE: Duration = Duration::from_secs(2);
 const ONE_FRAME: Duration = Duration::from_millis(20);
 const NO_WINDOWS: [WinID; 0] = [];
 const PREVIEWS: &str = "[overview]\npreviews = true\n";
+const NO_PREVIEWS: &str = "[overview]\npreviews = false\n";
 const EXT_BOUNDS: IRect = IRect {
     min: IVec2::new(TEST_DISPLAY_WIDTH, 0),
     max: IVec2::new(TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH, EXT_DISPLAY_HEIGHT),
@@ -503,11 +504,11 @@ fn a_full_screen_display_is_left_alone() {
     assert_eq!(rows[0].0, TEST_DISPLAY_ID);
 }
 
-/// Without `previews`, or without macOS's permission, no window is ever
+/// With `previews` off, or without macOS's permission, no window is ever
 /// photographed.
 #[test]
 fn it_takes_no_pictures_unless_it_may() {
-    for (text, denied) in [("", false), (PREVIEWS, true)] {
+    for (text, denied) in [(NO_PREVIEWS, false), (PREVIEWS, true), ("", true)] {
         let (mut harness, log) = harness(text, 3);
         log.borrow_mut().denied = denied;
         harness.run(vec![overview(), focus(Direction::East), overview()]);
@@ -519,11 +520,11 @@ fn it_takes_no_pictures_unless_it_may() {
     }
 }
 
-/// With previews, every window is photographed once, and those nearest the
+/// By default every window is photographed once, and those nearest the
 /// selection are live, up to the limit, until the overview closes.
 #[test]
 fn it_photographs_each_window_and_streams_a_few() {
-    let (mut harness, log) = harness(PREVIEWS, 8);
+    let (mut harness, log) = harness("", 8);
     harness.run(vec![overview()]);
     let strip = cards(&shown(&log))[0].1.clone();
     {
@@ -568,7 +569,7 @@ fn the_switch_works_while_it_is_open() {
     let (mut harness, log) = harness(PREVIEWS, 3);
     harness.run(vec![overview()]);
     let generation = log.borrow().asked[0].1;
-    harness.world().insert_resource(config(""));
+    harness.world().insert_resource(config(NO_PREVIEWS));
     harness.advance(ONE_FRAME);
     assert!(is_open(&mut harness));
     assert_eq!(log.borrow().cleared, 1);

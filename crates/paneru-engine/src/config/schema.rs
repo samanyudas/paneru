@@ -247,9 +247,9 @@ pub struct RestoreOptions {
 #[derive(Clone, Debug, Deserialize, Default)]
 #[cfg_attr(test, derive(serde::Serialize))]
 pub struct OverviewOptions {
-    /// Show pictures of the windows on their cards. Needs the Screen
-    /// Recording permission, which the engine never asks for. Default: false,
-    /// so the cards show app icons and nothing is captured.
+    /// Show pictures of the windows on their cards, if the engine has the
+    /// Screen Recording permission, which it never asks for here. Without
+    /// either, the cards show app icons and nothing is captured. Default: true.
     pub previews: Option<bool>,
 
     /// How many of those pictures are live, starting with the selected window
