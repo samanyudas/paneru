@@ -356,6 +356,7 @@ fn a_scroll_picks_the_card_in_the_middle() {
         Event::Overview(Input::Pan {
             point: CGPoint::new(500.0, 400.0),
             delta,
+            coasting: false,
         })
     };
     harness.run(vec![pan(0.4 * step)]);
@@ -381,6 +382,37 @@ fn a_scroll_picks_the_card_in_the_middle() {
     harness.advance(SETTLE);
     assert!(!is_open(&mut harness));
     assert_focused!(harness.world(), strip[12]);
+}
+
+/// A scroll that coasts goes to the card it would stop at as soon as it is
+/// slow, in one move, and the rest of it does nothing.
+#[test]
+fn a_coasting_scroll_lands_on_a_card() {
+    let (mut harness, log) = harness("[options]\nanimation_speed = 14\n", 16);
+    harness.run(vec![overview()]);
+    let strip = cards(&shown(&log))[0].1.clone();
+    let coast = |delta| {
+        Event::Overview(Input::Pan {
+            point: CGPoint::new(500.0, 400.0),
+            delta,
+            coasting: true,
+        })
+    };
+    harness.world().write_message(coast(20.0));
+    harness.advance(ONE_FRAME);
+    assert_eq!(selected(&mut harness), Some(strip[0]));
+    assert_eq!(log.borrow().shown.last().unwrap().1, Motion::Instant);
+
+    harness.world().write_message(coast(7.0));
+    harness.advance(ONE_FRAME);
+    let landed = shown(&log);
+    assert_eq!(landed.selected, Some(strip[1]));
+    let middle = card(&landed, strip[1]).frame.center().x - landed.rows[0].pan;
+    assert!((middle - f64::from(TEST_DISPLAY_WIDTH) / 2.0).abs() < 1e-9);
+    assert_ne!(log.borrow().shown.last().unwrap().1, Motion::Instant);
+
+    harness.run(vec![coast(6.0), coast(0.0)]);
+    assert_eq!(shown(&log), landed);
 }
 
 /// A floating window gets a card on the shelf.

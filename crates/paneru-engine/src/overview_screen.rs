@@ -19,8 +19,9 @@ use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGDirectDisplayID};
 use objc2_foundation::{NSArray, NSNumber, NSPoint, NSRect, NSString, NSValue, ns_string};
 use objc2_quartz_core::{
-    CAGradientLayer, CALayer, CAMediaTiming as _, CASpringAnimation, CATransaction,
-    kCAFillModeBackwards,
+    CABasicAnimation, CACurrentMediaTime, CAGradientLayer, CALayer, CAMediaTiming as _,
+    CAMediaTimingFunction, CASpringAnimation, CATransaction, kCAFillModeBackwards,
+    kCAMediaTimingFunctionEaseInEaseOut,
 };
 
 use crate::ecs::overview::layout::DRect;
@@ -79,7 +80,8 @@ pub struct OverviewScreenOS {
     keys: Option<Keys>,
     filters: WindowFilterCache,
     live: Live,
-    /// How the overview opened.
+    /// How the overview opened. A selection moves this way also while the
+    /// row follows a scroll at once.
     motion: Motion,
     /// Set once the pictures asked for so far are no longer wanted.
     unwanted: Arc<AtomicBool>,
@@ -274,34 +276,33 @@ fn animate(layer: &CALayer, key: &NSString, from: &AnyObject, to: &AnyObject, mo
     }
 }
 
-/// Moves `layer` to `to` from where it shows now, or from `from`. One that is
-/// already on its way there keeps going, in step with its scale.
-fn move_layer(layer: &CALayer, from: Option<CGPoint>, to: CGPoint, motion: Motion) {
-    if from.is_none() && layer.position() == to {
-        return;
-    }
-    // SAFETY: a main-thread read of what Core Animation shows now.
-    let shown = unsafe { layer.presentationLayer() };
-    let from = from.unwrap_or_else(|| shown.map_or(layer.position(), |shown| shown.position()));
-    layer.setPosition(to);
-    if motion == Motion::Instant || from != to {
-        let value = |point: CGPoint| NSValue::new(NSPoint::new(point.x, point.y));
-        animate(
-            layer,
-            ns_string!("position"),
-            &value(from),
-            &value(to),
-            motion,
-        );
+/// Lets `layer` start `offset` away from its value and spring to it. Core
+/// Animation adds this to the springs that still run on the layer, so one
+/// that gets a new target keeps its speed and turns toward it.
+fn settle(layer: &CALayer, key: &NSString, offset: &AnyObject, zero: &AnyObject, motion: Motion) {
+    if let Motion::Spring(speed) = motion {
+        let animation = spring(key, offset, zero, speed);
+        animation.setAdditive(true);
+        layer.addAnimation_forKey(&animation, None);
     }
 }
 
-/// Scales `layer` to `to` from how it shows now, or from `from`.
+/// Moves `layer` to `to` from where it was going, or from `from`.
+fn move_layer(layer: &CALayer, from: Option<CGPoint>, to: CGPoint, motion: Motion) {
+    let from = from.unwrap_or_else(|| layer.position());
+    layer.setPosition(to);
+    if from != to {
+        let value = |x, y| NSValue::new(NSPoint::new(x, y));
+        let offset = value(from.x - to.x, from.y - to.y);
+        let zero = value(0.0, 0.0);
+        settle(layer, ns_string!("position"), &offset, &zero, motion);
+    }
+}
+
+/// Scales `layer` to `to` from the scale it was going to, or from `from`.
 fn scale_layer(layer: &CALayer, from: Option<(f64, f64)>, to: (f64, f64), motion: Motion) {
-    // SAFETY: a main-thread read of what Core Animation shows now.
-    let shown = unsafe { layer.presentationLayer() };
     let from = from.unwrap_or_else(|| {
-        let now = shown.map_or(layer.transform(), |shown| shown.transform());
+        let now = layer.transform();
         (now.m11, now.m22)
     });
     let axes = [
@@ -309,24 +310,71 @@ fn scale_layer(layer: &CALayer, from: Option<(f64, f64)>, to: (f64, f64), motion
         (ns_string!("transform.scale.y"), from.1, to.1),
     ];
     for (key, from, to) in axes {
-        let (from, to) = (NSNumber::new_f64(from), NSNumber::new_f64(to));
         // SAFETY: the key path takes a number.
         unsafe {
-            let () = objc2::msg_send![layer, setValue: &*to, forKeyPath: key];
+            let () = objc2::msg_send![layer, setValue: &*NSNumber::new_f64(to), forKeyPath: key];
         }
-        animate(layer, key, &from, &to, motion);
+        if (from - to).abs() > 1e-6 {
+            let (offset, zero) = (NSNumber::new_f64(from - to), NSNumber::new_f64(0.0));
+            settle(layer, key, &offset, &zero, motion);
+        }
     }
 }
 
-fn fade_layer(layer: &CALayer, from: f32, to: f32, motion: Motion) {
+/// When a fade starts and how long it takes, in seconds at Miri's own
+/// animation speed.
+struct Fade {
+    wait: f64,
+    length: f64,
+}
+
+/// A part of the overview that comes or goes.
+const PART: Fade = Fade {
+    wait: 0.0,
+    length: 0.15,
+};
+/// The whole overview comes while the cards are still about where their
+/// windows are, and goes once they are there again. In between it hides the
+/// windows, so nothing is on screen twice.
+const OPENING: Fade = Fade {
+    wait: 0.0,
+    length: 0.1,
+};
+const CLOSING: Fade = Fade {
+    wait: 0.16,
+    length: 0.14,
+};
+
+/// Fades `layer` to `to` from the opacity it was going to, or from `from`.
+fn fade_layer(layer: &CALayer, from: Option<f32>, to: f32, fade: &Fade, motion: Motion) {
+    let from = from.unwrap_or_else(|| layer.opacity());
     layer.setOpacity(to);
-    animate(
-        layer,
-        ns_string!("opacity"),
-        &NSNumber::new_f32(from),
-        &NSNumber::new_f32(to),
-        motion,
-    );
+    let Motion::Spring(speed) = motion else {
+        return;
+    };
+    if (from - to).abs() < f32::EPSILON {
+        return;
+    }
+    let pace = MIRI_SPEED / speed;
+    let animation = CABasicAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
+    // SAFETY: the key path takes numbers.
+    unsafe {
+        animation.setFromValue(Some(&NSNumber::new_f32(from - to)));
+        animation.setToValue(Some(&NSNumber::new_f32(0.0)));
+    }
+    animation.setAdditive(true);
+    animation.setDuration(fade.length * pace);
+    if fade.wait > 0.0 {
+        animation.setBeginTime(CACurrentMediaTime() + fade.wait * pace);
+    }
+    // SAFETY: plain reads of constants.
+    unsafe {
+        animation.setFillMode(kCAFillModeBackwards);
+        animation.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(
+            kCAMediaTimingFunctionEaseInEaseOut,
+        )));
+    }
+    layer.addAnimation_forKey(&animation, None);
 }
 
 impl Panel {
@@ -404,6 +452,7 @@ impl Panel {
         icons: &Icons,
         motion: Motion,
         opening: bool,
+        marking: Motion,
     ) {
         self.cards.retain(|window, card| {
             let keep = row.cards.iter().any(|shown| shown.window == *window);
@@ -440,14 +489,13 @@ impl Panel {
                 centre(place),
                 card_motion,
             );
-            let to = card.select(selected == Some(scene.window));
-            if from.is_some() || (card.layer.transform().m11 - to).abs() > 1e-6 {
-                let from = from.map(|(_, x, y)| (x, y));
-                scale_layer(&card.layer, from, (to, to), card_motion);
-            }
+            let marking = if is_new { card_motion } else { marking };
+            let to = card.select(selected == Some(scene.window), marking);
+            let from = from.map(|(_, x, y)| (x, y));
+            scale_layer(&card.layer, from, (to, to), marking);
             self.cards.insert(scene.window, card);
         }
-        self.show_map(row, selected, icons, motion);
+        self.show_map(row, selected, icons, marking);
     }
 
     fn show_map(&mut self, row: &RowScene, selected: Option<WinID>, icons: &Icons, motion: Motion) {
@@ -490,8 +538,16 @@ impl Panel {
         }
     }
 
-    /// Sends the cards to their windows as `row` has them.
+    /// Sends the cards to their windows as `row` has them, and clears away
+    /// everything else.
     fn leave(&self, row: Option<&RowScene>, motion: Motion) {
+        let map = self.map.as_ref().map(|map| &map.layer);
+        for part in [&self.screen].into_iter().chain(map) {
+            fade_layer(part, None, 0.0, &PART, motion);
+        }
+        for card in self.cards.values() {
+            card.unmark(motion);
+        }
         if let Some(row) = row {
             let size = self.screen.bounds().size;
             let (to, x, y) = over_window(self.whole(row.pan), size);
@@ -566,9 +622,10 @@ impl OverviewScreen for OverviewScreenOS {
             };
             transact(
                 || {
-                    panel.show(row, scene.selected, &self.icons, motion, opening);
+                    let marking = self.motion;
+                    panel.show(row, scene.selected, &self.icons, motion, opening, marking);
                     if opening && let Some(root) = panel.root() {
-                        fade_layer(&root, 0.0, 1.0, motion);
+                        fade_layer(&root, Some(0.0), 1.0, &OPENING, motion);
                     }
                 },
                 None,
@@ -609,7 +666,7 @@ impl OverviewScreen for OverviewScreenOS {
                 || {
                     panel.leave(row, motion);
                     if let Some(root) = panel.root() {
-                        fade_layer(&root, 1.0, 0.0, motion);
+                        fade_layer(&root, Some(1.0), 0.0, &CLOSING, motion);
                     }
                 },
                 Some(Box::new(move || window.orderOut(None))),
@@ -713,19 +770,6 @@ impl OverviewScreen for OverviewScreenOS {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_layer_on_its_way_is_not_stopped_by_the_same_target() {
-        let layer = CALayer::new();
-        let (from, to) = (CGPoint::new(900.0, 0.0), CGPoint::new(100.0, 0.0));
-        let moves = || layer.animationKeys().is_some_and(|keys| !keys.is_empty());
-        move_layer(&layer, Some(from), to, Motion::Spring(MIRI_SPEED));
-        assert!(moves());
-        move_layer(&layer, None, to, Motion::Instant);
-        assert!(moves());
-        move_layer(&layer, None, from, Motion::Instant);
-        assert!(!moves());
-    }
 
     #[test]
     fn voiceover_reads_the_title_then_the_app_once_each() {

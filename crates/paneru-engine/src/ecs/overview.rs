@@ -47,6 +47,12 @@ use layout::{Content, DRect, Map, Rows};
 /// How long a scroll rests before the selected card moves the rest of the way
 /// to the middle.
 const SCROLL_PAUSE: Duration = Duration::from_millis(120);
+/// A scroll that coasts after the fingers left lands once it moves fewer
+/// points than this at a time: the spring takes over from its long, slow end.
+const COAST_END: f64 = 8.0;
+/// How many times its last move a coasting scroll would still go. macOS slows
+/// one by about 3 % at a time.
+const COAST_LEFT: f64 = 30.0;
 
 /// Something the user did to the overview.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +76,8 @@ pub enum Input {
     Pan {
         point: CGPoint,
         delta: f64,
+        /// The fingers are off the trackpad, and the scroll slows on its own.
+        coasting: bool,
     },
 }
 
@@ -159,6 +167,9 @@ struct Session {
     previews: bool,
     /// When the last scroll came, until the selected card is in the middle.
     scrolled: Option<Duration>,
+    /// The row went to its card before the scroll had coasted to its end, so
+    /// the rest of that scroll does nothing.
+    landed: bool,
     /// Frames left before a picked window has its place and the cards can
     /// head for it.
     leaving: Option<u8>,
@@ -483,6 +494,7 @@ impl Overview {
             generation: self.generation,
             previews: desk.config.overview_previews() && screen.may_photograph(),
             scrolled: None,
+            landed: false,
             leaving: None,
         };
         let motion = motion(&desk.config, screen);
@@ -530,10 +542,26 @@ impl Overview {
                 }
                 return None;
             }
-            Input::Pan { point: at, delta } => {
+            Input::Pan {
+                point: at,
+                delta,
+                coasting,
+            } => {
+                if *coasting && session.landed {
+                    return None;
+                }
+                session.landed = *coasting && delta.abs() < COAST_END;
                 let selected = session.scene.selected;
-                let middle = session.rows.pan(point(at), *delta, selected);
-                session.scene.selected = middle.or(selected);
+                let left = if session.landed { COAST_LEFT } else { 0.0 };
+                let delta = delta * (1.0 + left);
+                let middle = session.rows.pan(point(at), delta, selected).or(selected);
+                if session.landed
+                    && let Some(middle) = middle
+                {
+                    session.select(middle, screen, desk);
+                    return None;
+                }
+                session.scene.selected = middle;
                 session.scrolled = Some(desk.time.elapsed());
                 session.show(screen, desk, Motion::Instant);
                 return None;

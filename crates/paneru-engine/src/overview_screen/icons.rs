@@ -15,7 +15,7 @@ use objc2_core_graphics::{
 use objc2_quartz_core::{CALayer, kCAFilterTrilinear};
 
 use super::card::{LARGE_ICON, tint};
-use super::{Motion, fade_layer, plain};
+use super::{Motion, PART, fade_layer, plain};
 use crate::events::{Event, EventSender};
 use crate::platform::Pid;
 
@@ -130,7 +130,7 @@ pub(super) fn icon_layer(icon: Option<&Icon>, frame: CGRect) -> Retained<CALayer
 pub(super) fn set_icon(layer: &CALayer, icon: &Icon, motion: Motion) {
     // SAFETY: a layer takes a `CGImage` as its contents.
     unsafe { layer.setContents(Some((*icon.image).as_ref())) };
-    fade_layer(layer, 0.0, 1.0, motion);
+    fade_layer(layer, Some(0.0), 1.0, &PART, motion);
 }
 
 /// Draws `image` resized to `to` pixels wide into an RGBA buffer and passes the

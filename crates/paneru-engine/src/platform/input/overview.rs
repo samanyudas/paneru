@@ -61,12 +61,17 @@ pub(super) enum Verdict {
 /// swipe goes before it opens the overview or picks a card: about 6 mm.
 const SWIPE_DISTANCE: f64 = 0.07;
 
+/// Whether a scroll event is one that macOS adds after the fingers left.
+fn coasts(event: &CGEvent) -> bool {
+    CGEvent::integer_value_field(Some(event), CGEventField::ScrollWheelEventMomentumPhase) != 0
+}
+
 /// Whether a scroll event belongs to a scroll that began before it. One with
 /// no phase, from a mouse wheel, stands alone.
 fn continues_scroll(event: &CGEvent) -> bool {
-    let phase = |field| CGEvent::integer_value_field(Some(event), field);
-    let scroll = phase(CGEventField::ScrollWheelEventScrollPhase);
-    phase(CGEventField::ScrollWheelEventMomentumPhase) != 0
+    let scroll =
+        CGEvent::integer_value_field(Some(event), CGEventField::ScrollWheelEventScrollPhase);
+    coasts(event)
         || !matches!(
             scroll,
             0 | CG_SCROLL_PHASE_BEGAN | CG_SCROLL_PHASE_MAY_BEGIN
@@ -180,6 +185,7 @@ impl OverviewTap {
                 Verdict::Send(Input::Pan {
                     point: CGEvent::location(Some(event)),
                     delta: -delta,
+                    coasting: coasts(event),
                 })
             }
             _ => Verdict::Ignore,
