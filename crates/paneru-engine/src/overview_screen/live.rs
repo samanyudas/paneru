@@ -14,9 +14,12 @@ use objc2::{
     AllocAnyThread as _, DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class,
     msg_send,
 };
+use objc2_core_foundation::{CFPropertyList, CFRetained};
+use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::CVPixelBufferGetIOSurface;
 use objc2_foundation::NSError;
+use objc2_io_surface::kIOSurfaceColorSpace;
 use objc2_quartz_core::{CALayer, CATransaction};
 use objc2_screen_capture_kit::{
     SCStream, SCStreamConfiguration, SCStreamOutput, SCStreamOutputType, SCWindow,
@@ -42,6 +45,8 @@ struct OutputIvars {
     /// is still starting, and then goes on to run it.
     running: std::cell::Cell<bool>,
     on_first: Box<dyn Fn()>,
+    /// The colour space of the frames, as an `IOSurface` takes it.
+    profile: Option<CFRetained<CFPropertyList>>,
 }
 
 define_class!(
@@ -85,6 +90,9 @@ impl LiveOutput {
             stopped: std::cell::Cell::new(false),
             running: std::cell::Cell::new(false),
             on_first,
+            // SAFETY: a plain read of a constant.
+            profile: CGColorSpace::with_name(Some(unsafe { kCGColorSpaceDisplayP3 }))
+                .and_then(|space| CGColorSpace::property_list(&space)),
         });
         // SAFETY: `NSObject`'s `init` takes a freshly allocated object.
         unsafe { msg_send![super(this), init] }
@@ -102,6 +110,11 @@ impl LiveOutput {
         else {
             return;
         };
+        // Frames come with no profile, and the layer would take one for sRGB.
+        if let Some(profile) = &ivars.profile {
+            // SAFETY: a colour space's property list is what this key takes.
+            unsafe { surface.set_value(kIOSurfaceColorSpace, profile) };
+        }
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         // SAFETY: a layer takes an `IOSurface` as its contents.
@@ -342,6 +355,7 @@ impl Live {
             configuration.setHeight(pixels.y as usize);
             configuration.setMinimumFrameInterval(CMTime::new(1, FRAMES_PER_SECOND));
             configuration.setShowsCursor(false);
+            configuration.setColorSpaceName(kCGColorSpaceDisplayP3);
             configuration.setIgnoreShadowsSingleWindow(true);
             configuration
         };
