@@ -26,7 +26,7 @@ use objc2_quartz_core::{
 use tracing::debug;
 
 use crate::ecs::overview::layout::DRect;
-use crate::ecs::overview::{CardScene, Motion, OverviewScreen, RowScene, Scene};
+use crate::ecs::overview::{CardHit, CardScene, Motion, OverviewScreen, RowScene, Scene};
 use crate::ecs::slice_photos::Photo;
 use crate::events::{Event, EventSender};
 use crate::manager::move_to_space;
@@ -75,6 +75,68 @@ struct Panel {
     shelf: Retained<CALayer>,
     map: Option<MapLayers>,
     cards: HashMap<WinID, CardLayers>,
+    selected: Option<WinID>,
+}
+
+#[derive(Clone, Copy)]
+struct PresentedCard {
+    window: WinID,
+    floating: bool,
+    selected: bool,
+    /// Core Animation sibling index inside its holder (`shelf` or `strip`);
+    /// higher indices paint on top of lower ones.
+    order: usize,
+    frame: CGRect,
+}
+
+fn sublayer_order(holder: &CALayer) -> HashMap<*const CALayer, usize> {
+    // SAFETY: plain read of the holder's current back-to-front sublayer list.
+    unsafe { holder.sublayers() }
+        .into_iter()
+        .flat_map(|layers| layers.into_iter().enumerate())
+        .map(|(index, layer)| (Retained::as_ptr(&layer), index))
+        .collect()
+}
+
+fn contains_cg(rect: CGRect, point: CGPoint) -> bool {
+    rect.origin.x.is_finite()
+        && rect.origin.y.is_finite()
+        && rect.size.width.is_finite()
+        && rect.size.height.is_finite()
+        && point.x >= rect.origin.x
+        && point.x < rect.origin.x + rect.size.width
+        && point.y >= rect.origin.y
+        && point.y < rect.origin.y + rect.size.height
+}
+
+/// Hit-tests presented card bounds in front-to-back order (shelf above strip,
+/// selected card above siblings, then Core Animation sibling paint order),
+/// converting top-down `point` into Core Animation coordinates.
+fn hit_presented(
+    size: DVec2,
+    strip_pos: CGPoint,
+    cards: impl IntoIterator<Item = PresentedCard>,
+    point: DVec2,
+) -> Option<WinID> {
+    let point_ca = CGPoint::new(point.x, size.y - point.y);
+    let strip_origin = if strip_pos.x.is_finite() && strip_pos.y.is_finite() {
+        CGPoint::new(strip_pos.x - size.x / 2.0, strip_pos.y - size.y / 2.0)
+    } else {
+        CGPoint::ZERO
+    };
+    let strip_point = CGPoint::new(point_ca.x - strip_origin.x, point_ca.y - strip_origin.y);
+    let mut best: Option<((bool, bool, usize), WinID)> = None;
+    for card in cards {
+        let target = if card.floating { point_ca } else { strip_point };
+        if !contains_cg(card.frame, target) {
+            continue;
+        }
+        let rank = (card.floating, card.selected, card.order);
+        if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+            best = Some((rank, card.window));
+        }
+    }
+    best.map(|(_, window)| window)
 }
 
 pub struct OverviewScreenOS {
@@ -423,6 +485,7 @@ impl Panel {
             shelf,
             map: None,
             cards: HashMap::new(),
+            selected: None,
         })
     }
 
@@ -450,6 +513,41 @@ impl Panel {
         CGPoint::new(self.size.x / 2.0 - pan, self.size.y / 2.0)
     }
 
+    /// Hit-tests every card's live presentation bounds (animated pan, position,
+    /// and scale including selected-card lift) in top-down display coordinates.
+    fn hit_card(&self, point: DVec2) -> Option<WinID> {
+        // SAFETY: main-thread read of the live presentation layer Core
+        // Animation shows for `strip` and each card layer.
+        let strip_pos = unsafe { self.strip.presentationLayer() }
+            .unwrap_or_else(|| self.strip.clone())
+            .position();
+        let strip_order = sublayer_order(&self.strip);
+        let shelf_order = sublayer_order(&self.shelf);
+        let selected = self.selected;
+        let cards = self.cards.iter().map(|(&window, card)| {
+            // SAFETY: main-thread read of the card's live presentation layer.
+            let frame = unsafe { card.layer.presentationLayer() }
+                .unwrap_or_else(|| card.layer.clone())
+                .frame();
+            let order = if card.scene.floating {
+                &shelf_order
+            } else {
+                &strip_order
+            }
+            .get(&Retained::as_ptr(&card.layer))
+            .copied()
+            .unwrap_or(0);
+            PresentedCard {
+                window,
+                floating: card.scene.floating,
+                selected: selected == Some(window),
+                order,
+                frame,
+            }
+        });
+        hit_presented(self.size, strip_pos, cards, point)
+    }
+
     /// The whole display in the strip's layer.
     fn whole(&self, pan: f64) -> CGRect {
         CGRect::new(
@@ -473,6 +571,7 @@ impl Panel {
         opening: bool,
         marking: Motion,
     ) {
+        self.selected = row.selected;
         self.cards.retain(|window, card| {
             let keep = row.cards.iter().any(|shown| shown.window == *window);
             if !keep {
@@ -609,6 +708,16 @@ impl OverviewScreen for OverviewScreenOS {
 
     fn reduces_motion(&self) -> bool {
         NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    }
+
+    fn hit_card(
+        &self,
+        display: CGDirectDisplayID,
+        space: WorkspaceId,
+        point: DVec2,
+    ) -> Option<CardHit> {
+        let panel = self.panels.get(&(display, space))?;
+        (!panel.beside).then(|| panel.hit_card(point).map_or(CardHit::Miss, CardHit::Card))
     }
 
     fn take_keyboard(&mut self) {
@@ -838,5 +947,71 @@ mod tests {
         assert!((at.x - 500.0).abs() < f64::EPSILON);
         assert!((at.y - 550.0).abs() < f64::EPSILON);
         assert!((x - 2.0).abs() < f64::EPSILON && (y - 3.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn hit_presented_respects_strip_pan_lifted_scale_and_z_order() {
+        let size = DVec2::new(1000.0, 800.0);
+        // Strip panned left by 200 pt -> strip_pos.x = 500 - 200 = 300.
+        let strip_pos = CGPoint::new(300.0, 400.0);
+        // Unscaled strip card at x=[400..600], y_top=[300..500] -> CA y=[300..500].
+        // Selected card lifted by 10% -> CA rect x=[390..610], y=[290..510],
+        // visibly at top-down x=[190..410], y=[290..510].
+        let selected_card = PresentedCard {
+            window: 1,
+            floating: false,
+            selected: true,
+            order: 0,
+            frame: CGRect::new(CGPoint::new(390.0, 290.0), CGSize::new(220.0, 220.0)),
+        };
+        // Unselected neighbour overlapping the lifted rim at CA x=[602..802].
+        let neighbour = PresentedCard {
+            window: 2,
+            floating: false,
+            selected: false,
+            order: 1,
+            frame: CGRect::new(CGPoint::new(602.0, 300.0), CGSize::new(200.0, 200.0)),
+        };
+        // Two overlapping unselected floating shelf cards (higher sibling order
+        // paints on top even when passed later in iteration order).
+        let shelf_back = PresentedCard {
+            window: 9,
+            floating: true,
+            selected: false,
+            order: 0,
+            frame: CGRect::new(CGPoint::new(700.0, 650.0), CGSize::new(120.0, 100.0)),
+        };
+        let shelf_front = PresentedCard {
+            window: 10,
+            floating: true,
+            selected: false,
+            order: 1,
+            frame: CGRect::new(CGPoint::new(720.0, 650.0), CGSize::new(120.0, 100.0)),
+        };
+        let cards = [neighbour, selected_card, shelf_back, shelf_front];
+        // Outer enlarged top-left rim of selected card (outside unscaled [200..400, 300..500]).
+        assert_eq!(
+            hit_presented(size, strip_pos, cards, DVec2::new(195.0, 295.0)),
+            Some(1)
+        );
+        // Overlap between selected card's lifted right edge and neighbour: selected wins.
+        assert_eq!(
+            hit_presented(size, strip_pos, cards, DVec2::new(405.0, 400.0)),
+            Some(1)
+        );
+        // Floating shelf hit ignores strip pan, and front sibling beats back sibling.
+        assert_eq!(
+            hit_presented(size, strip_pos, cards, DVec2::new(750.0, 100.0)),
+            Some(10)
+        );
+        assert_eq!(
+            hit_presented(size, strip_pos, cards, DVec2::new(710.0, 100.0)),
+            Some(9)
+        );
+        // Outside all presented bounds misses.
+        assert_eq!(
+            hit_presented(size, strip_pos, cards, DVec2::new(50.0, 400.0)),
+            None
+        );
     }
 }

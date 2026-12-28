@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use bevy::math::{IRect, IVec2};
+use bevy::math::{DVec2, IRect, IVec2};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::CGDirectDisplayID;
 
@@ -13,7 +13,7 @@ use crate::commands::{Command, Direction, Operation, Reach, Side};
 use crate::config::Config;
 use crate::ecs::Unmanaged;
 use crate::ecs::overview::{
-    CardScene, Input, Motion, Overview, OverviewScreen, OverviewScreenHandle, Scene,
+    CardHit, CardScene, Input, Motion, Overview, OverviewScreen, OverviewScreenHandle, Scene,
 };
 use crate::ecs::slice_photos::{Photo, PhotoError};
 use crate::events::Event;
@@ -35,11 +35,13 @@ const EXT_BOUNDS: IRect = IRect {
 struct Screen {
     denied: bool,
     reduced: bool,
+    presented_hit: Option<CardHit>,
     shown: Vec<(Scene, Motion)>,
     hidden: Vec<(Scene, Motion)>,
     asked: Vec<(WinID, u32)>,
     photos: Vec<WinID>,
     live: Vec<WinID>,
+    live_history: Vec<Vec<WinID>>,
     cleared: usize,
     keyboard: usize,
 }
@@ -55,6 +57,15 @@ impl OverviewScreen for RecordingScreen {
 
     fn reduces_motion(&self) -> bool {
         self.0.borrow().reduced
+    }
+
+    fn hit_card(
+        &self,
+        _display: CGDirectDisplayID,
+        _space: WorkspaceId,
+        _point: DVec2,
+    ) -> Option<CardHit> {
+        self.0.borrow().presented_hit
     }
 
     fn take_keyboard(&mut self) {
@@ -89,7 +100,9 @@ impl OverviewScreen for RecordingScreen {
     }
 
     fn set_live(&mut self, windows: &[WinID]) {
-        self.0.borrow_mut().live = windows.to_vec();
+        let mut screen = self.0.borrow_mut();
+        screen.live = windows.to_vec();
+        screen.live_history.push(windows.to_vec());
     }
 
     fn clear_photos(&mut self) {
@@ -954,4 +967,291 @@ fn it_closes_before_the_engine_stops() {
             .collect::<Vec<_>>(),
         [Motion::Instant]
     );
+}
+
+/// A pick or click that arrives in the same update as a desktop switch acts on
+/// the incoming desktop's row rather than the outgoing one.
+#[test]
+fn a_pick_or_click_on_the_first_frame_of_another_desktop_uses_its_row() {
+    let (mut harness, log) = two_desktops();
+    harness.run(vec![overview()]);
+    let ready = shown(&log).beside[0].clone();
+    let expected = ready.selected.unwrap();
+
+    harness
+        .mock_state
+        .activate_workspace(TEST_DISPLAY_ID, OTHER_DESKTOP, false);
+    harness.run(vec![Event::Overview(Input::Pick)]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_focused!(harness.world(), expected);
+
+    // Also verify a click on the first frame after switching back.
+    harness.run(vec![overview()]);
+    let back = shown(&log).beside[0].clone();
+    let target = back.cards[1].window;
+    let centre = back.cards[1].frame.center();
+    harness
+        .mock_state
+        .activate_workspace(TEST_DISPLAY_ID, TEST_WORKSPACE_ID, false);
+    harness.run(vec![Event::Overview(Input::Click(CGPoint::new(
+        centre.x - back.pan,
+        centre.y,
+    )))]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_focused!(harness.world(), target);
+}
+
+/// A click during animation uses the screen's presented card bounds (including
+/// animated scale and pan), closes when presented bounds miss, and still lets
+/// map icons take precedence.
+#[test]
+fn a_click_during_a_centring_spring_hits_the_visible_card() {
+    let (mut harness, log) = harness("[options]\nanimation_speed = 14\n", 4);
+    harness.run(vec![overview()]);
+    let before = shown(&log);
+    let strip = cards(&before)[0].1.clone();
+    let first_centre = card(&before, strip[0]).frame.center();
+    let click_at = CGPoint::new(first_centre.x - before.rows[0].pan, first_centre.y);
+
+    harness.run(vec![focus(Direction::East)]);
+    assert_eq!(selected(&mut harness), Some(strip[1]));
+    // Presented bounds report the visibly hit card (e.g. enlarged/in-flight card 0).
+    log.borrow_mut().presented_hit = Some(CardHit::Card(strip[0]));
+    harness.run(vec![Event::Overview(Input::Click(click_at))]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_focused!(harness.world(), strip[0]);
+
+    // When presented bounds report a miss (card still sliding away), close
+    // rather than falling back to the destination layout.
+    harness.run(vec![overview()]);
+    log.borrow_mut().presented_hit = Some(CardHit::Miss);
+    let after = shown(&log);
+    let dst = card(&after, strip[0]).frame.center();
+    harness.run(vec![Event::Overview(Input::Click(CGPoint::new(
+        dst.x - after.rows[0].pan,
+        dst.y,
+    )))]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_focused!(harness.world(), strip[0]);
+
+    // Map icon clicks still take precedence even when presented card hit misses.
+    harness.run(vec![overview()]);
+    let map_target = strip[2];
+    let map_icon = shown(&log).rows[0]
+        .map
+        .as_ref()
+        .unwrap()
+        .icons
+        .iter()
+        .find(|icon| icon.window == map_target)
+        .unwrap()
+        .frame
+        .center();
+    harness.run(vec![Event::Overview(Input::Click(CGPoint::new(
+        map_icon.x, map_icon.y,
+    )))]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_focused!(harness.world(), map_target);
+}
+
+/// While waiting out the grace period for an incoming empty desktop, input
+/// targeting the outgoing row is ignored instead of picking stale windows.
+#[test]
+fn input_is_ignored_while_an_incoming_empty_desktop_is_pending() {
+    let (mut harness, log) = harness("", 3);
+    let bounds = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    let desktops = vec![TEST_WORKSPACE_ID, OTHER_DESKTOP];
+    harness
+        .mock_state
+        .add_display(TEST_DISPLAY_ID, bounds, desktops);
+    harness.run(vec![overview()]);
+    let before = shown(&log);
+    let first = cards(&before)[0].1[0];
+    let centre = card(&before, first).frame.center();
+    let click_at = CGPoint::new(centre.x - before.rows[0].pan, centre.y);
+
+    harness
+        .mock_state
+        .activate_workspace(TEST_DISPLAY_ID, OTHER_DESKTOP, false);
+    for event in [
+        Event::Overview(Input::Step(Direction::East)),
+        Event::Overview(Input::Pick),
+        Event::Overview(Input::Click(click_at)),
+    ] {
+        harness.world().write_message(event);
+    }
+    harness.advance(ONE_FRAME);
+    assert!(is_open(&mut harness));
+    assert_eq!(selected(&mut harness), Some(first));
+    assert_eq!(log.borrow().hidden.len(), 0);
+
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+}
+
+/// Revoking Screen Recording permission while the overview is open clears
+/// existing previews even without a config reload, including when a desktop
+/// switch and Pick arrive on the first denied frame.
+#[test]
+fn revoking_permission_while_open_clears_previews() {
+    let (mut harness, log) = harness(PREVIEWS, 3);
+    harness.run(vec![overview()]);
+    let asked = log.borrow().asked.clone();
+    let replies = asked
+        .into_iter()
+        .map(|(window, generation)| answer(window, generation, Ok(test_photo(1))))
+        .collect();
+    harness.run(replies);
+    assert_eq!(log.borrow().photos.len(), 3);
+
+    log.borrow_mut().denied = true;
+    harness.advance(ONE_FRAME);
+    assert!(is_open(&mut harness));
+    assert_eq!(log.borrow().cleared, 1);
+    assert_eq!(log.borrow().live, NO_WINDOWS);
+    assert_eq!(log.borrow().photos, NO_WINDOWS);
+
+    // Also verify a desktop switch + Pick on the first denied frame drops
+    // previews before queuing any capture for the incoming desktop.
+    let (mut harness, log) = two_desktops();
+    harness.run(vec![overview()]);
+    let asked_before = log.borrow().asked.len();
+    log.borrow_mut().denied = true;
+    harness
+        .mock_state
+        .activate_workspace(TEST_DISPLAY_ID, OTHER_DESKTOP, false);
+    harness.world().write_message(Event::Overview(Input::Pick));
+    harness.advance(ONE_FRAME);
+    assert_eq!(log.borrow().cleared, 1);
+    assert_eq!(log.borrow().asked.len(), asked_before);
+    assert_eq!(log.borrow().live, NO_WINDOWS);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+}
+
+/// A settling scroll on an input-free denied tick checks permission before
+/// settling and queues no live preview for the newly selected card.
+#[test]
+fn revoking_permission_before_scroll_settles_queues_no_live_preview() {
+    let (mut harness, log) = harness(
+        "[options]\nanimation_speed = 14\n[overview]\npreviews = true\n",
+        8,
+    );
+    harness.run(vec![overview()]);
+    let strip = cards(&shown(&log))[0].1.clone();
+    let step = card(&shown(&log), strip[1]).frame.center().x
+        - card(&shown(&log), strip[0]).frame.center().x;
+    harness.world().write_message(Event::Overview(Input::Pan {
+        point: CGPoint::new(500.0, 400.0),
+        delta: 1.4 * step,
+        coasting: false,
+    }));
+    harness.advance(ONE_FRAME);
+    let chosen = selected(&mut harness).unwrap();
+    let off = |log: &Log| {
+        let scene = shown(log);
+        let middle = card(&scene, chosen).frame.center().x - scene.rows[0].pan;
+        (middle - f64::from(TEST_DISPLAY_WIDTH) / 2.0).abs()
+    };
+    // Advance just short of SCROLL_PAUSE (120 ms) so the next single frame is
+    // both the first denied frame and the frame that settles the scroll.
+    harness.advance(Duration::from_millis(100));
+    assert!(
+        off(&log) > 1.0,
+        "scroll must not have settled before denial"
+    );
+    assert_eq!(log.borrow().shown.last().unwrap().1, Motion::Instant);
+
+    log.borrow_mut().live_history.clear();
+    log.borrow_mut().denied = true;
+    harness.advance(Duration::from_millis(20));
+
+    assert!(is_open(&mut harness));
+    assert!(
+        off(&log) < 1e-6,
+        "scroll must settle on the first denied frame"
+    );
+    assert_ne!(log.borrow().shown.last().unwrap().1, Motion::Instant);
+    assert_eq!(log.borrow().cleared, 1);
+    assert_eq!(log.borrow().live, NO_WINDOWS);
+    assert!(
+        log.borrow().live_history.iter().all(Vec::is_empty),
+        "no non-empty live set may be queued after permission is revoked: {:?}",
+        log.borrow().live_history
+    );
+}
+
+/// Pan updates reconcile once per tick rather than re-running off-desktop
+/// enumeration in `follow`, while still applying same-tick title changes.
+#[test]
+fn pan_update_reconciles_once_per_tick() {
+    let (mut harness, log) = two_desktops();
+    harness.run(vec![overview()]);
+    let shown_before = log.borrow().shown.len();
+    harness.world().write_message(Event::Overview(Input::Pan {
+        point: CGPoint::new(500.0, 400.0),
+        delta: 40.0,
+        coasting: false,
+    }));
+    harness.advance(ONE_FRAME);
+    assert_eq!(log.borrow().shown.len(), shown_before + 1);
+
+    harness
+        .mock_state
+        .update_window(1, |window| window.title = "Panned".into());
+    harness.world().write_message(Event::Overview(Input::Pan {
+        point: CGPoint::new(500.0, 400.0),
+        delta: 10.0,
+        coasting: false,
+    }));
+    harness
+        .world()
+        .write_message(Event::WindowTitleChanged { window_id: 1 });
+    harness.advance(ONE_FRAME);
+    assert_eq!(card(&shown(&log), 1).title, "Panned");
+}
+
+/// A desktop with only floating windows opens on the shelf, keeps selection
+/// across pans, steps along the shelf, and picks the selected window.
+#[test]
+fn a_floating_only_desktop_opens_steps_and_picks_on_the_shelf() {
+    let (mut harness, log) = harness("", 2);
+    for id in 0..2 {
+        let entity = find_window_entity(id, harness.world());
+        harness
+            .world()
+            .entity_mut(entity)
+            .insert(Unmanaged::Floating);
+    }
+    harness.advance(SETTLE);
+    harness.run(vec![overview()]);
+    let scene = shown(&log);
+    assert!(scene.rows[0].cards.iter().all(|card| card.floating));
+    let first = selected(&mut harness).unwrap();
+    harness.run(vec![Event::Overview(Input::Pan {
+        point: CGPoint::new(500.0, 400.0),
+        delta: 120.0,
+        coasting: false,
+    })]);
+    assert_eq!(selected(&mut harness), Some(first));
+    let other = scene.rows[0]
+        .cards
+        .iter()
+        .find(|card| card.window != first)
+        .unwrap()
+        .window;
+    let step = if scene.rows[0].cards[0].window == first {
+        Direction::East
+    } else {
+        Direction::West
+    };
+    harness.run(vec![focus(step), Event::Overview(Input::Pick)]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_focused!(harness.world(), other);
 }

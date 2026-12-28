@@ -148,12 +148,30 @@ pub enum Motion {
     Spring(f64),
 }
 
+/// The result of hit-testing a panel's live presented cards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardHit {
+    Card(WinID),
+    Miss,
+}
+
 /// Draws the overview and takes its pictures. The OS side of this module.
 pub trait OverviewScreen {
     /// Whether macOS lets the engine take pictures. It never asks the user.
     fn may_photograph(&self) -> bool;
     /// Whether the user asked macOS for less motion.
     fn reduces_motion(&self) -> bool;
+    /// Hit-tests presented card bounds at `point` (top-down display-local
+    /// coordinates). Returns `Some(CardHit)` when the screen tracks live card
+    /// layers, or `None` to fall back to the layout's destination cards.
+    fn hit_card(
+        &self,
+        _display: CGDirectDisplayID,
+        _space: WorkspaceId,
+        _point: DVec2,
+    ) -> Option<CardHit> {
+        None
+    }
     /// Takes the keyboard back for an overview that stays open.
     fn take_keyboard(&mut self);
     /// Shows `scene`. The first one opens the overview, with each card
@@ -570,6 +588,7 @@ fn drive(
     let screen = &mut *screen.0;
     let mut retitled = false;
     let mut stirred = false;
+    let mut snapshot: Option<Vec<Content>> = None;
     for event in messages.read() {
         stirred |= !matches!(
             event,
@@ -587,14 +606,24 @@ fn drive(
                 command: Command::Overview,
             } => {
                 if overview.is_open() {
-                    overview.leave(screen, &desk);
+                    overview.leave(screen, &desk, snapshot.as_deref());
                 } else {
-                    overview.open(screen, &desk);
+                    snapshot = overview.open(screen, &desk);
                 }
             }
-            Event::Overview(Input::Open) if !overview.is_open() => overview.open(screen, &desk),
+            Event::Overview(Input::Open) if !overview.is_open() => {
+                snapshot = overview.open(screen, &desk);
+            }
             Event::Overview(input) if overview.is_open() => {
-                if let Some(window) = overview.take(input, screen, &desk) {
+                if !matches!(input, Input::Open | Input::Close | Input::LostKeyboard)
+                    && snapshot.is_none()
+                {
+                    overview.sync_previews(screen, &desk);
+                    snapshot = overview.reconcile(screen, &desk, false);
+                }
+                if overview.is_open()
+                    && let Some(window) = overview.take(input, screen, &desk, snapshot.as_deref())
+                {
                     commands.trigger(SendMessageTrigger(Event::Command {
                         command: Command::Window(Operation::FocusId(window)),
                     }));
@@ -618,26 +647,27 @@ fn drive(
     if let Some(session) = overview.session.as_mut().filter(|_| stirred) {
         session.stirred = desk.time.elapsed();
     }
-    overview.follow(screen, &desk, retitled);
+    overview.follow(screen, &desk, retitled, snapshot.as_deref());
 }
 
 impl Overview {
-    fn open(&mut self, screen: &mut dyn OverviewScreen, desk: &Desk) {
+    fn open(&mut self, screen: &mut dyn OverviewScreen, desk: &Desk) -> Option<Vec<Content>> {
         // One that is still leaving gives way at once.
         self.close(screen, Motion::Instant);
         if !desk.can_open() {
-            return;
+            return None;
         }
         let contents = desk.contents();
         let mut rows = Rows::new(&contents);
         let first = rows.by_interest(None).first().copied();
         let Some(selected) = desk.focused().filter(|id| rows.contains(*id)).or(first) else {
             debug!("no window to show in the overview");
-            return;
+            return None;
         };
         rows.centre(selected);
         self.generation = self.generation.wrapping_add(1);
         let beside = desk.beside(&contents);
+        let snapshot = contents.clone();
         let mut session = Session {
             places: contents.iter().map(Content::desktop).collect(),
             scene: desk.scene(&contents, &rows, &beside, Some(selected)),
@@ -660,6 +690,7 @@ impl Overview {
         session.photograph(screen);
         session.set_live(screen, &desk.config);
         self.session = Some(session);
+        Some(snapshot)
     }
 
     pub(super) fn close(&mut self, screen: &mut dyn OverviewScreen, motion: Motion) {
@@ -668,14 +699,40 @@ impl Overview {
         }
     }
 
-    /// Closes the overview with each card heading for where its window is now.
-    fn leave(&mut self, screen: &mut dyn OverviewScreen, desk: &Desk) {
+    /// Closes the overview with each card heading for where its window is now,
+    /// reusing `snapshot` when the tick already read `desk.contents()`.
+    fn leave(
+        &mut self,
+        screen: &mut dyn OverviewScreen,
+        desk: &Desk,
+        snapshot: Option<&[Content]>,
+    ) {
         if let Some(session) = self.session.as_mut() {
             let selected = session.scene.selected;
-            session.scene = desk.scene(&desk.contents(), &session.rows, &[], selected);
+            let fresh;
+            let contents = if let Some(contents) = snapshot {
+                contents
+            } else {
+                fresh = desk.contents();
+                &fresh
+            };
+            session.scene = desk.scene(contents, &session.rows, &[], selected);
         }
         let motion = motion(&desk.config, screen);
         self.close(screen, motion);
+    }
+
+    /// Applies config or Screen Recording permission changes before any work
+    /// on this tick can queue captures or live streams.
+    fn sync_previews(&mut self, screen: &mut dyn OverviewScreen, desk: &Desk) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if desk.config.is_changed() {
+            session.follow_settings(screen, &desk.config);
+        } else if session.previews && !screen.may_photograph() {
+            session.drop_photos(screen);
+        }
     }
 
     /// Handles one input, and returns the window to focus if it picked one.
@@ -684,6 +741,7 @@ impl Overview {
         input: &Input,
         screen: &mut dyn OverviewScreen,
         desk: &Desk,
+        snapshot: Option<&[Content]>,
     ) -> Option<WinID> {
         let session = self.session.as_mut()?;
         let point = |point: &CGPoint| DVec2::new(point.x, point.y);
@@ -698,12 +756,21 @@ impl Overview {
             }
             Input::Step(direction) => {
                 let from = session.scene.selected?;
+                if session.is_pending(session.rows.desktop_of(from)) {
+                    return None;
+                }
                 let to = session.rows.step(from, direction)?;
+                if session.is_pending(session.rows.desktop_of(to)) {
+                    return None;
+                }
                 session.select(to, screen, desk);
                 return None;
             }
             Input::Select(window) => {
-                if session.rows.contains(*window) && session.scene.selected != Some(*window) {
+                if !session.is_pending(session.rows.desktop_of(*window))
+                    && session.rows.contains(*window)
+                    && session.scene.selected != Some(*window)
+                {
                     session.select(*window, screen, desk);
                 }
                 return None;
@@ -713,6 +780,10 @@ impl Overview {
                 delta,
                 coasting,
             } => {
+                let at = point(at);
+                if session.is_pending(session.rows.desktop_at(at)) {
+                    return None;
+                }
                 if *coasting && session.landed {
                     return None;
                 }
@@ -720,7 +791,7 @@ impl Overview {
                 let selected = session.scene.selected;
                 let left = if session.landed { COAST_LEFT } else { 0.0 };
                 let delta = delta * (1.0 + left);
-                let middle = session.rows.pan(point(at), delta, selected).or(selected);
+                let middle = session.rows.pan(at, delta, selected).or(selected);
                 if session.landed
                     && let Some(middle) = middle
                 {
@@ -733,16 +804,35 @@ impl Overview {
                 return None;
             }
             Input::Close => None,
-            Input::Pick => session.scene.selected,
-            Input::PickWindow(window) => Some(*window),
-            Input::Click(at) => session.rows.hit(point(at)),
+            Input::Pick => {
+                let selected = session.scene.selected;
+                if session.is_pending(selected.and_then(|window| session.rows.desktop_of(window))) {
+                    return None;
+                }
+                selected
+            }
+            Input::PickWindow(window) => {
+                if session.is_pending(session.rows.desktop_of(*window)) {
+                    return None;
+                }
+                Some(*window)
+            }
+            Input::Click(at) => {
+                let at = point(at);
+                if session.is_pending(session.rows.desktop_at(at)) {
+                    return None;
+                }
+                session.rows.hit_with(at, |display, space, local| {
+                    screen.hit_card(display, space, local)
+                })
+            }
         };
         if picked.is_some() {
             // The strip moves to a picked window. The cards head for where
             // that takes their windows, which the engine knows two frames on.
             session.leaving = Some(2);
         } else {
-            self.leave(screen, desk);
+            self.leave(screen, desk, snapshot);
         }
         picked
     }
@@ -770,26 +860,64 @@ impl Overview {
 
     /// Keeps an open overview in step with the windows, their titles if one is
     /// `retitled`, and the settings, and finishes one that is leaving.
-    fn follow(&mut self, screen: &mut dyn OverviewScreen, desk: &Desk, retitled: bool) {
+    fn follow(
+        &mut self,
+        screen: &mut dyn OverviewScreen,
+        desk: &Desk,
+        retitled: bool,
+        snapshot: Option<&[Content]>,
+    ) {
         let Some(session) = self.session.as_mut() else {
             return;
         };
         if let Some(frames) = session.leaving {
             session.leaving = Some(frames.saturating_sub(1));
             if frames == 0 {
-                self.leave(screen, desk);
+                self.leave(screen, desk, None);
             }
             return;
         }
-        if desk.config.is_changed() {
-            session.follow_settings(screen, &desk.config);
+        if snapshot.is_none() {
+            self.sync_previews(screen, desk);
         }
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
         let rests = |at| desk.time.elapsed().saturating_sub(at) >= SCROLL_PAUSE;
         if session.scrolled.is_some_and(rests)
             && let Some(selected) = session.scene.selected
         {
             session.select(selected, screen, desk);
         }
+        let Some(snapshot) = snapshot else {
+            _ = self.reconcile(screen, desk, retitled);
+            return;
+        };
+        let now = desk.time.elapsed();
+        let turning = session.turned.is_some_and(|at| now < at + TURN);
+        if turning && session.unkeyed.take().is_some() {
+            screen.take_keyboard();
+        }
+        if session.unkeyed.is_some_and(|at| now >= at + UNKEYED) {
+            self.leave(screen, desk, Some(snapshot));
+            return;
+        }
+        if retitled {
+            session.show(screen, desk, Motion::Instant);
+        }
+    }
+
+    /// Reconciles the open overview with the desktops and windows currently
+    /// shown, keeping `beside` in step and closing when nothing remains.
+    /// Returns the desktop snapshot read on this tick so immediate closes reuse
+    /// it even when row replacement is deferred during the empty-desktop grace.
+    fn reconcile(
+        &mut self,
+        screen: &mut dyn OverviewScreen,
+        desk: &Desk,
+        retitled: bool,
+    ) -> Option<Vec<Content>> {
+        let session = self.session.as_mut()?;
         let now = desk.time.elapsed();
         let contents = desk.contents();
         let places = contents.iter().map(Content::desktop).collect::<Vec<_>>();
@@ -805,8 +933,8 @@ impl Overview {
             screen.take_keyboard();
         }
         if session.unkeyed.is_some_and(|at| now >= at + UNKEYED) {
-            self.leave(screen, desk);
-            return;
+            self.leave(screen, desk, Some(&contents));
+            return Some(contents);
         }
         // A desktop's windows are not always all known at once.
         let bare = session.contents.iter().any(|was| {
@@ -815,7 +943,7 @@ impl Overview {
             !was.is_empty() && row.is_none_or(Content::is_empty)
         });
         if bare && within(EMPTY) {
-            return;
+            return Some(contents);
         }
         // Reading them asks the window server for the windows of each.
         let mut same_beside = true;
@@ -844,7 +972,7 @@ impl Overview {
             if !same_beside {
                 session.photograph(screen);
             }
-            return;
+            return Some(contents);
         }
         // A display that goes to another desktop takes the selection, to the
         // window that gets the focus there.
@@ -855,6 +983,7 @@ impl Overview {
         let mut arrived = contents.iter().filter(|row| !known(row));
         let arrived = arrived.find_map(|row| desk.selected_in(row));
         let before = std::mem::replace(&mut session.rows, Rows::new(&contents));
+        let snapshot = contents.clone();
         session.contents = contents;
         session.rows.keep_pans(&before);
         let selected = session.scene.selected;
@@ -868,7 +997,7 @@ impl Overview {
             .find(|window| rows.contains(*window));
         let Some(selected) = selected else {
             self.close(screen, Motion::Instant);
-            return;
+            return Some(snapshot);
         };
         session.scene.selected = Some(selected);
         session.rows.centre(selected);
@@ -877,10 +1006,16 @@ impl Overview {
         session.show(screen, desk, motion);
         session.photograph(screen);
         session.set_live(screen, &desk.config);
+        Some(snapshot)
     }
 }
 
 impl Session {
+    /// Whether `desktop`'s row is stale while waiting for an incoming desktop.
+    fn is_pending(&self, desktop: Option<Place>) -> bool {
+        desktop.is_some_and(|place| !self.places.contains(&place))
+    }
+
     fn follow_settings(&mut self, screen: &mut dyn OverviewScreen, config: &Config) {
         let previews = config.overview_previews() && screen.may_photograph();
         if self.previews && !previews {

@@ -88,7 +88,7 @@ Configure trackpad gestures and scroll-wheel window sliding.
 | `window_landing` | Boolean | `false` | Let the strip follow the fingers, then end the swipe one window on from where it began. The strip moves one to one with the fingers and resists past the next window. A swipe steps once the fingers have moved the strip 5% of the display width, about 2 cm on a trackpad, or on a quick flick; a shorter, slower swipe springs back. The landing window takes focus once the strip has landed. Ignored when `paging = true`. |
 | `target` | String | `"pointer"` | Which strip a swipe, or a modifier-scroll with a mouse wheel, moves: `"pointer"` moves the strip on the display under the pointer, and `"focused"` moves the strip that holds the focused window. A swipe keeps moving the strip it started on until that strip lands, even if the pointer or the focus moves to another display. Keyboard commands and `paging` always act on the focused strip. |
 | `haptics` | Boolean | `true` | Emit a haptic pulse after each confirmed paging focus change, and each time the window a `window_landing` swipe would land on changes. Set to `false` to disable pulses. |
-| `overview_fingers` | Integer | *None* | Number of fingers that swipe up to open the [window overview](#window-overview-overview) and down to focus the window in its middle. Set to 3 or more to enable. Ignored when it equals `fingers_count`. |
+| `overview_fingers` | Integer | *None* | Number of fingers that swipe up to open the [window overview](#window-overview-overview) and down to focus the selected window. Set to 3 or more to enable. Ignored when it equals `fingers_count`. |
 
 When `fingers_count` is omitted or set below 3, Paneru does not intercept native macOS gestures. If macOS uses three-finger horizontal swipes for Spaces, prefer `[swipe.scroll]` with a modifier or configure a different finger count.
 
@@ -562,7 +562,7 @@ create placeholder displays or off-screen state for disconnected monitors.
 
 ### Window Overview (`[overview]`)
 
-The `overview` command shows one row on every display: a card with the app icon and title of each window in its strip, in strip order, and a shelf with its floating windows. Each card is as wide and high as its window, at 43% of the size, and takes its color from the app icon. The windows themselves do not move. The selected card is always in the middle.
+The `overview` command shows one row on every display: a card with the app icon and title of each window in its strip, in strip order, and a shelf in the top right with its floating windows. Each card is as wide and high as its window, at 43% of the size, and takes its color from the app icon. The windows themselves do not move. A selected strip card is always in the middle, while floating windows stay on the shelf.
 
 A map at the bottom shows the whole strip as app icons, with the windows that are on the display now on a lighter patch.
 

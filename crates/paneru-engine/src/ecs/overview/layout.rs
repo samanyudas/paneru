@@ -8,6 +8,7 @@ use bevy::math::{DVec2, IRect, IVec2};
 use objc2_core_graphics::CGDirectDisplayID;
 
 use crate::commands::{Direction, display_in_direction};
+use crate::ecs::overview::CardHit;
 use crate::platform::{WinID, WorkspaceId};
 
 /// The strip is drawn at this share of its size.
@@ -309,17 +310,30 @@ impl Row {
         DRect::new(card.frame.min - DVec2::new(pan, 0.0), card.frame.size())
     }
 
-    /// The window whose card or map icon is at `point`, the shelf's cards
-    /// before one of the strip below them.
-    fn hit(&self, point: DVec2) -> Option<WinID> {
-        let card = || {
-            self.slots()
-                .filter(|(slot, card)| self.shown(*slot, card).contains(point))
-                .last()
-                .map(|(_, card)| card.window)
-        };
-        let map = self.map.as_ref();
-        map.and_then(|map| map.hit(point)).or_else(card)
+    /// The window whose card is at `point`, the shelf's cards before one of
+    /// the strip below them.
+    fn hit_card(&self, point: DVec2) -> Option<WinID> {
+        self.slots()
+            .filter(|(slot, card)| self.shown(*slot, card).contains(point))
+            .last()
+            .map(|(_, card)| card.window)
+    }
+
+    /// The window whose card or map icon is at `point`, using `hit_card` for
+    /// presented card bounds when the screen provides them.
+    fn hit_with(
+        &self,
+        point: DVec2,
+        hit_card: impl FnOnce(CGDirectDisplayID, WorkspaceId, DVec2) -> Option<CardHit>,
+    ) -> Option<WinID> {
+        if let Some(window) = self.map.as_ref().and_then(|map| map.hit(point)) {
+            return Some(window);
+        }
+        match hit_card(self.display, self.space, point) {
+            Some(CardHit::Card(window)) => Some(window),
+            Some(CardHit::Miss) => None,
+            None => self.hit_card(point),
+        }
     }
 
     /// The card of a group whose shown centre is nearest to `from` along
@@ -500,6 +514,17 @@ impl Rows {
         self.find(window).map(|(row, ..)| row.display)
     }
 
+    /// The display and desktop that show `window`.
+    pub fn desktop_of(&self, window: WinID) -> Option<(CGDirectDisplayID, WorkspaceId)> {
+        self.find(window).map(|(row, ..)| (row.display, row.space))
+    }
+
+    /// The display and desktop whose row covers `point`, in global points.
+    pub fn desktop_at(&self, point: DVec2) -> Option<(CGDirectDisplayID, WorkspaceId)> {
+        let row = &self.0[self.at(point)?];
+        Some((row.display, row.space))
+    }
+
     /// Has every row show a card in the middle: `selected` in its own.
     pub fn centre(&mut self, selected: WinID) {
         for row in &mut self.0 {
@@ -524,10 +549,21 @@ impl Rows {
         })
     }
 
-    /// The window whose card or map icon is at `point`, in global points.
-    pub fn hit(&self, point: DVec2) -> Option<WinID> {
+    /// The window whose card or map icon is at `point`, in global points,
+    /// using `hit_card` for presented card bounds when the screen provides them.
+    pub fn hit_with(
+        &self,
+        point: DVec2,
+        hit_card: impl FnOnce(CGDirectDisplayID, WorkspaceId, DVec2) -> Option<CardHit>,
+    ) -> Option<WinID> {
         let row = &self.0[self.at(point)?];
-        row.hit(point - row.bounds.min.as_dvec2())
+        row.hit_with(point - row.bounds.min.as_dvec2(), hit_card)
+    }
+
+    /// The window whose card or map icon is at `point`, in global points.
+    #[cfg(test)]
+    pub fn hit(&self, point: DVec2) -> Option<WinID> {
+        self.hit_with(point, |_, _, _| None)
     }
 
     /// Pans the row on the display at `point` by `delta`, and returns the
