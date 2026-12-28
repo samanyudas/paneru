@@ -84,6 +84,11 @@ pub struct Content {
 }
 
 impl Content {
+    /// The desktop, with the display it is on.
+    pub fn desktop(&self) -> (CGDirectDisplayID, WorkspaceId) {
+        (self.display, self.space)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.columns.is_empty() && self.floating.is_empty()
     }

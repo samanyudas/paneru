@@ -65,6 +65,8 @@ const COAST_LEFT: f64 = 30.0;
 const TURN: Duration = Duration::from_millis(800);
 /// How long the windows of a desktop that seems empty may take to come.
 const EMPTY: Duration = Duration::from_millis(250);
+/// How long after an event the desktops that are not shown may still change.
+const STIR: Duration = Duration::from_secs(1);
 /// How long the overview goes on without the keyboard. macOS can take it for a
 /// change of desktop before it tells of that.
 const UNKEYED: Duration = Duration::from_millis(250);
@@ -182,6 +184,9 @@ pub trait OverviewScreen {
 /// Without this resource there is no overview, as in tests that need none.
 pub struct OverviewScreenHandle(pub Box<dyn OverviewScreen>);
 
+/// A desktop of a display.
+type Place = (CGDirectDisplayID, WorkspaceId);
+
 /// The windows of a desktop that is not shown, and the one that has the focus
 /// once it is.
 #[derive(Clone, Debug, PartialEq)]
@@ -205,12 +210,17 @@ struct Session {
     /// The row went to its card before the scroll had coasted to its end, so
     /// the rest of that scroll does nothing.
     landed: bool,
-    /// When a display last went to another desktop, while its windows and its
-    /// focus may still come.
+    /// The desktop that each display shows.
+    places: Vec<Place>,
+    /// When a display last went to another desktop.
     turned: Option<Duration>,
-    /// The selected window stayed on the other desktop, and the user chose no
-    /// other one yet, so the selection goes where macOS puts the focus.
+    /// A display went to another desktop, and the user chose no window there
+    /// yet, so the selection goes where macOS puts the focus.
     follows_focus: bool,
+    /// When something last happened that can change the other desktops.
+    stirred: Duration,
+    /// The cards that a picture was asked for.
+    asked: HashSet<(Place, WinID)>,
     /// When another app or window took the keyboard.
     unkeyed: Option<Duration>,
     /// Frames left before a picked window has its place and the cards can
@@ -358,6 +368,7 @@ impl Desk<'_, '_> {
             for (strip, layout, selected) in &self.strips {
                 if selected
                     && layout.id() != shown
+                    && !self.window_manager.space_is_fullscreen(layout.id())
                     && here(strip)
                     && let Some(content) = self.content(display, dock, strip)
                     && let Some(selected) = self.selected_in(&content)
@@ -558,7 +569,15 @@ fn drive(
     };
     let screen = &mut *screen.0;
     let mut retitled = false;
+    let mut stirred = false;
     for event in messages.read() {
+        stirred |= !matches!(
+            event,
+            Event::Overview(_)
+                | Event::OverviewPhoto { .. }
+                | Event::OverviewReady
+                | Event::MouseMoved { .. }
+        );
         if unseats(event) {
             overview.close(screen, Motion::Instant);
             continue;
@@ -586,13 +605,18 @@ fn drive(
                 generation,
                 result,
             } => overview.receive(*window_id, *generation, result, screen),
-            Event::SpaceChanged | Event::SpaceCurrentChanged { .. } => {
-                overview.turn(screen, desk.time.elapsed());
+            // One that is leaving has nowhere to send its cards then. An open
+            // one saw the change for itself.
+            Event::SpaceChanged | Event::SpaceCurrentChanged { .. } if !overview.is_open() => {
+                overview.close(screen, Motion::Instant);
             }
             Event::OverviewReady => screen.ready(),
             Event::WindowTitleChanged { .. } => retitled = true,
             _ => {}
         }
+    }
+    if let Some(session) = overview.session.as_mut().filter(|_| stirred) {
+        session.stirred = desk.time.elapsed();
     }
     overview.follow(screen, &desk, retitled);
 }
@@ -614,7 +638,8 @@ impl Overview {
         rows.centre(selected);
         self.generation = self.generation.wrapping_add(1);
         let beside = desk.beside(&contents);
-        let session = Session {
+        let mut session = Session {
+            places: contents.iter().map(Content::desktop).collect(),
             scene: desk.scene(&contents, &rows, &beside, Some(selected)),
             contents,
             beside,
@@ -625,12 +650,14 @@ impl Overview {
             landed: false,
             turned: None,
             follows_focus: false,
+            stirred: desk.time.elapsed(),
+            asked: HashSet::new(),
             unkeyed: None,
             leaving: None,
         };
         let motion = motion(&desk.config, screen);
         screen.show(&session.scene, motion);
-        session.photograph(None, screen);
+        session.photograph(screen);
         session.set_live(screen, &desk.config);
         self.session = Some(session);
     }
@@ -638,15 +665,6 @@ impl Overview {
     pub(super) fn close(&mut self, screen: &mut dyn OverviewScreen, motion: Motion) {
         if let Some(session) = self.session.take() {
             screen.hide(&session.scene, motion);
-        }
-    }
-
-    /// A display went to another desktop. An overview that is leaving has
-    /// nowhere to send its cards then.
-    fn turn(&mut self, screen: &mut dyn OverviewScreen, now: Duration) {
-        match &mut self.session {
-            Some(session) if session.leaving.is_none() => session.turned = Some(now),
-            _ => self.close(screen, Motion::Instant),
         }
     }
 
@@ -764,14 +782,7 @@ impl Overview {
             return;
         }
         if desk.config.is_changed() {
-            let previews = desk.config.overview_previews() && screen.may_photograph();
-            if session.previews && !previews {
-                session.drop_photos(screen);
-            } else if previews && !session.previews {
-                session.previews = true;
-                session.photograph(None, screen);
-            }
-            session.set_live(screen, &desk.config);
+            session.follow_settings(screen, &desk.config);
         }
         let rests = |at| desk.time.elapsed().saturating_sub(at) >= SCROLL_PAUSE;
         if session.scrolled.is_some_and(rests)
@@ -781,14 +792,15 @@ impl Overview {
         }
         let now = desk.time.elapsed();
         let contents = desk.contents();
-        let row_of = |display| contents.iter().find(|row| row.display == display);
-        let shown = || session.contents.iter().filter(|row| !row.is_empty());
-        let moved = shown().any(|was| row_of(was.display).is_none_or(|row| row.space != was.space));
-        let since = session.turned.or(moved.then_some(now));
-        // A desktop's windows are not always all known at once.
-        let bare = shown().any(|was| row_of(was.display).is_none_or(Content::is_empty));
-        session.turned = since.filter(|at| now < *at + TURN);
-        let turning = session.turned.is_some();
+        let places = contents.iter().map(Content::desktop).collect::<Vec<_>>();
+        let switched = places != session.places;
+        if switched {
+            session.places = places;
+            session.turned = Some(now);
+        }
+        let turned = session.turned;
+        let within = |time: Duration| turned.is_some_and(|at| now < at + time);
+        let turning = within(TURN);
         if turning && session.unkeyed.take().is_some() {
             screen.take_keyboard();
         }
@@ -796,17 +808,30 @@ impl Overview {
             self.leave(screen, desk);
             return;
         }
-        if bare && since.is_some_and(|at| now < at + EMPTY) {
+        // A desktop's windows are not always all known at once.
+        let bare = session.contents.iter().any(|was| {
+            let mut rows = contents.iter();
+            let row = rows.find(|row| row.display == was.display);
+            !was.is_empty() && row.is_none_or(Content::is_empty)
+        });
+        if bare && within(EMPTY) {
             return;
         }
-        let beside = desk.beside(&contents);
-        let same_beside = beside == session.beside;
-        session.beside = beside;
+        // Reading them asks the window server for the windows of each.
+        let mut same_beside = true;
+        if switched || contents != session.contents || now < session.stirred + STIR {
+            let beside = desk.beside(&contents);
+            same_beside = beside == session.beside;
+            session.beside = beside;
+        }
         let focused = desk.focused();
         if contents == session.contents {
             if session.follows_focus
                 && focused != session.scene.selected
-                && let Some(focused) = focused.filter(|window| session.rows.contains(*window))
+                && let Some(focused) = focused
+                && let Some(display) = session.rows.display_of(focused)
+                && let Some(selected) = session.scene.selected
+                && session.rows.display_of(selected) == Some(display)
             {
                 session.select(focused, screen, desk);
             }
@@ -816,30 +841,28 @@ impl Overview {
             if retitled || !same_beside {
                 session.show(screen, desk, Motion::Instant);
             }
+            if !same_beside {
+                session.photograph(screen);
+            }
             return;
         }
+        // A display that goes to another desktop takes the selection, to the
+        // window that gets the focus there.
+        let known = |row: &Content| {
+            let mut known = session.contents.iter();
+            known.any(|was| was.desktop() == row.desktop())
+        };
+        let mut arrived = contents.iter().filter(|row| !known(row));
+        let arrived = arrived.find_map(|row| desk.selected_in(row));
         let before = std::mem::replace(&mut session.rows, Rows::new(&contents));
         session.contents = contents;
         session.rows.keep_pans(&before);
         let selected = session.scene.selected;
         let rows = &session.rows;
-        // One left on another desktop hands it to the window with the focus
-        // here, or to the one that had it last.
-        let gone = turning && !selected.is_some_and(|window| rows.contains(window));
-        session.follows_focus |= gone;
-        let here = gone.then(|| {
-            let display = selected.and_then(|window| before.display_of(window));
-            let row = session
-                .contents
-                .iter()
-                .find(|row| Some(row.display) == display);
-            let last = row.and_then(|row| desk.selected_in(row));
-            focused.into_iter().chain(last)
-        });
-        // One that closed hands it to its neighbour.
-        let selected = here
+        session.follows_focus |= arrived.is_some();
+        // A window that closed hands it to its neighbour.
+        let selected = arrived
             .into_iter()
-            .flatten()
             .chain(before.by_interest(selected))
             .chain(rows.by_interest(None))
             .find(|window| rows.contains(*window));
@@ -852,12 +875,23 @@ impl Overview {
         session.scrolled = None;
         let motion = motion(&desk.config, screen);
         session.show(screen, desk, motion);
-        session.photograph(Some(&before), screen);
+        session.photograph(screen);
         session.set_live(screen, &desk.config);
     }
 }
 
 impl Session {
+    fn follow_settings(&mut self, screen: &mut dyn OverviewScreen, config: &Config) {
+        let previews = config.overview_previews() && screen.may_photograph();
+        if self.previews && !previews {
+            self.drop_photos(screen);
+        } else if previews && !self.previews {
+            self.previews = true;
+            self.photograph(screen);
+        }
+        self.set_live(screen, config);
+    }
+
     /// Whether a card shows `window`, also on another desktop.
     fn shows(&self, window: WinID) -> bool {
         let mut beside = self.beside.iter();
@@ -879,21 +913,28 @@ impl Session {
         self.set_live(screen, &desk.config);
     }
 
-    /// Asks for a picture of every window that `before` did not show, the
-    /// ones nearest the selection first and those of other desktops last.
-    fn photograph(&self, before: Option<&Rows>, screen: &mut dyn OverviewScreen) {
+    /// Asks for a picture of every window with a card that had none asked for,
+    /// the ones nearest the selection first and those of other desktops last.
+    fn photograph(&mut self, screen: &mut dyn OverviewScreen) {
         if !self.previews {
             return;
         }
+        let rows = || self.scene.rows.iter().chain(&self.scene.beside);
+        let cards = rows().flat_map(|row| {
+            let windows = row.cards.iter().map(|card| card.window);
+            windows.map(|window| ((row.display, row.space), window))
+        });
+        let cards = cards.collect::<HashSet<_>>();
+        let new = cards.difference(&self.asked).map(|(_, window)| *window);
+        let mut new = new.collect::<HashSet<_>>();
         let wanted = self.rows.by_interest(self.scene.selected);
         let beside = self.beside.iter().flat_map(|aside| aside.content.windows());
-        let mut asked = HashSet::new();
         for window in wanted.into_iter().chain(beside) {
-            if before.is_some_and(|before| before.contains(window)) || !asked.insert(window) {
+            // A window on all desktops has several cards, and needs one picture.
+            if !new.remove(&window) {
                 continue;
             }
-            let mut rows = self.scene.rows.iter().chain(&self.scene.beside);
-            let found = rows.find_map(|row| {
+            let found = rows().find_map(|row| {
                 let card = row.cards.iter().find(|card| card.window == window)?;
                 Some((row.display, card))
             });
@@ -906,6 +947,7 @@ impl Session {
                 screen.photograph(window, size, display, self.generation);
             }
         }
+        self.asked = cards;
     }
 
     fn set_live(&self, screen: &mut dyn OverviewScreen, config: &Config) {
@@ -918,6 +960,7 @@ impl Session {
 
     fn drop_photos(&mut self, screen: &mut dyn OverviewScreen) {
         self.previews = false;
+        self.asked.clear();
         screen.set_live(&[]);
         screen.clear_photos();
     }

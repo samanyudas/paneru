@@ -81,6 +81,8 @@ pub struct OverviewScreenOS {
     mtm: MainThreadMarker,
     events: EventSender,
     panels: HashMap<(CGDirectDisplayID, WorkspaceId), Panel>,
+    /// The desktops that macOS let no panel on while they are not shown.
+    refused: HashSet<(CGDirectDisplayID, WorkspaceId)>,
     keys: Option<Keys>,
     filters: WindowFilterCache,
     live: Live,
@@ -100,6 +102,7 @@ impl OverviewScreenOS {
             icons: Icons::new(events.clone()),
             events,
             panels: HashMap::new(),
+            refused: HashSet::new(),
             keys: None,
             filters: WindowFilterCache::default(),
             motion: Motion::Instant,
@@ -640,7 +643,11 @@ impl OverviewScreen for OverviewScreenOS {
             let place = (row.display, row.space);
             let is_new = !self.panels.contains_key(&place);
             if is_new {
+                if beside && self.refused.contains(&place) {
+                    continue;
+                }
                 let Some(panel) = Panel::new(self.mtm, row, beside) else {
+                    self.refused.insert(place);
                     continue;
                 };
                 self.panels.insert(place, panel);
@@ -692,6 +699,7 @@ impl OverviewScreen for OverviewScreenOS {
         self.keys = None;
         self.live.stop_all();
         self.cancel_photos();
+        self.refused.clear();
         for (place, panel) in self.panels.drain() {
             if motion == Motion::Instant || panel.beside {
                 panel.window.orderOut(None);
@@ -753,11 +761,10 @@ impl OverviewScreen for OverviewScreenOS {
     }
 
     fn set_photo(&mut self, window: WinID, photo: &Photo) {
-        // A late still must not cover a picture that is live.
-        if self.live.is_live(window) {
-            return;
-        }
-        let panels = self.panels.values();
+        // A late still must not cover a picture that is live, which only one
+        // on the shown desktop is.
+        let live = self.live.is_live(window);
+        let panels = self.panels.values().filter(|panel| panel.beside || !live);
         for card in panels.filter_map(|panel| panel.cards.get(&window)) {
             transact(|| card.set_picture(Some(photo.image.contents())), None);
         }

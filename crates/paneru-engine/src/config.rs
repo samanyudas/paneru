@@ -354,7 +354,7 @@ impl Config {
             .or(config.options.swipe_gesture_fingers)
     }
 
-    /// How many fingers swipe the window overview open and closed. `None`
+    /// How many fingers swipe up to the window overview and down out of it. `None`
     /// when the strip swipe uses the same number.
     pub fn overview_swipe_fingers(&self) -> Option<usize> {
         self.inner()

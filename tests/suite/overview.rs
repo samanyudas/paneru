@@ -783,7 +783,118 @@ fn it_keeps_the_keyboard_only_over_a_change_of_desktop() {
     assert_eq!(log.borrow().keyboard, 1);
 }
 
-/// Mission Control, a Space change or a display change takes it down at once.
+/// Each change of desktop gives the next one time to get its windows, also
+/// when macOS has yet to tell of the one before.
+#[test]
+fn it_waits_for_each_desktop_of_a_quick_swipe() {
+    const EMPTY_DESKTOP: WorkspaceId = 78;
+    let (mut harness, log) = two_desktops();
+    let bounds = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    let desktops = vec![TEST_WORKSPACE_ID, OTHER_DESKTOP, EMPTY_DESKTOP];
+    let state = &mut harness.mock_state;
+    state.add_display(TEST_DISPLAY_ID, bounds, desktops);
+    harness.run(vec![overview()]);
+    go_to(&mut harness, OTHER_DESKTOP);
+    harness.advance(Duration::from_millis(700));
+    go_to(&mut harness, EMPTY_DESKTOP);
+    harness.advance(Duration::from_millis(150));
+    assert!(is_open(&mut harness), "its windows may still come");
+    go_to(&mut harness, TEST_WORKSPACE_ID);
+    assert!(is_open(&mut harness));
+    assert_eq!(sorted(cards(&shown(&log))[0].1.clone()), [0, 1, 2]);
+}
+
+/// The word of macOS on a change of desktop comes late, and gives an app that
+/// takes the keyboard after it no more time.
+#[test]
+fn late_news_of_a_desktop_keeps_no_overview_open() {
+    let (mut harness, log) = two_desktops();
+    harness.run(vec![overview()]);
+    go_to(&mut harness, OTHER_DESKTOP);
+    harness.advance(Duration::from_millis(900));
+    harness.run(vec![
+        Event::SpaceChanged,
+        Event::Overview(Input::LostKeyboard),
+    ]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_eq!(log.borrow().keyboard, 0);
+}
+
+/// A full-screen app has no row, on its own desktop or beside the others, and
+/// the overview stays open when its display comes back from it.
+#[test]
+fn a_full_screen_desktop_has_no_row() {
+    let (mut harness, log) = two_displays();
+    let state = &harness.mock_state;
+    state.activate_workspace(EXT_DISPLAY_ID, EXT_WORKSPACE_ID, true);
+    harness.run(vec![overview()]);
+    let scene = shown(&log);
+    assert_eq!((scene.rows.len(), scene.beside.len()), (1, 0));
+
+    harness
+        .world()
+        .write_message(Event::Overview(Input::LostKeyboard));
+    let state = &harness.mock_state;
+    state.activate_workspace(EXT_DISPLAY_ID, EXT_WORKSPACE_ID, false);
+    harness.advance(SETTLE);
+    assert!(is_open(&mut harness));
+    assert_eq!(log.borrow().keyboard, 1);
+    assert_eq!(cards(&shown(&log)).len(), 2);
+}
+
+/// The display that goes to another desktop takes the selection, also from
+/// another display, and only that display's row moves.
+#[test]
+fn the_display_that_changes_takes_the_selection() {
+    let bounds = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    let desktops = vec![TEST_WORKSPACE_ID, OTHER_DESKTOP];
+    let mut harness = TestHarness::new()
+        .with_display(EXT_DISPLAY_ID, EXT_BOUNDS, vec![EXT_WORKSPACE_ID])
+        .with_windows(3);
+    let state = &mut harness.mock_state;
+    state.add_display(TEST_DISPLAY_ID, bounds, desktops);
+    let (mut harness, log) = install(
+        harness
+            .with_workspace_window(10, EXT_WORKSPACE_ID, |_| {})
+            .with_workspace_window(11, EXT_WORKSPACE_ID, |_| {})
+            .with_workspace_window(20, OTHER_DESKTOP, |_| {})
+            .with_workspace_window(21, OTHER_DESKTOP, |_| {}),
+    );
+    harness.run(vec![overview(), focus(Direction::Last)]);
+    harness.run(vec![focus(Direction::East)]);
+    let before = shown(&log);
+    let on_other = before.rows[1].selected;
+    assert!(on_other.is_some(), "the selection is on the second display");
+    let ready = before.beside[0].clone();
+
+    go_to(&mut harness, OTHER_DESKTOP);
+    let after = shown(&log);
+    assert_eq!(after.selected, ready.selected);
+    assert_eq!(after.rows[0], ready, "nothing moves on it");
+    assert_eq!(after.rows[1].pan, before.rows[1].pan);
+    harness.advance(SETTLE);
+    assert_eq!(selected(&mut harness), ready.selected);
+}
+
+/// A window that comes to a desktop that is not shown gets a picture, and no
+/// window gets a second one when its desktop is shown.
+#[test]
+fn it_photographs_a_window_once_on_any_desktop() {
+    let (mut harness, log) = two_desktops();
+    harness.run(vec![overview()]);
+    let mut harness = harness.with_workspace_window(12, OTHER_DESKTOP, |_| {});
+    harness.run(vec![Event::WindowFocused { window_id: 0 }]);
+    harness.advance(SETTLE);
+    let asked = || log.borrow().asked.iter().map(|(id, _)| *id).collect();
+    assert_eq!(sorted(asked()), [0, 1, 2, 10, 11, 12]);
+
+    go_to(&mut harness, OTHER_DESKTOP);
+    go_to(&mut harness, TEST_WORKSPACE_ID);
+    assert_eq!(sorted(asked()), [0, 1, 2, 10, 11, 12]);
+}
+
+/// Mission Control or a display change takes it down at once.
 #[test]
 fn it_gives_way_when_the_desktop_changes() {
     for event in [
