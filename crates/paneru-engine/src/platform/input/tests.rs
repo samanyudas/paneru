@@ -2649,7 +2649,7 @@ mod overview_tests {
     }
 
     #[test]
-    fn a_swipe_up_opens_it_and_one_down_closes_it() {
+    fn a_swipe_up_opens_it_and_one_down_picks_a_card() {
         let mut tap = OverviewTap::default();
         assert_eq!(tap.swiped(&vertical(-0.04, true), 4), None);
         assert_eq!(tap.swiped(&vertical(-0.04, false), 4), Some(Input::Open));
@@ -2658,7 +2658,7 @@ mod overview_tests {
         assert_eq!(tap.swiped(&vertical(-0.2, false), 4), None);
         // A new swipe starts from nothing.
         assert_eq!(tap.swiped(&vertical(0.04, true), 4), None);
-        assert_eq!(tap.swiped(&vertical(0.04, false), 4), Some(Input::Close));
+        assert_eq!(tap.swiped(&vertical(0.04, false), 4), Some(Input::Pick));
         assert_eq!(tap.swiped(&SwipeSampleOutcome::Pending, 4), None);
     }
 }

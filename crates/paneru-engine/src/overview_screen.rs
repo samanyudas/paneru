@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
 
 use bevy::math::{DVec2, IVec2};
 use block2::RcBlock;
@@ -13,7 +12,7 @@ use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly as _};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameDarkAqua, NSColor, NSPanel,
-    NSScreen, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
     NSVisualEffectView, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
@@ -21,7 +20,7 @@ use objc2_core_graphics::{CGColor, CGDirectDisplayID};
 use objc2_foundation::{NSArray, NSNumber, NSPoint, NSRect, NSString, NSValue, ns_string};
 use objc2_quartz_core::{
     CAGradientLayer, CALayer, CAMediaTiming as _, CASpringAnimation, CATransaction,
-    kCAFillModeBackwards, kCAGravityResizeAspectFill,
+    kCAFillModeBackwards,
 };
 
 use crate::ecs::overview::layout::DRect;
@@ -40,14 +39,12 @@ mod icons;
 mod keys;
 mod live;
 mod map;
-mod wallpaper;
 
 use card::CardLayers;
 use icons::Icons;
 use keys::{Keys, SpokenCard};
 use live::{Live, Wanted};
 use map::MapLayers;
-use wallpaper::Wallpaper;
 
 /// How long the spring takes to respond at Miri's own animation speed, in
 /// seconds. Critically damped, so nothing overshoots.
@@ -65,9 +62,6 @@ struct Panel {
     scale: f64,
     /// Holds everything the overview draws.
     canvas: Retained<CALayer>,
-    /// The desktop picture, blurred, behind everything. Empty while there is
-    /// none, which leaves the blurred desktop itself.
-    backdrop: Retained<CALayer>,
     /// The display itself, as a sheet of glass behind the cards of what it
     /// shows now.
     screen: Retained<CALayer>,
@@ -89,14 +83,8 @@ pub struct OverviewScreenOS {
     motion: Motion,
     /// Set once the pictures asked for so far are no longer wanted.
     unwanted: Arc<AtomicBool>,
-    /// The last desktop picture of each display, for the next opening to start
-    /// with.
-    wallpapers: HashMap<CGDirectDisplayID, Wallpaper>,
-    loaded: (Sender<LoadedWallpaper>, Receiver<LoadedWallpaper>),
     icons: Icons,
 }
-
-type LoadedWallpaper = (CGDirectDisplayID, Option<Wallpaper>);
 
 impl OverviewScreenOS {
     pub fn new(mtm: MainThreadMarker, events: EventSender) -> Self {
@@ -110,8 +98,6 @@ impl OverviewScreenOS {
             filters: WindowFilterCache::default(),
             motion: Motion::Instant,
             unwanted: Arc::default(),
-            wallpapers: HashMap::new(),
-            loaded: channel(),
         }
     }
 
@@ -146,38 +132,6 @@ impl OverviewScreenOS {
             },
             None,
         );
-    }
-
-    /// Shows the desktop picture that `display` had last, and gets the one it
-    /// has now.
-    fn load_wallpaper(&self, display: CGDirectDisplayID) {
-        self.show_wallpaper(display);
-        let file = ns_screen(self.mtm, display).and_then(|screen| wallpaper::file(&screen));
-        let loaded = self.loaded.0.clone();
-        let events = self.events.clone();
-        let done = move |photo: Option<Wallpaper>| {
-            let picture = photo.or_else(|| wallpaper::load(file.as_deref()?));
-            if loaded.send((display, picture)).is_ok() {
-                _ = events.send(Event::OverviewReady);
-            }
-        };
-        if self.may_photograph() {
-            wallpaper::photograph(display, done);
-        } else {
-            std::thread::spawn(move || done(None));
-        }
-    }
-
-    fn show_wallpaper(&self, display: CGDirectDisplayID) {
-        if let Some(panel) = self.panels.get(&display) {
-            let picture = self.wallpapers.get(&display);
-            // SAFETY: a layer takes a `CGImage` as its contents.
-            unsafe {
-                panel
-                    .backdrop
-                    .setContents(picture.map(|picture| (*picture.0).as_ref()));
-            };
-        }
     }
 
     fn card(&self, window: WinID) -> Option<&CardLayers> {
@@ -216,16 +170,6 @@ fn spoken_label(title: &str, app: &str) -> String {
         (title, app) if title == app => title.to_string(),
         (title, app) => format!("{title}, {app}"),
     }
-}
-
-fn ns_screen(mtm: MainThreadMarker, display: CGDirectDisplayID) -> Option<Retained<NSScreen>> {
-    NSScreen::screens(mtm).iter().find(|screen| {
-        screen
-            .deviceDescription()
-            .objectForKey(ns_string!("NSScreenNumber"))
-            .and_then(|number| number.downcast::<NSNumber>().ok())
-            .is_some_and(|number| number.unsignedIntValue() == display)
-    })
 }
 
 /// The bottom-left based rectangle, in a layer `height` points high, of one
@@ -407,9 +351,6 @@ impl Panel {
         canvas.setBackgroundColor(Some(&color(0.0, 0.0, 0.0, 0.2)));
         let size = row.bounds.size().as_dvec2();
         let whole = CGRect::new(CGPoint::ZERO, CGSize::new(size.x, size.y));
-        let backdrop = plain(whole);
-        // SAFETY: a plain read of a constant.
-        backdrop.setContentsGravity(unsafe { kCAGravityResizeAspectFill });
         let strip = plain(whole);
         let shelf = plain(whole);
         let place = row.screen.size();
@@ -420,7 +361,7 @@ impl Panel {
         screen.setBorderColor(Some(&color(1.0, 1.0, 1.0, 0.22)));
         screen.setZPosition(-1.0);
         strip.addSublayer(&screen);
-        for layer in [&backdrop, &strip, &shelf] {
+        for layer in [&strip, &shelf] {
             canvas.addSublayer(layer);
         }
         Some(Self {
@@ -428,7 +369,6 @@ impl Panel {
             canvas,
             size,
             scale: scale_at(mtm, row.bounds),
-            backdrop,
             screen,
             strip,
             shelf,
@@ -620,7 +560,6 @@ impl OverviewScreen for OverviewScreenOS {
                     continue;
                 };
                 self.panels.insert(row.display, panel);
-                self.load_wallpaper(row.display);
             }
             let Some(panel) = self.panels.get_mut(&row.display) else {
                 continue;
@@ -768,24 +707,6 @@ impl OverviewScreen for OverviewScreenOS {
     fn ready(&mut self) {
         self.live.poll();
         self.show_icons();
-        while let Ok((display, picture)) = self.loaded.1.try_recv() {
-            let old = match picture {
-                Some(picture) => self.wallpapers.insert(display, picture),
-                None => self.wallpapers.remove(&display),
-            };
-            transact(
-                || {
-                    self.show_wallpaper(display);
-                    if old.is_none()
-                        && self.wallpapers.contains_key(&display)
-                        && let Some(panel) = self.panels.get(&display)
-                    {
-                        fade_layer(&panel.backdrop, 0.0, 1.0, self.motion);
-                    }
-                },
-                None,
-            );
-        }
     }
 }
 

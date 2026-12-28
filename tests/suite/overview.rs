@@ -321,7 +321,8 @@ fn a_click_picks_a_card_or_closes() {
     let target = cards(&scene)[0].1[1];
     let centre = card(&scene, target).frame.center();
     harness.run(vec![Event::Overview(Input::Click(CGPoint::new(
-        centre.x, centre.y,
+        centre.x - scene.rows[0].pan,
+        centre.y,
     )))]);
     harness.advance(SETTLE);
     assert!(!is_open(&mut harness));
@@ -336,33 +337,50 @@ fn a_click_picks_a_card_or_closes() {
     assert_focused!(harness.world(), target);
 }
 
-/// A row too long for its display pans to the selection, and a scroll pans
-/// it no farther than its ends.
+/// The selected card is in the middle. A scroll selects the card it brings
+/// there, which then moves the rest of the way, and a swipe down focuses it.
 #[test]
-fn a_long_row_pans() {
-    let (mut harness, log) = harness("", 16);
+fn a_scroll_picks_the_card_in_the_middle() {
+    let (mut harness, log) = harness("[options]\nanimation_speed = 14\n", 16);
     harness.run(vec![overview()]);
-    let start = shown(&log).rows[0].pan;
-    assert!(start.abs() < 1e-9);
-    harness.run(vec![focus(Direction::Last)]);
-    let end = shown(&log).rows[0].pan;
-    assert!(end > 0.0);
+    let strip = cards(&shown(&log))[0].1.clone();
+    let off = |window| {
+        let scene = shown(&log);
+        let middle = card(&scene, window).frame.center().x - scene.rows[0].pan;
+        middle - f64::from(TEST_DISPLAY_WIDTH) / 2.0
+    };
+    let step = card(&shown(&log), strip[1]).frame.center().x
+        - card(&shown(&log), strip[0]).frame.center().x;
+    assert!(off(strip[0]).abs() < 1e-9);
     let pan = |delta| {
         Event::Overview(Input::Pan {
             point: CGPoint::new(500.0, 400.0),
             delta,
         })
     };
-    harness.run(vec![pan(1000.0)]);
-    assert!((shown(&log).rows[0].pan - end).abs() < 1e-9);
-    harness.run(vec![pan(-100.0)]);
-    assert!((shown(&log).rows[0].pan - (end - 100.0)).abs() < 1e-9);
-    harness.run(vec![pan(-100_000.0)]);
+    harness.run(vec![pan(0.4 * step)]);
+    assert_eq!(selected(&mut harness), Some(strip[0]));
+    harness.world().write_message(pan(1.8 * step));
+    harness.advance(ONE_FRAME);
+    assert_eq!(selected(&mut harness), Some(strip[2]));
     assert!(
-        shown(&log).rows[0].pan.abs() < 1e-9,
-        "the display shows the strip's start"
+        (off(strip[2]) - 0.2 * step).abs() < 1e-6,
+        "it stays under the fingers"
     );
     assert_eq!(log.borrow().shown.last().unwrap().1, Motion::Instant);
+
+    harness.advance(SETTLE);
+    assert!(off(strip[2]).abs() < 1e-9);
+    assert_ne!(log.borrow().shown.last().unwrap().1, Motion::Instant);
+    harness.run(vec![pan(100_000.0)]);
+    assert_eq!(selected(&mut harness), strip.last().copied());
+    assert!(off(strip[15]).abs() < 1e-9);
+
+    harness.run(vec![pan(-3.0 * step)]);
+    harness.run(vec![Event::Overview(Input::Pick)]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_focused!(harness.world(), strip[12]);
 }
 
 /// A floating window gets a card on the shelf.

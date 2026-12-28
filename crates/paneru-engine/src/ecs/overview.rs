@@ -7,6 +7,8 @@
 //! the keyboard, the pointer and the trackpad as [`Input`], and
 //! [`redirect`] turns window commands into steps between its cards.
 
+use std::time::Duration;
+
 use bevy::app::{App, PostUpdate};
 use bevy::ecs::change_detection::DetectChanges as _;
 use bevy::ecs::entity::Entity;
@@ -18,6 +20,7 @@ use bevy::ecs::schedule::SystemCondition as _;
 use bevy::ecs::schedule::common_conditions::on_message;
 use bevy::ecs::system::{Commands, NonSendMut, Query, Res, ResMut, SystemParam};
 use bevy::math::{DVec2, IRect, IVec2};
+use bevy::time::Time;
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::CGDirectDisplayID;
 use tracing::debug;
@@ -41,6 +44,10 @@ pub mod layout;
 
 use layout::{Content, DRect, Map, Rows};
 
+/// How long a scroll rests before the selected card moves the rest of the way
+/// to the middle.
+const SCROLL_PAUSE: Duration = Duration::from_millis(120);
+
 /// Something the user did to the overview.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
@@ -58,7 +65,8 @@ pub enum Input {
     /// Focuses the window whose card or map icon is there, or closes the
     /// overview when none is.
     Click(CGPoint),
-    /// Moves the row under `point` left by `delta` points.
+    /// Moves the row under `point` left by `delta` points, and selects the
+    /// card this brings to the middle.
     Pan {
         point: CGPoint,
         delta: f64,
@@ -149,6 +157,8 @@ struct Session {
     generation: u32,
     /// Whether the cards show pictures.
     previews: bool,
+    /// When the last scroll came, until the selected card is in the middle.
+    scrolled: Option<Duration>,
     /// Frames left before a picked window has its place and the cards can
     /// head for it.
     leaving: Option<u8>,
@@ -171,7 +181,9 @@ impl Overview {
 
     /// Whether the overview needs another frame without another event.
     pub fn needs_frame(&self) -> bool {
-        self.session.is_some() && !self.is_open()
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.leaving.is_some() || session.scrolled.is_some())
     }
 
     pub fn selected(&self) -> Option<WinID> {
@@ -239,6 +251,7 @@ struct Desk<'w, 's> {
     initializing: Option<Res<'w, Initializing>>,
     mission_control: Res<'w, MissionControlActive>,
     drag: Option<Res<'w, DragState>>,
+    time: Res<'w, Time>,
 }
 
 impl Desk<'_, '_> {
@@ -461,7 +474,7 @@ impl Overview {
             debug!("no window to show in the overview");
             return;
         };
-        rows.reveal(selected);
+        rows.centre(selected);
         self.generation = self.generation.wrapping_add(1);
         let session = Session {
             scene: desk.scene(&contents, &rows, Some(selected)),
@@ -469,6 +482,7 @@ impl Overview {
             rows,
             generation: self.generation,
             previews: desk.config.overview_previews() && screen.may_photograph(),
+            scrolled: None,
             leaving: None,
         };
         let motion = motion(&desk.config, screen);
@@ -517,7 +531,10 @@ impl Overview {
                 return None;
             }
             Input::Pan { point: at, delta } => {
-                session.rows.pan(point(at), *delta);
+                let selected = session.scene.selected;
+                let middle = session.rows.pan(point(at), *delta, selected);
+                session.scene.selected = middle.or(selected);
+                session.scrolled = Some(desk.time.elapsed());
                 session.show(screen, desk, Motion::Instant);
                 return None;
             }
@@ -580,6 +597,12 @@ impl Overview {
             }
             session.set_live(screen, &desk.config);
         }
+        let rests = |at| desk.time.elapsed().saturating_sub(at) >= SCROLL_PAUSE;
+        if session.scrolled.is_some_and(rests)
+            && let Some(selected) = session.scene.selected
+        {
+            session.select(selected, screen, desk);
+        }
         let contents = desk.contents();
         if contents == session.contents {
             // Not on every frame: a title that an app is too busy to give is
@@ -591,11 +614,7 @@ impl Overview {
         }
         let before = std::mem::replace(&mut session.rows, Rows::new(&contents));
         session.contents = contents;
-        for row in &mut session.rows.0 {
-            if let Some(old) = before.0.iter().find(|old| old.display == row.display) {
-                row.pan_by(old.pan);
-            }
-        }
+        session.rows.keep_pans(&before);
         // A selected window that closed hands the selection to its neighbour.
         let selected = before
             .by_interest(session.scene.selected)
@@ -607,7 +626,8 @@ impl Overview {
             return;
         };
         session.scene.selected = Some(selected);
-        session.rows.reveal(selected);
+        session.rows.centre(selected);
+        session.scrolled = None;
         let motion = motion(&desk.config, screen);
         session.show(screen, desk, motion);
         session.photograph(Some(&before), screen);
@@ -623,7 +643,8 @@ impl Session {
 
     fn select(&mut self, window: WinID, screen: &mut dyn OverviewScreen, desk: &Desk) {
         self.scene.selected = Some(window);
-        self.rows.reveal(window);
+        self.rows.centre(window);
+        self.scrolled = None;
         let motion = motion(&desk.config, screen);
         self.show(screen, desk, motion);
         self.set_live(screen, &desk.config);

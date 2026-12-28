@@ -58,7 +58,7 @@ pub(super) enum Verdict {
 }
 
 /// A fraction of the trackpad's height, as a mean over the fingers, that a
-/// swipe goes before it opens or closes the overview: about 6 mm.
+/// swipe goes before it opens the overview or picks a card: about 6 mm.
 const SWIPE_DISTANCE: f64 = 0.07;
 
 /// Whether a scroll event belongs to a scroll that began before it. One with
@@ -187,7 +187,8 @@ impl OverviewTap {
     }
 
     /// What a swipe of `fingers` fingers does once it moved: opens the
-    /// overview on the way up and closes it on the way down.
+    /// overview on the way up, and brings the selected window to the screen on
+    /// the way down.
     pub(super) fn swiped(&mut self, outcome: &SwipeSampleOutcome, fingers: usize) -> Option<Input> {
         let SwipeSampleOutcome::Movement {
             movement: SwipeMovement::Vertical(delta),
@@ -205,6 +206,6 @@ impl OverviewTap {
         }
         let up = self.travel < 0.0;
         self.travel = 0.0;
-        (up != is_open()).then_some(if up { Input::Open } else { Input::Close })
+        (up != is_open()).then_some(if up { Input::Open } else { Input::Pick })
     }
 }

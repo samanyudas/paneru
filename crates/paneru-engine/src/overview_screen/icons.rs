@@ -8,11 +8,13 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use objc2::rc::Retained;
 use objc2_app_kit::NSRunningApplication;
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::CGImage;
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapInfo, CGColorSpace, CGContext,
+    CGImage, CGImageAlphaInfo, CGInterpolationQuality,
+};
 use objc2_quartz_core::{CALayer, kCAFilterTrilinear};
 
 use super::card::{LARGE_ICON, tint};
-use super::wallpaper::resized;
 use super::{Motion, fade_layer, plain};
 use crate::events::{Event, EventSender};
 use crate::platform::Pid;
@@ -43,7 +45,7 @@ impl Icon {
             // valid.
             let image =
                 unsafe { icon.CGImageForProposedRect_context_hints(&raw mut place, None, None) }?;
-            let image = resized(&image, WIDTH, |_, _| ())?;
+            let image = resized(&image, WIDTH)?;
             let tint = tint::of(&image);
             Some(Self { image, tint })
         })
@@ -129,6 +131,69 @@ pub(super) fn set_icon(layer: &CALayer, icon: &Icon, motion: Motion) {
     // SAFETY: a layer takes a `CGImage` as its contents.
     unsafe { layer.setContents(Some((*icon.image).as_ref())) };
     fade_layer(layer, 0.0, 1.0, motion);
+}
+
+/// Draws `image` resized to `to` pixels wide into an RGBA buffer and passes the
+/// pixels and row width to `inspect` without allocating an output `CGImage`.
+pub(super) fn sample_resized<R>(
+    image: &CGImage,
+    to: f64,
+    inspect: impl FnOnce(&[u8], usize) -> R,
+) -> Option<R> {
+    with_resized(image, to, |pixels, width, _| inspect(pixels, width))
+}
+
+/// `image` made `to` pixels wide.
+fn resized(image: &CGImage, to: f64) -> Option<CFRetained<CGImage>> {
+    // This copies the pixels.
+    with_resized(image, to, |_, _, context| {
+        CGBitmapContextCreateImage(Some(context))
+    })?
+}
+
+fn with_resized<R>(
+    image: &CGImage,
+    to: f64,
+    finish: impl FnOnce(&[u8], usize, &CGContext) -> R,
+) -> Option<R> {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a picture has far fewer pixels than an f64 can count"
+    )]
+    let (width, height) = (
+        CGImage::width(Some(image)).max(1) as f64,
+        CGImage::height(Some(image)).max(1) as f64,
+    );
+    let size = CGSize::new(to, (to * height / width).round().clamp(1.0, 4.0 * to));
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "both sides are between 1 and 640"
+    )]
+    let (width, height) = (size.width as usize, size.height as usize);
+    let mut pixels = vec![0_u8; width * height * 4];
+    let space = CGColorSpace::new_device_rgb()?;
+    // SAFETY: `pixels` is as large as the sizes say and outlives the context.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            pixels.as_mut_ptr().cast(),
+            width,
+            height,
+            8,
+            width * 4,
+            Some(&space),
+            CGBitmapInfo::from_bits_retain(CGImageAlphaInfo::PremultipliedLast.0).0,
+        )
+    }?;
+    CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
+    CGContext::draw_image(
+        Some(&context),
+        CGRect::new(CGPoint::ZERO, size),
+        Some(image),
+    );
+    let out = finish(&pixels, width, &context);
+    drop(context);
+    Some(out)
 }
 
 #[cfg(test)]
