@@ -2,13 +2,12 @@
 //! for white text.
 
 use objc2_core_foundation::CFRetained;
-use objc2_core_graphics::CGColor;
+use objc2_core_graphics::{CGColor, CGImage};
 
+use super::super::color;
 use super::super::wallpaper::resized;
-use super::super::{color, icon};
-use crate::platform::Pid;
 
-type Rgb = [f64; 3];
+pub(in super::super) type Rgb = [f64; 3];
 
 /// How wide an icon is, in pixels, when its colours are counted.
 const SAMPLE: f64 = 32.0;
@@ -21,19 +20,18 @@ const TOP: f64 = 0.60;
 const BOTTOM: f64 = 0.74;
 const FALL: f64 = 0.5;
 /// The tint for an icon with no colour of its own.
-const GREY: Rgb = [0.52, 0.55, 0.60];
+pub(super) const GREY: Rgb = [0.52, 0.55, 0.60];
 
-/// The colours of the glass at the top and the bottom of a card of the app
-/// with process id `pid`.
-pub(super) fn glass(pid: Pid) -> [CFRetained<CGColor>; 2] {
-    // SAFETY: a null rectangle, context and hints ask for the image as it is.
-    let image = icon(pid).and_then(|icon| unsafe {
-        icon.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None)
-    });
+/// The main colour of `icon`.
+pub(in super::super) fn of(icon: &CGImage) -> Rgb {
     let mut main = GREY;
-    if let Some(image) = image {
-        _ = resized(&image, SAMPLE, |pixels, _| main = main_colour(pixels));
-    }
+    _ = resized(icon, SAMPLE, |pixels, _| main = main_colour(pixels));
+    main
+}
+
+/// The colours of the glass at the top and the bottom of a card, for the main
+/// colour of its app's icon.
+pub(super) fn glass(main: Rgb) -> [CFRetained<CGColor>; 2] {
     stops(dark(main)).map(|([red, green, blue], alpha)| color(red, green, blue, alpha))
 }
 

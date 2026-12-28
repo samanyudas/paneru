@@ -1,7 +1,7 @@
 //! Draws the window overview over every display and takes the pictures its
 //! cards show (miri#809).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -12,9 +12,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly as _};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameDarkAqua, NSColor, NSImage,
-    NSPanel, NSRunningApplication, NSScreen, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWorkspace,
+    NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameDarkAqua, NSColor, NSPanel,
+    NSScreen, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGDirectDisplayID};
@@ -28,20 +28,22 @@ use crate::ecs::overview::layout::DRect;
 use crate::ecs::overview::{CardScene, Motion, OverviewScreen, RowScene, Scene};
 use crate::ecs::slice_photos::Photo;
 use crate::events::{Event, EventSender};
+use crate::platform::WinID;
 use crate::platform::cocoa_ui::{OverlayLevel, cocoa_frame, make_layer_panel, scale_at};
 use crate::platform::input::set_overview_open;
-use crate::platform::{Pid, WinID};
 use crate::slice_screen::{
     CaptureOptions, CaptureTarget, WindowFilterCache, preflight_screen_capture_access, share,
 };
 
 mod card;
+mod icons;
 mod keys;
 mod live;
 mod map;
 mod wallpaper;
 
 use card::CardLayers;
+use icons::Icons;
 use keys::{Keys, SpokenCard};
 use live::{Live, Wanted};
 use map::MapLayers;
@@ -91,6 +93,7 @@ pub struct OverviewScreenOS {
     /// with.
     wallpapers: HashMap<CGDirectDisplayID, Wallpaper>,
     loaded: (Sender<LoadedWallpaper>, Receiver<LoadedWallpaper>),
+    icons: Icons,
 }
 
 type LoadedWallpaper = (CGDirectDisplayID, Option<Wallpaper>);
@@ -100,6 +103,7 @@ impl OverviewScreenOS {
         Self {
             mtm,
             live: Live::new(mtm, events.clone()),
+            icons: Icons::new(events.clone()),
             events,
             panels: HashMap::new(),
             keys: None,
@@ -197,11 +201,6 @@ fn ns_screen(mtm: MainThreadMarker, display: CGDirectDisplayID) -> Option<Retain
     })
 }
 
-/// The icon of the app with process id `pid`.
-fn icon(pid: Pid) -> Option<Retained<NSImage>> {
-    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?.icon()
-}
-
 /// The bottom-left based rectangle, in a layer `height` points high, of one
 /// measured down from its top.
 fn flipped(frame: DRect, height: f64) -> CGRect {
@@ -218,13 +217,19 @@ fn plain(frame: CGRect) -> Retained<CALayer> {
     layer
 }
 
+/// The colours of a gradient, as its layer takes them.
+fn colors(colors: &[CFRetained<CGColor>]) -> Retained<NSArray> {
+    let colors = colors.iter().map(|color| (**color).as_ref());
+    NSArray::from_slice(&colors.collect::<Vec<&AnyObject>>())
+}
+
 /// A gradient down `frame`, from colours and how far down each one is.
 fn gradient(frame: CGRect, stops: &[(f64, CFRetained<CGColor>)]) -> Retained<CAGradientLayer> {
     let layer = CAGradientLayer::new();
     layer.setFrame(frame);
-    let colors = stops.iter().map(|(_, color)| (**color).as_ref());
+    let shades = stops.iter().map(|(_, color)| color.clone());
     // SAFETY: the layer takes an array of `CGColor`.
-    unsafe { layer.setColors(Some(&NSArray::from_slice(&colors.collect::<Vec<_>>()))) };
+    unsafe { layer.setColors(Some(&colors(&shades.collect::<Vec<_>>()))) };
     let places = stops.iter().map(|(at, _)| NSNumber::new_f64(*at));
     layer.setLocations(Some(&NSArray::from_retained_slice(
         &places.collect::<Vec<_>>(),
@@ -425,7 +430,14 @@ impl Panel {
         flipped(DRect::new(origin, card.real.size().as_dvec2()), self.size.y)
     }
 
-    fn show(&mut self, row: &RowScene, selected: Option<WinID>, motion: Motion, opening: bool) {
+    fn show(
+        &mut self,
+        row: &RowScene,
+        selected: Option<WinID>,
+        icons: &Icons,
+        motion: Motion,
+        opening: bool,
+    ) {
         self.cards.retain(|window, card| {
             let keep = row.cards.iter().any(|shown| shown.window == *window);
             if !keep {
@@ -447,7 +459,7 @@ impl Panel {
             let place = flipped(scene.frame, self.size.y);
             let old = self.cards.remove(&scene.window);
             let is_new = old.is_none();
-            let card = self.update(old, scene);
+            let card = self.update(old, scene, icons);
             // A card that comes while the overview is open appears in place.
             let from = (opening && is_new).then(|| over_window(real, place.size));
             let card_motion = if is_new && !opening {
@@ -468,15 +480,15 @@ impl Panel {
             }
             self.cards.insert(scene.window, card);
         }
-        self.show_map(row, selected, motion);
+        self.show_map(row, selected, icons, motion);
     }
 
-    fn show_map(&mut self, row: &RowScene, selected: Option<WinID>, motion: Motion) {
+    fn show_map(&mut self, row: &RowScene, selected: Option<WinID>, icons: &Icons, motion: Motion) {
         if !self.map.as_ref().is_some_and(|map| map.draws(row)) {
             if let Some(old) = self.map.take() {
                 old.layer.removeFromSuperlayer();
             }
-            self.map = MapLayers::new(row, self.size.y, self.scale);
+            self.map = MapLayers::new(row, icons, self.size.y);
             if let Some(map) = &self.map {
                 self.canvas.addSublayer(&map.layer);
             }
@@ -487,15 +499,16 @@ impl Panel {
     }
 
     /// The layers for `scene`, from `old` where nothing they draw changed.
-    fn update(&self, old: Option<CardLayers>, scene: &CardScene) -> CardLayers {
+    fn update(&self, old: Option<CardLayers>, scene: &CardScene, icons: &Icons) -> CardLayers {
+        let icon = icons.get(scene.pid);
         let new = match old {
             Some(mut old) if old.draws(scene) => {
                 old.scene = scene.clone();
                 old.crop();
                 return old;
             }
-            Some(old) => old.rebuilt(scene, self.scale),
-            None => CardLayers::new(scene, self.scale),
+            Some(old) => old.rebuilt(scene, icon, self.scale),
+            None => CardLayers::new(scene, icon, self.scale),
         };
         self.holder(scene).addSublayer(&new.layer);
         new.crop();
@@ -560,7 +573,13 @@ impl OverviewScreen for OverviewScreenOS {
         let opening = self.keys.is_none();
         if opening {
             self.motion = motion;
+            // Icons that came after the last closing are used from the start.
+            self.icons.arrived();
         }
+        let cards = scene.rows.iter().flat_map(|row| &row.cards);
+        let apps = cards.map(|card| card.pid).collect::<HashSet<_>>();
+        self.icons.keep(&apps);
+        self.icons.load(&apps);
         self.panels.retain(|display, panel| {
             let keep = scene.rows.iter().any(|row| row.display == *display);
             if !keep {
@@ -582,7 +601,7 @@ impl OverviewScreen for OverviewScreenOS {
             };
             transact(
                 || {
-                    panel.show(row, scene.selected, motion, opening);
+                    panel.show(row, scene.selected, &self.icons, motion, opening);
                     if opening && let Some(root) = panel.root() {
                         fade_layer(&root, 0.0, 1.0, motion);
                     }
@@ -722,6 +741,25 @@ impl OverviewScreen for OverviewScreenOS {
 
     fn ready(&mut self) {
         self.live.poll();
+        for pid in self.icons.arrived() {
+            let Some(icon) = self.icons.get(pid) else {
+                continue;
+            };
+            transact(
+                || {
+                    for panel in self.panels.values() {
+                        let cards = panel.cards.values();
+                        for card in cards.filter(|card| card.scene.pid == pid) {
+                            card.set_icon(icon, self.motion);
+                        }
+                        if let Some(map) = &panel.map {
+                            map.set_icon(pid, &self.icons, self.motion);
+                        }
+                    }
+                },
+                None,
+            );
+        }
         while let Ok((display, picture)) = self.loaded.1.try_recv() {
             let old = match picture {
                 Some(picture) => self.wallpapers.insert(display, picture),

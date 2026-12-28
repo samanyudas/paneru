@@ -4,7 +4,7 @@ use objc2::rc::Retained;
 use objc2_core_foundation::CGPoint;
 use objc2_quartz_core::CALayer;
 
-use super::card::icon_layer;
+use super::icons::{Icons, icon_layer, set_icon};
 use super::{Motion, centre, color, flipped, move_layer, plain};
 use crate::ecs::overview::RowScene;
 use crate::ecs::overview::layout::{DRect, Map};
@@ -17,6 +17,8 @@ pub(super) struct MapLayers {
     /// What the layers show.
     map: Map,
     apps: Vec<Pid>,
+    /// The icon of each of `apps`.
+    icons: Vec<Retained<CALayer>>,
     pub(super) layer: Retained<CALayer>,
     /// Around the selected window's icon.
     ring: Retained<CALayer>,
@@ -33,7 +35,7 @@ fn apps(map: &Map, row: &RowScene) -> Vec<Pid> {
 
 impl MapLayers {
     /// The map of `row`, in a layer `height` points high, if it has one.
-    pub(super) fn new(row: &RowScene, height: f64, scale: f64) -> Option<Self> {
+    pub(super) fn new(row: &RowScene, icons: &Icons, height: f64) -> Option<Self> {
         let map = row.map.clone()?;
         let apps = apps(&map, row);
         // It holds its parts at their places on the display.
@@ -51,10 +53,12 @@ impl MapLayers {
         if let Some(here) = map.here {
             glass(here, 1.0, 0.2);
         }
-        for (icon, pid) in map.icons.iter().zip(&apps) {
-            let frame = flipped(icon.frame, height);
-            layer.addSublayer(&icon_layer(*pid, frame.origin, frame.size.width, scale));
-        }
+        let icons = map.icons.iter().zip(&apps).map(|(icon, pid)| {
+            let part = icon_layer(icons.get(*pid), flipped(icon.frame, height));
+            layer.addSublayer(&part);
+            part
+        });
+        let icons = icons.collect();
         let ring = CALayer::new();
         ring.setBorderWidth(RING_WIDTH);
         ring.setBorderColor(Some(&color(1.0, 1.0, 1.0, 1.0)));
@@ -63,9 +67,25 @@ impl MapLayers {
         Some(Self {
             map,
             apps,
+            icons,
             layer,
             ring,
         })
+    }
+
+    /// Shows the icon of the app with process id `pid`, if there is one now.
+    pub(super) fn set_icon(&self, pid: Pid, icons: &Icons, motion: Motion) {
+        let Some(icon) = icons.get(pid) else {
+            return;
+        };
+        for (_, layer) in self
+            .apps
+            .iter()
+            .zip(&self.icons)
+            .filter(|(app, _)| **app == pid)
+        {
+            set_icon(layer, icon, motion);
+        }
     }
 
     /// Whether these layers can show `row` as they are.
