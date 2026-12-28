@@ -448,6 +448,8 @@ pub enum Command {
     Layout(Vec<crate::types::windowset::LayoutOp>),
     /// Shows or hides the menu bar item and remembers the choice.
     MenuBar(bool),
+    /// Opens the window overview, or closes it when it is open.
+    Overview,
 }
 
 impl Command {

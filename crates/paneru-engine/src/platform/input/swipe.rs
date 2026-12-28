@@ -100,6 +100,18 @@ pub(super) struct SwipeSample<I> {
     pub(super) device_height_points: f64,
 }
 
+impl From<Touch> for SwipeSample<Retained<AnyObject>> {
+    fn from(touch: Touch) -> Self {
+        Self {
+            identity: touch.identity,
+            x: touch.x,
+            y: touch.y,
+            device_width_points: touch.device_width_points,
+            device_height_points: touch.device_height_points,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SwipeAxis {
     Horizontal,
@@ -417,6 +429,10 @@ fn mean_selected(values: &[f64], indices: &[usize]) -> f64 {
 impl<I: Clone> SwipeAccumulator<I> {
     pub(super) fn is_active(&self) -> bool {
         matches!(self.state, SwipeState::Active { .. })
+    }
+
+    pub(super) fn is_active_along(&self, wanted: SwipeAxis) -> bool {
+        matches!(self.state, SwipeState::Active { axis, .. } if axis == wanted)
     }
 
     pub(super) fn is_active_compatible(

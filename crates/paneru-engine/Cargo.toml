@@ -39,6 +39,7 @@ async-mach-ports = "0.3"
 bevy = { package = "paneru-bevy", path = "../paneru-bevy" }
 bitflags = "2.13"
 block2 = "0.6"
+dispatch2 = "0.3"
 clap = { version = "4.6", features = ["cargo", "derive"] }
 crossbeam-channel = "0.5"
 derive_more = { version = "2.1", features = ["deref", "deref_mut"] }
@@ -76,11 +77,26 @@ objc2-app-kit = { version = "0.3", features = [
   "NSScreen",
   "NSStringDrawing",
   "NSView",
+  "NSVisualEffectView",
   "NSWindow",
   "NSWorkspace",
 ] }
 objc2-core-foundation = { version = "0.3", features = ["CFRunLoop"] }
 objc2-core-graphics = "0.3"
+objc2-core-media = { version = "0.3", default-features = false, features = [
+  "std",
+  "CMSampleBuffer",
+  "CMTime",
+  "objc2-core-video",
+] }
+objc2-core-video = { version = "0.3", default-features = false, features = [
+  "std",
+  "CVBuffer",
+  "CVImageBuffer",
+  "CVPixelBuffer",
+  "CVPixelBufferIOSurface",
+  "objc2-io-surface",
+] }
 objc2-foundation = { version = "0.3", features = [
   "NSAffineTransform",
   "NSArray",
@@ -101,10 +117,13 @@ objc2-io-surface = { version = "0.3", default-features = false, features = [
 ] }
 objc2-quartz-core = { version = "0.3", features = [
   "CAAnimation",
+  "CAGradientLayer",
   "CALayer",
   "CAMediaTiming",
   "CAMediaTimingFunction",
+  "CATextLayer",
   "CATransaction",
+  "block2",
   "objc2-core-foundation",
   "objc2-core-graphics",
 ] }
@@ -118,6 +137,8 @@ objc2-screen-capture-kit = { version = "0.3", default-features = false, features
   "SCScreenshotManager",
   "SCShareableContent",
   "SCStream",
+  "dispatch2",
+  "objc2-core-media",
 ] }
 paneru-types = { path = "../paneru-types" }
 regex = "1.13"

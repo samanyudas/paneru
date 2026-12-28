@@ -59,6 +59,7 @@ pub mod layout_ops;
 pub mod maximize;
 pub mod mouse;
 pub mod native_membership;
+pub mod overview;
 pub mod pacing;
 pub mod params;
 pub mod refusal;
@@ -420,6 +421,7 @@ pub fn register_systems(app: &mut bevy::app::App) {
     shared_edge::register(app);
     slice_photos::register(app);
     strip_cover::register(app);
+    overview::register(app);
     slice_input::register(app);
 
     configure_schedule_sets(app);
@@ -1721,6 +1723,7 @@ fn install_platform_resources(
     let menu_events = sender.clone();
     let slice_events = sender.clone();
     let cover_events = sender.clone();
+    let overview_events = sender.clone();
     let mut platform_callbacks = PlatformCallbacks::new(sender);
     let config = platform_callbacks.setup_handlers()?;
     let mtm = platform_callbacks.main_thread_marker;
@@ -1735,6 +1738,9 @@ fn install_platform_resources(
         )))
         .insert_non_send(strip_cover::CoverScreenHandle(Box::new(
             crate::cover_screen::CoverScreenOS::new(mtm, cover_events),
+        )))
+        .insert_non_send(overview::OverviewScreenHandle(Box::new(
+            crate::overview_screen::OverviewScreenOS::new(mtm, overview_events),
         )))
         .insert_non_send(receiver);
     Ok((config, mtm, menu_events))

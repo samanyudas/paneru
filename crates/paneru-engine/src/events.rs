@@ -337,6 +337,24 @@ pub enum Event {
         respond_to: Reply,
     },
 
+    /// Something the user did to the window overview.
+    Overview(crate::ecs::overview::Input),
+
+    /// A picture for a card of the window overview arrived, or failed.
+    /// `generation` names the ask it answers.
+    OverviewPhoto {
+        window_id: WinID,
+        generation: u32,
+        result: std::result::Result<
+            crate::ecs::slice_photos::Photo,
+            crate::ecs::slice_photos::PhotoError,
+        >,
+    },
+
+    /// The desktop picture of a display is ready for the window overview, or
+    /// its live pictures can start.
+    OverviewReady,
+
     /// Emitted when holding Control+Option alone past the hold delay shows,
     /// updates extra modifiers for, or hides the shortcut cheat sheet.
     CheatSheetHold {

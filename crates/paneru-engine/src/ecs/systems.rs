@@ -1038,6 +1038,20 @@ pub struct PumpOutputs<'w> {
     pointer_motion: MessageWriter<'w, crate::events::PointerMotion>,
     pumped: ResMut<'w, PumpedPointerMotion>,
     frame_work_start: Option<ResMut<'w, FrameWorkStart>>,
+    overview: Option<Res<'w, crate::ecs::overview::Overview>>,
+}
+
+impl PumpOutputs<'_> {
+    /// Hands the engine a batch of events, with window commands going to the
+    /// overview while it is open.
+    fn write_events(&mut self, events: Vec<Event>) {
+        let open = self
+            .overview
+            .as_ref()
+            .is_some_and(|overview| overview.is_open());
+        self.messages
+            .write_batch(crate::ecs::overview::redirect(open, events));
+    }
 }
 
 #[derive(SystemParam)]
@@ -1171,7 +1185,7 @@ pub fn pump_events(
     };
 
     received_events.extend(pending_mouse.take());
-    out.messages.write_batch(received_events);
+    out.write_events(received_events);
     out.pointer_motion.write_batch(motion_samples);
     out.pumped.0 = true;
 

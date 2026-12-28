@@ -1820,3 +1820,33 @@ fn test_animation_speed_nonpositive_and_nonfinite_snap_instantly() {
     assert_eq!(smooth.animation_speed().to_bits(), 12.5_f64.to_bits());
     assert!(smooth.has_animation_speed());
 }
+
+#[test]
+fn the_overview_takes_no_pictures_and_no_swipe_by_default() {
+    let empty = Config::try_from("").expect("empty config parses");
+    assert!(!empty.overview_previews());
+    assert_eq!(empty.overview_live_previews(), 4);
+    assert_eq!(empty.overview_swipe_fingers(), None);
+
+    let set = Config::try_from(
+        "[overview]\npreviews = true\nlive_previews = 2\n\
+         [swipe.gesture]\nfingers_count = 3\noverview_fingers = 4\n",
+    )
+    .expect("parses");
+    assert!(set.overview_previews());
+    assert_eq!(set.overview_live_previews(), 2);
+    assert_eq!(set.overview_swipe_fingers(), Some(4));
+}
+
+/// One swipe cannot both move the strip and open the overview.
+#[test]
+fn the_strip_swipe_keeps_its_fingers() {
+    for text in [
+        "[swipe.gesture]\nfingers_count = 3\noverview_fingers = 3\n",
+        "[options]\nswipe_gesture_fingers = 3\n[swipe.gesture]\noverview_fingers = 3\n",
+    ] {
+        let config = Config::try_from(text).expect("parses");
+        assert_eq!(config.swipe_gesture_fingers(), Some(3));
+        assert_eq!(config.overview_swipe_fingers(), None);
+    }
+}

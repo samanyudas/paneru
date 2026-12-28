@@ -1,0 +1,360 @@
+//! Live pictures for the cards of the window overview: one
+//! `ScreenCaptureKit` stream for each window, whose frames go straight to the
+//! layer that shows them.
+
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use bevy::math::IVec2;
+use block2::RcBlock;
+use dispatch2::DispatchQueue;
+use objc2::rc::Retained;
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{
+    AllocAnyThread as _, DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class,
+    msg_send,
+};
+use objc2_core_media::{CMSampleBuffer, CMTime};
+use objc2_core_video::CVPixelBufferGetIOSurface;
+use objc2_foundation::NSError;
+use objc2_quartz_core::{CALayer, CATransaction};
+use objc2_screen_capture_kit::{
+    SCContentFilter, SCStream, SCStreamConfiguration, SCStreamOutput, SCStreamOutputType, SCWindow,
+};
+use tracing::{debug, warn};
+
+use crate::ecs::slice_photos::PhotoError;
+use crate::events::{Event, EventSender};
+use crate::platform::WinID;
+use crate::slice_screen::{ShareableSnapshot, photo_error, with_shareable_content};
+
+const FRAMES_PER_SECOND: i32 = 30;
+
+struct OutputIvars {
+    layer: Retained<CALayer>,
+    /// Told once the first frame shows.
+    started: std::cell::Cell<bool>,
+    stopped: std::cell::Cell<bool>,
+    /// Whether the stream runs. `ScreenCaptureKit` refuses to stop one that
+    /// is still starting, and then goes on to run it.
+    running: std::cell::Cell<bool>,
+    on_first: Box<dyn Fn()>,
+}
+
+define_class!(
+    // SAFETY: `NSObject` has no subclassing requirements, and the class does
+    // not implement `Drop`.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PaneruOverviewLiveOutput"]
+    #[ivars = OutputIvars]
+    struct LiveOutput;
+
+    // SAFETY: `NSObjectProtocol` has no safety requirements.
+    unsafe impl NSObjectProtocol for LiveOutput {}
+
+    // SAFETY: the signature matches the protocol's, and the stream calls it on
+    // the main queue, which `Live::start` gives it.
+    unsafe impl SCStreamOutput for LiveOutput {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        fn did_output(
+            &self,
+            _stream: &SCStream,
+            sample: &CMSampleBuffer,
+            kind: SCStreamOutputType,
+        ) {
+            if kind == SCStreamOutputType::Screen {
+                self.show(sample);
+            }
+        }
+    }
+);
+
+impl LiveOutput {
+    fn new(
+        mtm: MainThreadMarker,
+        layer: Retained<CALayer>,
+        on_first: Box<dyn Fn()>,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(OutputIvars {
+            layer,
+            started: std::cell::Cell::new(false),
+            stopped: std::cell::Cell::new(false),
+            running: std::cell::Cell::new(false),
+            on_first,
+        });
+        // SAFETY: `NSObject`'s `init` takes a freshly allocated object.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn show(&self, sample: &CMSampleBuffer) {
+        let ivars = self.ivars();
+        if ivars.stopped.get() {
+            return;
+        }
+        // A frame in which nothing changed carries no picture.
+        // SAFETY: a plain read of a buffer ScreenCaptureKit lends to this call.
+        let Some(surface) = (unsafe { sample.image_buffer() })
+            .and_then(|buffer| CVPixelBufferGetIOSurface(Some(&buffer)))
+        else {
+            return;
+        };
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        // SAFETY: a layer takes an `IOSurface` as its contents.
+        unsafe { ivars.layer.setContents(Some((*surface).as_ref())) };
+        if !ivars.started.replace(true) {
+            (ivars.on_first)();
+        }
+        CATransaction::commit();
+    }
+}
+
+#[derive(Clone)]
+struct Stream {
+    capture: Retained<SCStream>,
+    output: Retained<LiveOutput>,
+}
+
+/// A stream on its way back to the main thread, through a queue of
+/// `ScreenCaptureKit`'s that must not touch it.
+struct Carried(Stream);
+
+// SAFETY: only the main thread takes the stream out.
+unsafe impl Send for Carried {}
+
+impl Carried {
+    fn stream(self) -> Stream {
+        self.0
+    }
+}
+
+impl Stream {
+    /// A completion handler that hands the stream to `then` on the main
+    /// thread, with whether the call worked. It keeps the stream until then,
+    /// and so until the main queue has run past the last frame it was handed.
+    fn afterwards(
+        &self,
+        then: impl Fn(Stream, bool) + Copy + Send + 'static,
+    ) -> RcBlock<dyn Fn(*mut NSError)> {
+        let kept = std::sync::Mutex::new(Some(Carried(self.clone())));
+        RcBlock::new(move |error: *mut NSError| {
+            let worked = error.is_null();
+            if !worked {
+                photo_error(error);
+            }
+            let kept = kept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(kept) = kept {
+                DispatchQueue::main().exec_async(move || then(kept.stream(), worked));
+            }
+        })
+    }
+
+    fn start(&self) {
+        let started = self.afterwards(|stream, worked| {
+            stream.output.ivars().running.set(worked);
+            if worked && stream.output.ivars().stopped.get() {
+                stream.halt();
+            }
+        });
+        // SAFETY: `started` takes the error or null that the method passes.
+        unsafe {
+            self.capture
+                .startCaptureWithCompletionHandler(Some(&started));
+        }
+    }
+
+    /// Shows no more frames, and stops the stream, once it runs if it is still
+    /// starting.
+    fn stop(&self) {
+        self.output.ivars().stopped.set(true);
+        if self.output.ivars().running.get() {
+            self.halt();
+        }
+    }
+
+    fn halt(&self) {
+        let stopped = self.afterwards(|stream, _| drop(stream));
+        // SAFETY: `stopped` takes the error or null that the method passes.
+        unsafe {
+            self.capture
+                .stopCaptureWithCompletionHandler(Some(&stopped));
+        }
+    }
+}
+
+/// A card that wants a live picture.
+pub(super) struct Wanted {
+    pub(super) window: WinID,
+    /// The layer the frames go to.
+    pub(super) layer: Retained<CALayer>,
+    /// The size of the frames in pixels.
+    pub(super) pixels: IVec2,
+    /// Runs on the main thread as the first frame shows.
+    pub(super) on_first: Box<dyn Fn()>,
+}
+
+/// The answer to a lookup, with the number it was given.
+type Found = (u64, Result<ShareableSnapshot, PhotoError>);
+
+/// The live pictures of the open overview.
+pub(super) struct Live {
+    mtm: MainThreadMarker,
+    events: EventSender,
+    streams: HashMap<WinID, Stream>,
+    /// Cards whose window `ScreenCaptureKit` is still looking up.
+    pending: Vec<Wanted>,
+    /// Names the last lookup, so the answer of an older one is dropped.
+    lookup: u64,
+    found: (Sender<Found>, Receiver<Found>),
+}
+
+impl Live {
+    pub(super) fn new(mtm: MainThreadMarker, events: EventSender) -> Self {
+        Self {
+            mtm,
+            events,
+            streams: HashMap::new(),
+            pending: Vec::new(),
+            lookup: 0,
+            found: channel(),
+        }
+    }
+
+    pub(super) fn is_live(&self, window: WinID) -> bool {
+        self.streams
+            .get(&window)
+            .is_some_and(|stream| stream.output.ivars().started.get())
+    }
+
+    /// Whether `window` has a stream, or will once it is looked up.
+    pub(super) fn has(&self, window: WinID) -> bool {
+        self.streams.contains_key(&window)
+            || self.pending.iter().any(|wanted| wanted.window == window)
+    }
+
+    /// Stops the streams of windows that `keep` leaves out.
+    pub(super) fn retain(&mut self, keep: impl Fn(WinID) -> bool) {
+        self.pending.retain(|wanted| keep(wanted.window));
+        for (_, stream) in self.streams.extract_if(|window, _| !keep(*window)) {
+            stream.stop();
+        }
+    }
+
+    /// Starts a stream for each card in `wanted`, once `ScreenCaptureKit` has
+    /// found its window. [`Self::poll`] picks up the answer.
+    pub(super) fn start(&mut self, wanted: Vec<Wanted>) {
+        if wanted.is_empty() {
+            return;
+        }
+        self.pending.extend(wanted);
+        self.lookup += 1;
+        let lookup = self.lookup;
+        let windows = self
+            .pending
+            .iter()
+            .map(|wanted| wanted.window.cast_unsigned())
+            .collect::<Vec<_>>();
+        let found = self.found.0.clone();
+        let events = self.events.clone();
+        with_shareable_content(
+            move |content| {
+                // SAFETY: plain reads of a valid snapshot and its windows.
+                let known = unsafe { content.windows() };
+                windows.iter().all(|wanted| {
+                    known.iter().any(|window| {
+                        // SAFETY: a plain read of a window of the snapshot.
+                        (unsafe { window.windowID() }) == *wanted
+                    })
+                })
+            },
+            move |result| {
+                if found.send((lookup, result)).is_ok() {
+                    _ = events.send(Event::OverviewReady);
+                }
+            },
+        );
+    }
+
+    /// Starts the streams whose windows were found.
+    pub(super) fn poll(&mut self) {
+        while let Ok((lookup, result)) = self.found.1.try_recv() {
+            if lookup != self.lookup {
+                continue;
+            }
+            let Ok(snapshot) = result else {
+                // The next step of the selection asks again.
+                self.pending.clear();
+                continue;
+            };
+            // SAFETY: a plain read of a valid snapshot.
+            let windows = unsafe { snapshot.content().windows() };
+            for wanted in std::mem::take(&mut self.pending) {
+                let window = windows.iter().find(|window| {
+                    // SAFETY: a plain read of a window of the snapshot.
+                    (unsafe { window.windowID() }) == wanted.window.cast_unsigned()
+                });
+                let Some(window) = window else {
+                    debug!("window {} has no live picture", wanted.window);
+                    continue;
+                };
+                let id = wanted.window;
+                if let Some(stream) = self.stream(&window, wanted) {
+                    self.streams.insert(id, stream);
+                }
+            }
+        }
+    }
+
+    fn stream(&self, window: &SCWindow, wanted: Wanted) -> Option<Stream> {
+        let id = wanted.window;
+        let pixels = wanted.pixels.max(IVec2::ONE).as_uvec2();
+        // SAFETY: `window` is a valid window of a snapshot, and the
+        // configuration is a new object that nothing else holds.
+        let (filter, configuration) = unsafe {
+            let filter =
+                SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), window);
+            let configuration = SCStreamConfiguration::new();
+            configuration.setWidth(pixels.x as usize);
+            configuration.setHeight(pixels.y as usize);
+            configuration.setMinimumFrameInterval(CMTime::new(1, FRAMES_PER_SECOND));
+            configuration.setShowsCursor(false);
+            configuration.setIgnoreShadowsSingleWindow(true);
+            (filter, configuration)
+        };
+        // SAFETY: both arguments are valid, and there is no delegate.
+        let capture = unsafe {
+            SCStream::initWithFilter_configuration_delegate(
+                SCStream::alloc(),
+                &filter,
+                &configuration,
+                None,
+            )
+        };
+        let output = LiveOutput::new(self.mtm, wanted.layer, wanted.on_first);
+        // SAFETY: the main queue is where the main-thread-only output lives,
+        // and `Stream` keeps it for as long as the stream can call it.
+        let added = unsafe {
+            capture.addStreamOutput_type_sampleHandlerQueue_error(
+                ProtocolObject::from_ref(&*output),
+                SCStreamOutputType::Screen,
+                Some(DispatchQueue::main()),
+            )
+        };
+        if let Err(error) = added {
+            warn!("window {id} has no live picture: {error}");
+            return None;
+        }
+        let stream = Stream { capture, output };
+        stream.start();
+        Some(stream)
+    }
+
+    pub(super) fn stop_all(&mut self) {
+        self.lookup += 1;
+        self.retain(|_| false);
+    }
+}

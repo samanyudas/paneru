@@ -50,6 +50,7 @@ pub fn parse_command(argv: &[&str]) -> Result<Command> {
         "restart" => Command::Restart,
         "showmenu" if argv.len() == 1 => Command::MenuBar(true),
         "hidemenu" if argv.len() == 1 => Command::MenuBar(false),
+        "overview" if argv.len() == 1 => Command::Overview,
         _ => return Err(ParseError::new(format!("unhandled command '{argv:?}'"))),
     })
 }
@@ -224,6 +225,7 @@ impl Command {
             Command::MenuBar(enabled) => {
                 vec![if *enabled { "showmenu" } else { "hidemenu" }.to_string()]
             }
+            Command::Overview => vec!["overview".to_string()],
             Command::Lua(_) | Command::Layout(_) => return None,
         };
         Some(argv)
@@ -455,6 +457,7 @@ mod tests {
             Command::PrintState,
             Command::MenuBar(true),
             Command::MenuBar(false),
+            Command::Overview,
             Command::Mouse(MouseMove::ToNextDisplay),
             Command::Mouse(MouseMove::ToDisplay(3)),
         ] {
@@ -512,8 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_and_desktop_commands_are_rejected() {
-        assert!(parse_command(&["overview"]).is_err());
+    fn desktop_commands_are_rejected() {
         assert!(parse_command(&["desktop", "focus", "east"]).is_err());
         assert!(parse_command(&["desktop", "focus", "1"]).is_err());
         assert!(parse_command(&["desktop", "move", "2"]).is_err());

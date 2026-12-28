@@ -73,6 +73,11 @@ pub struct GestureOptions {
     /// momentum. Default: false.
     pub window_landing: Option<bool>,
 
+    /// How many fingers, from 3, swiped up open the window overview and
+    /// swiped down close it. Ignored when `fingers_count` is the same number.
+    /// Default: none, so no swipe opens it.
+    pub overview_fingers: Option<usize>,
+
     /// Which strip a swipe drives: the one on the display under the pointer,
     /// or the one that holds the focused window. Default: pointer.
     pub target: Option<SwipeTarget>,
