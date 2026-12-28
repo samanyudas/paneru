@@ -139,6 +139,21 @@ enum Stage {
     Landing { deadline: Duration, settled: u8 },
 }
 
+/// An accepted fresh picture waiting to replace a window's picture on a
+/// [`CoverMorph`] once the morph leaves [`Stage::Waiting`] and the presented
+/// frame no longer exceeds `fits`.
+#[derive(Clone, Debug)]
+struct PendingUnveil {
+    entity: Entity,
+    id: WinID,
+    fits: IVec2,
+    photo: Photo,
+    /// `Some(focused)` for a same-size background update (focus or pre-morph
+    /// title refresh) that must still match `FocusHistory::confirmed()` when
+    /// unveiled; `None` for a morph resize or retitle ask.
+    require_focus: Option<bool>,
+}
+
 /// A resize under the cover, on its strip.
 #[derive(Component, Clone, Debug)]
 pub struct CoverMorph {
@@ -167,9 +182,10 @@ pub struct CoverMorph {
     refresh_ask: Vec<(Entity, IVec2, u32)>,
     /// Fresh pictures accepted for this turn whose presented frame is still
     /// wider than the new picture (for instance after a turn back from a
-    /// wider frame). Unveiled as soon as the presented width fits the new
-    /// picture so the fill behind the old picture is never dropped early.
-    pending_unveil: Vec<(Entity, WinID, IVec2, Photo)>,
+    /// wider frame) or while a maximize morph still rests in `Stage::Waiting`.
+    /// Unveiled as soon as the morph moves and the presented width fits so
+    /// neither a resting maximize nor a fill behind an old picture drops early.
+    pending_unveil: Vec<PendingUnveil>,
     /// Windows whose installed picture became stale after a title change, so
     /// even a same-size target requests and unveils a fresh picture.
     stale_title: Vec<Entity>,
@@ -279,7 +295,7 @@ impl CoverMorph {
         }
         self.refresh_ask
             .retain(|(entity, ..)| !entities.contains(entity));
-        self.pending_unveil.retain(|(_, window, ..)| *window != id);
+        self.pending_unveil.retain(|pending| pending.id != id);
     }
 
     /// Forgets every fresh picture the morph asked for or holds to show,
@@ -749,11 +765,11 @@ fn turn_active_morph(
             }
             unchanged
         });
-    morph.pending_unveil.retain(|&(win_entity, _, size, _)| {
+    morph.pending_unveil.retain(|pending| {
         heading
             .iter()
-            .find(|&&(e, _, _)| e == win_entity)
-            .is_some_and(|&(_, _, to)| to.size() == size)
+            .find(|&&(e, _, _)| e == pending.entity)
+            .is_some_and(|&(_, _, to)| to.size() == pending.fits)
     });
     // Drop any in-flight background or morph capture for windows
     // whose size is changing on this turn, so a capture taken at
@@ -1819,7 +1835,8 @@ pub(super) fn refresh_morph_pictures(
 /// its presented frame fits the new picture.
 pub(super) fn apply_morph_replies(
     mut morphs: Query<&mut CoverMorph>,
-    windows: Query<(&Window, &Bounds, Option<&ResizeMarker>)>,
+    windows: super::SizedWindows,
+    history: Res<FocusHistory>,
     mut photos: ResMut<CoverPhotos>,
     mut screen: Option<NonSendMut<CoverScreenHandle>>,
 ) {
@@ -1858,10 +1875,16 @@ pub(super) fn apply_morph_replies(
                 && morph.needs_picture(frame.entity, frame.to.size())
             {
                 let fits = frame.to.size();
-                morph.pending_unveil.retain(|(e, ..)| *e != frame.entity);
                 morph
                     .pending_unveil
-                    .push((frame.entity, reply.id, fits, photo.clone()));
+                    .retain(|pending| pending.entity != frame.entity);
+                morph.pending_unveil.push(PendingUnveil {
+                    entity: frame.entity,
+                    id: reply.id,
+                    fits,
+                    photo: photo.clone(),
+                    require_focus: None,
+                });
             }
         }
         if owned_by_morph {
@@ -1873,18 +1896,7 @@ pub(super) fn apply_morph_replies(
             // against the window's current resolved target size so a late
             // reply cannot overwrite a usable cache entry after a subsequent
             // uncovered resize.
-            let still_matches = windows
-                .iter()
-                .find(|(window, ..)| window.id() == reply.id)
-                .is_some_and(|(window, bounds, resize)| {
-                    let cell = resize.map_or(bounds.0, |marker| marker.0);
-                    let shown_target = window
-                        .margins()
-                        .shown(IRect::from_corners(IVec2::ZERO, cell))
-                        .size();
-                    close(shown_target, reply.size)
-                });
-            if !still_matches {
+            if !super::window_matches_size(&windows, reply.id, reply.size) {
                 continue;
             }
         }
@@ -1907,18 +1919,74 @@ pub(super) fn apply_morph_replies(
         );
     }
 
+    let confirmed = history.confirmed();
+    queue_background_cover_updates(&mut morphs, &mut photos, confirmed);
+
     // No picture first shows while pictures are not allowed.
     if photos.access == Access::Allowed
         && let Some(mut screen) = screen
     {
-        unveil_ready_pictures(&mut morphs, screen.0.as_mut());
+        unveil_ready_pictures(&mut morphs, screen.0.as_mut(), confirmed);
+    }
+}
+
+/// Validates staged background capture updates for displays covered by a
+/// [`CoverMorph`] and queues them into `pending_unveil` so `Stage::Waiting`
+/// and presented-width gates hold.
+fn queue_background_cover_updates(
+    morphs: &mut Query<&mut CoverMorph>,
+    photos: &mut CoverPhotos,
+    confirmed: Option<Entity>,
+) {
+    let cover_updates = std::mem::take(&mut photos.cover_updates);
+    for update in cover_updates {
+        if photos.access != Access::Allowed || update.title_epoch < photos.title_epoch(update.id) {
+            continue;
+        }
+        for mut morph in morphs.iter_mut() {
+            if morph.display != update.display {
+                continue;
+            }
+            let Some(frame) = morph
+                .frames
+                .iter()
+                .find(|frame| frame.id == update.id)
+                .copied()
+            else {
+                continue;
+            };
+            if update.focused != (confirmed == Some(frame.entity))
+                || !close(frame.to.size(), update.size)
+                || morph.needs_picture(frame.entity, frame.to.size())
+                || morph.pending_unveil.iter().any(|pending| {
+                    pending.entity == frame.entity && pending.require_focus.is_none()
+                })
+            {
+                continue;
+            }
+            let fits = frame.to.size();
+            morph
+                .pending_unveil
+                .retain(|pending| pending.entity != frame.entity);
+            morph.pending_unveil.push(PendingUnveil {
+                entity: frame.entity,
+                id: update.id,
+                fits,
+                photo: update.photo.clone(),
+                require_focus: Some(update.focused),
+            });
+        }
     }
 }
 
 /// Unveils each accepted fresh picture whose presented frame now fits it
 /// (never replacing early while a turn back from a wider frame is still
 /// wider than the new picture).
-fn unveil_ready_pictures(morphs: &mut Query<&mut CoverMorph>, screen: &mut dyn super::CoverScreen) {
+fn unveil_ready_pictures(
+    morphs: &mut Query<&mut CoverMorph>,
+    screen: &mut dyn super::CoverScreen,
+    confirmed: Option<Entity>,
+) {
     for mut morph in morphs.iter_mut() {
         // The pictures of a waiting morph rest, and a fresh one shows a window
         // at the size it has yet to open to.
@@ -1926,35 +1994,47 @@ fn unveil_ready_pictures(morphs: &mut Query<&mut CoverMorph>, screen: &mut dyn s
             continue;
         }
         let share = morph.progress().0;
-        let pending = std::mem::take(&mut morph.pending_unveil);
-        for (entity, id, fits, photo) in pending {
+        let pending_list = std::mem::take(&mut morph.pending_unveil);
+        for pending in pending_list {
             let Some(frame) = morph
                 .frames
                 .iter()
-                .find(|frame| frame.entity == entity)
+                .find(|frame| frame.entity == pending.entity)
                 .copied()
             else {
                 continue;
             };
-            let (shown_w, shown_h) = frame.size_at(share);
-            if shown_w > f64::from(fits.x) || shown_h > f64::from(fits.y) {
-                morph.pending_unveil.push((entity, id, fits, photo));
+            if let Some(expected_focus) = pending.require_focus
+                && expected_focus != (confirmed == Some(pending.entity))
+            {
                 continue;
             }
-            if morph.needs_picture(entity, fits) {
-                if screen.replace_picture(morph.display, id, fits, &photo) {
-                    morph.back(entity, fits);
-                    morph.stale_title.retain(|&stale| stale != entity);
-                    if let Some((_, pictured)) = morph
-                        .pictured
-                        .iter_mut()
-                        .find(|(pictured_entity, _)| *pictured_entity == entity)
-                    {
-                        *pictured = fits;
+            let (shown_w, shown_h) = frame.size_at(share);
+            if shown_w > f64::from(pending.fits.x) || shown_h > f64::from(pending.fits.y) {
+                morph.pending_unveil.push(pending);
+                continue;
+            }
+            let should_replace = pending.require_focus.is_some()
+                || morph.needs_picture(pending.entity, pending.fits);
+            if should_replace {
+                if screen.replace_picture(morph.display, pending.id, pending.fits, &pending.photo) {
+                    if pending.require_focus.is_none() {
+                        morph.back(pending.entity, pending.fits);
+                        morph.stale_title.retain(|&stale| stale != pending.entity);
+                        if let Some((_, pictured)) = morph
+                            .pictured
+                            .iter_mut()
+                            .find(|(pictured_entity, _)| *pictured_entity == pending.entity)
+                        {
+                            *pictured = pending.fits;
+                        }
+                        debug!(
+                            "cover over a resize shows the fresh picture of window {}",
+                            pending.id
+                        );
                     }
-                    debug!("cover over a resize shows the fresh picture of window {id}");
                 } else {
-                    morph.pending_unveil.push((entity, id, fits, photo));
+                    morph.pending_unveil.push(pending);
                 }
             }
         }

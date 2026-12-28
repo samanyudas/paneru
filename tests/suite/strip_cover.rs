@@ -2155,6 +2155,117 @@ fn a_picture_with_a_focus_its_window_lost_stays_off_the_cover() {
     );
 }
 
+/// A background capture asked for before an uncovered resize must not replace
+/// a narrower cover picture or overwrite the cache with the stale size.
+#[test]
+fn a_stale_size_background_picture_is_dropped_without_touching_cache_or_cover() {
+    use crate::ecs::strip_cover::CoverPhotos;
+    use crate::types::commands::ResizeDirection;
+
+    let (mut harness, log) = harness(stack_layout_config(crate::config::StackLayout::Split));
+    // Start window 0 at the 50% preset (512 px) so Grow -> Shrink returns to
+    // the exact cached size.
+    send(
+        &mut harness,
+        Event::Command {
+            command: Command::Window(Operation::Resize(ResizeDirection::Shrink)),
+        },
+    );
+    harness.advance(SETTLE);
+    take_pictures(&mut harness, &log);
+    let small = window_frame(harness.world(), 0).size();
+    assert!(harness.world().resource::<CoverPhotos>().keeps(0, small));
+
+    // Float window 1 over the strip so covers are skipped, then grow window 0
+    // uncovered and let background refresh ask for its larger picture.
+    send(&mut harness, focus(Direction::East));
+    harness.advance(SETTLE);
+    send(
+        &mut harness,
+        Event::Command {
+            command: Command::Window(Operation::Manage),
+        },
+    );
+    harness.advance(SETTLE);
+    harness.mock_state.set_focused_window(0);
+    send(&mut harness, Event::WindowFocused { window_id: 0 });
+    harness.advance(SETTLE);
+    take_pictures(&mut harness, &log);
+    let brief = Duration::from_millis(300);
+    let since = log.borrow().window_asks.len();
+    send(
+        &mut harness,
+        Event::Command {
+            command: Command::Window(Operation::Resize(ResizeDirection::Grow)),
+        },
+    );
+    harness.advance(brief);
+    let large = window_frame(harness.world(), 0).size();
+    assert!(large.x > small.x, "window 0 grew: {small:?} -> {large:?}");
+
+    harness.advance(Duration::from_millis(400));
+    let large_ask = window_asks_since(&log, since)
+        .into_iter()
+        .find(|&(id, size, _)| id == 0 && size == large)
+        .expect("background refresh asked for window 0 at its grown size");
+
+    // Shrink window 0 back to `small` while uncovered (within ASK_TIMEOUT so
+    // `large_ask` stays in flight), re-tile window 1 so covers run again, and
+    // start a slide cover using the cached `small` photo.
+    send(
+        &mut harness,
+        Event::Command {
+            command: Command::Window(Operation::Resize(ResizeDirection::Shrink)),
+        },
+    );
+    harness.advance(brief);
+    harness.mock_state.set_focused_window(1);
+    send(&mut harness, Event::WindowFocused { window_id: 1 });
+    harness.advance(ONE_FRAME);
+    send(
+        &mut harness,
+        Event::Command {
+            command: Command::Window(Operation::Manage),
+        },
+    );
+    harness.advance(brief);
+    send(&mut harness, focus(Direction::First));
+    harness.advance(brief);
+    assert_eq!(window_frame(harness.world(), 0).size(), small);
+    assert!(harness.world().resource::<CoverPhotos>().keeps(0, small));
+
+    // Start a slide cover while window 0 is focused (`focused: true` matches
+    // `large_ask.focused`) or simply check that `large_ask` is still dropped.
+    send(&mut harness, focus(Direction::East));
+    harness.advance(ONE_FRAME);
+    assert!(
+        covered(harness.world()),
+        "slide cover went up at small size"
+    );
+    let replaced_before = log.borrow().replaced.len();
+
+    // Focus back so `asked.focused == (confirmed == Some(0))` is true too,
+    // ensuring `show_on_covers` would have installed the stale `large` photo.
+    harness.mock_state.set_focused_window(0);
+    send(&mut harness, Event::WindowFocused { window_id: 0 });
+    answer(&mut harness, 0, large_ask.2);
+    harness.advance(ONE_FRAME);
+    assert_eq!(
+        log.borrow().replaced.len(),
+        replaced_before,
+        "stale-size background reply must not replace the cover picture: {:?}",
+        &log.borrow().replaced[replaced_before..]
+    );
+    assert!(
+        harness.world().resource::<CoverPhotos>().keeps(0, small),
+        "stale-size background reply must not overwrite the cached small picture"
+    );
+    assert!(
+        !harness.world().resource::<CoverPhotos>().keeps(0, large),
+        "stale-size background reply must not be stored as the active picture"
+    );
+}
+
 fn stack_layout_config(layout: crate::config::StackLayout) -> Config {
     (
         MainOptions {

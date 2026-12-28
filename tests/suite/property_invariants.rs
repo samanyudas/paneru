@@ -3968,21 +3968,27 @@ struct MorphAskMeta {
 #[derive(Default)]
 struct MorphScreenState {
     cover_shown: bool,
+    cover_is_slide: bool,
     reject_next_replace: bool,
     sim_morph_share: Option<f64>,
     morph_share_read_this_frame: Option<f64>,
+    last_morph_share: Option<f64>,
     morph_started_this_frame: bool,
     morph_elapsed_counted: f64,
     morph_length: f64,
     access_disallowed_before_layout: bool,
     refused_latched: bool,
     current_title_epoch: HashMap<crate::platform::WinID, u64>,
+    /// Title epoch of each window when the current cover was shown.
+    scene_title_epoch: HashMap<crate::platform::WinID, u64>,
     /// Latest cover scene frames shown when the cover went up (`Stage::Waiting` baseline).
     scene_frames: HashMap<crate::platform::WinID, IRect>,
     /// Active morph `(from, to)` per window from the latest `CoverScreen::morph`.
     active_frames: HashMap<crate::platform::WinID, (IRect, IRect)>,
-    /// Latest morph-issued ask generation for each window's current turn target size.
-    latest_turn_ask: HashMap<crate::platform::WinID, (u32, IVec2)>,
+    /// Installed picture size per window on the current cover (tracks morph `pictured`).
+    cover_pictured: HashMap<crate::platform::WinID, IVec2>,
+    /// Latest unanswered live ask per window: `(generation, size, is_morph_ask)`.
+    latest_live_ask: HashMap<crate::platform::WinID, (u32, IVec2, bool)>,
     all_asks: Vec<(crate::ecs::strip_cover::CoverSubject, u32)>,
     window_asks: Vec<MorphAskMeta>,
     asks_by_gen: HashMap<u32, MorphAskMeta>,
@@ -3994,6 +4000,14 @@ struct MorphScreenState {
     retried_replaces: usize,
     headed: Vec<(crate::platform::WinID, IVec2)>,
     violation: Option<String>,
+}
+
+impl MorphScreenState {
+    fn note_violation(&mut self, msg: String) {
+        if self.violation.is_none() {
+            self.violation = Some(msg);
+        }
+    }
 }
 
 type MorphScreenLog = std::rc::Rc<std::cell::RefCell<MorphScreenState>>;
@@ -4030,6 +4044,16 @@ impl crate::ecs::strip_cover::CoverScreen for PropMorphScreen {
         }
         let title_epoch = state.current_title_epoch.get(&window).copied().unwrap_or(0);
         let from_morph = state.cover_shown;
+        let retitled_under_cover = state
+            .scene_title_epoch
+            .get(&window)
+            .is_some_and(|&shown_epoch| title_epoch > shown_epoch);
+        let outgrew_cover = state
+            .cover_pictured
+            .get(&window)
+            .is_some_and(|&pictured| size.x > pictured.x || size.y > pictured.y);
+        let is_morph_ask =
+            state.cover_shown && !state.cover_is_slide && (retitled_under_cover || outgrew_cover);
         let meta = MorphAskMeta {
             window,
             size,
@@ -4043,9 +4067,9 @@ impl crate::ecs::strip_cover::CoverScreen for PropMorphScreen {
         ));
         state.window_asks.push(meta);
         state.asks_by_gen.insert(generation, meta);
-        if from_morph {
-            state.latest_turn_ask.insert(window, (generation, size));
-        }
+        state
+            .latest_live_ask
+            .insert(window, (generation, size, is_morph_ask));
     }
 
     fn photograph_desktop(
@@ -4062,20 +4086,31 @@ impl crate::ecs::strip_cover::CoverScreen for PropMorphScreen {
 
     fn show(&mut self, scene: &crate::ecs::strip_cover::CoverScene) {
         let mut state = self.0.borrow_mut();
+        let state = &mut *state;
         state.cover_shown = true;
+        state.cover_is_slide = false;
         state.scene_frames.clear();
+        state.scene_title_epoch.clear();
+        state.cover_pictured.clear();
         for &(id, frame, _) in &scene.pictures {
-            state.scene_frames.insert(
-                id,
-                IRect::from_corners(frame.min + scene.strip, frame.max + scene.strip),
-            );
+            let global = IRect::from_corners(frame.min + scene.strip, frame.max + scene.strip);
+            state.scene_frames.insert(id, global);
+            state.cover_pictured.insert(id, frame.size());
+            let epoch = state.current_title_epoch.get(&id).copied().unwrap_or(0);
+            state.scene_title_epoch.insert(id, epoch);
         }
         state.active_frames.clear();
-        state.latest_turn_ask.clear();
+        state.latest_live_ask.retain(|id, &mut (_, ask_size, _)| {
+            state
+                .scene_frames
+                .get(id)
+                .is_some_and(|frame| morph_sizes_close(ask_size, frame.size()))
+        });
         state.morph_elapsed_counted = 0.0;
         state.morph_length = 0.0;
         state.morph_started_this_frame = false;
         state.morph_share_read_this_frame = None;
+        state.last_morph_share = None;
     }
 
     fn slide(
@@ -4084,9 +4119,12 @@ impl crate::ecs::strip_cover::CoverScreen for PropMorphScreen {
         _path: &[f64],
         _step: f64,
     ) {
+        self.0.borrow_mut().cover_is_slide = true;
     }
 
-    fn place(&mut self, _display: objc2_core_graphics::CGDirectDisplayID, _x: f64) {}
+    fn place(&mut self, _display: objc2_core_graphics::CGDirectDisplayID, _x: f64) {
+        self.0.borrow_mut().cover_is_slide = true;
+    }
 
     fn morph(
         &mut self,
@@ -4096,17 +4134,22 @@ impl crate::ecs::strip_cover::CoverScreen for PropMorphScreen {
         step: f64,
     ) {
         let mut state = self.0.borrow_mut();
+        state.cover_is_slide = false;
         if shares.last() != Some(&1.0) && state.violation.is_none() {
             state.violation = Some(format!("morph shares did not end at 1.0: {shares:?}"));
         }
+        let is_first_morph = state.active_frames.is_empty();
         state.active_frames.clear();
         for &(id, from, to) in frames {
             if state
-                .latest_turn_ask
+                .latest_live_ask
                 .get(&id)
-                .is_some_and(|&(_, ask_size)| ask_size != to.size())
+                .is_some_and(|&(_, ask_size, is_morph_ask)| {
+                    !morph_sizes_close(ask_size, to.size())
+                        || (is_first_morph && !is_morph_ask && from.size() != to.size())
+                })
             {
-                state.latest_turn_ask.remove(&id);
+                state.latest_live_ask.remove(&id);
             }
             state.active_frames.insert(id, (from, to));
         }
@@ -4120,6 +4163,7 @@ impl crate::ecs::strip_cover::CoverScreen for PropMorphScreen {
         state.morph_elapsed_counted = 0.0;
         state.morph_started_this_frame = true;
         state.morph_share_read_this_frame = None;
+        state.last_morph_share = Some(0.0);
         state.morph_history.push(frames.to_vec());
     }
 
@@ -4133,10 +4177,8 @@ impl crate::ecs::strip_cover::CoverScreen for PropMorphScreen {
         let mut state = self.0.borrow_mut();
 
         // Invariant: NoUnveilWithoutAccess
-        if (state.refused_latched || state.access_disallowed_before_layout)
-            && state.violation.is_none()
-        {
-            state.violation = Some(format!(
+        if state.refused_latched || state.access_disallowed_before_layout {
+            state.note_violation(format!(
                 "NoUnveilWithoutAccess: replace_picture({window}, {size:?}) called while access disallowed/refused"
             ));
         }
@@ -4144,52 +4186,50 @@ impl crate::ecs::strip_cover::CoverScreen for PropMorphScreen {
         // Invariant: StaleAskNeverInstalls (generation, title_epoch, and target size must match)
         let current_epoch = state.current_title_epoch.get(&window).copied().unwrap_or(0);
         if let Some(&meta) = state.photo_meta.get(&photo.digest.0) {
-            if meta.window != window && state.violation.is_none() {
-                state.violation = Some(format!(
+            if meta.window != window {
+                state.note_violation(format!(
                     "StaleAskNeverInstalls: photo for window {} installed into window {window}",
                     meta.window
                 ));
             }
-            if meta.title_epoch < current_epoch && state.violation.is_none() {
-                state.violation = Some(format!(
+            if meta.title_epoch < current_epoch {
+                state.note_violation(format!(
                     "StaleAskNeverInstalls: pre-retitle photo (epoch {} < {current_epoch}) installed for window {window}",
                     meta.title_epoch
                 ));
             }
-            if !morph_sizes_close(meta.size, size) && state.violation.is_none() {
-                state.violation = Some(format!(
+            if !morph_sizes_close(meta.size, size) {
+                state.note_violation(format!(
                     "StaleAskNeverInstalls: photo asked at {:?} installed at mismatched size {size:?} for window {window}",
                     meta.size
                 ));
             }
-            if let Some(&(latest_gen, latest_size)) = state.latest_turn_ask.get(&window) {
-                if (meta.generation != latest_gen || !morph_sizes_close(latest_size, size))
-                    && state.violation.is_none()
-                {
-                    state.violation = Some(format!(
+            if let Some(&(latest_gen, latest_size, _)) = state.latest_live_ask.get(&window) {
+                if meta.generation != latest_gen || !morph_sizes_close(latest_size, size) {
+                    state.note_violation(format!(
                         "StaleAskNeverInstalls: stale generation {} (latest {latest_gen}) installed for window {window}",
                         meta.generation
                     ));
                 }
-            } else if state.violation.is_none() {
-                state.violation = Some(format!(
-                    "StaleAskNeverInstalls: generation {} installed for window {window} with no active turn ask",
+            } else {
+                state.note_violation(format!(
+                    "StaleAskNeverInstalls: generation {} installed for window {window} with no active ask",
                     meta.generation
                 ));
             }
         }
 
-        // Invariant: NeverUnveilWiderThanPresented
+        // Invariant: NeverUnveilWiderThanPresented and WaitingPicturesRest
         if let Some(&(from, to)) = state.active_frames.get(&window) {
-            if to.size() != size && state.violation.is_none() {
-                state.violation = Some(format!(
+            if to.size() != size {
+                state.note_violation(format!(
                     "StaleAskNeverInstalls: replace_picture size {size:?} != active morph target {:?} for window {window}",
                     to.size()
                 ));
             }
             let presented = if state.morph_started_this_frame {
                 Some((f64::from(from.width()), f64::from(from.height())))
-            } else if let Some(share) = state.morph_share_read_this_frame
+            } else if let Some(share) = state.morph_share_read_this_frame.or(state.last_morph_share)
                 && state.morph_elapsed_counted < state.morph_length + 0.45
             {
                 Some(morph_presented_size(from, to, share))
@@ -4198,21 +4238,22 @@ impl crate::ecs::strip_cover::CoverScreen for PropMorphScreen {
             };
             if let Some((shown_w, shown_h)) = presented
                 && (shown_w > f64::from(size.x) + 0.5 || shown_h > f64::from(size.y) + 0.5)
-                && state.violation.is_none()
             {
-                state.violation = Some(format!(
+                state.note_violation(format!(
                     "NeverUnveilWiderThanPresented: unveiled {size:?} while presented size is {shown_w:.1}x{shown_h:.1} (from={from:?}, to={to:?}) for window {window}"
                 ));
             }
-        } else if let Some(&rest) = state.scene_frames.get(&window)
-            && (rest.width() > size.x || rest.height() > size.y)
-            && state.violation.is_none()
-        {
-            state.violation = Some(format!(
-                "NeverUnveilWiderThanPresented: unveiled {size:?} during Stage::Waiting while resting frame is {}x{}",
-                rest.width(),
-                rest.height()
-            ));
+        } else if let Some(&rest) = state.scene_frames.get(&window) {
+            if !state.cover_is_slide {
+                state.note_violation(format!(
+                    "WaitingPicturesRest: replace_picture({window}, {size:?}) called while morph is in Stage::Waiting"
+                ));
+            } else if !morph_sizes_close(rest.size(), size) {
+                state.note_violation(format!(
+                    "StaleAskNeverInstalls: replace_picture size {size:?} != slide frame {:?} for window {window}",
+                    rest.size()
+                ));
+            }
         }
 
         if state.reject_next_replace {
@@ -4224,6 +4265,15 @@ impl crate::ecs::strip_cover::CoverScreen for PropMorphScreen {
             .photo_meta
             .get(&photo.digest.0)
             .map_or(0, |meta| meta.generation);
+        if state
+            .latest_live_ask
+            .get(&window)
+            .is_some_and(|&(latest_gen, ..)| latest_gen == generation)
+        {
+            state.latest_live_ask.remove(&window);
+        }
+        state.cover_pictured.insert(window, size);
+        state.scene_title_epoch.insert(window, current_epoch);
         state.replaced.push((window, size, generation));
         true
     }
@@ -4262,6 +4312,7 @@ impl crate::ecs::strip_cover::CoverScreen for PropMorphScreen {
         let mut state = self.0.borrow_mut();
         let share = state.sim_morph_share;
         state.morph_share_read_this_frame = share;
+        state.last_morph_share = share;
         share
     }
 
@@ -4280,13 +4331,19 @@ impl crate::ecs::strip_cover::CoverScreen for PropMorphScreen {
     fn hide(&mut self, _display: objc2_core_graphics::CGDirectDisplayID) {
         let mut state = self.0.borrow_mut();
         state.cover_shown = false;
+        state.cover_is_slide = false;
         state.active_frames.clear();
         state.scene_frames.clear();
-        state.latest_turn_ask.clear();
+        state.scene_title_epoch.clear();
+        state.cover_pictured.clear();
+        state
+            .latest_live_ask
+            .retain(|_, &mut (_, _, is_morph_ask)| !is_morph_ask);
         state.morph_elapsed_counted = 0.0;
         state.morph_length = 0.0;
         state.morph_started_this_frame = false;
         state.morph_share_read_this_frame = None;
+        state.last_morph_share = None;
     }
 
     fn forget(&mut self, _window: Option<crate::platform::WinID>) {}
@@ -4419,6 +4476,7 @@ fn prime_cover_photos(harness: &mut TestHarness, log: &MorphScreenLog) -> Result
         }
         answered = asks.len();
     }
+    log.borrow_mut().latest_live_ask.clear();
     Ok(())
 }
 
@@ -4560,7 +4618,18 @@ fn run_cover_morph_actions(
                             .window_asks
                             .iter()
                             .rev()
-                            .find(|ask| ask.from_morph && !delivered_gens.contains(&ask.generation))
+                            .find(|ask| {
+                                !delivered_gens.contains(&ask.generation)
+                                    && screen
+                                        .latest_live_ask
+                                        .get(&ask.window)
+                                        .is_some_and(|&(latest, ..)| latest == ask.generation)
+                            })
+                            .or_else(|| {
+                                screen.window_asks.iter().rev().find(|ask| {
+                                    ask.from_morph && !delivered_gens.contains(&ask.generation)
+                                })
+                            })
                             .copied(),
                         CoverPhotoDelivery::StaleOk => screen
                             .window_asks
@@ -4568,9 +4637,9 @@ fn run_cover_morph_actions(
                             .find(|ask| {
                                 !delivered_gens.contains(&ask.generation)
                                     && screen
-                                        .latest_turn_ask
+                                        .latest_live_ask
                                         .get(&ask.window)
-                                        .is_none_or(|&(latest, _)| latest != ask.generation)
+                                        .is_none_or(|&(latest, ..)| latest != ask.generation)
                             })
                             .or_else(|| screen.window_asks.iter().find(|ask| ask.from_morph))
                             .copied(),
@@ -4607,11 +4676,33 @@ fn run_cover_morph_actions(
                                 edge_color: None,
                             })
                         }
-                        CoverPhotoDelivery::Blank => Err(PhotoError::Blank),
-                        CoverPhotoDelivery::Failed => Err(PhotoError::Failed),
+                        CoverPhotoDelivery::Blank => {
+                            let mut screen = log.borrow_mut();
+                            if screen
+                                .latest_live_ask
+                                .get(&ask.window)
+                                .is_some_and(|&(latest, ..)| latest == ask.generation)
+                            {
+                                screen.latest_live_ask.remove(&ask.window);
+                            }
+                            Err(PhotoError::Blank)
+                        }
+                        CoverPhotoDelivery::Failed => {
+                            let mut screen = log.borrow_mut();
+                            if screen
+                                .latest_live_ask
+                                .get(&ask.window)
+                                .is_some_and(|&(latest, ..)| latest == ask.generation)
+                            {
+                                screen.latest_live_ask.remove(&ask.window);
+                            }
+                            Err(PhotoError::Failed)
+                        }
                         CoverPhotoDelivery::RefusedCurrent => {
                             refusals += 1;
-                            log.borrow_mut().refused_latched = true;
+                            let mut screen = log.borrow_mut();
+                            screen.refused_latched = true;
+                            screen.latest_live_ask.clear();
                             Err(PhotoError::Refused)
                         }
                     };
@@ -4635,7 +4726,7 @@ fn run_cover_morph_actions(
                     {
                         let mut screen = log.borrow_mut();
                         *screen.current_title_epoch.entry(window_id).or_insert(0) += 1;
-                        screen.latest_turn_ask.remove(&window_id);
+                        screen.latest_live_ask.remove(&window_id);
                     }
                     harness
                         .world()
@@ -4732,7 +4823,7 @@ fn run_cover_morph_actions(
                         let mut screen = log.borrow_mut();
                         screen.photo_meta.insert(next_token, ask);
                         *screen.current_title_epoch.entry(ask.window).or_insert(0) += 1;
-                        screen.latest_turn_ask.remove(&ask.window);
+                        screen.latest_live_ask.remove(&ask.window);
                     }
                     harness.world().write_message(PaneruEvent::CoverPhoto {
                         subject: CoverSubject::Window(ask.window),
@@ -4908,6 +4999,103 @@ fn prop_cover_morph_lifecycle_unveil_and_stale_generation_invariants() {
     );
 }
 
+/// Regression for miri#808 (nightly seed 1900156): a valid pre-morph
+/// background retitle capture for an unchanged neighbor window arriving during
+/// a morph must be allowed to update the cover cleanly without tripping
+/// `StaleAskNeverInstalls`.
+#[test]
+fn cover_morph_allows_valid_pre_morph_retitle_background_photo_for_unchanged_neighbor() {
+    let actions = [
+        CoverMorphAction::TitleChanged(1),
+        CoverMorphAction::DeliverPhoto(CoverPhotoDelivery::StaleOk),
+        CoverMorphAction::DeliverPhoto(CoverPhotoDelivery::StaleOk),
+        CoverMorphAction::Resize(ResizeDirection::Grow),
+        CoverMorphAction::DeliverPhoto(CoverPhotoDelivery::LatestOk),
+        CoverMorphAction::DeliverPhoto(CoverPhotoDelivery::LatestOk),
+        CoverMorphAction::DeliverPhoto(CoverPhotoDelivery::StaleOk),
+    ];
+    let mut stats = CoverMorphStats::default();
+    if let Some(reason) = run_cover_morph_actions(&actions, Some(&mut stats)) {
+        panic!("CoverMorph pre-morph background photo regression failed: {reason}");
+    }
+    assert!(
+        stats.unveils > 0,
+        "regression sequence must install the valid background or morph photo"
+    );
+}
+
+/// Regression for miri#808: a background focus-refresh capture for a window
+/// currently shrinking back to its pictured width (`704 -> 512`) must wait in
+/// `pending_unveil` until the presented width fits `512`, then unveil cleanly.
+#[test]
+fn cover_morph_defers_background_focus_photo_while_shrinking_window_is_wider() {
+    let actions = [
+        CoverMorphAction::Resize(ResizeDirection::Grow),
+        CoverMorphAction::Advance {
+            dt_ms: 80,
+            morph_share_pct: Some(75),
+        },
+        CoverMorphAction::Resize(ResizeDirection::Shrink),
+        CoverMorphAction::Advance {
+            dt_ms: 20,
+            morph_share_pct: Some(25),
+        },
+        CoverMorphAction::Focus(Direction::East),
+        CoverMorphAction::DeliverPhoto(CoverPhotoDelivery::LatestOk),
+        CoverMorphAction::DeliverPhoto(CoverPhotoDelivery::LatestOk),
+        CoverMorphAction::DeliverPhoto(CoverPhotoDelivery::LatestOk),
+        CoverMorphAction::Advance {
+            dt_ms: 20,
+            morph_share_pct: Some(100),
+        },
+    ];
+    let mut stats = CoverMorphStats::default();
+    if let Some(reason) = run_cover_morph_actions(&actions, Some(&mut stats)) {
+        panic!("CoverMorph shrinking focus-refresh regression failed: {reason}");
+    }
+    assert!(
+        stats.unveils >= 2,
+        "expected both focused neighbor and deferred shrinking window to unveil, got {}",
+        stats.unveils
+    );
+}
+
+/// Regression for miri#808: a pre-morph background capture for a neighbor
+/// window arriving while a maximize morph is still in `Stage::Waiting` must
+/// hold until the cover starts moving (`WaitingPicturesRest`), then unveil.
+#[test]
+fn cover_morph_holds_background_photo_until_waiting_maximize_starts_moving() {
+    let actions = [
+        CoverMorphAction::TitleChanged(1),
+        CoverMorphAction::Advance {
+            dt_ms: 40,
+            morph_share_pct: None,
+        },
+        CoverMorphAction::ToggleShowLate {
+            slot: 0,
+            late: true,
+        },
+        CoverMorphAction::Maximize,
+        CoverMorphAction::DeliverPhoto(CoverPhotoDelivery::LatestOk),
+        CoverMorphAction::ToggleShowLate {
+            slot: 0,
+            late: false,
+        },
+        CoverMorphAction::Advance {
+            dt_ms: 40,
+            morph_share_pct: None,
+        },
+    ];
+    let mut stats = CoverMorphStats::default();
+    if let Some(reason) = run_cover_morph_actions(&actions, Some(&mut stats)) {
+        panic!("CoverMorph waiting-stage background photo regression failed: {reason}");
+    }
+    assert!(
+        stats.unveils > 0,
+        "deferred background photo must unveil once the waiting maximize begins moving"
+    );
+}
+
 /// Regression for miri#736 (nightly seed 175): shifting a shrinking morph's
 /// edges in opposite rounding directions (e.g. `min.x` -243.2 -> -243, `max.x`
 /// 525.4 -> 525 at share 0.95) must not let `unveil_ready_pictures` unveil a
@@ -5037,7 +5225,7 @@ fn run_refused_maximize_morph(
                 {
                     let mut state = log.borrow_mut();
                     *state.current_title_epoch.entry(1).or_insert(0) += 1;
-                    state.latest_turn_ask.remove(&1);
+                    state.latest_live_ask.remove(&1);
                 }
                 harness
                     .world()
