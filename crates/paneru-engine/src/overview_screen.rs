@@ -23,14 +23,16 @@ use objc2_quartz_core::{
     CAMediaTimingFunction, CASpringAnimation, CATransaction, kCAFillModeBackwards,
     kCAMediaTimingFunctionEaseInEaseOut,
 };
+use tracing::debug;
 
 use crate::ecs::overview::layout::DRect;
 use crate::ecs::overview::{CardScene, Motion, OverviewScreen, RowScene, Scene};
 use crate::ecs::slice_photos::Photo;
 use crate::events::{Event, EventSender};
-use crate::platform::WinID;
+use crate::manager::move_to_space;
 use crate::platform::cocoa_ui::{OverlayLevel, cocoa_frame, make_layer_panel, scale_at};
 use crate::platform::input::set_overview_open;
+use crate::platform::{WinID, WorkspaceId};
 use crate::screen_capture::{
     CaptureOptions, CaptureTarget, WindowFilterCache, preflight_screen_capture_access, share,
 };
@@ -56,9 +58,11 @@ fn color(red: f64, green: f64, blue: f64, alpha: f64) -> CFRetained<CGColor> {
     CGColor::new_srgb(red, green, blue, alpha)
 }
 
-/// The overview on one display.
+/// The overview on one desktop of a display.
 struct Panel {
     window: Retained<NSPanel>,
+    /// Its desktop is not the one the display shows.
+    beside: bool,
     size: DVec2,
     scale: f64,
     /// Holds everything the overview draws.
@@ -76,7 +80,7 @@ struct Panel {
 pub struct OverviewScreenOS {
     mtm: MainThreadMarker,
     events: EventSender,
-    panels: HashMap<CGDirectDisplayID, Panel>,
+    panels: HashMap<(CGDirectDisplayID, WorkspaceId), Panel>,
     keys: Option<Keys>,
     filters: WindowFilterCache,
     live: Live,
@@ -134,12 +138,6 @@ impl OverviewScreenOS {
             },
             None,
         );
-    }
-
-    fn card(&self, window: WinID) -> Option<&CardLayers> {
-        self.panels
-            .values()
-            .find_map(|panel| panel.cards.get(&window))
     }
 
     fn describe(&mut self, scene: &Scene) {
@@ -378,7 +376,7 @@ fn fade_layer(layer: &CALayer, from: Option<f32>, to: f32, fade: &Fade, motion: 
 }
 
 impl Panel {
-    fn new(mtm: MainThreadMarker, row: &RowScene) -> Option<Self> {
+    fn new(mtm: MainThreadMarker, row: &RowScene, beside: bool) -> Option<Self> {
         let window = make_layer_panel(
             mtm,
             cocoa_frame(mtm, row.bounds),
@@ -387,13 +385,18 @@ impl Panel {
             &NSColor::clearColor(),
             true,
         );
-        // Also on a desktop that slides in, so it never leaves the screen.
+        // It stays on its desktop, and slides away and back with it. One that
+        // is `Transient`, the default at this level, goes to the shown one.
         window.setCollectionBehavior(
             NSWindowCollectionBehavior::Stationary
                 | NSWindowCollectionBehavior::IgnoresCycle
-                | NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::FullScreenNone,
         );
+        let id = WinID::try_from(window.windowNumber()).ok()?;
+        if beside && !move_to_space(id, row.space) {
+            debug!("no overview on desktop {}, which is not shown", row.space);
+            return None;
+        }
         let content = window.contentView()?;
         content.addSubview(&blurred_desktop(mtm, content.bounds()));
         // Above the blur, as a view's own layers are below its subviews.
@@ -408,6 +411,7 @@ impl Panel {
         let [strip, shelf, screen] = Self::holders(&canvas, size, row.screen.size());
         Some(Self {
             window,
+            beside,
             canvas,
             size,
             scale: scale_at(mtm, row.bounds),
@@ -438,32 +442,6 @@ impl Panel {
         [strip, shelf, screen]
     }
 
-    /// Fades out all it shows, and starts over with nothing on a sheet of
-    /// glass as large as `place`.
-    fn clear(&mut self, place: DVec2, motion: Motion) {
-        let mut old = Self::holders(&self.canvas, self.size, place);
-        let holders = [&mut self.strip, &mut self.shelf, &mut self.screen];
-        for (now, new) in holders.into_iter().zip(&mut old) {
-            std::mem::swap(now, new);
-        }
-        let map = self.map.take().map(|map| map.layer);
-        let old = old.into_iter().chain(map).collect::<Vec<_>>();
-        self.cards.clear();
-        let gone = old.clone();
-        transact(
-            || {
-                for layer in &old {
-                    fade_layer(layer, None, 0.0, &PART, motion);
-                }
-            },
-            Some(Box::new(move || {
-                for layer in &gone {
-                    layer.removeFromSuperlayer();
-                }
-            })),
-        );
-    }
-
     /// Where the strip layer is with its row panned by `pan`.
     fn panned(&self, pan: f64) -> CGPoint {
         CGPoint::new(self.size.x / 2.0 - pan, self.size.y / 2.0)
@@ -487,19 +465,11 @@ impl Panel {
     fn show(
         &mut self,
         row: &RowScene,
-        selected: Option<WinID>,
         icons: &Icons,
         motion: Motion,
         opening: bool,
         marking: Motion,
     ) {
-        // None of its windows are the same: the display is on another desktop.
-        let known = |card: &CardScene| self.cards.contains_key(&card.window);
-        let turned = !self.cards.is_empty() && !row.cards.iter().any(known);
-        if turned {
-            self.clear(row.screen.size(), marking);
-        }
-        let motion = if turned { Motion::Instant } else { motion };
         self.cards.retain(|window, card| {
             let keep = row.cards.iter().any(|shown| shown.window == *window);
             if !keep {
@@ -536,21 +506,15 @@ impl Panel {
                 card_motion,
             );
             let marking = if is_new { card_motion } else { marking };
-            let to = card.select(selected == Some(scene.window), marking);
+            let to = card.select(row.selected == Some(scene.window), marking);
             let from = from.map(|(_, x, y)| (x, y));
             scale_layer(&card.layer, from, (to, to), marking);
             self.cards.insert(scene.window, card);
         }
-        self.show_map(row, selected, icons, marking);
-        if turned {
-            let map = self.map.as_ref().map(|map| &map.layer);
-            for layer in [&self.strip, &self.shelf].into_iter().chain(map) {
-                fade_layer(layer, Some(0.0), 1.0, &PART, marking);
-            }
-        }
+        self.show_map(row, icons, marking);
     }
 
-    fn show_map(&mut self, row: &RowScene, selected: Option<WinID>, icons: &Icons, motion: Motion) {
+    fn show_map(&mut self, row: &RowScene, icons: &Icons, motion: Motion) {
         if !self.map.as_ref().is_some_and(|map| map.draws(row)) {
             if let Some(old) = self.map.take() {
                 old.layer.removeFromSuperlayer();
@@ -561,7 +525,7 @@ impl Panel {
             }
         }
         if let Some(map) = &self.map {
-            map.select(selected, self.size.y, motion);
+            map.select(row.selected, self.size.y, motion);
         }
     }
 
@@ -657,31 +621,47 @@ impl OverviewScreen for OverviewScreenOS {
             // Icons that came after the last closing are used from the start.
             self.icons.arrived();
         }
-        let cards = scene.rows.iter().flat_map(|row| &row.cards);
+        let shown = scene.rows.iter().map(|row| (row, false));
+        let beside = scene.beside.iter().map(|row| (row, true));
+        let rows = shown.chain(beside).collect::<Vec<_>>();
+        let cards = rows.iter().flat_map(|(row, _)| &row.cards);
         let apps = cards.map(|card| card.pid).collect::<HashSet<_>>();
         self.icons.show(&apps);
-        self.panels.retain(|display, panel| {
-            let keep = scene.rows.iter().any(|row| row.display == *display);
+        self.panels.retain(|place, panel| {
+            let keep = rows
+                .iter()
+                .any(|(row, _)| (row.display, row.space) == *place);
             if !keep {
                 panel.window.orderOut(None);
             }
             keep
         });
-        for row in &scene.rows {
-            let is_new = !self.panels.contains_key(&row.display);
+        for (row, beside) in rows {
+            let place = (row.display, row.space);
+            let is_new = !self.panels.contains_key(&place);
             if is_new {
-                let Some(panel) = Panel::new(self.mtm, row) else {
+                let Some(panel) = Panel::new(self.mtm, row, beside) else {
                     continue;
                 };
-                self.panels.insert(row.display, panel);
+                self.panels.insert(place, panel);
             }
-            let Some(panel) = self.panels.get_mut(&row.display) else {
+            let Some(panel) = self.panels.get_mut(&place) else {
                 continue;
             };
+            if panel.beside != beside {
+                panel.beside = beside;
+                // A window on all desktops has a card on each, and its live
+                // picture goes to the one that is shown.
+                self.live.stop_all();
+            }
+            let opening = opening && !beside;
+            // One that comes while the overview is open appears in place.
+            let at_once = beside || (is_new && !opening);
+            let motion = if at_once { Motion::Instant } else { motion };
             transact(
                 || {
                     let marking = self.motion;
-                    panel.show(row, scene.selected, &self.icons, motion, opening, marking);
+                    panel.show(row, &self.icons, motion, opening, marking);
                     if opening && let Some(root) = panel.root() {
                         fade_layer(&root, Some(0.0), 1.0, &OPENING, motion);
                     }
@@ -712,13 +692,14 @@ impl OverviewScreen for OverviewScreenOS {
         self.keys = None;
         self.live.stop_all();
         self.cancel_photos();
-        for (display, panel) in self.panels.drain() {
-            if motion == Motion::Instant {
+        for (place, panel) in self.panels.drain() {
+            if motion == Motion::Instant || panel.beside {
                 panel.window.orderOut(None);
                 continue;
             }
             panel.window.setIgnoresMouseEvents(true);
-            let row = scene.rows.iter().find(|row| row.display == display);
+            let mut rows = scene.rows.iter();
+            let row = rows.find(|row| (row.display, row.space) == place);
             let window = panel.window.clone();
             transact(
                 || {
@@ -742,7 +723,9 @@ impl OverviewScreen for OverviewScreenOS {
         let events = self.events.clone();
         let unwanted = self.unwanted.clone();
         let late = unwanted.clone();
-        let scale = self.panels.get(&display).map_or(1.0, |panel| panel.scale);
+        let mut panels = self.panels.iter();
+        let panel = panels.find(|((id, _), _)| *id == display);
+        let scale = panel.map_or(1.0, |(_, panel)| panel.scale);
         self.filters.capture_window(
             CaptureTarget {
                 window,
@@ -774,7 +757,8 @@ impl OverviewScreen for OverviewScreenOS {
         if self.live.is_live(window) {
             return;
         }
-        if let Some(card) = self.card(window) {
+        let panels = self.panels.values();
+        for card in panels.filter_map(|panel| panel.cards.get(&window)) {
             transact(|| card.set_picture(Some(photo.image.contents())), None);
         }
     }
@@ -788,6 +772,7 @@ impl OverviewScreen for OverviewScreenOS {
                 let (panel, card) = self
                     .panels
                     .values()
+                    .filter(|panel| !panel.beside)
                     .find_map(|panel| Some((panel, panel.cards.get(window)?)))?;
                 let real = card.scene.real.size().as_dvec2().max(DVec2::ONE);
                 let shown = card.scene.frame.size();

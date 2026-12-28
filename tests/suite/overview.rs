@@ -677,20 +677,28 @@ fn a_new_title_shows_on_the_card() {
     assert_eq!(card(&shown(&log), 1).title, "Renamed");
 }
 
-/// The overview stays open when its display goes to another desktop, and
-/// shows the windows there. macOS may focus one of them a little later.
+/// Every desktop has its row before the display goes there: macOS tells of
+/// another one only once it has slid all the way in.
 #[test]
 fn it_shows_the_windows_of_another_desktop() {
     let (mut harness, log) = two_desktops();
     harness.run(vec![overview()]);
-    let strip = cards(&shown(&log))[0].1.clone();
+    let opened = shown(&log);
+    let strip = cards(&opened)[0].1.clone();
     assert_eq!(sorted(strip.clone()), [0, 1, 2]);
+    let ready = opened.beside[0].clone();
+    assert_eq!((opened.beside.len(), ready.space), (1, OTHER_DESKTOP));
+    let there = ready.cards.iter().map(|card| card.window);
+    let there = there.collect::<Vec<_>>();
+    assert_eq!(sorted(there.clone()), [10, 11]);
 
     go_to(&mut harness, OTHER_DESKTOP);
     assert!(is_open(&mut harness));
-    let there = cards(&shown(&log))[0].1.clone();
-    assert_eq!(sorted(there.clone()), [10, 11]);
-    assert_eq!(selected(&mut harness), Some(there[0]));
+    let turned = shown(&log);
+    assert_eq!(turned.rows, vec![ready.clone()], "nothing moves");
+    assert_eq!(selected(&mut harness), ready.selected);
+    let left = turned.beside.iter().map(|row| row.space);
+    assert_eq!(left.collect::<Vec<_>>(), [TEST_WORKSPACE_ID]);
 
     harness.run(vec![Event::SpaceChanged]);
     assert_eq!(cards(&shown(&log))[0].1, there);
@@ -702,8 +710,37 @@ fn it_shows_the_windows_of_another_desktop() {
     harness.run(vec![overview()]);
     go_to(&mut harness, TEST_WORKSPACE_ID);
     assert_eq!(cards(&shown(&log))[0].1, strip);
-    let back = selected(&mut harness);
-    assert!(back.is_some_and(|window| strip.contains(&window)));
+    assert_eq!(selected(&mut harness), Some(strip[0]), "it had the focus");
+}
+
+/// Steps, scrolls and clicks reach only the desktop that is shown. Its
+/// pictures come first, and only those are live.
+#[test]
+fn a_desktop_that_is_not_shown_takes_no_input() {
+    let (mut harness, log) = two_desktops();
+    let text = "[overview]\npreviews = true\nlive_previews = 9\n";
+    harness.world().insert_resource(config(text));
+    harness.run(vec![overview()]);
+    let strip = cards(&shown(&log))[0].1.clone();
+    let (asked, asks) = log
+        .borrow()
+        .asked
+        .iter()
+        .copied()
+        .unzip::<_, _, Vec<_>, Vec<_>>();
+    assert_eq!(sorted(asked[..3].to_vec()), [0, 1, 2]);
+    assert_eq!(sorted(asked[3..].to_vec()), [10, 11]);
+    assert_eq!(sorted(log.borrow().live.clone()), [0, 1, 2]);
+
+    let generation = asks[3];
+    harness.run(vec![answer(asked[3], generation, Ok(test_photo(1)))]);
+    assert_eq!(log.borrow().photos, [asked[3]]);
+
+    harness.run(vec![focus(Direction::Last), focus(Direction::East)]);
+    assert_eq!(selected(&mut harness), strip.last().copied());
+
+    go_to(&mut harness, OTHER_DESKTOP);
+    assert_eq!(sorted(log.borrow().live.clone()), [10, 11]);
 }
 
 /// It closes on a desktop with no windows, after it gave them time to come.

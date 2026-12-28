@@ -88,12 +88,17 @@ impl Content {
         self.columns.is_empty() && self.floating.is_empty()
     }
 
+    fn places(&self) -> impl Iterator<Item = &(WinID, IRect)> {
+        self.columns.iter().flatten().chain(&self.floating)
+    }
+
+    pub fn windows(&self) -> impl Iterator<Item = WinID> {
+        self.places().map(|(window, _)| *window)
+    }
+
     /// The place of `window`, in global points.
     pub fn place(&self, window: WinID) -> Option<IRect> {
-        self.columns
-            .iter()
-            .flatten()
-            .chain(&self.floating)
+        self.places()
             .find_map(|(id, place)| (*id == window).then_some(*place))
     }
 }
@@ -180,6 +185,8 @@ impl Map {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub display: CGDirectDisplayID,
+    /// The desktop its windows are on.
+    pub space: WorkspaceId,
     pub bounds: IRect,
     pub columns: Vec<Vec<Card>>,
     /// The floating windows, on a shelf in the top right corner.
@@ -218,6 +225,7 @@ impl Row {
         let columns = columns.collect::<Vec<_>>();
         Self {
             display: content.display,
+            space: content.space,
             bounds: content.bounds,
             map: Map::new(&columns, screen, size),
             columns,
@@ -263,7 +271,7 @@ impl Row {
 
     /// Puts the card of `selected` in the middle, or the one that is nearest
     /// to it when that window is not in this strip.
-    fn centre(&mut self, selected: WinID) {
+    pub fn centre(&mut self, selected: WinID) {
         let mut cards = self.columns.iter().flatten();
         let card = cards.find(|card| card.window == selected);
         if let Some(card) = card.or_else(|| self.in_the_middle(None)) {
@@ -482,11 +490,9 @@ impl Rows {
         })
     }
 
-    /// The first window on the display where `before` shows `window`.
-    pub fn first_beside(&self, before: &Self, window: WinID) -> Option<WinID> {
-        let (old, ..) = before.find(window)?;
-        let row = self.0.iter().find(|row| row.display == old.display)?;
-        row.cards().next().map(|card| card.window)
+    /// The display that shows `window`.
+    pub fn display_of(&self, window: WinID) -> Option<CGDirectDisplayID> {
+        self.find(window).map(|(row, ..)| row.display)
     }
 
     /// Has every row show a card in the middle: `selected` in its own.
@@ -496,10 +502,11 @@ impl Rows {
         }
     }
 
-    /// Starts every row where the row of the same display is in `before`.
+    /// Starts every row where the row of the same desktop is in `before`.
     pub fn keep_pans(&mut self, before: &Self) {
         for row in &mut self.0 {
-            if let Some(old) = before.0.iter().find(|old| old.display == row.display) {
+            let same = |old: &&Row| (old.display, old.space) == (row.display, row.space);
+            if let Some(old) = before.0.iter().find(same) {
                 row.pan_by(old.pan);
             }
         }

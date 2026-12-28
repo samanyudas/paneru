@@ -28,6 +28,18 @@ unsafe extern "C" {
     /// `extern uint64_t SLSManagedDisplayGetCurrentSpace(int cid, CFStringRef uuid);`
     pub fn SLSManagedDisplayGetCurrentSpace(cid: ConnID, uuid: CFStringRef) -> u64;
 
+    /// Moves windows of this process to a space. macOS ignores it for those of
+    /// other apps.
+    ///
+    /// `extern void SLSMoveWindowsToManagedSpace(int cid, CFArrayRef windows, uint64_t space_id);`
+    pub fn SLSMoveWindowsToManagedSpace(cid: ConnID, windows: *const CFArray, space_id: u64);
+
+    /// The spaces that `windows` are on. `mask` `0x7` asks for all of them.
+    ///
+    /// `extern CFArrayRef SLSCopySpacesForWindows(int cid, int mask, CFArrayRef windows);`
+    pub fn SLSCopySpacesForWindows(cid: ConnID, mask: i32, windows: *const CFArray)
+    -> *mut CFArray;
+
     /// Returns the type of a space: `0` = user/desktop, `4` = fullscreen, `2` = system.
     ///
     /// `extern int SLSSpaceGetType(int cid, uint64_t space_id);`

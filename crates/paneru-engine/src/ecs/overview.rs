@@ -1,17 +1,23 @@
 //! The window overview: one row of cards on every display, for the windows of
 //! the strip it shows and its floating windows (miri#809).
 //!
+//! macOS tells of another desktop only once it has slid all the way in. So
+//! every desktop that is not shown has its row ready on it too, and macOS
+//! slides that in with it.
+//!
 //! The real windows stay where they are. A card shows its window's app icon
 //! and title, and, when `[overview].previews` is on and macOS allows it, a
 //! picture of the window. While the overview is open the event tap sends it
 //! the keyboard, the pointer and the trackpad as [`Input`], and
 //! [`redirect`] turns window commands into steps between its cards.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use bevy::app::{App, PostUpdate};
 use bevy::ecs::change_detection::DetectChanges as _;
 use bevy::ecs::entity::Entity;
+use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::Has;
 use bevy::ecs::resource::Resource;
@@ -29,6 +35,7 @@ use crate::commands::{Command, Direction, Operation, visible_floating_entities};
 use crate::config::Config;
 use crate::ecs::display::shown_strip;
 use crate::ecs::drag::DragState;
+use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{Column, LayoutStrip};
 use crate::ecs::params::Windows;
 use crate::ecs::slice_photos::{Photo, PhotoError};
@@ -38,11 +45,11 @@ use crate::ecs::{
 };
 use crate::events::Event;
 use crate::manager::{Application, Display, WindowManager};
-use crate::platform::{Pid, WinID};
+use crate::platform::{Pid, WinID, WorkspaceId};
 
 pub mod layout;
 
-use layout::{Content, DRect, Map, Rows};
+use layout::{Content, DRect, Map, Row, Rows};
 
 /// How long a scroll rests before the selected card moves the rest of the way
 /// to the middle.
@@ -54,8 +61,10 @@ const COAST_END: f64 = 8.0;
 /// one by about 3 % at a time.
 const COAST_LEFT: f64 = 30.0;
 
-/// How long the windows and the focus of another desktop may take to come.
+/// How long the focus of another desktop may take to come.
 const TURN: Duration = Duration::from_millis(800);
+/// How long the windows of a desktop that seems empty may take to come.
+const EMPTY: Duration = Duration::from_millis(250);
 /// How long the overview goes on without the keyboard. macOS can take it for a
 /// change of desktop before it tells of that.
 const UNKEYED: Duration = Duration::from_millis(250);
@@ -107,18 +116,25 @@ pub struct CardScene {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowScene {
     pub display: CGDirectDisplayID,
+    /// The desktop this row is on.
+    pub space: WorkspaceId,
     pub bounds: IRect,
     /// What the display shows now, at the strip's scale, with no pan.
     pub screen: DRect,
     pub map: Option<Map>,
     pub pan: f64,
     pub cards: Vec<CardScene>,
+    /// The card that is marked.
+    pub selected: Option<WinID>,
 }
 
 /// Everything the overview shows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
+    /// One for each display, on the desktop it shows.
     pub rows: Vec<RowScene>,
+    /// Those of the desktops that are not shown.
+    pub beside: Vec<RowScene>,
     pub selected: Option<WinID>,
 }
 
@@ -166,9 +182,18 @@ pub trait OverviewScreen {
 /// Without this resource there is no overview, as in tests that need none.
 pub struct OverviewScreenHandle(pub Box<dyn OverviewScreen>);
 
+/// The windows of a desktop that is not shown, and the one that has the focus
+/// once it is.
+#[derive(Clone, Debug, PartialEq)]
+struct Aside {
+    content: Content,
+    selected: WinID,
+}
+
 #[derive(Debug)]
 struct Session {
     contents: Vec<Content>,
+    beside: Vec<Aside>,
     rows: Rows,
     scene: Scene,
     /// Names the pictures asked for since the overview opened.
@@ -264,7 +289,7 @@ fn input_for(operation: &Operation) -> Option<Input> {
     }
 }
 
-type Displays<'w, 's> = Query<'w, 's, (&'static Display, Option<&'static DockPosition>)>;
+type Displays<'w, 's> = Query<'w, 's, (Entity, &'static Display, Option<&'static DockPosition>)>;
 type Strips<'w, 's> = Query<'w, 's, (Entity, &'static LayoutStrip, Has<SelectedVirtualMarker>)>;
 
 /// What the overview reads of the engine.
@@ -272,6 +297,8 @@ type Strips<'w, 's> = Query<'w, 's, (Entity, &'static LayoutStrip, Has<SelectedV
 struct Desk<'w, 's> {
     displays: Displays<'w, 's>,
     strips: Strips<'w, 's>,
+    parents: Query<'w, 's, &'static ChildOf>,
+    focus_history: Res<'w, FocusHistory>,
     origins: Query<'w, 's, (&'static Position, Option<&'static RepositionMarker>)>,
     windows: Windows<'w, 's>,
     apps: Query<'w, 's, &'static Application>,
@@ -294,66 +321,13 @@ impl Desk<'_, '_> {
     /// The windows of every display that shows a strip, left to right. A
     /// display that shows a full-screen app is left alone.
     fn contents(&self) -> Vec<Content> {
-        let focused = self.windows.focused().map(|(_, entity)| entity);
-        let placed = |entity| {
-            let window = self.windows.get(entity)?;
-            Some((window.id(), self.windows.moving_frame(entity)?))
-        };
-        // Of native tabs, only the one in front is a window on screen.
-        let front = |tabs: &mut dyn Iterator<Item = Entity>| {
-            let mut tabs = tabs.peekable();
-            let first = tabs.peek().copied();
-            tabs.find(|tab| Some(*tab) == focused).or(first)
-        };
         let mut contents = self
             .displays
             .iter()
-            .filter(|(display, _)| !self.window_manager.is_fullscreen_space(display.id()))
-            .filter_map(|(display, dock)| {
+            .filter(|(_, display, _)| !self.window_manager.is_fullscreen_space(display.id()))
+            .filter_map(|(_, display, dock)| {
                 let strip = shown_strip(&self.window_manager, display.id(), self.strips.iter())?;
-                let (position, moving) = self.origins.get(strip).ok()?;
-                let origin = moving.map_or(position.0, |moving| moving.0);
-                let (_, strip, _) = self.strips.get(strip).ok()?;
-                if strip.is_fullscreen() {
-                    return None;
-                }
-                let tiled = |entity| {
-                    let (window, frame) = placed(entity)?;
-                    let min = origin + self.windows.layout_position(entity)?.0;
-                    Some((window, IRect::from_corners(min, min + frame.size())))
-                };
-                let columns = strip
-                    .columns()
-                    .map(|column| match column {
-                        Column::Stack(items) => items
-                            .iter()
-                            .filter_map(|item| front(&mut item.window_iter()).and_then(tiled))
-                            .collect::<Vec<_>>(),
-                        column => front(&mut column.window_iter())
-                            .and_then(tiled)
-                            .into_iter()
-                            .collect(),
-                    })
-                    .filter(|windows| !windows.is_empty())
-                    .collect();
-                let floating = visible_floating_entities(
-                    &self.windows,
-                    &self.window_manager,
-                    strip.id(),
-                    display.bounds(),
-                )
-                .into_iter()
-                .filter(|entity| !self.app_of(*entity).is_some_and(|app| app.is_hidden()))
-                .filter_map(placed)
-                .collect();
-                Some(Content {
-                    display: display.id(),
-                    space: strip.id(),
-                    bounds: display.physical_bounds(),
-                    area: display.actual_display_bounds(dock, &self.config),
-                    columns,
-                    floating,
-                })
+                self.content(display, dock, strip)
             })
             .collect::<Vec<_>>();
         contents.sort_by_key(|content| {
@@ -361,6 +335,118 @@ impl Desk<'_, '_> {
             (min.x, min.y, content.display)
         });
         contents
+    }
+
+    /// The windows of every desktop that is not shown and has some. `contents`
+    /// says which are: macOS can have another one there when asked again, and
+    /// that one would then be in neither.
+    fn beside(&self, contents: &[Content]) -> Vec<Aside> {
+        let mut beside = Vec::new();
+        for (entity, display, dock) in &self.displays {
+            let row = contents.iter().find(|row| row.display == display.id());
+            let shown = row.map(|row| row.space).or_else(|| {
+                let space = self.window_manager.active_display_space(display.id());
+                space.ok()
+            });
+            let Some(shown) = shown else {
+                continue;
+            };
+            let here = |strip| {
+                let parent = self.parents.get(strip);
+                parent.is_ok_and(|parent| parent.parent() == entity)
+            };
+            for (strip, layout, selected) in &self.strips {
+                if selected
+                    && layout.id() != shown
+                    && here(strip)
+                    && let Some(content) = self.content(display, dock, strip)
+                    && let Some(selected) = self.selected_in(&content)
+                {
+                    beside.push(Aside { content, selected });
+                }
+            }
+        }
+        beside.sort_by_key(|aside| (aside.content.display, aside.content.space));
+        beside
+    }
+
+    /// The window of `content` that macOS gives the focus when it shows that
+    /// desktop: the one that had it last.
+    fn selected_in(&self, content: &Content) -> Option<WinID> {
+        let last = [
+            self.focus_history.last_managed(content.space),
+            self.focus_history.last_floating(content.space),
+        ];
+        let mut last = last
+            .into_iter()
+            .flatten()
+            .filter_map(|entity| self.windows.get(entity).map(|window| window.id()))
+            .filter(|window| content.place(*window).is_some());
+        last.next().or_else(|| content.windows().next())
+    }
+
+    /// The windows of `strip` and the floating ones of its desktop.
+    fn content(
+        &self,
+        display: &Display,
+        dock: Option<&DockPosition>,
+        strip: Entity,
+    ) -> Option<Content> {
+        let (position, moving) = self.origins.get(strip).ok()?;
+        let origin = moving.map_or(position.0, |moving| moving.0);
+        let (_, strip, _) = self.strips.get(strip).ok()?;
+        if strip.is_fullscreen() {
+            return None;
+        }
+        let focused = self.windows.focused().map(|(_, entity)| entity);
+        let last = self.focus_history.last_managed(strip.id());
+        let placed = |entity| {
+            let window = self.windows.get(entity)?;
+            Some((window.id(), self.windows.moving_frame(entity)?))
+        };
+        // Of native tabs, only the one in front is a window on screen.
+        let front = |tabs: &mut dyn Iterator<Item = Entity>| {
+            let tabs = tabs.collect::<Vec<_>>();
+            let one_of = |tab: Option<Entity>| tab.filter(|tab| tabs.contains(tab));
+            one_of(focused).or(one_of(last)).or(tabs.first().copied())
+        };
+        let tiled = |entity| {
+            let (window, frame) = placed(entity)?;
+            let min = origin + self.windows.layout_position(entity)?.0;
+            Some((window, IRect::from_corners(min, min + frame.size())))
+        };
+        let columns = strip
+            .columns()
+            .map(|column| match column {
+                Column::Stack(items) => items
+                    .iter()
+                    .filter_map(|item| front(&mut item.window_iter()).and_then(tiled))
+                    .collect::<Vec<_>>(),
+                column => front(&mut column.window_iter())
+                    .and_then(tiled)
+                    .into_iter()
+                    .collect(),
+            })
+            .filter(|windows| !windows.is_empty())
+            .collect();
+        let floating = visible_floating_entities(
+            &self.windows,
+            &self.window_manager,
+            strip.id(),
+            display.bounds(),
+        )
+        .into_iter()
+        .filter(|entity| !self.app_of(*entity).is_some_and(|app| app.is_hidden()))
+        .filter_map(placed)
+        .collect();
+        Some(Content {
+            display: display.id(),
+            space: strip.id(),
+            bounds: display.physical_bounds(),
+            area: display.actual_display_bounds(dock, &self.config),
+            columns,
+            floating,
+        })
     }
 
     fn app_of(&self, window: Entity) -> Option<&Application> {
@@ -371,8 +457,34 @@ impl Desk<'_, '_> {
         self.windows.focused().map(|(window, _)| window.id())
     }
 
-    /// The cards of `rows`, for the windows that `contents` still has.
-    fn scene(&self, contents: &[Content], rows: &Rows, selected: Option<WinID>) -> Scene {
+    /// The cards of `rows`, for the windows that `contents` still has, and
+    /// those of the desktops in `beside`.
+    fn scene(
+        &self,
+        contents: &[Content],
+        rows: &Rows,
+        beside: &[Aside],
+        selected: Option<WinID>,
+    ) -> Scene {
+        let rows = rows.0.iter().map(|row| {
+            let content = contents
+                .iter()
+                .find(|content| (content.display, content.space) == (row.display, row.space));
+            self.row(content, row, selected)
+        });
+        let beside = beside.iter().map(|aside| {
+            let mut row = Row::new(&aside.content);
+            row.centre(aside.selected);
+            self.row(Some(&aside.content), &row, Some(aside.selected))
+        });
+        Scene {
+            rows: rows.collect(),
+            beside: beside.collect(),
+            selected,
+        }
+    }
+
+    fn row(&self, content: Option<&Content>, row: &Row, selected: Option<WinID>) -> RowScene {
         let card = |card: &layout::Card, floating| {
             let (window, entity) = self.windows.find(card.window)?;
             let app = self.app_of(entity);
@@ -383,30 +495,24 @@ impl Desk<'_, '_> {
                 app: app.map(|app| app.name().to_string()).unwrap_or_default(),
                 frame: card.frame,
                 floating,
-                real: contents
-                    .iter()
-                    .find_map(|content| content.place(card.window))?,
+                real: content?.place(card.window)?,
             })
         };
-        let rows = rows
-            .0
-            .iter()
-            .map(|row| {
-                let strip = row.columns.iter().flatten();
-                RowScene {
-                    display: row.display,
-                    bounds: row.bounds,
-                    screen: row.screen,
-                    map: row.map.clone(),
-                    pan: row.pan,
-                    cards: strip
-                        .filter_map(|tiled| card(tiled, false))
-                        .chain(row.shelf.iter().filter_map(|float| card(float, true)))
-                        .collect(),
-                }
-            })
-            .collect();
-        Scene { rows, selected }
+        let strip = row.columns.iter().flatten();
+        let cards = strip
+            .filter_map(|tiled| card(tiled, false))
+            .chain(row.shelf.iter().filter_map(|float| card(float, true)))
+            .collect::<Vec<_>>();
+        RowScene {
+            display: row.display,
+            space: row.space,
+            bounds: row.bounds,
+            screen: row.screen,
+            map: row.map.clone(),
+            pan: row.pan,
+            selected: selected.filter(|window| cards.iter().any(|card| card.window == *window)),
+            cards,
+        }
     }
 }
 
@@ -507,9 +613,11 @@ impl Overview {
         };
         rows.centre(selected);
         self.generation = self.generation.wrapping_add(1);
+        let beside = desk.beside(&contents);
         let session = Session {
-            scene: desk.scene(&contents, &rows, Some(selected)),
+            scene: desk.scene(&contents, &rows, &beside, Some(selected)),
             contents,
+            beside,
             rows,
             generation: self.generation,
             previews: desk.config.overview_previews() && screen.may_photograph(),
@@ -545,7 +653,8 @@ impl Overview {
     /// Closes the overview with each card heading for where its window is now.
     fn leave(&mut self, screen: &mut dyn OverviewScreen, desk: &Desk) {
         if let Some(session) = self.session.as_mut() {
-            session.scene = desk.scene(&desk.contents(), &session.rows, session.scene.selected);
+            let selected = session.scene.selected;
+            session.scene = desk.scene(&desk.contents(), &session.rows, &[], selected);
         }
         let motion = motion(&desk.config, screen);
         self.close(screen, motion);
@@ -635,7 +744,7 @@ impl Overview {
             return;
         };
         match result {
-            Ok(photo) if session.rows.contains(window) => screen.set_photo(window, photo),
+            Ok(photo) if session.shows(window) => screen.set_photo(window, photo),
             Err(PhotoError::Refused) => session.drop_photos(screen),
             _ => {}
         }
@@ -676,7 +785,7 @@ impl Overview {
         let shown = || session.contents.iter().filter(|row| !row.is_empty());
         let moved = shown().any(|was| row_of(was.display).is_none_or(|row| row.space != was.space));
         let since = session.turned.or(moved.then_some(now));
-        // The windows of the other desktop are not all known at once.
+        // A desktop's windows are not always all known at once.
         let bare = shown().any(|was| row_of(was.display).is_none_or(Content::is_empty));
         session.turned = since.filter(|at| now < *at + TURN);
         let turning = session.turned.is_some();
@@ -687,9 +796,12 @@ impl Overview {
             self.leave(screen, desk);
             return;
         }
-        if turning && bare {
+        if bare && since.is_some_and(|at| now < at + EMPTY) {
             return;
         }
+        let beside = desk.beside(&contents);
+        let same_beside = beside == session.beside;
+        session.beside = beside;
         let focused = desk.focused();
         if contents == session.contents {
             if session.follows_focus
@@ -701,7 +813,7 @@ impl Overview {
             session.follows_focus &= turning;
             // Not on every frame: a title that an app is too busy to give is
             // asked for again each time.
-            if retitled {
+            if retitled || !same_beside {
                 session.show(screen, desk, Motion::Instant);
             }
             return;
@@ -712,12 +824,17 @@ impl Overview {
         let selected = session.scene.selected;
         let rows = &session.rows;
         // One left on another desktop hands it to the window with the focus
-        // here, or to the first one of the same display.
+        // here, or to the one that had it last.
         let gone = turning && !selected.is_some_and(|window| rows.contains(window));
         session.follows_focus |= gone;
         let here = gone.then(|| {
-            let first = selected.and_then(|window| rows.first_beside(&before, window));
-            focused.into_iter().chain(first)
+            let display = selected.and_then(|window| before.display_of(window));
+            let row = session
+                .contents
+                .iter()
+                .find(|row| Some(row.display) == display);
+            let last = row.and_then(|row| desk.selected_in(row));
+            focused.into_iter().chain(last)
         });
         // One that closed hands it to its neighbour.
         let selected = here
@@ -741,8 +858,15 @@ impl Overview {
 }
 
 impl Session {
+    /// Whether a card shows `window`, also on another desktop.
+    fn shows(&self, window: WinID) -> bool {
+        let mut beside = self.beside.iter();
+        self.rows.contains(window) || beside.any(|aside| aside.content.place(window).is_some())
+    }
+
     fn show(&mut self, screen: &mut dyn OverviewScreen, desk: &Desk, motion: Motion) {
-        self.scene = desk.scene(&self.contents, &self.rows, self.scene.selected);
+        let selected = self.scene.selected;
+        self.scene = desk.scene(&self.contents, &self.rows, &self.beside, selected);
         screen.show(&self.scene, motion);
     }
 
@@ -756,16 +880,20 @@ impl Session {
     }
 
     /// Asks for a picture of every window that `before` did not show, the
-    /// ones nearest the selection first.
+    /// ones nearest the selection first and those of other desktops last.
     fn photograph(&self, before: Option<&Rows>, screen: &mut dyn OverviewScreen) {
         if !self.previews {
             return;
         }
-        for window in self.rows.by_interest(self.scene.selected) {
-            if before.is_some_and(|before| before.contains(window)) {
+        let wanted = self.rows.by_interest(self.scene.selected);
+        let beside = self.beside.iter().flat_map(|aside| aside.content.windows());
+        let mut asked = HashSet::new();
+        for window in wanted.into_iter().chain(beside) {
+            if before.is_some_and(|before| before.contains(window)) || !asked.insert(window) {
                 continue;
             }
-            let found = self.scene.rows.iter().find_map(|row| {
+            let mut rows = self.scene.rows.iter().chain(&self.scene.beside);
+            let found = rows.find_map(|row| {
                 let card = row.cards.iter().find(|card| card.window == window)?;
                 Some((row.display, card))
             });
