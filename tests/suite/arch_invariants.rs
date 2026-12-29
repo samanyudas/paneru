@@ -64,10 +64,10 @@ fn has_cfg_test(attrs: &[Attribute]) -> bool {
     })
 }
 
-fn cfg_attr_nested_metas(list: &syn::MetaList) -> Vec<Meta> {
+fn cfg_attr_nested_metas(list: &syn::MetaList) -> Option<Vec<Meta>> {
     list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+        .ok()
         .map(|args| args.into_iter().skip(1).collect())
-        .unwrap_or_default()
 }
 
 fn attr_targets_tests_rs(attr: &Attribute) -> bool {
@@ -83,7 +83,7 @@ fn attr_targets_tests_rs(attr: &Attribute) -> bool {
                 false
             }
             Meta::List(list) if path_string(&list.path) == "cfg_attr" => {
-                cfg_attr_nested_metas(list).iter().any(check_meta)
+                cfg_attr_nested_metas(list).is_some_and(|nested| nested.iter().any(check_meta))
             }
             _ => false,
         }
@@ -646,8 +646,18 @@ fn collect_lint_metas(meta: &Meta, kind: &str, out: &mut Vec<(Vec<String>, bool)
             });
             out.push((lints, via_cfg_attr));
         } else if name == "cfg_attr" {
-            for nested in cfg_attr_nested_metas(list) {
-                from_meta(&nested, kind, true, out);
+            match cfg_attr_nested_metas(list) {
+                Some(nested) => {
+                    for item in nested {
+                        from_meta(&item, kind, true, out);
+                    }
+                }
+                None if kind == "allow" => {
+                    // Reject unparseable macro-templated inner `cfg_attr`
+                    // (for example `#![cfg_attr($pred, allow(...))]`).
+                    out.push((Vec::new(), true));
+                }
+                None => {}
             }
         }
     }
@@ -1111,9 +1121,10 @@ fn syn_helpers_check_test_gates_and_lint_attrs() {
         #[cfg_attr(not(feature = "lua"), expect(clippy::too_many_lines, reason = "x"))]
         fn f() {}
         macro_rules! gen_mod {
-            () => {
+            ($pred:meta) => {
                 mod generated {
                     #![allow(clippy::too_many_lines, reason = "legacy")]
+                    #![cfg_attr($pred, allow(clippy::too_many_lines, reason = "legacy"))]
                 }
             };
         }
@@ -1136,7 +1147,7 @@ fn syn_helpers_check_test_gates_and_lint_attrs() {
     };
     ProdWalk(&mut checker).visit_file(&expect_ast);
     assert_eq!(occ.get("clippy::too_many_lines").map(Vec::len), Some(1));
-    assert_eq!(inner_violations.len(), 2);
+    assert_eq!(inner_violations.len(), 3);
 }
 
 #[test]
