@@ -8,6 +8,7 @@ use objc2_foundation::{
 };
 use std::pin::Pin;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use stdext::function_name;
 use tracing::debug;
@@ -90,16 +91,110 @@ impl From<Pin<Box<Process>>> for BProcess {
     }
 }
 
-#[repr(C)]
+/// Shared, heap-allocated KVO observation context owned via `Arc` by [`Process`].
+///
+/// No `&mut ProcessKvoContext` is ever created after construction, so repeated
+/// `Process::ready(&mut self)` polling calls never invalidate the raw context
+/// pointer retained by `AppKit` KVO.
+pub(crate) struct ProcessKvoContext {
+    pub(crate) psn: ProcessSerialNumber,
+    pub(crate) name: String,
+    pub(crate) observer: Retained<WorkspaceObserver>,
+    application: Retained<NSRunningApplication>,
+    policy: AtomicIsize,
+    observing_launched: AtomicBool,
+    observing_activated: AtomicBool,
+}
+
+impl ProcessKvoContext {
+    fn new(
+        psn: ProcessSerialNumber,
+        name: String,
+        observer: Retained<WorkspaceObserver>,
+        application: Retained<NSRunningApplication>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            psn,
+            name,
+            observer,
+            application,
+            policy: AtomicIsize::new(NSApplicationActivationPolicy::Prohibited.0),
+            observing_launched: AtomicBool::new(false),
+            observing_activated: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn activation_policy(&self) -> NSApplicationActivationPolicy {
+        NSApplicationActivationPolicy(self.policy.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_activation_policy(&self, policy: NSApplicationActivationPolicy) {
+        self.policy.store(policy.0, Ordering::Release);
+    }
+
+    fn observe(&self, flavor: &str) {
+        // SAFETY: `self` lives inside an `Arc<ProcessKvoContext>` owned by `Process` that
+        // is never mutably borrowed and whose address stays fixed until `Process::drop`
+        // unregisters both KVO observers. `self.observer` implements KVO for these paths.
+        unsafe {
+            let key_path = NSString::from_str(flavor);
+            let options = NSKeyValueObservingOptions::New | NSKeyValueObservingOptions::Initial;
+            self.application.addObserver_forKeyPath_options_context(
+                &self.observer,
+                key_path.as_ref(),
+                options,
+                std::ptr::from_ref(self).cast_mut().cast(),
+            );
+        }
+        debug!("observing {flavor} for {}", &self.name);
+    }
+
+    fn unobserve(&self, flavor: &str) {
+        // SAFETY: Callers only invoke `unobserve` after swapping the matching `observing_*`
+        // flag from `true` to `false`, so `&self.observer` is currently registered on
+        // `self.application` for `flavor` with this same `self` context pointer.
+        unsafe {
+            let key_path = NSString::from_str(flavor);
+            self.application.removeObserver_forKeyPath_context(
+                &self.observer,
+                key_path.as_ref(),
+                std::ptr::from_ref(self).cast_mut().cast(),
+            );
+        }
+        debug!("removed {flavor} observers for {}", &self.name);
+    }
+
+    fn observe_finished_launching(&self) {
+        if !self.observing_launched.swap(true, Ordering::Acquire) {
+            self.observe("finishedLaunching");
+        }
+    }
+
+    pub(crate) fn unobserve_finished_launching(&self) {
+        if self.observing_launched.swap(false, Ordering::Release) {
+            self.unobserve("finishedLaunching");
+        }
+    }
+
+    fn observe_activation_policy(&self) {
+        if !self.observing_activated.swap(true, Ordering::Acquire) {
+            self.observe("activationPolicy");
+        }
+    }
+
+    pub(crate) fn unobserve_activation_policy(&self) {
+        if self.observing_activated.swap(false, Ordering::Release) {
+            self.unobserve("activationPolicy");
+        }
+    }
+}
+
 pub struct Process {
     pub psn: ProcessSerialNumber,
     pub pid: Pid,
     pub name: String,
-    pub application: Option<Retained<NSRunningApplication>>,
-    policy: AtomicIsize,
     pub observer: Retained<WorkspaceObserver>,
-    observing_launched: AtomicBool,
-    observing_activated: AtomicBool,
+    kvo: Option<Arc<ProcessKvoContext>>,
     force_manage: bool,
 }
 
@@ -136,43 +231,32 @@ impl Process {
             .map(|name| name.to_string())
             .unwrap_or_default();
 
-        let apps = lookup_running_application(pid);
+        let kvo = lookup_running_application(pid)
+            .map(|app| ProcessKvoContext::new(*psn, name.clone(), observer.clone(), app));
 
         Box::pin(Process {
             psn: *psn,
             name,
             pid,
-            application: apps,
-            policy: AtomicIsize::new(NSApplicationActivationPolicy::Prohibited.0),
             observer,
-            observing_launched: AtomicBool::new(false),
-            observing_activated: AtomicBool::new(false),
+            kvo,
             force_manage: false,
         })
     }
 
-    pub fn activation_policy(&self) -> NSApplicationActivationPolicy {
-        NSApplicationActivationPolicy(self.policy.load(Ordering::Acquire))
-    }
-
-    pub fn set_activation_policy(&self, policy: NSApplicationActivationPolicy) {
-        self.policy.store(policy.0, Ordering::Release);
-    }
-
     pub fn bundle_id(&self) -> Option<String> {
-        self.application
+        self.kvo
             .as_ref()
-            .and_then(|app| app.bundleIdentifier())
+            .and_then(|kvo| kvo.application.bundleIdentifier())
             .map(|id| id.to_string())
     }
 
     pub fn is_observable(&mut self) -> bool {
-        if let Some(app) = &self.application {
-            let policy = app.activationPolicy();
-            self.set_activation_policy(policy);
+        if let Some(kvo) = &self.kvo {
+            let policy = kvo.application.activationPolicy();
+            kvo.set_activation_policy(policy);
             policy == NSApplicationActivationPolicy::Regular
         } else {
-            self.set_activation_policy(NSApplicationActivationPolicy::Prohibited);
             false
         }
     }
@@ -182,68 +266,32 @@ impl Process {
     }
 
     pub fn finished_launching(&self) -> bool {
-        self.application
+        self.kvo
             .as_ref()
-            .is_some_and(|app| app.isFinishedLaunching())
+            .is_some_and(|kvo| kvo.application.isFinishedLaunching())
     }
 
     pub fn observe_finished_launching(&self) {
-        if self.application.is_some() && !self.observing_launched.swap(true, Ordering::Acquire) {
-            self.observe("finishedLaunching");
+        if let Some(kvo) = &self.kvo {
+            kvo.observe_finished_launching();
         }
     }
 
     pub fn unobserve_finished_launching(&self) {
-        if self.observing_launched.swap(false, Ordering::Release) {
-            self.unobserve("finishedLaunching");
+        if let Some(kvo) = &self.kvo {
+            kvo.unobserve_finished_launching();
         }
     }
 
     pub fn observe_activation_policy(&self) {
-        if self.application.is_some() && !self.observing_activated.swap(true, Ordering::Acquire) {
-            self.observe("activationPolicy");
+        if let Some(kvo) = &self.kvo {
+            kvo.observe_activation_policy();
         }
     }
 
     pub fn unobserve_activation_policy(&self) {
-        if self.observing_activated.swap(false, Ordering::Release) {
-            self.unobserve("activationPolicy");
-        }
-    }
-
-    fn observe(&self, flavor: &str) {
-        if let Some(app) = self.application.as_ref() {
-            // SAFETY: `Process` is heap-pinned (`Pin<Box<Process>>`) so its address stays stable
-            // until `Drop` unregisters both KVO observers, and `self.observer` implements KVO
-            // observation for these key paths.
-            unsafe {
-                let key_path = NSString::from_str(flavor);
-                let options = NSKeyValueObservingOptions::New | NSKeyValueObservingOptions::Initial;
-                app.addObserver_forKeyPath_options_context(
-                    &self.observer,
-                    key_path.as_ref(),
-                    options,
-                    NonNull::from(self).as_ptr().cast(),
-                );
-            }
-            debug!("observing {flavor} for {}", &self.name);
-        }
-    }
-
-    fn unobserve(&self, flavor: &str) {
-        if let Some(app) = self.application.as_ref() {
-            // SAFETY: Callers only invoke `unobserve` after swapping the matching `observing_*`
-            // flag from `true` to `false`, so `&self.observer` is currently registered on `app`
-            // for `flavor` with this same pinned `self` context pointer.
-            unsafe {
-                let key_path = NSString::from_str(flavor);
-                app.removeObserver_forKeyPath_context(
-                    &self.observer,
-                    key_path.as_ref(),
-                    NonNull::from(self).as_ptr().cast(),
-                );
-            }
-            debug!("removed {flavor} observers for {}", &self.name);
+        if let Some(kvo) = &self.kvo {
+            kvo.unobserve_activation_policy();
         }
     }
 
@@ -257,9 +305,11 @@ impl Process {
     ) -> bool {
         // macOS can announce a launch before `NSRunningApplication` knows the
         // process, and without one the process would never look launched.
-        if self.application.is_none() {
-            self.application = lookup(self.pid);
-            if self.application.is_none() {
+        if self.kvo.is_none() {
+            self.kvo = lookup(self.pid).map(|app| {
+                ProcessKvoContext::new(self.psn, self.name.clone(), self.observer.clone(), app)
+            });
+            if self.kvo.is_none() {
                 return false;
             }
         }
@@ -300,11 +350,8 @@ mod tests {
             },
             pid,
             name: "TestApp".to_string(),
-            application: None,
-            policy: AtomicIsize::new(NSApplicationActivationPolicy::Prohibited.0),
             observer: WorkspaceObserver::new(events),
-            observing_launched: AtomicBool::new(false),
-            observing_activated: AtomicBool::new(false),
+            kvo: None,
             force_manage: false,
         })
     }
@@ -314,12 +361,32 @@ mod tests {
         let mut process = test_process(42);
         process.observe_finished_launching();
         process.observe_activation_policy();
-        assert!(!process.observing_launched.load(Ordering::Relaxed));
-        assert!(!process.observing_activated.load(Ordering::Relaxed));
+        assert!(process.kvo.is_none());
 
         // Attaching an application later and dropping must not attempt to
         // remove KVO observers that were never registered.
-        process.application = Some(NSRunningApplication::currentApplication());
+        process.kvo = Some(ProcessKvoContext::new(
+            process.psn,
+            process.name.clone(),
+            process.observer.clone(),
+            NSRunningApplication::currentApplication(),
+        ));
+        assert!(
+            !process
+                .kvo
+                .as_ref()
+                .unwrap()
+                .observing_launched
+                .load(Ordering::Relaxed)
+        );
+        assert!(
+            !process
+                .kvo
+                .as_ref()
+                .unwrap()
+                .observing_activated
+                .load(Ordering::Relaxed)
+        );
         drop(process);
     }
 
@@ -333,15 +400,13 @@ mod tests {
             None
         }));
         assert_eq!(queried_pid, Some(42));
-        assert!(process.application.is_none());
-        assert!(!process.observing_launched.load(Ordering::Relaxed));
-        assert!(!process.observing_activated.load(Ordering::Relaxed));
+        assert!(process.kvo.is_none());
 
         let _ = process.ready_with(|pid| {
             assert_eq!(pid, 42);
             Some(NSRunningApplication::currentApplication())
         });
-        assert!(process.application.is_some());
+        assert!(process.kvo.is_some());
 
         // Once resolved, subsequent readiness checks must reuse the cached application.
         let _ = process.ready_with(|_| panic!("lookup must not rerun once application is cached"));
@@ -354,24 +419,27 @@ mod tests {
 
         let mut zero_pid = test_process(0);
         assert!(!zero_pid.ready());
-        assert!(zero_pid.application.is_none());
+        assert!(zero_pid.kvo.is_none());
 
         let mut negative_pid = test_process(-1);
         assert!(!negative_pid.ready());
-        assert!(negative_pid.application.is_none());
+        assert!(negative_pid.kvo.is_none());
     }
 
     #[test]
-    fn activation_policy_updates_through_shared_reference() {
-        let process = test_process(42);
-        assert_eq!(
-            process.activation_policy(),
-            NSApplicationActivationPolicy::Prohibited
-        );
-        process.set_activation_policy(NSApplicationActivationPolicy::Regular);
-        assert_eq!(
-            process.activation_policy(),
-            NSApplicationActivationPolicy::Regular
-        );
+    fn kvo_context_stays_shared_and_stable_across_ready_mut_borrows() {
+        let mut process = test_process(42);
+        let _ = process.ready_with(|_| Some(NSRunningApplication::currentApplication()));
+        let kvo_ptr = Arc::as_ptr(process.kvo.as_ref().expect("kvo context"));
+        let kvo_handle = Arc::clone(process.kvo.as_ref().expect("kvo context"));
+
+        // Polling `ready(&mut self)` must not move or exclusively reborrow the KVO context.
+        let _ = process.ready_with(|_| unreachable!("already cached"));
+        assert_eq!(Arc::as_ptr(process.kvo.as_ref().unwrap()), kvo_ptr);
+
+        kvo_handle.set_activation_policy(NSApplicationActivationPolicy::Regular);
+        // SAFETY: `kvo_ptr` points to the live `Arc<ProcessKvoContext>` never mutably borrowed.
+        let observed = unsafe { (*kvo_ptr).activation_policy() };
+        assert_eq!(observed, NSApplicationActivationPolicy::Regular);
     }
 }

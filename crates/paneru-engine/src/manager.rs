@@ -45,6 +45,7 @@ use crate::util::{AXUIAttributes, AXUIWrapper, MacResult, create_array, round_px
 use app::ApplicationOS;
 pub use app::{Application, ApplicationApi};
 pub use display::{Display, DockFrame};
+pub(crate) use process::ProcessKvoContext;
 pub use process::{Process, ProcessApi};
 use skylight::{
     SLSCopyActiveMenuBarDisplayIdentifier, SLSCopyManagedDisplaySpaces,

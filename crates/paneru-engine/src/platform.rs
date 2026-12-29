@@ -51,8 +51,8 @@ mod workspace;
 pub type OSStatus = i32;
 /// Type alias for `WinID`, a 32-bit integer representing a window identifier in `SkyLight`.
 pub type WinID = i32;
-/// Type alias for `ConnID`, a 64-bit integer representing a connection identifier in `SkyLight`.
-pub type ConnID = i64;
+/// Type alias for `ConnID`, a 32-bit C `int` (`CGSConnectionID`) in `SkyLight`.
+pub type ConnID = std::ffi::c_int;
 
 pub type Pid = i32;
 /// Type alias for a raw pointer to an immutable `CFString`.

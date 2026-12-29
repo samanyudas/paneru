@@ -1552,6 +1552,26 @@ fn accepts_window_for_management(
     config.has_forced_manage_rules() && check_forced_manage()
 }
 
+fn matches_forced_manage_rule(
+    config: &Config,
+    title: &str,
+    bundle_id: Option<&str>,
+    role: Option<&str>,
+    subrole: Option<&str>,
+    identifier: Option<&str>,
+) -> bool {
+    config
+        .find_window_properties(
+            title,
+            bundle_id.unwrap_or_default(),
+            role,
+            subrole,
+            identifier,
+        )
+        .iter()
+        .any(|params| params.manage.is_some_and(|manage| manage))
+}
+
 impl WindowOS {
     /// Creates a new `WindowOS` for an `AXCreated` notification, resolving the
     /// owning app's bundle ID lazily only when a `manage = true` rule may admit
@@ -1651,16 +1671,14 @@ impl WindowOS {
         let role = self.role().ok();
         let subrole = self.subrole().ok();
         let identifier = self.identifier().ok().filter(|id| !id.is_empty());
-        config
-            .find_window_properties(
-                &title,
-                bundle_id.unwrap_or_default(),
-                role.as_deref(),
-                subrole.as_deref(),
-                identifier.as_deref(),
-            )
-            .iter()
-            .any(|params| params.manage.is_some_and(|manage| manage))
+        matches_forced_manage_rule(
+            config,
+            &title,
+            bundle_id,
+            role.as_deref(),
+            subrole.as_deref(),
+            identifier.as_deref(),
+        )
     }
 
     /// Checks if the window's subrole is "`AXUnknownSubrole`".
@@ -3451,25 +3469,67 @@ mod tests {
 bundle_id = "com.example.app"
 title = "Dialog"
 manage = true
+
+[windows.float_only]
+bundle_id = "com.example.app"
+title = "Inspector"
+floating = true
 "#,
         )
         .expect("parse forced-manage rule");
         assert!(with_rule.has_forced_manage_rules());
+        let bundle_for_pid = |pid| match pid {
+            10 => Some("com.example.app".to_string()),
+            20 => Some("com.other.app".to_string()),
+            _ => None,
+        };
         assert!(accepts_window_for_management(
             false,
             false,
             &with_rule,
-            || !with_rule
-                .find_window_properties("Dialog", "com.example.app", None, None, None)
-                .is_empty(),
+            || {
+                let bundle = bundle_for_pid(10);
+                matches_forced_manage_rule(
+                    &with_rule,
+                    "Dialog",
+                    bundle.as_deref(),
+                    Some("AXWindow"),
+                    Some("AXDialog"),
+                    None,
+                )
+            },
+        ));
+        assert!(!accepts_window_for_management(
+            false,
+            false,
+            &with_rule,
+            || {
+                let bundle = bundle_for_pid(20);
+                matches_forced_manage_rule(
+                    &with_rule,
+                    "Dialog",
+                    bundle.as_deref(),
+                    Some("AXWindow"),
+                    Some("AXDialog"),
+                    None,
+                )
+            },
         ));
         assert!(!accepts_window_for_management(
             true,
             false,
             &with_rule,
-            || !with_rule
-                .find_window_properties("Other", "com.example.app", None, None, None)
-                .is_empty(),
+            || {
+                let bundle = bundle_for_pid(10);
+                matches_forced_manage_rule(
+                    &with_rule,
+                    "Inspector",
+                    bundle.as_deref(),
+                    None,
+                    None,
+                    None,
+                )
+            },
         ));
     }
 }

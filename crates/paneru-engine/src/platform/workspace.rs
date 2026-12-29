@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use tracing::{debug, info, warn};
 
 use crate::events::{Event, EventSender};
-use crate::manager::Process;
+use crate::manager::ProcessKvoContext;
 use crate::platform::Pid;
 
 #[derive(Debug, Clone)]
@@ -166,11 +166,10 @@ define_class!(
             context: *mut c_void,
         ) {
             let Some(process) = NonNull::new(context).map(|ptr| {
-                // SAFETY: `Process::observe` registers a pinned `Process` as KVO context
-                // and unregisters on `Drop`. Using `as_ref()` takes a shared `&Process`,
-                // avoiding aliasing UB even when `NSKeyValueObservingOptions::Initial`
-                // invokes this callback synchronously inside `Process::ready(&mut self)`.
-                unsafe { ptr.cast::<Process>().as_ref() }
+                // SAFETY: `ProcessKvoContext::observe` registers a pointer into an
+                // `Arc<ProcessKvoContext>` that is never mutably borrowed and whose
+                // observers are removed before `Process` drops.
+                unsafe { ptr.cast::<ProcessKvoContext>().as_ref() }
             }) else {
                 warn!("null pointer passed as context");
                 return;
