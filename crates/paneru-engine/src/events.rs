@@ -1,4 +1,6 @@
-use crate::types::wire::{Response, ScriptStateRequest};
+use crate::types::wire::Response;
+#[cfg(feature = "lua")]
+use crate::types::wire::ScriptStateRequest;
 use bevy::ecs::message::Message;
 use objc2::rc::Retained;
 use objc2_core_foundation::{CFRetained, CGPoint};
@@ -10,8 +12,10 @@ use std::time::Instant;
 use crate::commands::Command;
 use crate::ecs::state::StateQueryKind;
 use crate::errors::Result;
+#[cfg(feature = "lua")]
+use crate::platform::Pid;
 use crate::platform::{
-    EventLoopWaker, Modifiers, Pid, ProcessSerialNumber, WinID, WorkspaceId, WorkspaceObserver,
+    EventLoopWaker, Modifiers, ProcessSerialNumber, WinID, WorkspaceId, WorkspaceObserver,
 };
 use crate::util::AXUIWrapper;
 
@@ -47,9 +51,6 @@ pub enum DestroySource {
 /// with `try_send` so it never blocks the main thread.
 pub type Reply = async_channel::Sender<Response>;
 
-/// `Event` represents various system-level and application-specific occurrences that the window manager reacts to.
-/// These events drive the core logic of the window manager, from window creation to display changes.
-#[cfg_attr(not(feature = "lua"), allow(dead_code))]
 /// The pointer and gesture subset of [`Event`], republished on its own stream
 /// by [`demux_input_events`](crate::ecs::systems::demux_input_events) so
 /// input-heavy systems don't have to scan the full event stream. Events still
@@ -105,8 +106,10 @@ pub enum Event {
     /// An application has become the active (frontmost) application. Carries
     /// the pid for subscribers; Paneru's own focus handling uses
     /// [`Event::ApplicationFrontSwitched`] instead.
+    #[cfg(feature = "lua")]
     ApplicationActivated { pid: i32 },
     /// An application has stopped being the active application.
+    #[cfg(feature = "lua")]
     ApplicationDeactivated { pid: i32 },
     /// An application has become visible.
     ApplicationVisible { pid: i32 },
@@ -118,16 +121,25 @@ pub enum Event {
     /// A window has been fully spawned and populated in the window manager.
     WindowSpawned {
         window_id: WinID,
+        #[cfg(feature = "lua")]
         pid: Pid,
+        #[cfg(feature = "lua")]
         app_name: String,
+        #[cfg(feature = "lua")]
         bundle_id: String,
+        #[cfg(feature = "lua")]
         title: String,
         /// Accessibility role (e.g. `AXWindow`), when the window reports one.
+        #[cfg(feature = "lua")]
         role: Option<String>,
         /// Accessibility subrole (e.g. `AXDialog`), when the window reports one.
+        #[cfg(feature = "lua")]
         subrole: Option<String>,
+        #[cfg(feature = "lua")]
         frame: crate::types::state::Frame,
+        #[cfg(feature = "lua")]
         floating: bool,
+        #[cfg(feature = "lua")]
         managed: bool,
     },
     /// A window has been destroyed. `source` records which notification
@@ -267,6 +279,7 @@ pub enum Event {
     /// A menu has been opened.
     MenuOpened { window_id: WinID },
     /// A menu has been closed.
+    #[cfg(feature = "lua")]
     MenuClosed { window_id: WinID },
     /// The visibility of the menu bar has changed.
     MenuBarHiddenChanged { msg: String },
@@ -332,6 +345,7 @@ pub enum Event {
     /// A client has read or written the script state store. Answered
     /// from the same store the embedded Lua runtime uses, so the two see each
     /// other's writes.
+    #[cfg(feature = "lua")]
     ScriptState {
         request: ScriptStateRequest,
         respond_to: Reply,

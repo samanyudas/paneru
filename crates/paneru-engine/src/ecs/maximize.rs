@@ -28,9 +28,10 @@ use bevy::ecs::change_detection::{DetectChanges as _, DetectChangesMut as _};
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::{Entity, EntityHashMap};
 use bevy::ecs::hierarchy::ChildOf;
+use bevy::ecs::lifecycle::RemovedComponents;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::observer::On;
-use bevy::ecs::query::{Has, With};
+use bevy::ecs::query::{Changed, Has, Or, With};
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::{any_with_component, on_message};
 use bevy::ecs::system::{Commands, Local, Query, Res, SystemParam};
@@ -190,7 +191,9 @@ impl Plugin for MaximizePlugin {
             )
             .add_systems(
                 PostUpdate,
-                publish_top_bars.in_set(PostUpdateSet::Bookkeeping),
+                publish_top_bars
+                    .in_set(PostUpdateSet::Bookkeeping)
+                    .run_if(top_bars_dirty),
             );
     }
 }
@@ -236,6 +239,44 @@ type TopBarWindows<'w, 's> = Query<
         Has<FloatingMaximized>,
     ),
 >;
+
+type TopBarDirtyQuery<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    (
+        With<Window>,
+        Or<(
+            Changed<Window>,
+            Changed<TopBarHeight>,
+            Changed<Unmanaged>,
+            Changed<FloatingMaximized>,
+        )>,
+    ),
+>;
+
+fn top_bars_dirty(
+    changed: TopBarDirtyQuery,
+    mut removed_windows: RemovedComponents<Window>,
+    mut removed_top_bars: RemovedComponents<TopBarHeight>,
+    mut removed_unmanaged: RemovedComponents<Unmanaged>,
+    mut removed_maximized: RemovedComponents<FloatingMaximized>,
+    mut initialized: Local<bool>,
+) -> bool {
+    let removed_windows = removed_windows.read().count() > 0;
+    let removed_top_bars = removed_top_bars.read().count() > 0;
+    let removed_unmanaged = removed_unmanaged.read().count() > 0;
+    let removed_maximized = removed_maximized.read().count() > 0;
+    if !*initialized {
+        *initialized = true;
+        return true;
+    }
+    !changed.is_empty()
+        || removed_windows
+        || removed_top_bars
+        || removed_unmanaged
+        || removed_maximized
+}
 
 /// Publishes the screen-space top-bar rectangles of every tiled window and
 /// command-maximized floating window to [`double_click_tap`] so the event tap

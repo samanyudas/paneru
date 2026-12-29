@@ -77,6 +77,7 @@ pub static AX_NOTIFICATIONS: LazyLock<Vec<&str>> = LazyLock::new(|| {
         accessibility_sys::kAXWindowMovedNotification,
         accessibility_sys::kAXWindowResizedNotification,
         accessibility_sys::kAXMenuOpenedNotification,
+        #[cfg(feature = "lua")]
         accessibility_sys::kAXMenuClosedNotification,
     ]
 });
@@ -387,6 +388,7 @@ enum WindowNotification {
     Moved,
     Resized,
     MenuOpened,
+    #[cfg(feature = "lua")]
     MenuClosed,
 }
 
@@ -398,6 +400,7 @@ impl WindowNotification {
             accessibility_sys::kAXWindowMovedNotification => Some(Self::Moved),
             accessibility_sys::kAXWindowResizedNotification => Some(Self::Resized),
             accessibility_sys::kAXMenuOpenedNotification => Some(Self::MenuOpened),
+            #[cfg(feature = "lua")]
             accessibility_sys::kAXMenuClosedNotification => Some(Self::MenuClosed),
             _ => None,
         }
@@ -409,6 +412,7 @@ impl WindowNotification {
             Self::Moved => Event::WindowMoved { window_id },
             Self::Resized => Event::WindowResized { window_id },
             Self::MenuOpened => Event::MenuOpened { window_id },
+            #[cfg(feature = "lua")]
             Self::MenuClosed => Event::MenuClosed { window_id },
         }
     }

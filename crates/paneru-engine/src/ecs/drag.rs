@@ -1363,7 +1363,11 @@ impl Plugin for DragEventsPlugin {
             )
             .add_systems(
                 PostUpdate,
-                show_drag_feedback.in_set(super::PostUpdateSet::Ui),
+                show_drag_feedback.in_set(super::PostUpdateSet::Ui).run_if(
+                    resource_changed::<DragFeedback>
+                        .or_eager(on_message::<Event>)
+                        .or_eager(drag_overlay_displays_changed),
+                ),
             );
     }
 }
@@ -1890,6 +1894,14 @@ fn drag_line_color(
         glow,
         line_color,
     });
+}
+
+fn drag_overlay_displays_changed(
+    changed: Query<(), Changed<Display>>,
+    mut removed: RemovedComponents<Display>,
+) -> bool {
+    let removed = removed.read().count() > 0;
+    !changed.is_empty() || removed
 }
 
 /// Draws [`DragFeedback`] when it changes. The line takes the focus border's

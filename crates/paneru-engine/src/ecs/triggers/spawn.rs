@@ -143,18 +143,8 @@ pub(in crate::ecs) fn spawn_window_trigger(
             0.5
         });
         let layout_position = LayoutPosition::default();
-
-        let title = window.title().unwrap_or_default();
-        let role = window.role().ok();
-        let subrole = window.subrole().ok();
-        let app_name = app.name().to_string();
-        let bundle_id = app.bundle_id().unwrap_or_default().clone();
-        let window_frame = crate::types::state::Frame {
-            x: frame.min.x,
-            y: frame.min.y,
-            width: frame.width(),
-            height: frame.height(),
-        };
+        let hidden = app.is_hidden();
+        let spawned_event = window_spawned_event(window_id, pid, &app, &window, frame, !hidden);
 
         // Insert the window into the internal Bevy state.
         // This insertion triggers window attributes observer.
@@ -179,7 +169,6 @@ pub(in crate::ecs) fn spawn_window_trigger(
         }
         // The hide event reaches only apps that were known when it fired, so an app that was hidden
         // before the engine started, or that opens a window while hidden, is asked here. (#374)
-        let hidden = app.is_hidden();
         if hidden {
             spawned.insert(Unmanaged::Hidden);
             if resources.initializing.is_none() {
@@ -190,18 +179,7 @@ pub(in crate::ecs) fn spawn_window_trigger(
             }
         }
 
-        commands.trigger(SendMessageTrigger(Event::WindowSpawned {
-            window_id,
-            pid,
-            app_name,
-            bundle_id,
-            title,
-            role,
-            subrole,
-            frame: window_frame,
-            floating: false,
-            managed: !hidden,
-        }));
+        commands.trigger(SendMessageTrigger(spawned_event));
     }
 
     if resources.initializing.is_none()
@@ -212,6 +190,46 @@ pub(in crate::ecs) fn spawn_window_trigger(
     {
         commands.trigger(RestoreWindowState);
     }
+}
+
+#[cfg(feature = "lua")]
+fn window_spawned_event(
+    window_id: crate::platform::WinID,
+    pid: crate::platform::Pid,
+    app: &Application,
+    window: &Window,
+    frame: IRect,
+    managed: bool,
+) -> Event {
+    Event::WindowSpawned {
+        window_id,
+        pid,
+        app_name: app.name().to_string(),
+        bundle_id: app.bundle_id().unwrap_or_default().clone(),
+        title: window.title().unwrap_or_default(),
+        role: window.role().ok(),
+        subrole: window.subrole().ok(),
+        frame: crate::types::state::Frame {
+            x: frame.min.x,
+            y: frame.min.y,
+            width: frame.width(),
+            height: frame.height(),
+        },
+        floating: false,
+        managed,
+    }
+}
+
+#[cfg(not(feature = "lua"))]
+fn window_spawned_event(
+    window_id: crate::platform::WinID,
+    _pid: crate::platform::Pid,
+    _app: &Application,
+    _window: &Window,
+    _frame: IRect,
+    _managed: bool,
+) -> Event {
+    Event::WindowSpawned { window_id }
 }
 
 /// The padded viewport width of the display showing most of `frame`.

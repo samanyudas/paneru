@@ -488,8 +488,8 @@ impl Plugin for LayoutEventsPlugin {
                 (
                     refresh_top_bars.run_if(top_bars_need_refresh),
                     layout_sizes_changed,
-                    relayout_on_edge_padding_change,
-                    relayout_on_stack_layout_change,
+                    relayout_on_edge_padding_change.run_if(config_initialized_or_changed),
+                    relayout_on_stack_layout_change.run_if(config_initialized_or_changed),
                     relayout_on_viewport_move,
                     layout_strip_changed,
                     reshuffle_layout_strip,
@@ -1058,6 +1058,23 @@ type ViewportStrips<'w, 's> = Query<
         Option<&'static crate::ecs::strip_cover::CoverSlide>,
     ),
 >;
+
+/// Runs once after `Initializing` clears so `Local` baselines are seeded, then
+/// only when [`Config`] changes.
+fn config_initialized_or_changed(
+    config: Res<Config>,
+    initializing: Option<Res<Initializing>>,
+    mut seeded: Local<bool>,
+) -> bool {
+    if initializing.is_some() {
+        return false;
+    }
+    if !*seeded {
+        *seeded = true;
+        return true;
+    }
+    config.is_changed()
+}
 
 /// Lays every strip out again when the display edge padding changes, as a
 /// config reload can do: the viewport, and with it every maximized window,
@@ -2311,4 +2328,49 @@ pub(crate) fn anchored_origin(
         WidthAnchor::Center(_) => {}
     }
     origin
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::app::{App, Update};
+
+    #[test]
+    fn config_initialized_or_changed_waits_for_initializing_before_seeding() {
+        #[derive(Resource, Default)]
+        struct Runs(usize);
+        fn bump(mut runs: ResMut<Runs>) {
+            runs.0 += 1;
+        }
+
+        let mut app = App::new();
+        app.insert_resource(Config::default())
+            .insert_resource(Initializing)
+            .init_resource::<Runs>()
+            .add_systems(
+                Update,
+                (bump.run_if(config_initialized_or_changed),)
+                    .run_if(not(resource_exists::<Initializing>)),
+            );
+
+        // Multiple startup ticks while `Initializing` exists must not mark seeded.
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0, 0);
+
+        // First post-`Initializing` tick seeds the baseline.
+        app.world_mut().remove_resource::<Initializing>();
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0, 1);
+
+        // Subsequent idle ticks stay skipped.
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0, 1);
+
+        // First config change triggers relayout.
+        app.insert_resource(Config::default());
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0, 2);
+    }
 }

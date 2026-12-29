@@ -163,15 +163,19 @@ impl InnerConfig {
         }
 
         let virtual_keys = keymap_for_config_parsing();
-        Self::parse_config_with_virtual_keys(input, &virtual_keys)
+        Ok(Self::resolve_virtual_keys(config, &virtual_keys))
     }
 
+    #[cfg(test)]
     pub(super) fn parse_config_with_virtual_keys(
         input: &str,
         virtual_keys: &[(String, u8)],
     ) -> Result<InnerConfig> {
-        let mut config: InnerConfig = toml::from_str(input)?;
+        let config: InnerConfig = toml::from_str(input)?;
+        Ok(Self::resolve_virtual_keys(config, virtual_keys))
+    }
 
+    fn resolve_virtual_keys(mut config: InnerConfig, virtual_keys: &[(String, u8)]) -> InnerConfig {
         config.bindings.retain(|command, bindings| {
             let argv = command.split('_').collect::<Vec<_>>();
             if bindings.all().is_empty() {
@@ -211,7 +215,7 @@ impl InnerConfig {
             }
         }
 
-        Ok(config)
+        config
     }
 
     fn needs_virtual_keys(&self) -> bool {

@@ -5,7 +5,7 @@ use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::Add;
 use bevy::ecs::message::{Message, MessageReader, MessageWriter};
 use bevy::ecs::observer::On;
-use bevy::ecs::query::{Changed, Has, With, Without};
+use bevy::ecs::query::{Changed, Has, Or, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::SystemCondition as _;
@@ -320,7 +320,9 @@ impl Plugin for ScrollEventsPlugin {
         app.add_systems(
             PreUpdate,
             (
-                reset_paging_on_boundary_events.before(paging_gesture),
+                reset_paging_on_boundary_events
+                    .before(paging_gesture)
+                    .run_if(on_message::<Event>.or_eager(paging_boundary_active)),
                 paging_gesture
                     .after(super::systems::demux_input_events)
                     .run_if(mission_control_inactive)
@@ -346,7 +348,8 @@ impl Plugin for ScrollEventsPlugin {
                 .in_set(UpdateSet::Layout)
                 .after(crate::ecs::layout::ensure_visible_in_strip)
                 .after(crate::ecs::strip_cover::cover_swipes)
-                .before(crate::ecs::layout::position_layout_strips),
+                .before(crate::ecs::layout::position_layout_strips)
+                .run_if(strip_scrolling_or_repositioning),
         );
 
         app.add_systems(
@@ -394,12 +397,20 @@ fn is_paging_boundary_event(event: &Event) -> bool {
     )
 }
 
+fn paging_boundary_active(
+    mission_control: Option<Res<MissionControlActive>>,
+    state: Res<PageGestureState>,
+) -> bool {
+    mission_control.is_some_and(|active| active.0) || state.boundary_this_frame
+}
+
 /// Resets paging state in `PreUpdateSet::Demux` before `paging_gesture` or
 /// `command_move_focus` runs when a frame carries Mission Control, Space,
 /// display, or config-reload boundary events (or Mission Control is active),
 /// so pre-boundary steps never send focus requests to macOS on the transition frame.
-/// Runs unconditionally every frame so its `MessageReader<Event>` cursor never
-/// replays a previous frame's boundary event onto a later swipe.
+/// Runs on every frame with [`Event`]s (draining its cursor so no boundary event
+/// spills onto a later swipe) and while Mission Control or `boundary_this_frame`
+/// is active.
 fn reset_paging_on_boundary_events(
     mut events: MessageReader<Event>,
     mission_control: Option<Res<MissionControlActive>>,
@@ -414,8 +425,11 @@ fn reset_paging_on_boundary_events(
         saw_boundary |= is_paging_boundary_event(event);
     }
     let in_mission_control = mission_control.is_some_and(|active| active.0);
-    state.boundary_this_frame = saw_boundary || in_mission_control;
-    if saw_boundary || in_mission_control {
+    let boundary = saw_boundary || in_mission_control;
+    if state.boundary_this_frame != boundary {
+        state.boundary_this_frame = boundary;
+    }
+    if boundary {
         // Cancel only page-origin VerifyFocus checks (even if `state.in_flight`
         // already cleared on confirmation, TouchpadDown, or timeout) so a stale
         // page retry cannot fire after a boundary without cancelling a shortcut's
@@ -546,6 +560,21 @@ fn reset_paging_on_mission_control(
     if mission_control.0 {
         state.reset();
     }
+}
+
+type ActiveMotionStrips<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    (
+        With<LayoutStrip>,
+        Without<Window>,
+        Or<(With<Scrolling>, With<RepositionMarker>)>,
+    ),
+>;
+
+fn strip_scrolling_or_repositioning(strips: ActiveMotionStrips) -> bool {
+    !strips.is_empty()
 }
 
 /// Reconciles `Scrolling` and `RepositionMarker` on uncovered strips after
@@ -2488,5 +2517,116 @@ mod paging_tests {
         assert!(is_paging_boundary_event(&Event::SpaceCurrentChanged {
             space_id: 2,
         }));
+    }
+
+    #[test]
+    fn boundary_reset_stays_idle_without_events_and_clears_on_following_tick() {
+        use bevy::app::{App, PreUpdate};
+
+        #[derive(Resource, Default)]
+        struct StateChanges(usize);
+        fn count_changes(state: Res<PageGestureState>, mut changes: ResMut<StateChanges>) {
+            if state.is_changed() {
+                changes.0 += 1;
+            }
+        }
+
+        let mut app = App::new();
+        app.add_message::<Event>()
+            .init_resource::<PageGestureState>()
+            .init_resource::<StateChanges>()
+            .add_systems(
+                PreUpdate,
+                (
+                    reset_paging_on_boundary_events
+                        .run_if(on_message::<Event>.or_eager(paging_boundary_active)),
+                    count_changes,
+                )
+                    .chain(),
+            );
+
+        // First tick sees initial resource insertion; subsequent idle ticks must not mark it changed.
+        app.update();
+        let baseline = app.world().resource::<StateChanges>().0;
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<StateChanges>().0, baseline);
+
+        // A boundary event sets `boundary_this_frame`, and the next idle tick clears it.
+        app.world_mut().write_message(Event::SpaceChanged);
+        app.update();
+        assert!(
+            app.world()
+                .resource::<PageGestureState>()
+                .boundary_this_frame
+        );
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<PageGestureState>()
+                .boundary_this_frame
+        );
+
+        // Once cleared, further idle ticks stay quiet.
+        let after_clear = app.world().resource::<StateChanges>().0;
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<StateChanges>().0, after_clear);
+    }
+
+    #[test]
+    fn swipe_catching_earlier_reposition_removes_reposition_and_keeps_scrolling() {
+        use bevy::app::{App, Update};
+        use bevy::math::IVec2;
+
+        let mut app = App::new();
+        app.add_systems(
+            Update,
+            reconcile_scroll_and_reposition.run_if(strip_scrolling_or_repositioning),
+        );
+
+        let strip = app
+            .world_mut()
+            .spawn((
+                LayoutStrip::new(1, 0),
+                Position(IVec2::ZERO),
+                RepositionMarker(IVec2::new(-400, 0)),
+            ))
+            .id();
+        // Tick 1: keyboard animation is already in flight without `Scrolling`.
+        app.update();
+        assert!(app.world().get::<RepositionMarker>(strip).is_some());
+
+        // Tick 2: user starts swiping while the earlier reposition is still active.
+        app.world_mut().entity_mut(strip).insert(Scrolling {
+            velocity: 0.0,
+            position: 0.0,
+            is_user_swiping: true,
+            last_event: Duration::ZERO,
+            moved_at: Duration::ZERO,
+            input: ScrollInput::Gesture,
+            anchor: 0.0,
+            settle: None,
+            ease: None,
+            detent: None,
+            origin: 0.0,
+            landing_focus: None,
+            focus_at_start: None,
+            start: None,
+            fingers_down: true,
+            lifted_at: None,
+            caught: None,
+            slope: 1.0,
+            excess: None,
+        });
+        app.update();
+        assert!(
+            app.world().get::<Scrolling>(strip).is_some(),
+            "a swipe catching an older reposition must not be cancelled"
+        );
+        assert!(
+            app.world().get::<RepositionMarker>(strip).is_none(),
+            "the older reposition must be removed when a fresh swipe arrives"
+        );
     }
 }

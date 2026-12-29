@@ -64,6 +64,7 @@ pub mod pacing;
 pub mod params;
 pub mod refusal;
 pub mod restore;
+#[cfg(feature = "lua")]
 pub mod script_state;
 pub mod scroll;
 pub mod shared_edge;
@@ -350,7 +351,9 @@ fn register_update_systems(app: &mut bevy::app::App) {
                 .run_if(resource_exists::<state::StateFile>)
                 .run_if(not(resource_exists::<Initializing>))
                 .run_if(on_message::<AppExit>),
+            #[cfg(feature = "lua")]
             script_state::periodic_script_state_save.run_if(on_timer(Duration::from_mins(5))),
+            #[cfg(feature = "lua")]
             script_state::script_state_cleanup_on_exit.run_if(on_message::<AppExit>),
         )
             .in_set(UpdateSet::Housekeeping),
@@ -364,7 +367,8 @@ fn register_post_update_systems(app: &mut bevy::app::App) {
             systems::animate_entities,
             systems::animate_resize_entities,
             shared_edge::step_slides,
-            pacing::pace_rows.run_if(not(resource_exists::<Initializing>)),
+            pacing::pace_rows
+                .run_if(not(resource_exists::<Initializing>).and_then(pacing::pacing_needs_run)),
             systems::finish_repositions,
             systems::finish_resizes,
             systems::finish_resize_motions,
@@ -392,10 +396,12 @@ fn register_post_update_systems(app: &mut bevy::app::App) {
             )
                 .chain(),
             crate::menubar::update_menu_bar.run_if(
-                crate::menubar::menu_bar_dirty
-                    .or_eager(crate::menubar::menu_viewport_dirty)
-                    .or_eager(resource_changed::<Config>)
-                    .or_eager(resource_changed::<crate::menubar::MenuBarVisibility>),
+                crate::menubar::menu_bar_active.and_then(
+                    crate::menubar::menu_bar_dirty
+                        .or_eager(crate::menubar::menu_viewport_dirty)
+                        .or_eager(resource_changed::<Config>)
+                        .or_eager(resource_changed::<crate::menubar::MenuBarVisibility>),
+                ),
             ),
         )
             .in_set(PostUpdateSet::Ui),
@@ -1719,7 +1725,6 @@ fn install_platform_resources(
     sender: EventSender,
     receiver: Receiver<Event>,
 ) -> Result<(Config, objc2::MainThreadMarker, EventSender)> {
-    crate::menubar::load_menu_bar_preference(app);
     let menu_events = sender.clone();
     let slice_events = sender.clone();
     let cover_events = sender.clone();
@@ -1763,6 +1768,7 @@ fn install_persisted_state(app: &mut BevyApp) {
 
     // Overwrites the empty store `register_commands` put there, which is what
     // the mock harness keeps: only the real app reads the user's file.
+    #[cfg(feature = "lua")]
     app.insert_resource(script_state::ScriptStateStore::load());
     app.insert_resource(tile_overrides::TileOverrides::load());
 

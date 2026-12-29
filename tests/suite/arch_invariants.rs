@@ -1679,7 +1679,7 @@ fn production_allowlists() -> (InnerAllowlist, DeprecatedAllowlist, ConditionalA
                 "crates/paneru-engine/src/events.rs",
                 r#"not(feature="lua")"#,
             ),
-            (&["dead_code"][..], 2),
+            (&["dead_code"][..], 1),
         ),
         (
             (
@@ -1687,13 +1687,6 @@ fn production_allowlists() -> (InnerAllowlist, DeprecatedAllowlist, ConditionalA
                 r#"not(feature="lua")"#,
             ),
             (&["dead_code"][..], 3),
-        ),
-        (
-            (
-                "crates/paneru-engine/src/ecs/script_state.rs",
-                r#"not(feature="lua")"#,
-            ),
-            (&["dead_code"][..], 2),
         ),
     ]);
     (inner, deprecated, conditional)
