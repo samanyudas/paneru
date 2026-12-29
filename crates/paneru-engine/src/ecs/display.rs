@@ -762,7 +762,9 @@ impl Plugin for DisplayEventsPlugin {
                 (
                     display_change_handler,
                     reconcile_displays,
-                    super::shown_space::check_shown_spaces,
+                    super::shown_space::check_shown_spaces.run_if(
+                        |check: Res<super::shown_space::ShownSpaceCheck>| check.is_pending(),
+                    ),
                 )
                     .chain()
                     .in_set(super::PreUpdateSet::Dispatch),

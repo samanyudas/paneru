@@ -135,8 +135,10 @@ pub fn register_commands(app: &mut bevy::app::App) {
     query::register_query_commands(app);
     // Empty store so the mock harness and saveless runs still have one to
     // answer from; the real app overwrites it from disk.
+    #[cfg(feature = "lua")]
     app.init_resource::<crate::ecs::script_state::ScriptStateStore>();
     app.init_resource::<crate::ecs::tile_overrides::TileOverrides>();
+    #[cfg(feature = "lua")]
     app.add_systems(
         PreUpdate,
         crate::ecs::script_state::script_state_handler

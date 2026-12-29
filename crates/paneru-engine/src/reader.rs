@@ -108,6 +108,7 @@ impl CommandReader {
                     Event::WindowSetQuery { respond_to }
                 });
             }
+            #[cfg(feature = "lua")]
             Request::ScriptState(request) => {
                 answer(events, reply, "script state request", move |respond_to| {
                     Event::ScriptState {
@@ -115,6 +116,19 @@ impl CommandReader {
                         respond_to,
                     }
                 });
+            }
+            #[cfg(not(feature = "lua"))]
+            Request::ScriptState(_) => {
+                if let Some(reply) = reply {
+                    let response = wire::Response::Error(
+                        "the script state store is not available".to_string(),
+                    );
+                    if let Err(err) = reply.send(&response) {
+                        warn!("answering script state request: {err}");
+                    }
+                } else {
+                    warn!("script state request arrived without a reply channel");
+                }
             }
 
             Request::Subscribe => {

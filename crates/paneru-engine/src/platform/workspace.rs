@@ -60,6 +60,7 @@ define_class!(
             }
         }
 
+        #[cfg(feature = "lua")]
         #[unsafe(method(didActivateApplication:))]
         fn application_activated(&self, notification: &NSNotification) {
             if let Some(pid) = notification_pid(notification) {
@@ -67,6 +68,7 @@ define_class!(
             }
         }
 
+        #[cfg(feature = "lua")]
         #[unsafe(method(didDeactivateApplication:))]
         fn application_deactivated(&self, notification: &NSNotification) {
             if let Some(pid) = notification_pid(notification) {
@@ -85,7 +87,7 @@ define_class!(
         fn system_woke(&self, notification: &NSObject) {
             crate::manager::invalidate_screen_lock_cache();
             let msg = Event::SystemWoke {
-                msg: format!("WorkspaceObserver: {notification:?}"),
+                msg: notification_msg(notification),
             };
             _ = self.ivars().events.send(msg);
         }
@@ -124,7 +126,7 @@ define_class!(
         #[unsafe(method(didChangeMenuBarHiding:))]
         fn menubar_hidden(&self, notification: &NSObject) {
             let msg = Event::MenuBarHiddenChanged {
-                msg: format!("WorkspaceObserver: {notification:?}"),
+                msg: notification_msg(notification),
             };
             _ = self.ivars().events.send(msg);
         }
@@ -132,7 +134,7 @@ define_class!(
         #[unsafe(method(didRestartDock:))]
         fn dock_restarted(&self, notification: &NSObject) {
             let msg = Event::DockDidRestart {
-                msg: format!("WorkspaceObserver: {notification:?}"),
+                msg: notification_msg(notification),
             };
             _ = self.ivars().events.send(msg);
         }
@@ -147,7 +149,7 @@ define_class!(
         #[unsafe(method(didChangeDockPref:))]
         fn dock_pref_changed(&self, notification: &NSObject) {
             let msg = Event::DockDidChangePref {
-                msg: format!("WorkspaceObserver: {notification:?}"),
+                msg: notification_msg(notification),
             };
             _ = self.ivars().events.send(msg);
         }
@@ -245,10 +247,12 @@ impl WorkspaceObserver {
                     sel!(activeSpaceDidChange:),
                     "NSWorkspaceActiveSpaceDidChangeNotification",
                 ),
+                #[cfg(feature = "lua")]
                 (
                     sel!(didActivateApplication:),
                     "NSWorkspaceDidActivateApplicationNotification",
                 ),
+                #[cfg(feature = "lua")]
                 (
                     sel!(didDeactivateApplication:),
                     "NSWorkspaceDidDeactivateApplicationNotification",
@@ -308,6 +312,18 @@ impl WorkspaceObserver {
             ],
         );
     }
+}
+
+/// Formats a macOS notification for Lua subscribers. Without the `lua` feature,
+/// nothing reads the `msg` string, so avoid invoking Objective-C `-description`.
+#[cfg(feature = "lua")]
+fn notification_msg(notification: &NSObject) -> String {
+    format!("WorkspaceObserver: {notification:?}")
+}
+
+#[cfg(not(feature = "lua"))]
+fn notification_msg(_notification: &NSObject) -> String {
+    String::new()
 }
 
 impl Drop for WorkspaceObserver {

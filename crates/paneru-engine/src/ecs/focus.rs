@@ -478,7 +478,9 @@ impl Plugin for FocusEventsPlugin {
                     .in_set(super::PostUpdateSet::Bookkeeping)
                     .run_if(|history: Res<FocusHistory>| history.has_visit_batch_suppressed()),
                 mouse_follows_focus.in_set(super::PostUpdateSet::Ui),
-                sync_window_dimming.in_set(super::PostUpdateSet::Ui),
+                sync_window_dimming
+                    .in_set(super::PostUpdateSet::Ui)
+                    .run_if(window_dimming_needs_sync),
                 clear_pointer_follows_focus
                     .in_set(super::PostUpdateSet::Bookkeeping)
                     .after(mouse_follows_focus),
@@ -1261,7 +1263,7 @@ fn mouse_follows_focus(
 /// command that focused the window that already had focus, must not make a
 /// later click move the pointer.
 fn clear_pointer_follows_focus(
-    tagged: Query<Entity, With<PointerFollowsFocus>>,
+    tagged: Populated<Entity, With<PointerFollowsFocus>>,
     mut commands: Commands,
 ) {
     for entity in &tagged {
@@ -1569,6 +1571,43 @@ fn reconcile_tracked_dimming(
             updates.push((id, level));
         }
     }
+}
+
+#[derive(SystemParam)]
+struct DimmingSyncCheck<'w, 's> {
+    config: Res<'w, Config>,
+    theme: Option<Res<'w, SystemTheme>>,
+    state: Res<'w, WindowDimState>,
+    focused_added: Query<'w, 's, (), Added<FocusedMarker>>,
+    focused_removed: RemovedComponents<'w, 's, FocusedMarker>,
+    confirmed_focus: Option<Res<'w, ConfirmedTrackedFocus>>,
+    unconfirmed_fallback: Option<Res<'w, UnconfirmedFallbackFocus>>,
+    events: MessageReader<'w, 's, Event>,
+}
+
+fn window_dimming_needs_sync(mut check: DimmingSyncCheck) -> bool {
+    let focus_removed = check.focused_removed.read().count() > 0;
+    let has_events = check.events.read().count() > 0;
+    let dark = check.theme.as_deref().is_some_and(|theme| theme.is_dark);
+    let active = check
+        .config
+        .window_dim_ratio(dark)
+        .is_some_and(|ratio| ratio.is_finite() && ratio != 0.0);
+    if active
+        || !check.state.did_startup_reset
+        || !check.state.applied.is_empty()
+        || !check.state.extra_applied.is_empty()
+        || !check.state.fades.is_empty()
+    {
+        return true;
+    }
+    has_events
+        || !check.focused_added.is_empty()
+        || focus_removed
+        || check
+            .confirmed_focus
+            .is_some_and(|c| c.0 != check.state.last_confirmed_generation)
+        || check.unconfirmed_fallback.is_some_and(|f| f.0.is_some())
 }
 
 /// Reconciles per-window `WindowServer` brightness (`SLSSetWindowListBrightness`)
@@ -2029,7 +2068,8 @@ fn overlapping_stacks_need_ordering(
     strips: Query<(), (Changed<LayoutStrip>, With<ActiveWorkspaceMarker>)>,
     wait: Res<StackOrderWait>,
 ) -> bool {
-    !changes.read().is_empty() || !strips.is_empty() || wait.0.is_some()
+    let lost = changes.lost.read().count() > 0;
+    !changes.gained.is_empty() || lost || !strips.is_empty() || wait.0.is_some()
 }
 
 /// How long an overlapping stack waits for the window server to show the

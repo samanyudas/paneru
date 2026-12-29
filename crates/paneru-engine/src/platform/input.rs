@@ -102,6 +102,7 @@ const WINDOW_SCROLL_INTERVAL: Duration = Duration::from_millis(180);
 /// Keybinds registered by the Lua runtime as `(keycode, modifiers, handler_id)`,
 /// shared lock-free with the event tap. Checked before the config bindings so a
 /// scripted bind can override a TOML one.
+#[cfg(feature = "lua")]
 static LUA_KEYBINDS: LazyLock<ArcSwap<Vec<(u8, Modifiers, u32)>>> =
     LazyLock::new(|| ArcSwap::from_pointee(Vec::new()));
 
@@ -1270,12 +1271,15 @@ impl InputHandler {
                     return None;
                 }
                 // Lua-registered binds take precedence over the TOML config.
-                let lua_binds = LUA_KEYBINDS.load();
-                if let Some((_, _, id)) = lua_binds
-                    .iter()
-                    .find(|(c, m, _)| *c == keycode && m.matches(mask))
+                #[cfg(feature = "lua")]
                 {
-                    return Some(Command::Lua(*id));
+                    let lua_binds = LUA_KEYBINDS.load();
+                    if let Some((_, _, id)) = lua_binds
+                        .iter()
+                        .find(|(c, m, _)| *c == keycode && m.matches(mask))
+                    {
+                        return Some(Command::Lua(*id));
+                    }
                 }
                 self.config.find_keybind(keycode, mask)
             })

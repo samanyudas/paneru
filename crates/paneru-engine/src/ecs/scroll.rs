@@ -320,7 +320,9 @@ impl Plugin for ScrollEventsPlugin {
         app.add_systems(
             PreUpdate,
             (
-                reset_paging_on_boundary_events.before(paging_gesture),
+                reset_paging_on_boundary_events
+                    .before(paging_gesture)
+                    .run_if(on_message::<Event>.or_eager(paging_boundary_active)),
                 paging_gesture
                     .after(super::systems::demux_input_events)
                     .run_if(mission_control_inactive)
@@ -394,12 +396,20 @@ fn is_paging_boundary_event(event: &Event) -> bool {
     )
 }
 
+fn paging_boundary_active(
+    mission_control: Option<Res<MissionControlActive>>,
+    state: Res<PageGestureState>,
+) -> bool {
+    mission_control.is_some_and(|active| active.0) || state.boundary_this_frame
+}
+
 /// Resets paging state in `PreUpdateSet::Demux` before `paging_gesture` or
 /// `command_move_focus` runs when a frame carries Mission Control, Space,
 /// display, or config-reload boundary events (or Mission Control is active),
 /// so pre-boundary steps never send focus requests to macOS on the transition frame.
-/// Runs unconditionally every frame so its `MessageReader<Event>` cursor never
-/// replays a previous frame's boundary event onto a later swipe.
+/// Runs on every frame with [`Event`]s (draining its cursor so no boundary event
+/// spills onto a later swipe) and while Mission Control or `boundary_this_frame`
+/// is active.
 fn reset_paging_on_boundary_events(
     mut events: MessageReader<Event>,
     mission_control: Option<Res<MissionControlActive>>,
@@ -414,8 +424,11 @@ fn reset_paging_on_boundary_events(
         saw_boundary |= is_paging_boundary_event(event);
     }
     let in_mission_control = mission_control.is_some_and(|active| active.0);
-    state.boundary_this_frame = saw_boundary || in_mission_control;
-    if saw_boundary || in_mission_control {
+    let boundary = saw_boundary || in_mission_control;
+    if state.boundary_this_frame != boundary {
+        state.boundary_this_frame = boundary;
+    }
+    if boundary {
         // Cancel only page-origin VerifyFocus checks (even if `state.in_flight`
         // already cleared on confirmation, TouchpadDown, or timeout) so a stale
         // page retry cannot fire after a boundary without cancelling a shortcut's
@@ -558,7 +571,7 @@ fn reset_paging_on_mission_control(
 ///   fingers or abort the swipe on lift.
 #[expect(clippy::type_complexity, reason = "Bevy ECS query filter tuple")]
 fn reconcile_scroll_and_reposition(
-    strips: Query<
+    strips: Populated<
         (
             Entity,
             &Position,
@@ -2488,5 +2501,60 @@ mod paging_tests {
         assert!(is_paging_boundary_event(&Event::SpaceCurrentChanged {
             space_id: 2,
         }));
+    }
+
+    #[test]
+    fn boundary_reset_stays_idle_without_events_and_clears_on_following_tick() {
+        use bevy::app::{App, PreUpdate};
+
+        #[derive(Resource, Default)]
+        struct StateChanges(usize);
+        fn count_changes(state: Res<PageGestureState>, mut changes: ResMut<StateChanges>) {
+            if state.is_changed() {
+                changes.0 += 1;
+            }
+        }
+
+        let mut app = App::new();
+        app.add_message::<Event>()
+            .init_resource::<PageGestureState>()
+            .init_resource::<StateChanges>()
+            .add_systems(
+                PreUpdate,
+                (
+                    reset_paging_on_boundary_events
+                        .run_if(on_message::<Event>.or_eager(paging_boundary_active)),
+                    count_changes,
+                )
+                    .chain(),
+            );
+
+        // First tick sees initial resource insertion; subsequent idle ticks must not mark it changed.
+        app.update();
+        let baseline = app.world().resource::<StateChanges>().0;
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<StateChanges>().0, baseline);
+
+        // A boundary event sets `boundary_this_frame`, and the next idle tick clears it.
+        app.world_mut().write_message(Event::SpaceChanged);
+        app.update();
+        assert!(
+            app.world()
+                .resource::<PageGestureState>()
+                .boundary_this_frame
+        );
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<PageGestureState>()
+                .boundary_this_frame
+        );
+
+        // Once cleared, further idle ticks stay quiet.
+        let after_clear = app.world().resource::<StateChanges>().0;
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<StateChanges>().0, after_clear);
     }
 }

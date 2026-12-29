@@ -32,7 +32,7 @@ use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::RemovedComponents;
 use bevy::ecs::message::MessageReader;
-use bevy::ecs::query::{Added, Has};
+use bevy::ecs::query::{Added, Has, Or, With};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{Local, Query, Res, ResMut, SystemParam};
 use bevy::math::{IRect, IVec2};
@@ -324,9 +324,19 @@ struct Shown {
 pub struct SlideHolds {
     bounds: EntityHashMap<i32>,
     landed: EntityHashSet,
+    watching: bool,
 }
 
 impl SlideHolds {
+    fn is_empty(&self) -> bool {
+        self.bounds.is_empty() && self.landed.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.bounds.clear();
+        self.landed.clear();
+    }
+
     /// `next`, the step of the photo of `entity` from `at`, held where
     /// pacing stops it this frame.
     pub(crate) fn limit(&self, entity: Entity, at: IVec2, next: IVec2) -> IVec2 {
@@ -664,7 +674,30 @@ pub struct PaceRowsEnv<'w, 's> {
     time: Res<'w, Time>,
     config: Res<'w, Config>,
     tracked: Local<'s, EntityHashMap<Tracked>>,
-    watching: Local<'s, bool>,
+}
+
+type PacingMotionQuery<'w, 's> =
+    Query<'w, 's, (), Or<(With<RepositionMarker>, With<ResizeMarker>, With<Slide>)>>;
+
+/// Whether [`pace_rows`] has motion, cleanup, focus changes, or front-app
+/// switches to process this frame.
+pub fn pacing_needs_run(
+    motion: PacingMotionQuery,
+    slide_holds: Res<SlideHolds>,
+    focused: Query<(), Added<FocusedMarker>>,
+    mut unfocused: RemovedComponents<FocusedMarker>,
+    mut events: MessageReader<Event>,
+) -> bool {
+    let unfocused = unfocused.read().count() > 0;
+    let front_switched = events.read().fold(false, |seen, event| {
+        seen | matches!(event, Event::ApplicationFrontSwitched { .. })
+    });
+    !motion.is_empty()
+        || !slide_holds.is_empty()
+        || slide_holds.watching
+        || !focused.is_empty()
+        || unfocused
+        || front_switched
 }
 
 /// Holds each animating row window back so that it stays at least as far
@@ -677,7 +710,9 @@ pub fn pace_rows(
     mut slide_holds: ResMut<SlideHolds>,
     mut env: PaceRowsEnv,
 ) {
-    *slide_holds = SlideHolds::default();
+    if !slide_holds.is_empty() {
+        slide_holds.clear();
+    }
     forget_switched_apps(
         &mut env.tracked,
         env.focused.iter(),
@@ -696,13 +731,13 @@ pub fn pace_rows(
     };
     let rows = moving_rows(&strips, &windows);
     if rows.is_empty() {
-        if *env.watching {
+        if slide_holds.watching {
             shown_frames.stop();
             env.tracked.retain(|&entity, window| {
                 window.rest();
                 windows.contains(entity)
             });
-            *env.watching = false;
+            slide_holds.watching = false;
         }
         return;
     }
@@ -717,8 +752,13 @@ pub fn pace_rows(
     let Some(shown) = shown_frames.watch(&asked) else {
         return;
     };
-    *env.watching = true;
-    slide_holds.landed = landed(&rows, &windows, &shown);
+    if !slide_holds.watching {
+        slide_holds.watching = true;
+    }
+    let landed_now = landed(&rows, &windows, &shown);
+    if !landed_now.is_empty() {
+        slide_holds.landed = landed_now;
+    }
 
     let now = env.time.elapsed();
     let duration = ease::duration(&env.config);
@@ -1011,6 +1051,10 @@ fn forget_switched_apps(
     unfocused: impl Iterator<Item = Entity>,
     apps: &Query<&ChildOf>,
 ) {
+    if tracked.is_empty() {
+        for _ in unfocused {}
+        return;
+    }
     let app = |entity: &Entity| apps.get(*entity).ok().map(ChildOf::parent);
     let gained = focused
         .filter_map(|entity| app(&entity))
@@ -1102,29 +1146,34 @@ fn landed(rows: &[Vec<Vec<Entity>>], windows: &RowWindows, shown: &Shown) -> Ent
         .collect()
 }
 
+/// Whether `strip` has any window on its way somewhere, changing width, or
+/// landing under its photo.
+fn strip_is_moving(strip: &LayoutStrip, windows: &RowWindows) -> bool {
+    strip.columns().any(|column| {
+        column.window_iter().any(|entity| {
+            windows
+                .get(entity)
+                .is_ok_and(|(_, _, _, to, resize, _, _, slide, _)| {
+                    to.is_some()
+                        || resize.is_some()
+                        || slide.is_some_and(|(slide, _)| matches!(slide, Slide::Landing { .. }))
+                })
+        })
+    })
+}
+
 /// The windows of each strip that has a window on its way somewhere,
 /// changing width, or landing under its photo, column by column, left to
 /// right.
 fn moving_rows(strips: &Query<&LayoutStrip>, windows: &RowWindows) -> Vec<Vec<Vec<Entity>>> {
     strips
         .iter()
+        .filter(|strip| strip_is_moving(strip, windows))
         .map(|strip| {
             strip
                 .columns()
                 .map(|column| column.window_iter().collect::<Vec<_>>())
                 .collect::<Vec<_>>()
-        })
-        .filter(|row| {
-            row.iter().flatten().any(|&entity| {
-                windows
-                    .get(entity)
-                    .is_ok_and(|(_, _, _, to, resize, _, _, slide, _)| {
-                        to.is_some()
-                            || resize.is_some()
-                            || slide
-                                .is_some_and(|(slide, _)| matches!(slide, Slide::Landing { .. }))
-                    })
-            })
         })
         .collect()
 }
@@ -1399,5 +1448,52 @@ mod tests {
             target: 500,
         });
         assert_eq!(tracked.free(50, 500, 0.2), 50);
+    }
+
+    #[test]
+    fn pacing_needs_run_is_false_when_idle_and_wakes_on_motion_or_front_switch() {
+        use bevy::app::{App, PostUpdate};
+        use bevy::ecs::schedule::IntoScheduleConfigs;
+
+        #[derive(Resource, Default)]
+        struct Runs(usize);
+        fn bump(mut runs: ResMut<Runs>) {
+            runs.0 += 1;
+        }
+
+        let mut app = App::new();
+        app.add_message::<Event>()
+            .init_resource::<SlideHolds>()
+            .init_resource::<Runs>()
+            .add_systems(PostUpdate, bump.run_if(pacing_needs_run));
+
+        // Idle ticks never wake pacing.
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0, 0);
+
+        // Non-front-switch events do not wake pacing either.
+        app.world_mut()
+            .write_message(Event::WindowTitleChanged { window_id: 1 });
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0, 0);
+
+        // A front-app switch wakes pacing once, then returns to idle.
+        app.world_mut()
+            .write_message(Event::ApplicationFrontSwitched {
+                psn: ProcessSerialNumber { low: 1, high: 0 },
+            });
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0, 1);
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0, 1);
+
+        // A repositioning window wakes pacing while the marker is present.
+        let moving = app.world_mut().spawn(RepositionMarker(IVec2::ZERO)).id();
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0, 2);
+        app.world_mut().despawn(moving);
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0, 2);
     }
 }
