@@ -1,8 +1,21 @@
-//! Architecture invariants turning Paneru's `AGENTS.md` boundaries into deterministic checks.
+//! Architecture invariants turning Paneru's `AGENTS.md` boundaries into deterministic AST checks.
+//!
+//! `#[allow(...)]` and `std::thread::sleep` rules are enforced directly by Clippy
+//! (`[workspace.lints.clippy]` in `Cargo.toml` and `disallowed-methods` in `clippy.toml`).
+//! This file checks only the boundaries Clippy cannot express.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use syn::ext::IdentExt;
+use syn::punctuated::Punctuated;
+use syn::visit::{self, Visit};
+use syn::{
+    AttrStyle, Attribute, ExprMethodCall, ForeignItem, Ident, Item, ItemFn, ItemForeignMod,
+    ItemMod, ItemUse, Lit, Meta, Path as SynPath, Token, UseTree, Visibility,
+};
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -18,13 +31,106 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn strip_line_comment(line: &str) -> &str {
-    line.split("//").next().unwrap_or(line)
+fn parse_rust_file(path: &Path) -> syn::File {
+    let text = fs::read_to_string(path).expect("read Rust source file");
+    syn::parse_file(&text).unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()))
 }
 
-fn is_tests_rs_cfg_test_gated_in_owner(owner_text: &str) -> bool {
-    let prod = strip_cfg_test_items(owner_text);
-    !has_out_of_line_mod_tests(&prod) && has_out_of_line_mod_tests(owner_text)
+fn ident_name(ident: &Ident) -> String {
+    ident.unraw().to_string()
+}
+
+fn path_string(path: &SynPath) -> String {
+    path.segments
+        .iter()
+        .map(|seg| ident_name(&seg.ident))
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+fn has_cfg_test(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if path_string(attr.path()) != "cfg" {
+            return false;
+        }
+        let mut is_test = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if path_string(&meta.path) == "test" && meta.input.is_empty() {
+                is_test = true;
+            }
+            Ok(())
+        });
+        is_test
+    })
+}
+
+fn cfg_attr_nested_metas(list: &syn::MetaList) -> Option<Vec<Meta>> {
+    list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+        .ok()
+        .map(|args| args.into_iter().skip(1).collect())
+}
+
+fn attr_targets_tests_rs(attr: &Attribute) -> bool {
+    fn check_meta(meta: &Meta) -> bool {
+        match meta {
+            Meta::NameValue(nv) if path_string(&nv.path) == "path" => {
+                if let syn::Expr::Lit(expr_lit) = &nv.value
+                    && let Lit::Str(lit) = &expr_lit.lit
+                {
+                    let val = lit.value();
+                    return val == "tests.rs" || val.ends_with("/tests.rs");
+                }
+                false
+            }
+            Meta::List(list) if path_string(&list.path) == "cfg_attr" => {
+                cfg_attr_nested_metas(list).is_some_and(|nested| nested.iter().any(check_meta))
+            }
+            _ => false,
+        }
+    }
+    check_meta(&attr.meta)
+}
+
+struct TestsModGateChecker {
+    in_cfg_test: bool,
+    saw_gated: bool,
+    saw_ungated: bool,
+}
+
+impl<'ast> Visit<'ast> for TestsModGateChecker {
+    fn visit_item(&mut self, item: &'ast Item) {
+        let prev = self.in_cfg_test;
+        self.in_cfg_test = prev || has_cfg_test(item_attrs(item));
+        if let Item::Mod(ItemMod {
+            attrs,
+            ident,
+            content: None,
+            ..
+        }) = item
+        {
+            let points_to_tests =
+                ident_name(ident) == "tests" || attrs.iter().any(attr_targets_tests_rs);
+            if points_to_tests {
+                if self.in_cfg_test {
+                    self.saw_gated = true;
+                } else {
+                    self.saw_ungated = true;
+                }
+            }
+        }
+        visit::visit_item(self, item);
+        self.in_cfg_test = prev;
+    }
+}
+
+fn is_tests_rs_cfg_test_gated(owner: &syn::File) -> bool {
+    let mut checker = TestsModGateChecker {
+        in_cfg_test: false,
+        saw_gated: false,
+        saw_ungated: false,
+    };
+    checker.visit_file(owner);
+    checker.saw_gated && !checker.saw_ungated
 }
 
 fn resolve_tests_rs_owner(manifest_dir: &Path, rel: &str) -> Option<PathBuf> {
@@ -35,10 +141,7 @@ fn resolve_tests_rs_owner(manifest_dir: &Path, rel: &str) -> Option<PathBuf> {
         return Some(parent_file);
     }
     let mod_file = parent_dir.join("mod.rs");
-    if mod_file.exists() {
-        return Some(mod_file);
-    }
-    None
+    mod_file.exists().then_some(mod_file)
 }
 
 fn is_test_only_source(manifest_dir: &Path, rel: &str) -> bool {
@@ -49,1137 +152,367 @@ fn is_test_only_source(manifest_dir: &Path, rel: &str) -> bool {
     }
     if Path::new(rel).file_name().and_then(|name| name.to_str()) == Some("tests.rs") {
         return resolve_tests_rs_owner(manifest_dir, rel)
-            .and_then(|owner| fs::read_to_string(owner).ok())
-            .is_some_and(|owner_text| is_tests_rs_cfg_test_gated_in_owner(&owner_text));
+            .is_some_and(|owner| is_tests_rs_cfg_test_gated(&parse_rust_file(&owner)));
     }
     false
 }
 
-fn try_skip_char_literal(bytes: &[u8], idx: &mut usize) -> bool {
-    if bytes[*idx] != b'\'' {
-        return false;
-    }
-    if *idx + 2 < bytes.len() && bytes[*idx + 1] == b'\\' {
-        let mut cursor = *idx + 3;
-        let limit = (*idx + 12).min(bytes.len());
-        while cursor < limit && bytes[cursor] != b'\n' {
-            if bytes[cursor] == b'\'' {
-                *idx = cursor + 1;
-                return true;
+/// Visits only production AST nodes, skipping any item, field, variant, arm, or
+/// statement gated with `#[cfg(test)]`.
+trait ProdVisitor<'ast>: Sized {
+    fn check_use_tree(&mut self, _prefix: &[String], _tree: &'ast UseTree) {}
+    fn check_path(&mut self, _path: &'ast SynPath) {}
+    fn check_method_call(&mut self, _call: &'ast ExprMethodCall) {}
+    fn check_token_stream(&mut self, _tokens: &'ast TokenStream) {}
+    fn check_attrs(&mut self, _attrs: &'ast [Attribute]) {}
+}
+
+struct ProdWalk<'a, V>(&'a mut V);
+
+impl<'a, V: ProdVisitor<'a>> ProdWalk<'_, V> {
+    fn walk_use_tree(&mut self, prefix: &mut Vec<String>, tree: &'a UseTree) {
+        self.0.check_use_tree(prefix, tree);
+        match tree {
+            UseTree::Path(p) => {
+                prefix.push(ident_name(&p.ident));
+                self.walk_use_tree(prefix, &p.tree);
+                prefix.pop();
             }
-            cursor += 1;
-        }
-        return false;
-    }
-    if *idx + 2 < bytes.len()
-        && bytes[*idx + 1] != b'\''
-        && bytes[*idx + 1] != b'\n'
-        && let Ok(text) = std::str::from_utf8(&bytes[*idx + 1..])
-        && let Some(ch) = text.chars().next()
-    {
-        let end = *idx + 1 + ch.len_utf8();
-        if end < bytes.len() && bytes[end] == b'\'' {
-            *idx = end + 1;
-            return true;
-        }
-    }
-    false
-}
-
-fn skip_comment_or_literal(bytes: &[u8], idx: &mut usize, line: &mut usize) -> bool {
-    if bytes[*idx] == b'/' && *idx + 1 < bytes.len() && bytes[*idx + 1] == b'/' {
-        while *idx < bytes.len() && bytes[*idx] != b'\n' {
-            *idx += 1;
-        }
-        return true;
-    }
-    if bytes[*idx] == b'/' && *idx + 1 < bytes.len() && bytes[*idx + 1] == b'*' {
-        skip_block_comment(bytes, idx, line);
-        return true;
-    }
-    if matches!(bytes[*idx], b'b' | b'c') && *idx + 1 < bytes.len() {
-        if bytes[*idx + 1] == b'"' {
-            *idx += 1;
-            let _ = skip_quoted_string(bytes, idx, line);
-            return true;
-        }
-        if bytes[*idx + 1] == b'r' {
-            let mut probe = *idx + 1;
-            let mut probe_line = *line;
-            if try_skip_raw_string(bytes, &mut probe, &mut probe_line) {
-                *idx = probe;
-                *line = probe_line;
-                return true;
-            }
-        }
-    }
-    if bytes[*idx] == b'r' && try_skip_raw_string(bytes, idx, line) {
-        return true;
-    }
-    if try_skip_char_literal(bytes, idx) {
-        return true;
-    }
-    if bytes[*idx] == b'"' {
-        let _ = skip_quoted_string(bytes, idx, line);
-        return true;
-    }
-    false
-}
-
-fn skip_trivia(bytes: &[u8], idx: &mut usize, line: &mut usize) {
-    while *idx < bytes.len() {
-        if bytes[*idx] == b'\n' {
-            *line += 1;
-            *idx += 1;
-        } else if bytes[*idx].is_ascii_whitespace() {
-            *idx += 1;
-        } else if bytes[*idx] == b'/' && *idx + 1 < bytes.len() && bytes[*idx + 1] == b'/' {
-            while *idx < bytes.len() && bytes[*idx] != b'\n' {
-                *idx += 1;
-            }
-        } else if bytes[*idx] == b'/' && *idx + 1 < bytes.len() && bytes[*idx + 1] == b'*' {
-            skip_block_comment(bytes, idx, line);
-        } else {
-            break;
-        }
-    }
-}
-
-fn scan_balanced(
-    bytes: &[u8],
-    idx: &mut usize,
-    line: &mut usize,
-    open: u8,
-    close: u8,
-) -> Option<(usize, usize)> {
-    if *idx >= bytes.len() || bytes[*idx] != open {
-        return None;
-    }
-    *idx += 1;
-    let body_start = *idx;
-    let mut depth = 1usize;
-    while *idx < bytes.len() && depth > 0 {
-        if skip_comment_or_literal(bytes, idx, line) {
-            continue;
-        }
-        match bytes[*idx] {
-            b'\n' => *line += 1,
-            b if b == open => depth += 1,
-            b if b == close => depth -= 1,
-            _ => {}
-        }
-        *idx += 1;
-    }
-    if depth != 0 {
-        return None;
-    }
-    Some((body_start, *idx - 1))
-}
-
-fn is_ident_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_'
-}
-
-fn is_ident_continue(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-fn read_ident(bytes: &[u8], idx: &mut usize) -> Option<String> {
-    if *idx + 2 < bytes.len()
-        && bytes[*idx] == b'r'
-        && bytes[*idx + 1] == b'#'
-        && is_ident_start(bytes[*idx + 2])
-    {
-        let start = *idx + 2;
-        let mut end = start + 1;
-        while end < bytes.len() && is_ident_continue(bytes[end]) {
-            end += 1;
-        }
-        *idx = end;
-        return Some(String::from_utf8_lossy(&bytes[start..end]).into_owned());
-    }
-    if *idx >= bytes.len() || !is_ident_start(bytes[*idx]) {
-        return None;
-    }
-    let start = *idx;
-    let mut end = start + 1;
-    while end < bytes.len() && is_ident_continue(bytes[end]) {
-        end += 1;
-    }
-    *idx = end;
-    Some(String::from_utf8_lossy(&bytes[start..end]).into_owned())
-}
-
-fn read_path(bytes: &[u8], idx: &mut usize, line: &mut usize) -> Option<String> {
-    let mut path = String::new();
-    skip_trivia(bytes, idx, line);
-    if *idx + 1 < bytes.len() && bytes[*idx] == b':' && bytes[*idx + 1] == b':' {
-        path.push_str("::");
-        *idx += 2;
-        skip_trivia(bytes, idx, line);
-    }
-    let first = read_ident(bytes, idx)?;
-    path.push_str(&first);
-    loop {
-        let saved_idx = *idx;
-        let saved_line = *line;
-        skip_trivia(bytes, idx, line);
-        if *idx + 1 < bytes.len() && bytes[*idx] == b':' && bytes[*idx + 1] == b':' {
-            *idx += 2;
-            skip_trivia(bytes, idx, line);
-            if let Some(seg) = read_ident(bytes, idx) {
-                path.push_str("::");
-                path.push_str(&seg);
-                continue;
-            }
-        }
-        *idx = saved_idx;
-        *line = saved_line;
-        break;
-    }
-    Some(path)
-}
-
-fn normalize_code_fragment(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::new();
-    let mut idx = 0usize;
-    let mut line = 1usize;
-    while idx < bytes.len() {
-        skip_trivia(bytes, &mut idx, &mut line);
-        if idx >= bytes.len() {
-            break;
-        }
-        let before = idx;
-        if skip_comment_or_literal(bytes, &mut idx, &mut line) {
-            out.push_str(&text[before..idx]);
-            continue;
-        }
-        let ch = text[idx..].chars().next().expect("valid UTF-8");
-        out.push(ch);
-        idx += ch.len_utf8();
-    }
-    out
-}
-
-fn split_top_level_comma(text: &str) -> Vec<&str> {
-    let bytes = text.as_bytes();
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut idx = 0usize;
-    let mut line = 1usize;
-    let mut paren = 0usize;
-    let mut bracket = 0usize;
-    let mut brace = 0usize;
-
-    while idx < bytes.len() {
-        if skip_comment_or_literal(bytes, &mut idx, &mut line) {
-            continue;
-        }
-        match bytes[idx] {
-            b'\n' => line += 1,
-            b'(' => paren += 1,
-            b')' => paren = paren.saturating_sub(1),
-            b'[' => bracket += 1,
-            b']' => bracket = bracket.saturating_sub(1),
-            b'{' => brace += 1,
-            b'}' => brace = brace.saturating_sub(1),
-            b',' if paren == 0 && bracket == 0 && brace == 0 => {
-                parts.push(&text[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-        idx += 1;
-    }
-    parts.push(&text[start..]);
-    parts
-}
-
-fn extract_string_literal_value(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix('"')
-        && let Some(inner) = rest.strip_suffix('"')
-    {
-        return Some(decode_rust_string_escapes(inner, true));
-    }
-    if let Some(rest) = trimmed.strip_prefix('r') {
-        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
-        let after_hashes = &rest[hashes..];
-        let suffix = format!("\"{}", "#".repeat(hashes));
-        if let Some(inner) = after_hashes
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix(&suffix))
-        {
-            return Some(inner.to_owned());
-        }
-    }
-    None
-}
-
-fn meta_has_path_to_tests_rs(meta: &str) -> bool {
-    let bytes = meta.as_bytes();
-    let mut idx = 0usize;
-    let mut line = 1usize;
-    let Some(path) = read_path(bytes, &mut idx, &mut line) else {
-        return false;
-    };
-    skip_trivia(bytes, &mut idx, &mut line);
-    if path_matches_attr(&path, "path") && idx < bytes.len() && bytes[idx] == b'=' {
-        idx += 1;
-        skip_trivia(bytes, &mut idx, &mut line);
-        let value = normalize_code_fragment(&meta[idx..]);
-        if let Some(unquoted) = extract_string_literal_value(&value)
-            && (unquoted == "tests.rs" || unquoted.ends_with("/tests.rs"))
-        {
-            return true;
-        }
-    } else if path_matches_attr(&path, "cfg_attr")
-        && let Some((args_start, args_end)) = scan_balanced(bytes, &mut idx, &mut line, b'(', b')')
-    {
-        let parts = split_top_level_comma(&meta[args_start..args_end]);
-        if parts.len() >= 2
-            && parts[1..]
-                .iter()
-                .any(|nested| meta_has_path_to_tests_rs(nested))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Strips comments while preserving literals, then collapses whitespace for
-/// compact diagnostic strings without letting `//` comments swallow later lines.
-fn flatten_display_body(args: &str) -> String {
-    let bytes = args.as_bytes();
-    let mut stripped = String::with_capacity(args.len());
-    let mut idx = 0usize;
-    let mut line = 1usize;
-    while idx < bytes.len() {
-        if bytes[idx] == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
-            while idx < bytes.len() && bytes[idx] != b'\n' {
-                idx += 1;
-            }
-            stripped.push(' ');
-            continue;
-        }
-        if bytes[idx] == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'*' {
-            skip_block_comment(bytes, &mut idx, &mut line);
-            stripped.push(' ');
-            continue;
-        }
-        let before = idx;
-        if skip_comment_or_literal(bytes, &mut idx, &mut line) {
-            stripped.push_str(&args[before..idx]);
-            continue;
-        }
-        if bytes[idx] == b'\n' {
-            line += 1;
-        }
-        let ch = args[idx..].chars().next().expect("valid UTF-8");
-        stripped.push(ch);
-        idx += ch.len_utf8();
-    }
-    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Returns `true` if `text` contains an out-of-line `mod tests;` declaration
-/// (with any visibility modifier, whitespace, or comments) or a
-/// `#[path = "...tests.rs"]` attribute (including inside `cfg_attr(...)`).
-fn has_out_of_line_mod_tests(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut idx = 0usize;
-    let mut line = 1usize;
-    let mut prev2 = String::new();
-    let mut prev1 = String::new();
-
-    while idx < bytes.len() {
-        skip_trivia(bytes, &mut idx, &mut line);
-        if idx >= bytes.len() {
-            break;
-        }
-        if bytes[idx] == b'#' {
-            let mut probe = idx + 1;
-            let mut probe_line = line;
-            skip_trivia(bytes, &mut probe, &mut probe_line);
-            if probe < bytes.len() && bytes[probe] == b'!' {
-                probe += 1;
-                skip_trivia(bytes, &mut probe, &mut probe_line);
-            }
-            if probe < bytes.len()
-                && bytes[probe] == b'['
-                && let Some((meta_start, meta_end)) =
-                    scan_balanced(bytes, &mut probe, &mut probe_line, b'[', b']')
-            {
-                if meta_has_path_to_tests_rs(&text[meta_start..meta_end]) {
-                    return true;
+            UseTree::Group(g) => {
+                for item in &g.items {
+                    self.walk_use_tree(prefix, item);
                 }
-                idx = probe;
-                line = probe_line;
-                continue;
             }
+            UseTree::Name(_) | UseTree::Rename(_) | UseTree::Glob(_) => {}
         }
-        if skip_comment_or_literal(bytes, &mut idx, &mut line) {
-            prev2 = std::mem::take(&mut prev1);
-            prev1.clear();
-            continue;
-        }
-        if let Some(ident) = read_ident(bytes, &mut idx) {
-            prev2 = std::mem::replace(&mut prev1, ident);
-            continue;
-        }
-        let ch = text[idx..].chars().next().expect("valid UTF-8");
-        idx += ch.len_utf8();
-        if ch == ';' && prev2 == "mod" && prev1 == "tests" {
-            return true;
-        }
-        prev2 = std::mem::take(&mut prev1);
-        prev1.clear();
     }
-    false
 }
 
-/// Scans an outer attribute `#[...]` starting at `*idx`, returning its normalized
-/// inner text (comments and whitespace stripped outside literals) and advancing
-/// `*idx` past the closing `]`.
-fn try_parse_outer_attribute(bytes: &[u8], idx: &mut usize, line: &mut usize) -> Option<String> {
-    if *idx >= bytes.len() || bytes[*idx] != b'#' {
-        return None;
+fn item_attrs(item: &Item) -> &[Attribute] {
+    match item {
+        Item::Const(i) => &i.attrs,
+        Item::Enum(i) => &i.attrs,
+        Item::ExternCrate(i) => &i.attrs,
+        Item::Fn(i) => &i.attrs,
+        Item::ForeignMod(i) => &i.attrs,
+        Item::Impl(i) => &i.attrs,
+        Item::Macro(i) => &i.attrs,
+        Item::Mod(i) => &i.attrs,
+        Item::Static(i) => &i.attrs,
+        Item::Struct(i) => &i.attrs,
+        Item::Trait(i) => &i.attrs,
+        Item::TraitAlias(i) => &i.attrs,
+        Item::Type(i) => &i.attrs,
+        Item::Union(i) => &i.attrs,
+        Item::Use(i) => &i.attrs,
+        _ => &[],
     }
-    let mut probe = *idx + 1;
-    let mut probe_line = *line;
-    skip_trivia(bytes, &mut probe, &mut probe_line);
-    if probe >= bytes.len() || bytes[probe] != b'[' {
-        return None;
-    }
-    let (body_start, body_end) = scan_balanced(bytes, &mut probe, &mut probe_line, b'[', b']')?;
-    *idx = probe;
-    *line = probe_line;
-    let raw = String::from_utf8_lossy(&bytes[body_start..body_end]);
-    Some(normalize_code_fragment(&raw))
 }
 
-fn read_plain_keyword<'a>(bytes: &'a [u8], idx: &mut usize) -> Option<&'a str> {
-    if *idx >= bytes.len() || !is_ident_start(bytes[*idx]) {
-        return None;
+fn expr_attrs(expr: &syn::Expr) -> &[Attribute] {
+    match expr {
+        syn::Expr::Array(e) => &e.attrs,
+        syn::Expr::Assign(e) => &e.attrs,
+        syn::Expr::Async(e) => &e.attrs,
+        syn::Expr::Await(e) => &e.attrs,
+        syn::Expr::Binary(e) => &e.attrs,
+        syn::Expr::Block(e) => &e.attrs,
+        syn::Expr::Break(e) => &e.attrs,
+        syn::Expr::Call(e) => &e.attrs,
+        syn::Expr::Cast(e) => &e.attrs,
+        syn::Expr::Closure(e) => &e.attrs,
+        syn::Expr::Const(e) => &e.attrs,
+        syn::Expr::Continue(e) => &e.attrs,
+        syn::Expr::Field(e) => &e.attrs,
+        syn::Expr::ForLoop(e) => &e.attrs,
+        syn::Expr::Group(e) => &e.attrs,
+        syn::Expr::If(e) => &e.attrs,
+        syn::Expr::Index(e) => &e.attrs,
+        syn::Expr::Let(e) => &e.attrs,
+        syn::Expr::Lit(e) => &e.attrs,
+        syn::Expr::Loop(e) => &e.attrs,
+        syn::Expr::Macro(e) => &e.attrs,
+        syn::Expr::Match(e) => &e.attrs,
+        syn::Expr::MethodCall(e) => &e.attrs,
+        syn::Expr::Paren(e) => &e.attrs,
+        syn::Expr::Path(e) => &e.attrs,
+        syn::Expr::Range(e) => &e.attrs,
+        syn::Expr::RawAddr(e) => &e.attrs,
+        syn::Expr::Reference(e) => &e.attrs,
+        syn::Expr::Repeat(e) => &e.attrs,
+        syn::Expr::Return(e) => &e.attrs,
+        syn::Expr::Struct(e) => &e.attrs,
+        syn::Expr::Try(e) => &e.attrs,
+        syn::Expr::TryBlock(e) => &e.attrs,
+        syn::Expr::Tuple(e) => &e.attrs,
+        syn::Expr::Unary(e) => &e.attrs,
+        syn::Expr::Unsafe(e) => &e.attrs,
+        syn::Expr::While(e) => &e.attrs,
+        syn::Expr::Yield(e) => &e.attrs,
+        _ => &[],
     }
-    if *idx + 2 < bytes.len()
-        && bytes[*idx] == b'r'
-        && bytes[*idx + 1] == b'#'
-        && is_ident_start(bytes[*idx + 2])
-    {
-        return None;
-    }
-    let start = *idx;
-    let mut end = start + 1;
-    while end < bytes.len() && is_ident_continue(bytes[end]) {
-        end += 1;
-    }
-    *idx = end;
-    std::str::from_utf8(&bytes[start..end]).ok()
 }
 
-/// Returns `true` when the tokens starting at `start` introduce a Rust item
-/// (which may contain commas in generics or `where` clauses before its `;` or
-/// `{ ... }` body), and `false` for non-item targets such as enum variants,
-/// struct fields, match arms, statements, or expression arguments.
-fn starts_with_item_keyword(bytes: &[u8], start: usize) -> bool {
-    let mut pos = start;
-    let mut dummy_line = 1usize;
-    skip_trivia(bytes, &mut pos, &mut dummy_line);
-    let Some(mut kw) = read_plain_keyword(bytes, &mut pos) else {
-        return false;
-    };
-    if kw == "pub" {
-        skip_trivia(bytes, &mut pos, &mut dummy_line);
-        if pos < bytes.len() && bytes[pos] == b'(' {
-            let _ = scan_balanced(bytes, &mut pos, &mut dummy_line, b'(', b')');
-            skip_trivia(bytes, &mut pos, &mut dummy_line);
+impl<'ast, V: ProdVisitor<'ast>> Visit<'ast> for ProdWalk<'_, V> {
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        self.0.check_attrs(&file.attrs);
+        visit::visit_file(self, file);
+    }
+
+    fn visit_item(&mut self, item: &'ast Item) {
+        let attrs = item_attrs(item);
+        if has_cfg_test(attrs) {
+            return;
         }
-        let Some(next) = read_plain_keyword(bytes, &mut pos) else {
-            return false;
+        self.0.check_attrs(attrs);
+        visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        let attrs: &[Attribute] = match item {
+            syn::ImplItem::Const(i) => &i.attrs,
+            syn::ImplItem::Fn(i) => &i.attrs,
+            syn::ImplItem::Type(i) => &i.attrs,
+            syn::ImplItem::Macro(i) => &i.attrs,
+            _ => &[],
         };
-        kw = next;
+        if has_cfg_test(attrs) {
+            return;
+        }
+        self.0.check_attrs(attrs);
+        visit::visit_impl_item(self, item);
     }
-    while matches!(kw, "default" | "async" | "unsafe") {
-        skip_trivia(bytes, &mut pos, &mut dummy_line);
-        let Some(next) = read_plain_keyword(bytes, &mut pos) else {
-            return false;
+
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        let attrs: &[Attribute] = match item {
+            syn::TraitItem::Const(i) => &i.attrs,
+            syn::TraitItem::Fn(i) => &i.attrs,
+            syn::TraitItem::Type(i) => &i.attrs,
+            syn::TraitItem::Macro(i) => &i.attrs,
+            _ => &[],
         };
-        kw = next;
+        if has_cfg_test(attrs) {
+            return;
+        }
+        self.0.check_attrs(attrs);
+        visit::visit_trait_item(self, item);
     }
-    if kw == "extern" {
-        skip_trivia(bytes, &mut pos, &mut dummy_line);
-        if pos < bytes.len() && bytes[pos] == b'"' {
-            let _ = skip_quoted_string(bytes, &mut pos, &mut dummy_line);
-            skip_trivia(bytes, &mut pos, &mut dummy_line);
+
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        if has_cfg_test(&field.attrs) {
+            return;
         }
-        if pos < bytes.len() && bytes[pos] == b'{' {
-            return true;
+        self.0.check_attrs(&field.attrs);
+        visit::visit_field(self, field);
+    }
+
+    fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+        if has_cfg_test(&variant.attrs) {
+            return;
         }
-        let Some(next) = read_plain_keyword(bytes, &mut pos) else {
-            return false;
+        self.0.check_attrs(&variant.attrs);
+        visit::visit_variant(self, variant);
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if has_cfg_test(&arm.attrs) {
+            return;
+        }
+        self.0.check_attrs(&arm.attrs);
+        visit::visit_arm(self, arm);
+    }
+
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        let attrs: &[Attribute] = match stmt {
+            syn::Stmt::Local(l) => &l.attrs,
+            syn::Stmt::Macro(m) => &m.attrs,
+            syn::Stmt::Expr(_, _) | syn::Stmt::Item(_) => &[],
         };
-        if next == "crate" {
-            return true;
+        if has_cfg_test(attrs) {
+            return;
         }
-        kw = next;
+        self.0.check_attrs(attrs);
+        visit::visit_stmt(self, stmt);
     }
-    match kw {
-        "fn" => {
-            skip_trivia(bytes, &mut pos, &mut dummy_line);
-            pos < bytes.len() && bytes[pos] != b'('
-        }
-        "union" => {
-            skip_trivia(bytes, &mut pos, &mut dummy_line);
-            read_ident(bytes, &mut pos).is_some()
-        }
-        "struct" | "enum" | "trait" | "impl" | "mod" | "type" | "static" | "const" | "use"
-        | "macro_rules" => true,
-        _ => false,
-    }
-}
 
-/// If `*idx` points at the opening `<` of a balanced generic argument list
-/// (such as `HashMap<String, i32>` in a struct field), advances `*idx` past
-/// the matching `>` and returns `true`; otherwise leaves `*idx` unchanged
-/// (for comparison or shift operators like `a < b` or `1 << 3`).
-fn try_skip_balanced_angles(bytes: &[u8], idx: &mut usize, line: &mut usize) -> bool {
-    if *idx >= bytes.len() || bytes[*idx] != b'<' {
-        return false;
+    fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+        let attrs = expr_attrs(expr);
+        if has_cfg_test(attrs) {
+            return;
+        }
+        self.0.check_attrs(attrs);
+        visit::visit_expr(self, expr);
     }
-    if (*idx > 0 && bytes[*idx - 1] == b'<')
-        || (*idx + 1 < bytes.len() && matches!(bytes[*idx + 1], b'=' | b'<'))
-    {
-        return false;
-    }
-    let mut probe = *idx + 1;
-    let mut probe_line = *line;
-    let mut angle_depth = 1usize;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
 
-    while probe < bytes.len() && angle_depth > 0 {
-        if skip_comment_or_literal(bytes, &mut probe, &mut probe_line) {
-            continue;
-        }
-        match bytes[probe] {
-            b'\n' => {
-                probe_line += 1;
-                probe += 1;
-            }
-            b'(' => {
-                paren_depth += 1;
-                probe += 1;
-            }
-            b')' => {
-                if paren_depth == 0 {
-                    return false;
-                }
-                paren_depth -= 1;
-                probe += 1;
-            }
-            b'[' => {
-                bracket_depth += 1;
-                probe += 1;
-            }
-            b']' => {
-                if bracket_depth == 0 {
-                    return false;
-                }
-                bracket_depth -= 1;
-                probe += 1;
-            }
-            b';' | b'{' | b'}' | b'#' if paren_depth == 0 && bracket_depth == 0 => return false,
-            b'=' if paren_depth == 0
-                && bracket_depth == 0
-                && probe + 1 < bytes.len()
-                && bytes[probe + 1] == b'>' =>
-            {
-                return false;
-            }
-            b'-' if probe + 1 < bytes.len() && bytes[probe + 1] == b'>' => {
-                probe += 2;
-            }
-            b'<' if paren_depth == 0 && bracket_depth == 0 => {
-                angle_depth += 1;
-                probe += 1;
-            }
-            b'>' if paren_depth == 0 && bracket_depth == 0 => {
-                angle_depth -= 1;
-                probe += 1;
-            }
-            b if paren_depth == 0 && bracket_depth == 0 && is_ident_start(b) => {
-                if let Some(kw) = read_plain_keyword(bytes, &mut probe) {
-                    if matches!(
-                        kw,
-                        "if" | "else" | "let" | "match" | "return" | "for" | "while" | "loop"
-                    ) {
-                        return false;
-                    }
-                } else {
-                    probe += 1;
-                }
-            }
-            _ => probe += 1,
-        }
+    fn visit_item_use(&mut self, item_use: &'ast ItemUse) {
+        let mut prefix = Vec::new();
+        self.walk_use_tree(&mut prefix, &item_use.tree);
     }
-    if angle_depth == 0 {
-        *idx = probe;
-        *line = probe_line;
-        true
-    } else {
-        false
+
+    fn visit_path(&mut self, path: &'ast SynPath) {
+        self.0.check_path(path);
+        visit::visit_path(self, path);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast ExprMethodCall) {
+        self.0.check_method_call(call);
+        visit::visit_expr_method_call(self, call);
+    }
+
+    fn visit_token_stream(&mut self, tokens: &'ast TokenStream) {
+        self.0.check_token_stream(tokens);
     }
 }
 
-fn skip_item_after_attributes(bytes: &[u8], idx: &mut usize, line: &mut usize) {
-    let is_item = starts_with_item_keyword(bytes, *idx);
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    while *idx < bytes.len() {
-        if skip_comment_or_literal(bytes, idx, line) {
-            continue;
-        }
-        if !is_item
-            && paren_depth == 0
-            && bracket_depth == 0
-            && bytes[*idx] == b'<'
-            && try_skip_balanced_angles(bytes, idx, line)
-        {
-            continue;
-        }
-        match bytes[*idx] {
-            b'\n' => {
-                *line += 1;
-                *idx += 1;
-            }
-            b'(' => {
-                paren_depth += 1;
-                *idx += 1;
-            }
-            b')' => {
-                if paren_depth == 0 {
-                    return;
-                }
-                paren_depth -= 1;
-                *idx += 1;
-            }
-            b'[' => {
-                bracket_depth += 1;
-                *idx += 1;
-            }
-            b']' => {
-                if bracket_depth == 0 {
-                    return;
-                }
-                bracket_depth -= 1;
-                *idx += 1;
-            }
-            b'}' if paren_depth == 0 && bracket_depth == 0 => {
-                return;
-            }
-            b',' if !is_item && paren_depth == 0 && bracket_depth == 0 => {
-                *idx += 1;
-                return;
-            }
-            b';' if paren_depth == 0 && bracket_depth == 0 => {
-                *idx += 1;
-                return;
-            }
-            b'{' if paren_depth == 0 && bracket_depth == 0 => {
-                let mut brace_depth = 1usize;
-                *idx += 1;
-                while *idx < bytes.len() && brace_depth > 0 {
-                    if skip_comment_or_literal(bytes, idx, line) {
-                        continue;
-                    }
-                    match bytes[*idx] {
-                        b'\n' => *line += 1,
-                        b'{' => brace_depth += 1,
-                        b'}' => brace_depth -= 1,
-                        _ => {}
-                    }
-                    *idx += 1;
-                }
-                if !is_item {
-                    let mut after = *idx;
-                    let mut after_line = *line;
-                    skip_trivia(bytes, &mut after, &mut after_line);
-                    if after < bytes.len() && bytes[after] == b',' {
-                        *idx = after + 1;
-                        *line = after_line;
-                    }
-                }
-                return;
-            }
-            _ => *idx += 1,
-        }
-    }
+const ECS_FORBIDDEN: &[(&str, &str)] = &[
+    (
+        "objc2_app_kit",
+        "route AppKit calls through src/platform/ or src/overlay.rs",
+    ),
+    (
+        "objc2_foundation",
+        "route Foundation calls through src/platform/ or src/overlay.rs",
+    ),
+    (
+        "objc2_quartz_core",
+        "route CoreAnimation calls through src/overlay.rs or src/cover_screen.rs",
+    ),
+    (
+        "objc2_screen_capture_kit",
+        "route ScreenCaptureKit calls through src/slice_screen.rs or src/cover_screen.rs",
+    ),
+    (
+        "objc2::rc",
+        "route autoreleasepool through crate::platform::with_autoreleasepool",
+    ),
+    (
+        "accessibility_sys",
+        "route Accessibility FFI through crates/paneru-engine/src/manager/ wrappers",
+    ),
+    (
+        "ax_ffi",
+        "route Accessibility FFI through WindowApi/ApplicationApi in crates/paneru-engine/src/manager/",
+    ),
+    (
+        "skylight",
+        "route SkyLight FFI through crates/paneru-engine/src/manager/ wrappers",
+    ),
+    (
+        "AXUIElementCopyAttributeValue",
+        "route Accessibility IPC through crates/paneru-engine/src/manager/ax_ffi.rs",
+    ),
+];
+
+struct EcsBoundaryChecker<'a> {
+    rel: &'a str,
+    violations: &'a mut Vec<String>,
 }
 
-/// Returns a copy of `text` with every `#[cfg(test)]` item (including mid-file
-/// `#[cfg(test)] mod ... { ... }`, `#[cfg(test)] fn ... { ... }`, and stacked
-/// attributes before or after `#[cfg(test)]`) blanked to spaces while keeping
-/// newlines intact so line numbers match the original file.
-fn strip_cfg_test_items(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = bytes.to_vec();
-    let mut idx = 0usize;
-    let mut line = 1usize;
-    let mut attr_group_start: Option<usize> = None;
-
-    while idx < bytes.len() {
-        if bytes[idx] == b'\n' {
-            line += 1;
-            idx += 1;
-            continue;
-        }
-        if bytes[idx].is_ascii_whitespace() {
-            idx += 1;
-            continue;
-        }
-        if bytes[idx] == b'/' && idx + 1 < bytes.len() && matches!(bytes[idx + 1], b'/' | b'*') {
-            skip_comment_or_literal(bytes, &mut idx, &mut line);
-            continue;
-        }
-        if bytes[idx] == b'#' {
-            let group_start = *attr_group_start.get_or_insert(idx);
-            if let Some(attr) = try_parse_outer_attribute(bytes, &mut idx, &mut line) {
-                if attr == "cfg(test)" {
-                    loop {
-                        skip_trivia(bytes, &mut idx, &mut line);
-                        if try_parse_outer_attribute(bytes, &mut idx, &mut line).is_none() {
-                            break;
-                        }
-                    }
-                    skip_item_after_attributes(bytes, &mut idx, &mut line);
-                    for byte in &mut out[group_start..idx] {
-                        if *byte != b'\n' {
-                            *byte = b' ';
-                        }
-                    }
-                    attr_group_start = None;
-                }
-                continue;
-            }
-        }
-        attr_group_start = None;
-        if skip_comment_or_literal(bytes, &mut idx, &mut line) {
-            continue;
-        }
-        idx += 1;
-    }
-
-    String::from_utf8(out).expect("stripped Rust source remains valid UTF-8")
-}
-
-fn skip_block_comment(bytes: &[u8], idx: &mut usize, line: &mut usize) {
-    *idx += 2;
-    let mut depth = 1usize;
-    while *idx < bytes.len() && depth > 0 {
-        if bytes[*idx] == b'\n' {
-            *line += 1;
-            *idx += 1;
-        } else if bytes[*idx] == b'/' && *idx + 1 < bytes.len() && bytes[*idx + 1] == b'*' {
-            depth += 1;
-            *idx += 2;
-        } else if bytes[*idx] == b'*' && *idx + 1 < bytes.len() && bytes[*idx + 1] == b'/' {
-            depth -= 1;
-            *idx += 2;
-        } else {
-            *idx += 1;
-        }
-    }
-}
-
-fn try_skip_raw_string(bytes: &[u8], idx: &mut usize, line: &mut usize) -> bool {
-    let mut cursor = *idx + 1;
-    let mut hashes = 0usize;
-    while cursor < bytes.len() && bytes[cursor] == b'#' {
-        hashes += 1;
-        cursor += 1;
-    }
-    if cursor >= bytes.len() || bytes[cursor] != b'"' {
-        return false;
-    }
-    *idx = cursor + 1;
-    while *idx < bytes.len() {
-        if bytes[*idx] == b'\n' {
-            *line += 1;
-            *idx += 1;
-            continue;
-        }
-        if bytes[*idx] == b'"' {
-            let mut end = *idx + 1;
-            let mut matched = 0usize;
-            while matched < hashes && end < bytes.len() && bytes[end] == b'#' {
-                matched += 1;
-                end += 1;
-            }
-            if matched == hashes {
-                *idx = end;
-                return true;
-            }
-        }
-        *idx += 1;
-    }
-    true
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AllowKind {
-    Outer,
-    Inner,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LintAttr {
-    line: usize,
-    kind: AllowKind,
-    body: String,
-    lints: Vec<String>,
-    cfg_condition: Option<String>,
-}
-
-fn path_matches_attr(path: &str, name: &str) -> bool {
-    path == name || path.ends_with(&format!("::{name}"))
-}
-
-fn collect_lint_attrs_from_meta(
-    meta: &str,
-    start_line: usize,
-    kind: AllowKind,
-    target_attr: &str,
-    cfg_condition: Option<&str>,
-    out: &mut Vec<LintAttr>,
-) {
-    let bytes = meta.as_bytes();
-    let mut idx = 0usize;
-    let mut line = start_line;
-    let Some(path) = read_path(bytes, &mut idx, &mut line) else {
-        return;
-    };
-    skip_trivia(bytes, &mut idx, &mut line);
-    let Some((args_start, args_end)) = scan_balanced(bytes, &mut idx, &mut line, b'(', b')') else {
-        return;
-    };
-    let args = &meta[args_start..args_end];
-    if path_matches_attr(&path, target_attr) {
-        // Extract lints from raw args (preserving newlines for `//` comments)
-        // and strip comments before flattening the diagnostic body.
-        let lints = extract_lint_names(args);
-        let body = flatten_display_body(args);
-        out.push(LintAttr {
-            line: start_line,
-            kind,
-            body,
-            lints,
-            cfg_condition: cfg_condition.map(str::to_owned),
-        });
-    } else if path_matches_attr(&path, "cfg_attr") {
-        let parts = split_top_level_comma(args);
-        if parts.len() >= 2 {
-            let pred = normalize_code_fragment(parts[0]);
-            let combined = match cfg_condition {
-                Some(outer) => format!("{outer} && {pred}"),
-                None => pred,
-            };
-            for nested in &parts[1..] {
-                if !nested.trim().is_empty() {
-                    collect_lint_attrs_from_meta(
-                        nested,
-                        start_line,
-                        kind,
-                        target_attr,
-                        Some(&combined),
-                        out,
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// Collects every `#[<attr_name>(...)]` and `#![<attr_name>(...)]` attribute
-/// span (including whitespace/comments between attribute tokens, multi-line
-/// attributes, and nested `cfg_attr(...)` wrappers).
-fn find_lint_attributes(text: &str, attr_name: &str) -> Vec<LintAttr> {
-    let mut results = Vec::new();
-    let bytes = text.as_bytes();
-    let mut idx = 0usize;
-    let mut line = 1usize;
-
-    while idx < bytes.len() {
-        if bytes[idx] == b'\n' {
-            line += 1;
-            idx += 1;
-            continue;
-        }
-        if skip_comment_or_literal(bytes, &mut idx, &mut line) {
-            continue;
-        }
-        if bytes[idx] == b'#' {
-            let start_line = line;
-            let mut probe = idx + 1;
-            let mut probe_line = line;
-            skip_trivia(bytes, &mut probe, &mut probe_line);
-            let kind = if probe < bytes.len() && bytes[probe] == b'!' {
-                probe += 1;
-                skip_trivia(bytes, &mut probe, &mut probe_line);
-                AllowKind::Inner
+impl EcsBoundaryChecker<'_> {
+    fn check_segments(&mut self, segments: &[String]) {
+        let joined = segments.join("::");
+        for &(token, guidance) in ECS_FORBIDDEN {
+            let matched = if token.contains("::") {
+                joined.contains(token)
             } else {
-                AllowKind::Outer
+                segments.iter().any(|seg| seg == token)
             };
-            if probe < bytes.len()
-                && bytes[probe] == b'['
-                && let Some((meta_start, meta_end)) =
-                    scan_balanced(bytes, &mut probe, &mut probe_line, b'[', b']')
-            {
-                collect_lint_attrs_from_meta(
-                    &text[meta_start..meta_end],
-                    start_line,
-                    kind,
-                    attr_name,
-                    None,
-                    &mut results,
-                );
-                idx = probe;
-                line = probe_line;
-                continue;
+            if matched {
+                self.violations.push(format!(
+                    "{}: forbidden `{token}` in src/ecs ({guidance})",
+                    self.rel
+                ));
             }
         }
-        idx += 1;
     }
-    results
-}
 
-/// Collects every `#[allow(...)]` and `#![allow(...)]` attribute span (including
-/// `cfg_attr`-wrapped and comment/whitespace-separated forms).
-fn find_allow_attributes(text: &str) -> Vec<LintAttr> {
-    find_lint_attributes(text, "allow")
-}
-
-/// Extracts normalized individual lint names from an `allow(...)` or
-/// `expect(...)` body, stripping comments, whitespace inside paths, and
-/// `reason = "..."` key-value arguments.
-fn extract_lint_names(body: &str) -> Vec<String> {
-    let mut lints = Vec::new();
-    for part in split_top_level_comma(body) {
-        let norm = normalize_code_fragment(part);
-        if norm.is_empty() || norm.contains('=') {
-            continue;
-        }
-        lints.push(norm);
-    }
-    lints
-}
-
-/// Validates production `#[allow(...)]` / `#![allow(...)]` attributes (including
-/// `cfg_attr`-wrapped allows) in a single source file after stripping
-/// `#[cfg(test)]` items. Returns `(violations, deprecated_count, conditional_counts)`.
-fn check_production_allows(
-    rel: &str,
-    text: &str,
-    inner_allowlist: &BTreeMap<&str, &[&str]>,
-    deprecated_allowlist: &BTreeMap<&str, usize>,
-    conditional_allowlist: &BTreeMap<(&str, &str), (&[&str], usize)>,
-) -> (Vec<String>, usize, BTreeMap<String, usize>) {
-    let prod = strip_cfg_test_items(text);
-    let mut violations = Vec::new();
-    let mut deprecated_count = 0usize;
-    let mut conditional_counts: BTreeMap<String, usize> = BTreeMap::new();
-
-    for attr in find_allow_attributes(&prod) {
-        let lints = &attr.lints;
-        match attr.kind {
-            AllowKind::Inner => {
-                let allowed = attr.cfg_condition.is_none()
-                    && !lints.is_empty()
-                    && inner_allowlist.get(rel).is_some_and(|allowed_lints| {
-                        lints
-                            .iter()
-                            .all(|lint| allowed_lints.contains(&lint.as_str()))
-                    });
-                if !allowed {
-                    let cond_note = attr
-                        .cfg_condition
-                        .as_deref()
-                        .map_or(String::new(), |c| format!(" under cfg_attr({c})"));
-                    violations.push(format!(
-                        "{rel}:{}: disallowed production inner `#![allow({})]`{cond_note}",
-                        attr.line, attr.body
-                    ));
+    fn check_tokens(&mut self, stream: TokenStream) {
+        let mut prev_ident = String::new();
+        let mut saw_colons = 0u8;
+        for tree in stream {
+            match tree {
+                TokenTree::Group(g) => {
+                    prev_ident.clear();
+                    saw_colons = 0;
+                    self.check_tokens(g.stream());
+                }
+                TokenTree::Ident(id) => {
+                    let s = ident_name(&id);
+                    if saw_colons == 2 && prev_ident == "objc2" && s == "rc" {
+                        self.check_segments(&[prev_ident.clone(), s.clone()]);
+                    } else {
+                        self.check_segments(std::slice::from_ref(&s));
+                    }
+                    prev_ident = s;
+                    saw_colons = 0;
+                }
+                TokenTree::Punct(p) if p.as_char() == ':' => {
+                    saw_colons = saw_colons.saturating_add(1);
+                }
+                TokenTree::Punct(_) | TokenTree::Literal(_) => {
+                    prev_ident.clear();
+                    saw_colons = 0;
                 }
             }
-            AllowKind::Outer => match attr.cfg_condition.as_deref() {
-                None => {
-                    let is_allowed_deprecated = deprecated_allowlist.contains_key(rel)
-                        && !lints.is_empty()
-                        && lints.iter().all(|lint| lint == "deprecated");
-                    if is_allowed_deprecated {
-                        deprecated_count += 1;
-                    } else {
-                        violations.push(format!(
-                            "{rel}:{}: disallowed production `#[allow({})]` (only allowlisted macOS SDK `#[allow(deprecated)]` sites are permitted)",
-                            attr.line, attr.body
-                        ));
-                    }
-                }
-                Some(cond) => {
-                    let is_allowed_conditional = conditional_allowlist
-                        .get(&(rel, cond))
-                        .is_some_and(|(allowed_lints, _)| {
-                            !lints.is_empty()
-                                && lints
-                                    .iter()
-                                    .all(|lint| allowed_lints.contains(&lint.as_str()))
-                        });
-                    if is_allowed_conditional {
-                        *conditional_counts.entry(cond.to_owned()).or_insert(0) += 1;
-                    } else {
-                        violations.push(format!(
-                            "{rel}:{}: disallowed production `#[cfg_attr({cond}, allow({}))]`",
-                            attr.line, attr.body
-                        ));
-                    }
-                }
-            },
         }
     }
-    (violations, deprecated_count, conditional_counts)
 }
 
-#[test]
-fn find_allow_attributes_handles_inner_outer_multiline_comments_and_strings() {
-    let sample = r##"
-#![allow(clippy::too_many_arguments)]
-// #[allow(clippy::ignored_comment)]
-// #![allow(clippy::ignored_inner_comment)]
-/* #[allow(clippy::ignored_block)] #![allow(clippy::ignored_inner_block)] */
-const EXAMPLE: &str = "#[allow(clippy::ignored_string)] #![allow(clippy::ignored_inner_string)]";
-const QUOTE: char = '"';
-#![allow(
-    clippy::needless_pass_by_value,
-    reason = "inner multiline",
-)]
-#[allow(clippy::single_line)]
-fn a() {}
-#[allow(
-    clippy::multi_line,
-    reason = "still disallowed",
-)]
-fn b() {}
-"##;
-    let found = find_allow_attributes(sample);
-    assert_eq!(
-        found,
-        vec![
-            LintAttr {
-                line: 2,
-                kind: AllowKind::Inner,
-                body: "clippy::too_many_arguments".to_owned(),
-                lints: vec!["clippy::too_many_arguments".to_owned()],
-                cfg_condition: None,
-            },
-            LintAttr {
-                line: 8,
-                kind: AllowKind::Inner,
-                body: "clippy::needless_pass_by_value, reason = \"inner multiline\",".to_owned(),
-                lints: vec!["clippy::needless_pass_by_value".to_owned()],
-                cfg_condition: None,
-            },
-            LintAttr {
-                line: 12,
-                kind: AllowKind::Outer,
-                body: "clippy::single_line".to_owned(),
-                lints: vec!["clippy::single_line".to_owned()],
-                cfg_condition: None,
-            },
-            LintAttr {
-                line: 14,
-                kind: AllowKind::Outer,
-                body: "clippy::multi_line, reason = \"still disallowed\",".to_owned(),
-                lints: vec!["clippy::multi_line".to_owned()],
-                cfg_condition: None,
-            },
-        ]
-    );
+impl ProdVisitor<'_> for EcsBoundaryChecker<'_> {
+    fn check_use_tree(&mut self, prefix: &[String], tree: &UseTree) {
+        let leaf = match tree {
+            UseTree::Name(n) => Some(ident_name(&n.ident)),
+            UseTree::Rename(r) => Some(ident_name(&r.ident)),
+            UseTree::Path(p) => Some(ident_name(&p.ident)),
+            UseTree::Glob(_) | UseTree::Group(_) => None,
+        };
+        if let Some(leaf) = leaf {
+            let mut full = prefix.to_vec();
+            full.push(leaf);
+            self.check_segments(&full);
+        }
+    }
+
+    fn check_path(&mut self, path: &SynPath) {
+        let segs: Vec<String> = path.segments.iter().map(|s| ident_name(&s.ident)).collect();
+        self.check_segments(&segs);
+    }
+
+    fn check_token_stream(&mut self, tokens: &TokenStream) {
+        self.check_tokens(tokens.clone());
+    }
 }
 
 #[test]
 fn ecs_modules_do_not_call_appkit_foundation_or_raw_ax_directly() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let ecs_dir = manifest_dir.join("crates/paneru-engine/src/ecs");
     let mut files = Vec::new();
-    collect_rs_files(&ecs_dir, &mut files);
+    collect_rs_files(
+        &manifest_dir.join("crates/paneru-engine/src/ecs"),
+        &mut files,
+    );
     files.sort();
     assert!(
         !files.is_empty(),
         "expected Rust sources under crates/paneru-engine/src/ecs"
     );
 
-    let forbidden = [
-        (
-            "objc2_app_kit",
-            "route AppKit calls through src/platform/ or src/overlay.rs",
-        ),
-        (
-            "objc2_foundation",
-            "route Foundation calls through src/platform/ or src/overlay.rs",
-        ),
-        (
-            "objc2_quartz_core",
-            "route CoreAnimation calls through src/overlay.rs or src/cover_screen.rs",
-        ),
-        (
-            "objc2_screen_capture_kit",
-            "route ScreenCaptureKit calls through src/slice_screen.rs or src/cover_screen.rs",
-        ),
-        (
-            "objc2::rc",
-            "route autoreleasepool through crate::platform::with_autoreleasepool",
-        ),
-        (
-            "accessibility_sys",
-            "route Accessibility FFI through crates/paneru-engine/src/manager/ wrappers",
-        ),
-        (
-            "ax_ffi",
-            "route Accessibility FFI through WindowApi/ApplicationApi in crates/paneru-engine/src/manager/",
-        ),
-        (
-            "skylight",
-            "route SkyLight FFI through crates/paneru-engine/src/manager/ wrappers",
-        ),
-        (
-            "AXUIElementCopyAttributeValue",
-            "route Accessibility IPC through crates/paneru-engine/src/manager/ax_ffi.rs",
-        ),
-    ];
-
     let mut violations = Vec::new();
     for path in files {
-        let rel = path.strip_prefix(manifest_dir).unwrap_or(&path);
-        let rel_str = rel.to_string_lossy();
-        if is_test_only_source(manifest_dir, &rel_str) {
+        let rel = path
+            .strip_prefix(manifest_dir)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        if is_test_only_source(manifest_dir, &rel) {
             continue;
         }
-        let text = fs::read_to_string(&path).expect("read ecs source file");
-        let prod = strip_cfg_test_items(&text);
-        for (index, line) in prod.lines().enumerate() {
-            let code = strip_line_comment(line);
-            for (token, guidance) in forbidden {
-                if code.contains(token) {
-                    violations.push(format!(
-                        "{}:{}: forbidden `{token}` in src/ecs ({guidance})",
-                        rel.display(),
-                        index + 1
-                    ));
-                }
-            }
-        }
+        let ast = parse_rust_file(&path);
+        let mut checker = EcsBoundaryChecker {
+            rel: &rel,
+            violations: &mut violations,
+        };
+        ProdWalk(&mut checker).visit_file(&ast);
     }
 
     assert!(
@@ -1189,12 +522,62 @@ fn ecs_modules_do_not_call_appkit_foundation_or_raw_ax_directly() {
     );
 }
 
+struct AxMethodCounter(usize);
+
+impl AxMethodCounter {
+    fn is_tracked(name: &str) -> bool {
+        matches!(name, "window_list" | "focused_window" | "ax_window_ids")
+    }
+
+    fn has_call_suffix(rest: &[TokenTree]) -> bool {
+        match rest {
+            [TokenTree::Group(g), ..] => g.delimiter() == Delimiter::Parenthesis,
+            [TokenTree::Punct(p1), TokenTree::Punct(p2), ..] => {
+                p1.as_char() == ':' && p2.as_char() == ':'
+            }
+            _ => false,
+        }
+    }
+
+    fn scan_tokens(&mut self, stream: TokenStream) {
+        let trees: Vec<TokenTree> = stream.into_iter().collect();
+        for (i, tree) in trees.iter().enumerate() {
+            match tree {
+                TokenTree::Group(g) => self.scan_tokens(g.stream()),
+                TokenTree::Punct(p) if p.as_char() == '.' => {
+                    if let Some(TokenTree::Ident(id)) = trees.get(i + 1)
+                        && Self::is_tracked(&ident_name(id))
+                        && Self::has_call_suffix(&trees[i + 2..])
+                    {
+                        self.0 += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl ProdVisitor<'_> for AxMethodCounter {
+    fn check_method_call(&mut self, call: &ExprMethodCall) {
+        if Self::is_tracked(&ident_name(&call.method)) {
+            self.0 += 1;
+        }
+    }
+
+    fn check_token_stream(&mut self, tokens: &TokenStream) {
+        self.scan_tokens(tokens.clone());
+    }
+}
+
 #[test]
 fn ecs_ax_ipc_call_sites_stay_allowlisted() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let ecs_dir = manifest_dir.join("crates/paneru-engine/src/ecs");
     let mut files = Vec::new();
-    collect_rs_files(&ecs_dir, &mut files);
+    collect_rs_files(
+        &manifest_dir.join("crates/paneru-engine/src/ecs"),
+        &mut files,
+    );
     files.sort();
 
     // Synchronous AX IPC calls on the main thread can stall CGEventTap. Keep every
@@ -1205,11 +588,9 @@ fn ecs_ax_ipc_call_sites_stay_allowlisted() {
         ("crates/paneru-engine/src/ecs/systems/native_tabs.rs", 4),
         ("crates/paneru-engine/src/ecs/triggers.rs", 1),
     ]);
-    let ax_methods = [".window_list(", ".focused_window(", ".ax_window_ids("];
 
     let mut actual_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut unexpected = Vec::new();
-
     for path in files {
         let rel = path
             .strip_prefix(manifest_dir)
@@ -1219,25 +600,17 @@ fn ecs_ax_ipc_call_sites_stay_allowlisted() {
         if is_test_only_source(manifest_dir, &rel) {
             continue;
         }
-        let text = fs::read_to_string(&path).expect("read ecs source file");
-        let prod = strip_cfg_test_items(&text);
-        let mut count = 0usize;
-        for (index, line) in prod.lines().enumerate() {
-            let code = strip_line_comment(line);
-            for method in ax_methods {
-                if code.contains(method) {
-                    count += 1;
-                    if !expected_counts.contains_key(rel.as_str()) {
-                        unexpected.push(format!(
-                            "{rel}:{}: unallowlisted synchronous AX call `{method}` in src/ecs; narrow via WindowServer metadata or audit and update arch_invariants.rs",
-                            index + 1
-                        ));
-                    }
-                }
+        let ast = parse_rust_file(&path);
+        let mut counter = AxMethodCounter(0);
+        ProdWalk(&mut counter).visit_file(&ast);
+        if counter.0 > 0 {
+            if !expected_counts.contains_key(rel.as_str()) {
+                unexpected.push(format!(
+                    "{rel}: {} unallowlisted synchronous AX call(s) in src/ecs; narrow via WindowServer metadata or audit and update arch_invariants.rs",
+                    counter.0
+                ));
             }
-        }
-        if count > 0 {
-            actual_counts.insert(rel, count);
+            actual_counts.insert(rel, counter.0);
         }
     }
 
@@ -1255,511 +628,131 @@ fn ecs_ax_ipc_call_sites_stay_allowlisted() {
     }
 }
 
-#[test]
-fn clippy_suppressions_use_expect_with_reason() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    for dir in [
-        "src",
-        "crates/paneru-bevy/src",
-        "crates/paneru-types/src",
-        "crates/paneru-engine/src",
-        "tests",
-    ] {
-        collect_rs_files(&manifest_dir.join(dir), &mut files);
-    }
-    files.sort();
-    assert!(!files.is_empty(), "expected workspace Rust sources");
-
-    // Only these crate roots and the test-support root may use inner `#![allow(clippy::...)]`.
-    // Outer `#[allow(clippy::...)]` is rejected everywhere in favor of `#[expect(clippy::..., reason = "...")]`.
-    let inner_allowlist = [
-        "crates/paneru-engine/src/lib.rs",
-        "crates/paneru-engine/src/test_support.rs",
-        "crates/paneru-types/src/lib.rs",
-        "src/lib.rs",
-        "src/main.rs",
-    ];
-
-    let mut violations = Vec::new();
-    for path in files {
-        let rel = path.strip_prefix(manifest_dir).unwrap_or(&path);
-        let rel_str = rel.to_string_lossy();
-        let text = fs::read_to_string(&path).expect("read src file");
-        for attr in find_allow_attributes(&text) {
-            if !attr.lints.iter().any(|lint| lint.starts_with("clippy::")) {
-                continue;
-            }
-            match attr.kind {
-                AllowKind::Outer => {
-                    violations.push(format!(
-                        "{rel_str}:{}: use `#[expect(clippy::..., reason = \"...\")]` instead of `#[allow({})]`",
-                        attr.line, attr.body
-                    ));
+fn collect_lint_metas(meta: &Meta, kind: &str, out: &mut Vec<(Vec<String>, bool)>) {
+    fn from_meta(meta: &Meta, kind: &str, via_cfg_attr: bool, out: &mut Vec<(Vec<String>, bool)>) {
+        let Meta::List(list) = meta else { return };
+        let name = path_string(&list.path);
+        if name == kind {
+            let mut lints = Vec::new();
+            let _ = list.parse_nested_meta(|inner| {
+                if path_string(&inner.path) == "reason" {
+                    let _ = inner
+                        .value()
+                        .and_then(syn::parse::ParseBuffer::parse::<syn::LitStr>);
+                } else {
+                    lints.push(path_string(&inner.path));
                 }
-                AllowKind::Inner if !inner_allowlist.contains(&rel_str.as_ref()) => {
-                    violations.push(format!(
-                        "{rel_str}:{}: unallowlisted inner `#![allow({})]` (use `#[expect(clippy::..., reason = \"...\")]` on the specific item instead)",
-                        attr.line, attr.body
-                    ));
+                Ok(())
+            });
+            out.push((lints, via_cfg_attr));
+        } else if name == "cfg_attr" {
+            match cfg_attr_nested_metas(list) {
+                Some(nested) => {
+                    for item in nested {
+                        from_meta(&item, kind, true, out);
+                    }
                 }
-                AllowKind::Inner => {}
+                None if kind == "allow" => {
+                    // Reject unparseable macro-templated inner `cfg_attr`
+                    // (for example `#![cfg_attr($pred, allow(...))]`).
+                    out.push((Vec::new(), true));
+                }
+                None => {}
             }
         }
     }
-
-    assert!(
-        violations.is_empty(),
-        "Disallowed Clippy suppressions found:\n{}",
-        violations.join("\n")
-    );
+    from_meta(meta, kind, false, out);
 }
 
-#[test]
-fn strip_cfg_test_items_skips_midfile_test_mods_and_preserves_production_lines() {
-    let sample = r##"
-fn before() {}
-#[cfg(test)]
-mod inline_tests {
-    #[allow(dead_code)]
-    const BRACES: &str = "}{";
-    fn helper() {
-        let _ = r#"}"#;
-    }
-}
-#[allow(dead_code)]
-fn after_mod() {}
-#[allow(unused_variables)]
-#[cfg(test)]
-fn stacked_before() {
-    let x = 1;
-}
-#[cfg(test)]
-mod external_tests;
-#[expect(clippy::too_many_lines, reason = "still visible")]
-fn after_all() {}
-"##;
-    let stripped = strip_cfg_test_items(sample);
-    assert_eq!(stripped.lines().count(), sample.lines().count());
-    assert_eq!(
-        find_allow_attributes(&stripped),
-        vec![LintAttr {
-            line: 11,
-            kind: AllowKind::Outer,
-            body: "dead_code".to_owned(),
-            lints: vec!["dead_code".to_owned()],
-            cfg_condition: None,
-        }]
-    );
-    assert_eq!(
-        find_lint_attributes(&stripped, "expect"),
-        vec![LintAttr {
-            line: 20,
-            kind: AllowKind::Outer,
-            body: "clippy::too_many_lines, reason = \"still visible\"".to_owned(),
-            lints: vec!["clippy::too_many_lines".to_owned()],
-            cfg_condition: None,
-        }]
-    );
+struct LintAttrChecker<'a> {
+    rel: &'a str,
+    ceilings: &'a BTreeMap<&'static str, usize>,
+    inner_allowlist: &'a BTreeMap<&'static str, &'static [&'static str]>,
+    occurrences: &'a mut BTreeMap<&'static str, Vec<String>>,
+    inner_allow_violations: &'a mut Vec<String>,
 }
 
-#[test]
-fn strip_cfg_test_items_stops_at_enum_variants_struct_fields_and_scope_bounds() {
-    let sample = r"
-enum Source {
-    File(String),
-    #[cfg(test)]
-    Inline(String),
-    #[allow(dead_code)]
-    SiblingVariant,
-}
-#[allow(dead_code)]
-enum AfterVariant {
-    A,
-}
-struct ConfigRow {
-    #[cfg(test)]
-    pub test_map: std::collections::HashMap<String, i32>,
-    #[allow(dead_code)]
-    sibling_field: i32,
-    #[cfg(test)]
-    last_field_without_comma: usize
-}
-#[allow(dead_code)]
-struct AfterField;
-#[cfg(test)]
-fn generic_test_helper<A, B>(_a: A, _b: B)
-where
-    A: Clone,
-    B: Copy,
-{
-    #[allow(dead_code)]
-    let _ = 1;
-}
-#[allow(dead_code)]
-fn after_generic_item() {}
-fn match_arms(v: i32) {
-    match v {
-        #[cfg(test)]
-        x if x < 0 => {
-            #[allow(dead_code)]
-            let _ = x;
+impl LintAttrChecker<'_> {
+    fn check_meta(&mut self, meta: &Meta, is_inner: bool) {
+        let mut expects = Vec::new();
+        collect_lint_metas(meta, "expect", &mut expects);
+        for (lints, _) in expects {
+            for lint in lints {
+                if let Some((&tracked, _)) = self.ceilings.get_key_value(lint.as_str()) {
+                    self.occurrences
+                        .entry(tracked)
+                        .or_default()
+                        .push(format!("{}: #[expect({tracked})]", self.rel));
+                }
+            }
         }
-        #[allow(dead_code)]
-        _ => {}
-    }
-    match v {
-        #[cfg(test)]
-        crate::Probe => 1,
-        #[allow(dead_code)]
-        _ => 2,
-    }
-}
-struct FieldEdgeCases {
-    #[cfg(test)]
-    union: u8,
-    #[allow(dead_code)]
-    after_union: u8,
-}
-struct TupleFnField(
-    #[cfg(test)] fn(u8) -> u8,
-    #[allow(dead_code)] u8,
-);
-enum ShiftDiscriminants {
-    #[cfg(test)]
-    A = 1 << 3,
-    #[allow(dead_code)]
-    B = 64 >> 1,
-}
-";
-    let stripped = strip_cfg_test_items(sample);
-    assert_eq!(stripped.lines().count(), sample.lines().count());
-    let allows = find_allow_attributes(&stripped);
-    let lines: Vec<usize> = allows.iter().map(|attr| attr.line).collect();
-    assert_eq!(
-        lines,
-        vec![6, 9, 16, 21, 32, 41, 47, 54, 59, 64],
-        "cfg(test) variant/field/arm must not hide sibling or following production allows: {allows:?}"
-    );
-}
-
-#[test]
-fn extract_lint_names_splits_multi_lint_and_strips_reason() {
-    assert_eq!(
-        extract_lint_names(
-            "clippy::too_many_arguments, clippy::too_many_lines, reason = \"a, b (c)\","
-        ),
-        vec![
-            "clippy::too_many_arguments".to_owned(),
-            "clippy::too_many_lines".to_owned(),
-        ]
-    );
-    assert_eq!(
-        extract_lint_names("deprecated"),
-        vec!["deprecated".to_owned()]
-    );
-    assert_eq!(
-        extract_lint_names("dead_code, unused_imports"),
-        vec!["dead_code".to_owned(), "unused_imports".to_owned()]
-    );
-}
-
-#[test]
-fn find_expect_attributes_handles_multiline_multi_lint_and_ignores_comments_and_strings() {
-    let sample = r##"
-// #[expect(clippy::too_many_lines, reason = "comment")]
-/* #[expect(clippy::too_many_arguments, reason = "block")] */
-const S: &str = "#[expect(clippy::struct_excessive_bools, reason = \"str\")]";
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "contains (parens) and commas, here"
-)]
-fn f() {}
-"##;
-    let found = find_lint_attributes(sample, "expect");
-    assert_eq!(
-        found,
-        vec![LintAttr {
-            line: 5,
-            kind: AllowKind::Outer,
-            body: "clippy::too_many_arguments, clippy::too_many_lines, reason = \"contains (parens) and commas, here\""
-                .to_owned(),
-            lints: vec![
-                "clippy::too_many_arguments".to_owned(),
-                "clippy::too_many_lines".to_owned(),
-            ],
-            cfg_condition: None,
-        }]
-    );
-    assert_eq!(
-        found[0].lints,
-        vec![
-            "clippy::too_many_arguments".to_owned(),
-            "clippy::too_many_lines".to_owned(),
-        ]
-    );
-}
-
-#[test]
-fn find_lint_attributes_handles_cfg_attr_comments_and_whitespace() {
-    let sample = r#"
-# /* inner */ ! /* c */ [ /* c */ allow /* c */ ( clippy :: needless_pass_by_value , warnings ) ]
-#[ cfg_attr ( not ( feature = "lua" ) , allow ( /* c */ dead_code ) ) ]
-#[cfg_attr(feature = "a", derive(Debug), cfg_attr(feature = "b", expect(
-    // line comment must not hide the tracked lint on the next line
-    clippy :: too_many_lines
-)))]
-fn f() {}
-"#;
-    let allows = find_allow_attributes(sample);
-    assert_eq!(
-        allows.len(),
-        2,
-        "expected inner + cfg_attr allow: {allows:?}"
-    );
-    assert_eq!(allows[0].kind, AllowKind::Inner);
-    assert_eq!(
-        allows[0].lints,
-        vec![
-            "clippy::needless_pass_by_value".to_owned(),
-            "warnings".to_owned(),
-        ]
-    );
-    assert_eq!(allows[1].kind, AllowKind::Outer);
-    assert_eq!(
-        allows[1].cfg_condition.as_deref(),
-        Some("not(feature=\"lua\")")
-    );
-    assert_eq!(allows[1].lints, vec!["dead_code".to_owned()]);
-
-    let expects = find_lint_attributes(sample, "expect");
-    assert_eq!(
-        expects.len(),
-        1,
-        "expected nested cfg_attr expect: {expects:?}"
-    );
-    assert_eq!(
-        expects[0].cfg_condition.as_deref(),
-        Some("feature=\"a\" && feature=\"b\"")
-    );
-    assert_eq!(expects[0].lints, vec!["clippy::too_many_lines".to_owned()]);
-}
-
-#[test]
-fn production_allow_scanner_bans_dead_code_unused_cfg_attr_and_extra_root_lints() {
-    let inner_allowlist: BTreeMap<&str, &[&str]> = BTreeMap::from([(
-        "crates/paneru-engine/src/lib.rs",
-        &["clippy::needless_pass_by_value"][..],
-    )]);
-    let deprecated_allowlist = BTreeMap::from([("crates/paneru-engine/src/manager.rs", 1)]);
-    let conditional_allowlist: BTreeMap<(&str, &str), (&[&str], usize)> = BTreeMap::from([(
-        (
-            "crates/paneru-engine/src/events.rs",
-            r#"not(feature="lua")"#,
-        ),
-        (&["dead_code"][..], 1),
-    )]);
-
-    let sample = r#"
-#[cfg(test)]
-mod tests {
-    #[allow(dead_code, unused_variables)]
-    fn ok_in_test() {}
-}
-#[allow(deprecated)]
-fn macos_sdk_call() {}
-#[allow(dead_code)]
-fn bad_dead() {}
-#[allow(unused_imports)]
-use std::fmt;
-#[cfg_attr(not(feature = "lua"), allow(dead_code))]
-fn unallowlisted_cfg_dead() {}
-"#;
-    let (violations, deprecated_count, _) = check_production_allows(
-        "crates/paneru-engine/src/manager.rs",
-        sample,
-        &inner_allowlist,
-        &deprecated_allowlist,
-        &conditional_allowlist,
-    );
-    assert_eq!(deprecated_count, 1);
-    assert_eq!(
-        violations.len(),
-        3,
-        "expected dead_code + unused_imports + unallowlisted cfg_attr violations: {violations:?}"
-    );
-    assert!(violations[0].contains(":9:") && violations[0].contains("dead_code"));
-    assert!(violations[1].contains(":11:") && violations[1].contains("unused_imports"));
-    assert!(violations[2].contains(":13:") && violations[2].contains("cfg_attr"));
-
-    let (non_allowlisted, dep_count, _) = check_production_allows(
-        "crates/paneru-engine/src/other.rs",
-        "#[allow(deprecated)]\nfn unexpected_deprecated() {}\n",
-        &inner_allowlist,
-        &deprecated_allowlist,
-        &conditional_allowlist,
-    );
-    assert_eq!(dep_count, 0);
-    assert_eq!(non_allowlisted.len(), 1);
-
-    // Adding `warnings` to an existing approved crate-root inner allow must fail,
-    // including across a newline after a `//` line comment.
-    let (broadened_root, _, _) = check_production_allows(
-        "crates/paneru-engine/src/lib.rs",
-        "#![allow(clippy::needless_pass_by_value, warnings)]\n",
-        &inner_allowlist,
-        &deprecated_allowlist,
-        &conditional_allowlist,
-    );
-    assert_eq!(
-        broadened_root.len(),
-        1,
-        "expected broadened crate-root inner allow to fail: {broadened_root:?}"
-    );
-    let (broadened_root_multiline, _, _) = check_production_allows(
-        "crates/paneru-engine/src/lib.rs",
-        "#![allow(\n    clippy::needless_pass_by_value,\n    // comment before sneaky lint\n    warnings\n)]\n",
-        &inner_allowlist,
-        &deprecated_allowlist,
-        &conditional_allowlist,
-    );
-    assert_eq!(
-        broadened_root_multiline.len(),
-        1,
-        "expected multiline commented crate-root inner allow with warnings to fail: {broadened_root_multiline:?}"
-    );
-
-    // Allowlisted conditional exception succeeds, while any extra lint fails.
-    let (ok_cond, _, cond_counts) = check_production_allows(
-        "crates/paneru-engine/src/events.rs",
-        "#[cfg_attr(not(feature = \"lua\"), allow(dead_code))]\nfn lua_only() {}\n",
-        &inner_allowlist,
-        &deprecated_allowlist,
-        &conditional_allowlist,
-    );
-    assert!(ok_cond.is_empty(), "unexpected violation: {ok_cond:?}");
-    assert_eq!(cond_counts.get(r#"not(feature="lua")"#), Some(&1));
-}
-
-type InnerAllowlist = BTreeMap<&'static str, &'static [&'static str]>;
-type DeprecatedAllowlist = BTreeMap<&'static str, usize>;
-type ConditionalAllowlist =
-    BTreeMap<(&'static str, &'static str), (&'static [&'static str], usize)>;
-
-fn production_allowlists() -> (InnerAllowlist, DeprecatedAllowlist, ConditionalAllowlist) {
-    // Per-root allowlist of individual inner `#![allow(...)]` lint names.
-    let inner = BTreeMap::from([
-        (
-            "crates/paneru-engine/src/lib.rs",
-            &[
-                "clippy::needless_pass_by_value",
-                "clippy::missing_errors_doc",
-                "clippy::missing_panics_doc",
-                "clippy::must_use_candidate",
-                "clippy::return_self_not_must_use",
-            ][..],
-        ),
-        (
-            "crates/paneru-types/src/lib.rs",
-            &["clippy::needless_pass_by_value"][..],
-        ),
-        ("src/lib.rs", &["clippy::needless_pass_by_value"][..]),
-        ("src/main.rs", &["clippy::needless_pass_by_value"][..]),
-    ]);
-    // Only unavoidable macOS SDK `#[allow(deprecated)]` sites may use outer `#[allow(...)]`.
-    let deprecated = BTreeMap::from([
-        ("crates/paneru-engine/src/accessibility_prompt.rs", 1),
-        ("crates/paneru-engine/src/manager.rs", 1),
-    ]);
-    // Conditional `#[cfg_attr(..., allow(...))]` sites for optional `lua` feature builds.
-    let conditional = BTreeMap::from([
-        (
-            (
-                "crates/paneru-engine/src/events.rs",
-                r#"not(feature="lua")"#,
-            ),
-            (&["dead_code"][..], 1),
-        ),
-        (
-            (
-                "crates/paneru-engine/src/config.rs",
-                r#"not(feature="lua")"#,
-            ),
-            (&["dead_code"][..], 3),
-        ),
-    ]);
-    (inner, deprecated, conditional)
-}
-
-#[test]
-fn production_allow_attributes_stay_allowlisted() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    for dir in [
-        "src",
-        "crates/paneru-bevy/src",
-        "crates/paneru-types/src",
-        "crates/paneru-engine/src",
-    ] {
-        collect_rs_files(&manifest_dir.join(dir), &mut files);
-    }
-    files.sort();
-    assert!(!files.is_empty(), "expected production Rust sources");
-
-    let (inner_allowlist, deprecated_allowlist, conditional_allowlist) = production_allowlists();
-
-    let mut violations = Vec::new();
-    let mut actual_deprecated: BTreeMap<String, usize> = BTreeMap::new();
-    let mut actual_conditional: BTreeMap<(String, String), usize> = BTreeMap::new();
-
-    for path in files {
-        let rel = path
-            .strip_prefix(manifest_dir)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .into_owned();
-        if is_test_only_source(manifest_dir, &rel) {
-            continue;
+        if !is_inner {
+            return;
         }
-        let text = fs::read_to_string(&path).expect("read production source file");
-        let (file_violations, deprecated, conditional) = check_production_allows(
-            &rel,
-            &text,
-            &inner_allowlist,
-            &deprecated_allowlist,
-            &conditional_allowlist,
-        );
-        violations.extend(file_violations);
-        if deprecated > 0 {
-            actual_deprecated.insert(rel.clone(), deprecated);
-        }
-        for (cond, count) in conditional {
-            actual_conditional.insert((rel.clone(), cond), count);
+        let mut inner_allows = Vec::new();
+        collect_lint_metas(meta, "allow", &mut inner_allows);
+        for (lints, via_cfg_attr) in inner_allows {
+            let allowed = !via_cfg_attr
+                && !lints.is_empty()
+                && self
+                    .inner_allowlist
+                    .get(self.rel)
+                    .is_some_and(|ok| lints.iter().all(|lint| ok.contains(&lint.as_str())));
+            if !allowed {
+                let cond = if via_cfg_attr { " via cfg_attr" } else { "" };
+                self.inner_allow_violations.push(format!(
+                    "{}: disallowed production inner `#![allow({})]`{cond}",
+                    self.rel,
+                    lints.join(", ")
+                ));
+            }
         }
     }
 
-    assert!(
-        violations.is_empty(),
-        "Disallowed production `#[allow(...)]` attributes found:\n{}",
-        violations.join("\n")
-    );
-    for (file, max_count) in &deprecated_allowlist {
-        let seen = actual_deprecated.get(*file).copied().unwrap_or(0);
-        assert!(
-            seen <= *max_count,
-            "{file}: `#[allow(deprecated)]` count grew from {max_count} to {seen}"
-        );
+    fn scan_tokens(&mut self, stream: TokenStream) {
+        let trees: Vec<TokenTree> = stream.into_iter().collect();
+        for (i, tree) in trees.iter().enumerate() {
+            match tree {
+                TokenTree::Group(g) => self.scan_tokens(g.stream()),
+                TokenTree::Punct(p) if p.as_char() == '#' => {
+                    let (is_inner, bracket_idx) = match trees.get(i + 1) {
+                        Some(TokenTree::Punct(bang)) if bang.as_char() == '!' => (true, i + 2),
+                        _ => (false, i + 1),
+                    };
+                    let Some(TokenTree::Group(g)) = trees.get(bracket_idx) else {
+                        continue;
+                    };
+                    if g.delimiter() != Delimiter::Bracket {
+                        continue;
+                    }
+                    if let Ok(meta) = syn::parse2::<Meta>(g.stream()) {
+                        self.check_meta(&meta, is_inner);
+                    } else if is_inner
+                        && let Some(TokenTree::Ident(id)) = g.stream().into_iter().next()
+                        && matches!(ident_name(&id).as_str(), "allow" | "cfg_attr")
+                    {
+                        self.inner_allow_violations.push(format!(
+                            "{}: disallowed production inner `#![{}]` inside macro",
+                            self.rel,
+                            g.stream()
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
-    for ((file, cond), (_, max_count)) in &conditional_allowlist {
-        let seen = actual_conditional
-            .get(&(file.to_string(), cond.to_string()))
-            .copied()
-            .unwrap_or(0);
-        assert!(
-            seen <= *max_count,
-            "{file}: `#[cfg_attr({cond}, allow(...))]` count grew from {max_count} to {seen}"
-        );
+}
+
+impl ProdVisitor<'_> for LintAttrChecker<'_> {
+    fn check_attrs(&mut self, attrs: &[Attribute]) {
+        for attr in attrs {
+            self.check_meta(&attr.meta, matches!(attr.style, AttrStyle::Inner(_)));
+        }
+    }
+
+    fn check_token_stream(&mut self, tokens: &TokenStream) {
+        self.scan_tokens(tokens.clone());
     }
 }
 
@@ -1788,7 +781,20 @@ fn production_expect_suppressions_stay_within_ratchet() {
         ("clippy::too_many_lines", 0),
         ("clippy::struct_excessive_bools", 0),
     ]);
+    // Clippy's `allow_attributes` permits reasoned inner `#![allow(...)]`, so
+    // keep inner allows restricted by file and lint so submodules cannot
+    // bypass the complexity ratchet with `#![allow(clippy::too_many_lines)]`.
+    let inner_allowlist: BTreeMap<&str, &[&str]> = BTreeMap::from([(
+        "crates/paneru-engine/src/lib.rs",
+        &[
+            "clippy::missing_errors_doc",
+            "clippy::missing_panics_doc",
+            "clippy::must_use_candidate",
+            "clippy::return_self_not_must_use",
+        ][..],
+    )]);
     let mut occurrences: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut inner_allow_violations: Vec<String> = Vec::new();
 
     for path in files {
         let rel = path
@@ -1799,19 +805,22 @@ fn production_expect_suppressions_stay_within_ratchet() {
         if is_test_only_source(manifest_dir, &rel) {
             continue;
         }
-        let text = fs::read_to_string(&path).expect("read production source file");
-        let prod = strip_cfg_test_items(&text);
-        for attr in find_lint_attributes(&prod, "expect") {
-            for lint in &attr.lints {
-                if let Some((&tracked, _)) = ceilings.get_key_value(lint.as_str()) {
-                    occurrences
-                        .entry(tracked)
-                        .or_default()
-                        .push(format!("{rel}:{}: #[expect({})]", attr.line, attr.body));
-                }
-            }
-        }
+        let ast = parse_rust_file(&path);
+        let mut checker = LintAttrChecker {
+            rel: &rel,
+            ceilings: &ceilings,
+            inner_allowlist: &inner_allowlist,
+            occurrences: &mut occurrences,
+            inner_allow_violations: &mut inner_allow_violations,
+        };
+        ProdWalk(&mut checker).visit_file(&ast);
     }
+
+    assert!(
+        inner_allow_violations.is_empty(),
+        "Disallowed production inner `#![allow(...)]` attributes:\n{}",
+        inner_allow_violations.join("\n")
+    );
 
     let mut breaches = Vec::new();
     for (&lint, &ceiling) in &ceilings {
@@ -1849,123 +858,16 @@ fn tests_rs_submodules_are_cfg_test_gated() {
         if path.file_name().and_then(|name| name.to_str()) != Some("tests.rs") {
             continue;
         }
-        let parent_dir = path.parent().expect("tests.rs has parent directory");
-        let parent_file = parent_dir.with_extension("rs");
-        let mod_file = parent_dir.join("mod.rs");
-        let owner = if parent_file.exists() {
-            parent_file
-        } else {
-            mod_file
-        };
-        let owner_text = fs::read_to_string(&owner).unwrap_or_else(|err| {
-            panic!(
-                "could not read parent module {} for {}: {err}",
-                owner.display(),
-                path.display()
-            )
-        });
-        assert!(
-            is_tests_rs_cfg_test_gated_in_owner(&owner_text),
-            "{}: `mod tests;` must be gated by `#[cfg(test)]` regardless of visibility so test-only files cannot bypass production scanners",
-            owner.display()
-        );
-    }
-}
-
-#[test]
-fn tests_rs_gate_rejects_ungated_visible_and_path_declarations() {
-    assert!(is_tests_rs_cfg_test_gated_in_owner(
-        "#[cfg(test)]\nmod tests;\n"
-    ));
-    assert!(is_tests_rs_cfg_test_gated_in_owner(
-        "#[cfg(test)]\npub(crate) mod tests;\n"
-    ));
-    assert!(!is_tests_rs_cfg_test_gated_in_owner("mod tests;\n"));
-    assert!(!is_tests_rs_cfg_test_gated_in_owner(
-        "pub(crate) mod tests;\n"
-    ));
-    assert!(!is_tests_rs_cfg_test_gated_in_owner("pub mod tests;\n"));
-    assert!(!is_tests_rs_cfg_test_gated_in_owner(
-        "pub(super) /* c */ mod /* c */ tests;\n"
-    ));
-    assert!(!is_tests_rs_cfg_test_gated_in_owner(
-        "#[path = \"tests.rs\"]\nmod hidden;\n"
-    ));
-    assert!(!is_tests_rs_cfg_test_gated_in_owner(
-        "#[cfg(test)]\nmod tests;\n#[cfg_attr(not(test), path = \"config/tests.rs\")]\nmod prod_alias;\n"
-    ));
-    assert!(!is_tests_rs_cfg_test_gated_in_owner(
-        "fn no_tests_mod() {}\n"
-    ));
-}
-
-#[test]
-fn production_thread_sleep_calls_stay_allowlisted() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = Vec::new();
-    for dir in [
-        "src",
-        "crates/paneru-bevy/src",
-        "crates/paneru-types/src",
-        "crates/paneru-engine/src",
-    ] {
-        collect_rs_files(&manifest_dir.join(dir), &mut files);
-    }
-    files.sort();
-    assert!(!files.is_empty(), "expected production Rust sources");
-
-    // Blocking thread::sleep on the main thread stalls CGEventTap input delivery.
-    // Only audited bounded-settle, background-worker, or macOS SkyLight pacing sites are allowed.
-    let expected_counts: BTreeMap<&str, usize> = BTreeMap::from([
-        ("crates/paneru-engine/src/ecs/focus.rs", 1),
-        ("crates/paneru-engine/src/ecs/pacing.rs", 1),
-        ("crates/paneru-engine/src/ecs/systems/exit.rs", 1),
-        ("crates/paneru-engine/src/lua/worker.rs", 1),
-        ("crates/paneru-engine/src/manager/windows.rs", 1),
-    ]);
-
-    let mut actual_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut unexpected = Vec::new();
-
-    for path in files {
         let rel = path
             .strip_prefix(manifest_dir)
             .unwrap_or(&path)
-            .to_string_lossy()
-            .into_owned();
-        if is_test_only_source(manifest_dir, &rel) {
-            continue;
-        }
-        let text = fs::read_to_string(&path).expect("read src file");
-        let prod = strip_cfg_test_items(&text);
-        let mut count = 0usize;
-        for (index, line) in prod.lines().enumerate() {
-            let code = strip_line_comment(line);
-            if code.contains("thread::sleep(") {
-                count += 1;
-                if !expected_counts.contains_key(rel.as_str()) {
-                    unexpected.push(format!(
-                        "{rel}:{}: unallowlisted `thread::sleep` in production code; use Bevy timers/state or an isolated worker",
-                        index + 1
-                    ));
-                }
-            }
-        }
-        if count > 0 {
-            actual_counts.insert(rel, count);
-        }
-    }
-
-    assert!(
-        unexpected.is_empty(),
-        "Unexpected production thread::sleep calls:\n{}",
-        unexpected.join("\n")
-    );
-    for (file, max_count) in &expected_counts {
-        let seen = actual_counts.get(*file).copied().unwrap_or(0);
+            .to_string_lossy();
+        let owner = resolve_tests_rs_owner(manifest_dir, &rel)
+            .unwrap_or_else(|| panic!("no parent module found for {rel}"));
         assert!(
-            seen <= *max_count,
-            "{file}: production thread::sleep count grew from {max_count} to {seen}"
+            is_tests_rs_cfg_test_gated(&parse_rust_file(&owner)),
+            "{}: `mod tests;` must be gated by `#[cfg(test)]` regardless of visibility",
+            owner.display()
         );
     }
 }
@@ -1991,314 +893,83 @@ fn is_raw_ax_ffi_symbol(ident: &str) -> bool {
         || ident.starts_with("_AXObserver")
 }
 
-/// Decodes Rust escape sequences in a non-raw string, byte-string, or C-string literal
-/// (`\xHH`, `\u{...}`, `\0`, line continuations, and single-char escapes) so escaped
-/// `#[link_name = "\x41XObserverCreate"]` or `b"\x41XObserverCreate\0"` cannot evade detection.
-fn decode_rust_string_escapes(raw: &str, allow_unicode: bool) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'\\' {
-            let ch = raw[i..].chars().next().expect("valid utf8 boundary");
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
+struct RawAxFinder {
+    symbols: Vec<String>,
+    saw_note_ax_error: bool,
+}
+
+impl RawAxFinder {
+    fn new() -> Self {
+        Self {
+            symbols: Vec::new(),
+            saw_note_ax_error: false,
         }
-        if i + 1 >= bytes.len() {
-            out.push('\\');
-            break;
+    }
+
+    fn check_str_candidate(&mut self, raw: &str, prefix: &str) {
+        let candidate = raw.trim_end_matches('\0');
+        if is_raw_ax_ffi_symbol(candidate) {
+            self.symbols.push(format!("{prefix}\"{candidate}\""));
         }
-        i += 1;
-        match bytes[i] {
-            b'n' => {
-                out.push('\n');
-                i += 1;
-            }
-            b'r' => {
-                out.push('\r');
-                i += 1;
-            }
-            b't' => {
-                out.push('\t');
-                i += 1;
-            }
-            b'\\' => {
-                out.push('\\');
-                i += 1;
-            }
-            b'0' => {
-                out.push('\0');
-                i += 1;
-            }
-            b'\'' => {
-                out.push('\'');
-                i += 1;
-            }
-            b'"' => {
-                out.push('"');
-                i += 1;
-            }
-            b'\n' | b'\r' => {
-                // Rust string continuation: `\` + newline strips following ASCII whitespace.
-                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
-                    i += 1;
+    }
+
+    fn check_lit(&mut self, lit: &Lit) {
+        match lit {
+            Lit::Str(s) => self.check_str_candidate(&s.value(), ""),
+            Lit::ByteStr(b) => {
+                if let Ok(text) = std::str::from_utf8(&b.value()) {
+                    self.check_str_candidate(text, "b");
                 }
             }
-            b'x' if i + 2 < bytes.len() => {
-                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-                    && let Ok(val) = u8::from_str_radix(hex, 16)
-                {
-                    out.push(val as char);
-                    i += 3;
-                } else {
-                    out.push('\\');
-                    out.push('x');
-                    i += 1;
+            Lit::CStr(c) => {
+                if let Ok(text) = c.value().to_str() {
+                    self.check_str_candidate(text, "c");
                 }
             }
-            b'u' if allow_unicode && i + 1 < bytes.len() && bytes[i + 1] == b'{' => {
-                if let Some(rel_end) = bytes[i + 2..].iter().position(|&b| b == b'}') {
-                    let inner = &raw[i + 2..i + 2 + rel_end];
-                    let digits: String = inner.chars().filter(|&c| c != '_').collect();
-                    if !digits.is_empty()
-                        && digits.len() <= 6
-                        && let Ok(val) = u32::from_str_radix(&digits, 16)
-                        && let Some(ch) = char::from_u32(val)
-                    {
-                        out.push(ch);
-                        i += 2 + rel_end + 1;
-                        continue;
+            _ => {}
+        }
+    }
+
+    fn scan_tokens(&mut self, stream: TokenStream) {
+        for tree in stream {
+            match tree {
+                TokenTree::Group(g) => self.scan_tokens(g.stream()),
+                TokenTree::Ident(id) => {
+                    let s = ident_name(&id);
+                    if s == "note_ax_error" {
+                        self.saw_note_ax_error = true;
+                    } else if is_raw_ax_ffi_symbol(&s) {
+                        self.symbols.push(s);
                     }
                 }
-                out.push('\\');
-                out.push('u');
-                i += 1;
-            }
-            _ => {
-                out.push('\\');
-                let ch = raw[i..].chars().next().expect("valid utf8 boundary");
-                out.push(ch);
-                i += ch.len_utf8();
+                TokenTree::Literal(lit) => {
+                    if let Ok(parsed) = syn::parse_str::<Lit>(&lit.to_string()) {
+                        self.check_lit(&parsed);
+                    }
+                }
+                TokenTree::Punct(_) => {}
             }
         }
     }
-    out
 }
 
-fn skip_quoted_string(bytes: &[u8], idx: &mut usize, line: &mut usize) -> usize {
-    *idx += 1;
-    let content_start = *idx;
-    while *idx < bytes.len() {
-        if bytes[*idx] == b'\n' {
-            *line += 1;
-        } else if bytes[*idx] == b'\\' {
-            if *idx + 1 < bytes.len() && bytes[*idx + 1] == b'\n' {
-                *line += 1;
-            }
-            *idx += 2;
-            continue;
-        } else if bytes[*idx] == b'"' {
-            let content_end = *idx;
-            *idx += 1;
-            return content_end - content_start;
+impl<'ast> Visit<'ast> for RawAxFinder {
+    fn visit_ident(&mut self, ident: &'ast Ident) {
+        let s = ident_name(ident);
+        if s == "note_ax_error" {
+            self.saw_note_ax_error = true;
+        } else if is_raw_ax_ffi_symbol(&s) {
+            self.symbols.push(s);
         }
-        *idx += 1;
-    }
-    bytes.len().saturating_sub(content_start)
-}
-
-fn check_string_literal_for_ax_symbol(
-    prefix: &str,
-    content: &str,
-    is_raw: bool,
-    start_line: usize,
-    results: &mut Vec<(usize, String)>,
-) {
-    let decoded;
-    let text: &str = if is_raw {
-        content
-    } else {
-        decoded = decode_rust_string_escapes(content, prefix != "b");
-        decoded.as_str()
-    };
-    let candidate = text.trim_end_matches('\0');
-    if is_raw_ax_ffi_symbol(candidate) {
-        results.push((start_line, format!("{prefix}\"{candidate}\"")));
-    }
-}
-
-fn try_scan_prefixed_string(
-    bytes: &[u8],
-    idx: &mut usize,
-    line: &mut usize,
-    results: &mut Vec<(usize, String)>,
-) -> bool {
-    let start_line = *line;
-    let (prefix_tag, quote_offset) = match bytes[*idx] {
-        b'c' if *idx + 1 < bytes.len() && bytes[*idx + 1] == b'"' => ("c", 1),
-        b'b' if *idx + 1 < bytes.len() && bytes[*idx + 1] == b'"' => ("b", 1),
-        b'c' if *idx + 1 < bytes.len() && bytes[*idx + 1] == b'r' => ("c", 1),
-        b'b' if *idx + 1 < bytes.len() && bytes[*idx + 1] == b'r' => ("b", 1),
-        b'r' | b'"' => ("", 0),
-        _ => return false,
-    };
-
-    if bytes[*idx + quote_offset] == b'"' {
-        *idx += quote_offset;
-        let content_start = *idx + 1;
-        let len = skip_quoted_string(bytes, idx, line);
-        let literal = String::from_utf8_lossy(&bytes[content_start..content_start + len]);
-        check_string_literal_for_ax_symbol(
-            prefix_tag,
-            literal.as_ref(),
-            false,
-            start_line,
-            results,
-        );
-        return true;
     }
 
-    if bytes[*idx + quote_offset] == b'r' {
-        let raw_start = *idx + quote_offset;
-        let mut probe = raw_start;
-        let mut probe_line = *line;
-        if try_skip_raw_string(bytes, &mut probe, &mut probe_line) {
-            let raw = String::from_utf8_lossy(&bytes[raw_start..probe]);
-            if let Some(first_quote) = raw.find('"')
-                && let Some(last_quote) = raw.rfind('"')
-                && first_quote < last_quote
-            {
-                let literal = &raw[first_quote + 1..last_quote];
-                check_string_literal_for_ax_symbol(prefix_tag, literal, true, start_line, results);
-            }
-            *idx = probe;
-            *line = probe_line;
-            return true;
-        }
+    fn visit_lit(&mut self, lit: &'ast Lit) {
+        self.check_lit(lit);
     }
-    false
-}
 
-/// Scans Rust source outside comments, collecting every raw `AXUIElement*` /
-/// `_AXUIElement*` / `AXObserver*` / `_AXObserver*` FFI identifier as well as
-/// exact-symbol string, raw-string, byte-string, and C-string literals (catching
-/// `#[link_name = "..."]` aliases and `dlsym` lookups) as `(1-based line, token)`.
-fn find_raw_ax_ffi_references(text: &str) -> Vec<(usize, String)> {
-    let mut results = Vec::new();
-    let bytes = text.as_bytes();
-    let mut idx = 0;
-    let mut line = 1usize;
-
-    while idx < bytes.len() {
-        if bytes[idx] == b'\n' {
-            line += 1;
-            idx += 1;
-            continue;
-        }
-        if bytes[idx] == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
-            while idx < bytes.len() && bytes[idx] != b'\n' {
-                idx += 1;
-            }
-            continue;
-        }
-        if bytes[idx] == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'*' {
-            skip_block_comment(bytes, &mut idx, &mut line);
-            continue;
-        }
-        if try_scan_prefixed_string(bytes, &mut idx, &mut line, &mut results) {
-            continue;
-        }
-        if bytes[idx] == b'\'' {
-            if idx + 3 < bytes.len() && bytes[idx + 1] == b'\\' && bytes[idx + 3] == b'\'' {
-                idx += 4;
-                continue;
-            }
-            if idx + 2 < bytes.len() && bytes[idx + 1] != b'\'' && bytes[idx + 2] == b'\'' {
-                idx += 3;
-                continue;
-            }
-        }
-        if bytes[idx].is_ascii_alphabetic() || bytes[idx] == b'_' {
-            let start = idx;
-            idx += 1;
-            while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
-                idx += 1;
-            }
-            let ident = String::from_utf8_lossy(&bytes[start..idx]);
-            if is_raw_ax_ffi_symbol(ident.as_ref()) {
-                results.push((line, ident.into_owned()));
-            }
-            continue;
-        }
-        idx += 1;
+    fn visit_token_stream(&mut self, tokens: &'ast TokenStream) {
+        self.scan_tokens(tokens.clone());
     }
-    results
-}
-
-#[test]
-fn find_raw_ax_ffi_references_detects_bypasses_and_ignores_types_comments_and_strings() {
-    let sample = r##"
-use accessibility_sys::{AXObserverRef, AXUIElementRef, kAXUIElementDestroyedNotification};
-// AXUIElementCopyAttributeValue in a line comment
-/* _AXUIElementGetWindow and AXObserverCreate in a block comment */
-const MSG: &str = "AXUIElementCreateApplication returned null";
-const RAW_WITH_BACKSLASH_ZERO: &str = r#"AXObserverCreate\0"#;
-const RAW_BYTES_WITH_BACKSLASH_ZERO: &[u8] = br#"AXUIElementCopyAttributeValue\0"#;
-type Callback = AXObserverCallback;
-unsafe extern "C" {
-    fn _AXUIElementGetWindow(element: AXUIElementRef, wid: &mut i32) -> i32;
-    pub fn AXObserverCreate(pid: i32) -> i32;
-    #[link_name = "AXUIElementPerformAction"]
-    fn aliased_perform(e: AXUIElementRef) -> i32;
-    #[link_name = r#"_AXUIElementGetWindow"#]
-    fn raw_aliased_wid(e: AXUIElementRef) -> i32;
-    #[link_name = "\x41XObserverCreate"]
-    fn hex_escaped_observer(pid: i32) -> i32;
-    #[link_name = "\u{41}XUIElementPerformAction"]
-    fn unicode_escaped_perform(e: AXUIElementRef) -> i32;
-}
-fn bypass(e: AXUIElementRef) {
-    let _ = accessibility_sys::AXUIElementCopyAttributeValue(e);
-    let _ = AXObserverAddNotification(e);
-    let _ = c"AXUIElementSetAttributeValue";
-    let _ = cr#"_AXUIElementCreateWithRemoteToken"#;
-    let _ = c"\x41XUIElementSetAttributeValue";
-    let _ = b"AXUIElementCopyAttributeValue\0";
-    let _ = b"AXObserverCreate\x00";
-    let _ = b"\x41XObserverAddNotification\0";
-    let _ = br#"AXObserverAddNotification"#;
-    let _ = "AX\
-    ObserverCreate\0";
-}
-"##;
-    let found = find_raw_ax_ffi_references(sample);
-    assert_eq!(
-        found,
-        vec![
-            (10, "_AXUIElementGetWindow".to_owned()),
-            (11, "AXObserverCreate".to_owned()),
-            (12, "\"AXUIElementPerformAction\"".to_owned()),
-            (14, "\"_AXUIElementGetWindow\"".to_owned()),
-            (16, "\"AXObserverCreate\"".to_owned()),
-            (18, "\"AXUIElementPerformAction\"".to_owned()),
-            (22, "AXUIElementCopyAttributeValue".to_owned()),
-            (23, "AXObserverAddNotification".to_owned()),
-            (24, "c\"AXUIElementSetAttributeValue\"".to_owned()),
-            (25, "c\"_AXUIElementCreateWithRemoteToken\"".to_owned()),
-            (26, "c\"AXUIElementSetAttributeValue\"".to_owned()),
-            (27, "b\"AXUIElementCopyAttributeValue\"".to_owned()),
-            (28, "b\"AXObserverCreate\"".to_owned()),
-            (29, "b\"AXObserverAddNotification\"".to_owned()),
-            (30, "b\"AXObserverAddNotification\"".to_owned()),
-            (31, "\"AXObserverCreate\"".to_owned()),
-        ]
-    );
-    let raw_nul_byte_sample = "let _ = br#\"AXObserverCreate\0\"#;\n";
-    assert_eq!(
-        find_raw_ax_ffi_references(raw_nul_byte_sample),
-        vec![(1, "b\"AXObserverCreate\"".to_owned())]
-    );
 }
 
 #[test]
@@ -2306,60 +977,60 @@ fn raw_ax_ffi_is_confined_to_manager_ax_ffi() {
     const AX_FFI_PATH: &str = "crates/paneru-engine/src/manager/ax_ffi.rs";
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let ax_ffi_abs = manifest_dir.join(AX_FFI_PATH);
-    let ax_ffi_text = fs::read_to_string(&ax_ffi_abs)
-        .expect("expected single AX FFI module at manager/ax_ffi.rs");
+    let ax_ffi_ast = parse_rust_file(&manifest_dir.join(AX_FFI_PATH));
 
+    let mut has_c_extern = false;
+    for item in &ax_ffi_ast.items {
+        match item {
+            Item::ForeignMod(ItemForeignMod { abi, items, .. }) => {
+                if abi.name.as_ref().is_none_or(|name| name.value() == "C") {
+                    has_c_extern = true;
+                }
+                for foreign in items {
+                    let vis = match foreign {
+                        ForeignItem::Fn(f) => &f.vis,
+                        ForeignItem::Static(s) => &s.vis,
+                        ForeignItem::Type(t) => &t.vis,
+                        _ => continue,
+                    };
+                    assert!(
+                        matches!(vis, Visibility::Inherited),
+                        "{AX_FFI_PATH}: `extern \"C\"` must not expose raw AX FFI symbols as `pub`"
+                    );
+                }
+            }
+            Item::Fn(ItemFn { vis, sig, .. }) if !matches!(vis, Visibility::Inherited) => {
+                assert!(
+                    !is_raw_ax_ffi_symbol(&ident_name(&sig.ident)),
+                    "{AX_FFI_PATH}: raw AX FFI symbol `{}` must remain private",
+                    sig.ident
+                );
+            }
+            _ => {}
+        }
+    }
     assert!(
-        ax_ffi_text.contains("extern \"C\""),
+        has_c_extern,
         "{AX_FFI_PATH} must own the private `extern \"C\"` AX bindings"
     );
+
+    let mut own_symbols = RawAxFinder::new();
+    own_symbols.visit_file(&ax_ffi_ast);
     assert!(
-        ax_ffi_text.contains("note_ax_error"),
+        own_symbols.saw_note_ax_error,
         "{AX_FFI_PATH} must latch kAXErrorAPIDisabled via note_ax_error"
     );
-    let ax_ffi_symbols = find_raw_ax_ffi_references(&ax_ffi_text);
     assert!(
-        ax_ffi_symbols
+        own_symbols
+            .symbols
             .iter()
-            .any(|(_, sym)| sym.starts_with("AXUIElement") || sym.starts_with("_AXUIElement"))
-            && ax_ffi_symbols
+            .any(|sym| sym.starts_with("AXUIElement") || sym.starts_with("_AXUIElement"))
+            && own_symbols
+                .symbols
                 .iter()
-                .any(|(_, sym)| sym.starts_with("AXObserver")),
+                .any(|sym| sym.starts_with("AXObserver")),
         "{AX_FFI_PATH} must contain both AXUIElement* and AXObserver* FFI bindings"
     );
-
-    if let Some((_, extern_rest)) = ax_ffi_text.split_once("extern \"C\"")
-        && let Some((_, block_rest)) = extern_rest.split_once('{')
-        && let Some((block_body, _)) = block_rest.split_once('}')
-    {
-        for (offset, line) in block_body.lines().enumerate() {
-            let code = strip_line_comment(line);
-            assert!(
-                !code
-                    .split_whitespace()
-                    .any(|tok| tok == "pub" || tok.starts_with("pub(")),
-                "{AX_FFI_PATH}: `extern \"C\"` block line {} must not expose raw AX FFI symbols as `pub`",
-                offset + 1
-            );
-        }
-    }
-
-    for (index, line) in ax_ffi_text.lines().enumerate() {
-        let code = strip_line_comment(line).trim();
-        if code.starts_with("pub")
-            && let Some(fn_rest) = code.split("fn ").nth(1)
-            && let Some(name) = fn_rest
-                .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-                .next()
-            && is_raw_ax_ffi_symbol(name)
-        {
-            panic!(
-                "{AX_FFI_PATH}:{}: raw AX FFI symbol `{name}` must remain private",
-                index + 1
-            );
-        }
-    }
 
     let mut files = Vec::new();
     for dir in ["src", "crates"] {
@@ -2378,10 +1049,12 @@ fn raw_ax_ffi_is_confined_to_manager_ax_ffi() {
         if rel == AX_FFI_PATH {
             continue;
         }
-        let text = fs::read_to_string(&path).expect("read workspace source file");
-        for (line, token) in find_raw_ax_ffi_references(&text) {
+        let ast = parse_rust_file(&path);
+        let mut finder = RawAxFinder::new();
+        finder.visit_file(&ast);
+        for token in finder.symbols {
             violations.push(format!(
-                "{rel}:{line}: forbidden raw AX FFI reference `{token}`; route through `{AX_FFI_PATH}` so kAXErrorAPIDisabled is unconditionally latched"
+                "{rel}: forbidden raw AX FFI reference `{token}`; route through `{AX_FFI_PATH}` so kAXErrorAPIDisabled is unconditionally latched"
             ));
         }
     }
@@ -2390,5 +1063,135 @@ fn raw_ax_ffi_is_confined_to_manager_ax_ffi() {
         violations.is_empty(),
         "Raw AX FFI boundary violations:\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn syn_helpers_check_test_gates_and_lint_attrs() {
+    let ast = syn::parse_file(
+        r#"
+        #[cfg(test)]
+        mod tests;
+        #[cfg_attr(not(test), path = "config/tests.rs")]
+        mod prod_alias;
+        "#,
+    )
+    .unwrap();
+    assert!(!is_tests_rs_cfg_test_gated(&ast));
+
+    let nested_ungated = syn::parse_file(
+        r#"
+        #[cfg(test)]
+        mod tests;
+        mod inner {
+            #[path = "tests.rs"]
+            mod shared;
+        }
+        "#,
+    )
+    .unwrap();
+    assert!(!is_tests_rs_cfg_test_gated(&nested_ungated));
+
+    let nested_gated = syn::parse_file(
+        r#"
+        #[cfg(test)]
+        mod inner {
+            #[path = "tests.rs"]
+            mod shared;
+        }
+        "#,
+    )
+    .unwrap();
+    assert!(is_tests_rs_cfg_test_gated(&nested_gated));
+
+    let raw_path_ungated = syn::parse_file(
+        r#"
+        #[cfg(test)]
+        mod tests;
+        #[r#path = "tests.rs"]
+        mod shared;
+        "#,
+    )
+    .unwrap();
+    assert!(!is_tests_rs_cfg_test_gated(&raw_path_ungated));
+
+    let expect_ast = syn::parse_file(
+        r#"
+        #![allow(clippy::too_many_lines, reason = "legacy")]
+        #[cfg_attr(not(feature = "lua"), expect(clippy::too_many_lines, reason = "x"))]
+        fn f() {}
+        macro_rules! gen_mod {
+            ($pred:meta) => {
+                mod generated {
+                    #![allow(clippy::too_many_lines, reason = "legacy")]
+                    #![cfg_attr($pred, allow(clippy::too_many_lines, reason = "legacy"))]
+                }
+            };
+        }
+        "#,
+    )
+    .unwrap();
+    let ceilings = BTreeMap::from([("clippy::too_many_lines", 0)]);
+    let inner_allowlist = BTreeMap::from([(
+        "crates/paneru-engine/src/lib.rs",
+        &["clippy::missing_errors_doc"][..],
+    )]);
+    let mut occ = BTreeMap::new();
+    let mut inner_violations = Vec::new();
+    let mut checker = LintAttrChecker {
+        rel: "crates/paneru-engine/src/ecs/foo.rs",
+        ceilings: &ceilings,
+        inner_allowlist: &inner_allowlist,
+        occurrences: &mut occ,
+        inner_allow_violations: &mut inner_violations,
+    };
+    ProdWalk(&mut checker).visit_file(&expect_ast);
+    assert_eq!(occ.get("clippy::too_many_lines").map(Vec::len), Some(1));
+    assert_eq!(inner_violations.len(), 3);
+}
+
+#[test]
+fn syn_helpers_catch_macro_ax_calls_and_raw_symbols() {
+    let macro_ax_ast = syn::parse_file(
+        r#"
+        #[instrument(skip_all, fields(ids = ?app.ax_window_ids()))]
+        fn log_it(app: &App) {
+            debug!("{:?}", app.ax_window_ids());
+            trace!("{:?}", (app.window_list(), app.r#focused_window()));
+        }
+        "#,
+    )
+    .unwrap();
+    let mut counter = AxMethodCounter(0);
+    ProdWalk(&mut counter).visit_file(&macro_ax_ast);
+    assert_eq!(counter.0, 4);
+
+    let ax_ast = syn::parse_file(
+        r##"
+        unsafe extern "C" {
+            #[link_name = "\x41XObserverCreate"]
+            fn aliased(pid: i32) -> i32;
+            #[cfg_attr(target_os = "macos", link_name = "AXObserverCreate")]
+            fn cfg_aliased(pid: i32) -> i32;
+        }
+        fn f() {
+            let _ = r#AXObserverCreate;
+            let _ = b"AXUIElementCopyAttributeValue\0";
+            let _ = cr#"_AXUIElementGetWindow"#;
+        }
+        "##,
+    )
+    .unwrap();
+    let mut finder = RawAxFinder::new();
+    finder.visit_file(&ax_ast);
+    assert_eq!(
+        finder.symbols,
+        vec![
+            "\"AXObserverCreate\"",
+            "\"AXObserverCreate\"",
+            "AXObserverCreate",
+            "b\"AXUIElementCopyAttributeValue\"",
+            "c\"_AXUIElementGetWindow\"",
+        ]
     );
 }

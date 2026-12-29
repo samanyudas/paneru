@@ -9,11 +9,6 @@
 //! target also produces the loadable `cdylib` (`libpaneru.dylib` / `paneru.so`)
 //! exposing `luaopen_paneru` for external Lua scripts (`require("paneru")`).
 
-#![allow(
-    clippy::needless_pass_by_value,
-    reason = "mlua callback signatures are by-value by contract"
-)]
-
 pub use paneru_types::types;
 
 #[cfg(feature = "lua-base")]

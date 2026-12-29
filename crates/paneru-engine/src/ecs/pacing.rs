@@ -304,6 +304,10 @@ impl Shared {
                 watch.take(&ids, frames);
             }
             drop(watch);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "runs on dedicated background frame-watcher thread, never the main thread"
+            )]
             thread::sleep(READ_INTERVAL);
         }
     }
@@ -1204,6 +1208,10 @@ fn pace_row(row: &mut [Vec<Member>]) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests wait on real background frame-watcher timing"
+)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;

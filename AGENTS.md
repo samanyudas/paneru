@@ -36,7 +36,7 @@ Paneru is built on Bevy and strictly follows Data-Driven Design (ECS). **Always 
 
 ## 4. Coding Standards & Idioms
 
-*   **Clippy & Error Handling:** `Cargo.toml` and `clippy.toml` enforce `pedantic`, deny non-test `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, and disallow direct `accessibility_sys::AXUIElement*` / `AXObserver*` calls (confined to `crates/paneru-engine/src/manager/ax_ffi.rs`). Item-level Clippy suppressions must use `#[expect(clippy::..., reason = "...")]`, and production `thread::sleep` calls are allowlisted (both enforced by `tests/suite/arch_invariants.rs`). Use `Result` / `Error` in `crates/paneru-engine/src/errors.rs` and log via `tracing` (`#[instrument(level = Level::DEBUG, skip_all, fields(...))]`).
+*   **Clippy & Error Handling:** `Cargo.toml` and `clippy.toml` enforce `pedantic`, deny non-test `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `allow_attributes`, and `allow_attributes_without_reason`, disallow direct `accessibility_sys::AXUIElement*` / `AXObserver*` calls (confined to `crates/paneru-engine/src/manager/ax_ffi.rs`), and disallow `std::thread::sleep` (audited sites must carry `#[expect(clippy::disallowed_methods, reason = "...")]`). Item-level Clippy suppressions must use `#[expect(clippy::..., reason = "...")]`, while inner `#![allow(...)]` allowlists and complexity `#[expect]` ratchets are enforced by `tests/suite/arch_invariants.rs`. Use `Result` / `Error` in `crates/paneru-engine/src/errors.rs` and log via `tracing` (`#[instrument(level = Level::DEBUG, skip_all, fields(...))]`).
 *   **Formatting:** All code must be formatted using `cargo fmt --all`.
 
 ## 5. Testing Strategy

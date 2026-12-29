@@ -219,6 +219,10 @@ fn settle_exit_frames(
         if pending.is_empty() || !writes_landed() || Instant::now() + WAIT > retry_deadline {
             break;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "bounded shutdown settle wait during daemon exit"
+        )]
         std::thread::sleep(WAIT);
         pending.retain(|(id, pid, target)| {
             let mut drop_target = |pid: Option<Pid>| {

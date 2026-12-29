@@ -1,10 +1,6 @@
 //! Core Paneru window-manager daemon engine library (`rlib` only).
 
 #![allow(
-    clippy::needless_pass_by_value,
-    reason = "Bevy system and mlua callback signatures are by-value by contract"
-)]
-#![allow(
     clippy::missing_errors_doc,
     clippy::missing_panics_doc,
     clippy::must_use_candidate,

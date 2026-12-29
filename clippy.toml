@@ -4,6 +4,7 @@ allow-expect-in-tests = true
 allow-panic-in-tests = true
 
 disallowed-methods = [
+    { path = "std::thread::sleep", reason = "Blocking thread::sleep on the main thread stalls CGEventTap; use Bevy timers/state or an isolated worker, and annotate audited sites with #[expect(clippy::disallowed_methods, reason = \"...\")]." },
     { path = "accessibility_sys::AXUIElementGetTypeID", reason = "Route all AXUIElement FFI through crates/paneru-engine/src/manager/ax_ffi.rs." },
     { path = "accessibility_sys::AXUIElementCopyAttributeNames", reason = "Route all AXUIElement FFI through crates/paneru-engine/src/manager/ax_ffi.rs so kAXErrorAPIDisabled is unconditionally latched." },
     { path = "accessibility_sys::AXUIElementCopyAttributeValue", reason = "Synchronous AX IPC stalls the main thread and CGEventTap, and must latch kAXErrorAPIDisabled; route through manager::ax_ffi and narrow via WindowServer metadata first." },

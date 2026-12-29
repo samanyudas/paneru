@@ -562,7 +562,10 @@ impl WindowManagerApi for WindowManagerOS {
         // events resume immediately after the warp. The default 250ms
         // interval drops physical mouse motion in that window, making the
         // cursor feel "stuck" at the warped position.
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "no replacement API clears CGWarpMouseCursorPosition's 250ms HID suppression interval"
+        )]
         objc2_core_graphics::CGSetLocalEventsSuppressionInterval(0.0);
         CGWarpMouseCursorPosition(origin_to(origin));
         // Re-associate the mouse and cursor so HID input continues to drive

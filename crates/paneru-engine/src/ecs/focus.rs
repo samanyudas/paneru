@@ -2385,6 +2385,10 @@ fn raise_in_order(raises: &[(&Window, bool)], window_manager: &WindowManager) {
                     debug!("window {} did not show where it was raised to", window.id());
                     break;
                 }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "bounded 50ms SkyLight z-order settle poll after AXRaise"
+                )]
                 thread::sleep(Duration::from_millis(1));
             }
         }
