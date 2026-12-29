@@ -116,16 +116,45 @@ struct Stream {
     output: Retained<LiveOutput>,
 }
 
-/// A stream on its way back to the main thread, through a queue of
-/// `ScreenCaptureKit`'s that must not touch it.
-struct Carried(Stream);
+thread_local! {
+    /// Streams kept alive on the main thread while a `ScreenCaptureKit`
+    /// start or stop completion handler is in flight on a background queue.
+    static IN_FLIGHT: std::cell::RefCell<HashMap<u64, Stream>> =
+        std::cell::RefCell::new(HashMap::new());
+}
 
-// SAFETY: only the main thread takes the stream out.
-unsafe impl Send for Carried {}
+static NEXT_FLIGHT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-impl Carried {
-    fn stream(self) -> Stream {
-        self.0
+/// Safe `Send + Sync` token referencing a main-thread [`Stream`] in [`IN_FLIGHT`].
+/// If `ScreenCaptureKit` drops a completion block on a background queue without
+/// invoking it, `Drop` bounces the token back to the main queue so the
+/// `MainThreadOnly` `LiveOutput` never drops off the main thread.
+struct FlightToken(std::sync::atomic::AtomicU64);
+
+impl FlightToken {
+    fn new(stream: Stream) -> Self {
+        let id = NEXT_FLIGHT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        IN_FLIGHT.with(|map| map.borrow_mut().insert(id, stream));
+        Self(std::sync::atomic::AtomicU64::new(id))
+    }
+
+    fn take_id(&self) -> u64 {
+        self.0.swap(0, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
+impl Drop for FlightToken {
+    fn drop(&mut self) {
+        let id = self.take_id();
+        if id != 0 {
+            if MainThreadMarker::new().is_some() {
+                IN_FLIGHT.with(|map| map.borrow_mut().remove(&id));
+            } else {
+                DispatchQueue::main().exec_async(move || {
+                    IN_FLIGHT.with(|map| map.borrow_mut().remove(&id));
+                });
+            }
+        }
     }
 }
 
@@ -137,18 +166,19 @@ impl Stream {
         &self,
         then: impl Fn(Stream, bool) + Copy + Send + 'static,
     ) -> RcBlock<dyn Fn(*mut NSError)> {
-        let kept = std::sync::Mutex::new(Some(Carried(self.clone())));
+        let token = FlightToken::new(self.clone());
         RcBlock::new(move |error: *mut NSError| {
             let worked = error.is_null();
             if !worked {
                 photo_error(error);
             }
-            let kept = kept
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(kept) = kept {
-                DispatchQueue::main().exec_async(move || then(kept.stream(), worked));
+            let id = token.take_id();
+            if id != 0 {
+                DispatchQueue::main().exec_async(move || {
+                    if let Some(stream) = IN_FLIGHT.with(|map| map.borrow_mut().remove(&id)) {
+                        then(stream, worked);
+                    }
+                });
             }
         })
     }

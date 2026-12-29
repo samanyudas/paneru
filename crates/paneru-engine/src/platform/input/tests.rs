@@ -2576,6 +2576,48 @@ mod overview_tests {
         assert!(matches!(receiver.try_recv(), Ok(Event::MouseDown { .. })));
     }
 
+    fn mouse_button(handler: &mut InputHandler, kind: CGEventType, button: i64) -> bool {
+        let at = CGPoint::new(30.0, 40.0);
+        let event =
+            CGEvent::new_mouse_event(None, kind, at, CGMouseButton::Center).expect("an event");
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::MouseEventButtonNumber,
+            button,
+        );
+        handler.input_handler(kind, &event)
+    }
+
+    #[test]
+    fn other_mouse_click_does_not_leak_drag_or_release_to_app_below() {
+        let (mut handler, _receiver) = handler();
+        {
+            let _open = Open::new();
+            assert!(mouse_button(&mut handler, CGEventType::OtherMouseDown, 2));
+            assert!(mouse_button(&mut handler, CGEventType::OtherMouseDown, 3));
+        }
+        assert!(mouse_button(
+            &mut handler,
+            CGEventType::OtherMouseDragged,
+            2
+        ));
+        assert!(mouse_button(&mut handler, CGEventType::OtherMouseUp, 2));
+        // Releasing middle button (2) must keep side button (3) swallowed until released.
+        assert!(mouse_button(
+            &mut handler,
+            CGEventType::OtherMouseDragged,
+            3
+        ));
+        assert!(mouse_button(&mut handler, CGEventType::OtherMouseUp, 3));
+        assert!(!mouse_button(&mut handler, CGEventType::OtherMouseDown, 2));
+        assert!(!mouse_button(
+            &mut handler,
+            CGEventType::OtherMouseDragged,
+            3
+        ));
+        assert!(!mouse_button(&mut handler, CGEventType::OtherMouseUp, 3));
+    }
+
     #[test]
     fn a_scroll_pans_it_and_its_momentum_ends_with_it() {
         let (mut handler, receiver) = handler();

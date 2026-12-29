@@ -248,7 +248,7 @@ unsafe extern "C" {
     ///
     /// An `OSStatus` indicating success or failure.
     fn UCKeyTranslate(
-        keyLayoutPtr: *mut u8,
+        keyLayoutPtr: *const u8,
         virtualKeyCode: u16,
         keyAction: u16,
         modifierKeyState: u32,
@@ -460,27 +460,33 @@ pub(super) fn generate_virtual_keymap() -> Vec<(String, u8)> {
     // SAFETY: `KEYBOARD_LAYOUT_API` serializes Carbon TIS calls; the returned
     // `TISInputSourceRef` is owned per the CoreFoundation Copy rule and null-checked
     // by `AXUIWrapper::from_retained`.
-    let keyboard = AXUIWrapper::from_retained(unsafe {
+    let Ok(keyboard) = AXUIWrapper::from_retained(unsafe {
         TISCopyCurrentASCIICapableKeyboardLayoutInputSource()
+    }) else {
+        error!(
+            "{}: problem fetching current virtual keyboard layout.",
+            function_name!()
+        );
+        return vec![];
+    };
+    // Keep `keyboard` alive across the entire `UCKeyTranslate` loop:
+    // `TISGetInputSourceProperty` follows the CoreFoundation Get rule and
+    // returns a borrowed `CFDataRef` whose backing buffer is owned by `keyboard`.
+    let keyboard_layout = NonNull::new(unsafe {
+        // SAFETY: `KEYBOARD_LAYOUT_API` serializes TIS calls, `keyboard` is a live
+        // `TISInputSourceRef`, and `kTISPropertyUnicodeKeyLayoutData` is a static
+        // Carbon constant; `NonNull::new` checks the returned `CFData` pointer.
+        TISGetInputSourceProperty(
+            keyboard.as_ptr::<c_void>(),
+            kTISPropertyUnicodeKeyLayoutData,
+        )
     })
-    .ok();
-    let keyboard_layout = keyboard
-        .and_then(|keyboard| {
-            // SAFETY: `KEYBOARD_LAYOUT_API` serializes TIS calls, `keyboard` is a live
-            // `TISInputSourceRef`, and `kTISPropertyUnicodeKeyLayoutData` is a static
-            // Carbon constant; `NonNull::new` checks the returned `CFData` pointer.
-            NonNull::new(unsafe {
-                TISGetInputSourceProperty(
-                    keyboard.as_ptr::<c_void>(),
-                    kTISPropertyUnicodeKeyLayoutData,
-                )
-            })
-        })
-        .and_then(|uchr| {
-            // SAFETY: `uchr` is a non-null `CFData` from `kTISPropertyUnicodeKeyLayoutData`;
-            // `CFData::byte_ptr` reads its layout bytes (cast to `*mut u8` for the FFI signature).
-            NonNull::new(unsafe { CFData::byte_ptr(uchr.as_ref()).cast_mut() })
-        });
+    .map(|uchr| {
+        // SAFETY: `uchr` is a non-null `CFData` borrowed from `keyboard`, which stays
+        // alive until after the `UCKeyTranslate` loop below completes.
+        unsafe { CFData::byte_ptr(uchr.as_ref()) }
+    })
+    .filter(|ptr| !ptr.is_null());
     let Some(keyboard_layout) = keyboard_layout else {
         error!(
             "{}: problem fetching current virtual keyboard layout.",
@@ -492,14 +498,15 @@ pub(super) fn generate_virtual_keymap() -> Vec<(String, u8)> {
     let mut state = 0u32;
     let mut chars = vec![0u16; 256];
     let mut got: isize = 0;
-    virtual_keycode()
+    let keymap = virtual_keycode()
         .filter_map(|(_, keycode)| {
-            // SAFETY: `keyboard_layout` points to valid `UCKeyboardLayout` bytes,
-            // `chars` has capacity `chars.len()`, `state` and `got` are valid
-            // out-references, and `KEYBOARD_LAYOUT_API` serializes Carbon calls.
+            // SAFETY: `keyboard_layout` points to valid `UCKeyboardLayout` bytes owned
+            // by `keyboard` (kept alive until `drop(keyboard)` below), `chars` has
+            // capacity `chars.len()`, `state` and `got` are valid out-references, and
+            // `KEYBOARD_LAYOUT_API` serializes Carbon calls.
             unsafe {
                 UCKeyTranslate(
-                    keyboard_layout.as_ptr(),
+                    keyboard_layout,
                     (*keycode).into(),
                     UCKeyAction::Down as u16,
                     0,
@@ -522,7 +529,9 @@ pub(super) fn generate_virtual_keymap() -> Vec<(String, u8)> {
             })
         })
         .flatten()
-        .collect()
+        .collect();
+    drop(keyboard);
+    keymap
 }
 
 #[cfg(any(test, feature = "test-support"))]

@@ -9,6 +9,7 @@ use bevy::ecs::component::Component;
 use bevy::math::{IRect, IVec2};
 use core::ptr::NonNull;
 use derive_more::{DerefMut, with_trait::Deref};
+#[cfg(any(test, feature = "test-support"))]
 use mockall::automock;
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
@@ -781,7 +782,7 @@ impl Margins {
     }
 }
 
-#[automock]
+#[cfg_attr(any(test, feature = "test-support"), automock)]
 pub trait WindowApi: Send + Sync {
     fn id(&self) -> WinID;
     fn frame(&self) -> IRect;
@@ -1539,20 +1540,51 @@ fn resolve_resizable(
     resizable
 }
 
+fn accepts_window_for_management(
+    is_unknown: bool,
+    is_real: bool,
+    config: &Config,
+    check_forced_manage: impl FnOnce() -> bool,
+) -> bool {
+    if !is_unknown && is_real {
+        return true;
+    }
+    config.has_forced_manage_rules() && check_forced_manage()
+}
+
+fn matches_forced_manage_rule(
+    config: &Config,
+    title: &str,
+    bundle_id: Option<&str>,
+    role: Option<&str>,
+    subrole: Option<&str>,
+    identifier: Option<&str>,
+) -> bool {
+    config
+        .find_window_properties(
+            title,
+            bundle_id.unwrap_or_default(),
+            role,
+            subrole,
+            identifier,
+        )
+        .iter()
+        .any(|params| params.manage.is_some_and(|manage| manage))
+}
+
 impl WindowOS {
-    /// Creates a new `Window` instance using an empty configuration.
-    /// Non-standard windows are rejected unless they match a `manage = true` rule.
-    ///
-    /// # Arguments
-    ///
-    /// * `element` - A `CFRetained<AXUIWrapper>` reference to the Accessibility UI element.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(Window)` if the window is created successfully, otherwise `Err(Error)`.
-    #[instrument(level = Level::TRACE, ret)]
-    pub fn new(element: &CFRetained<AXUIWrapper>) -> Result<Self> {
-        Self::new_with_config(element, &Config::default(), None)
+    /// Creates a new `WindowOS` for an `AXCreated` notification, resolving the
+    /// owning app's bundle ID lazily only when a `manage = true` rule may admit
+    /// a non-standard window.
+    #[instrument(level = Level::TRACE, skip(config, bundle_id_for_pid), ret)]
+    pub fn new_for_creation(
+        element: &CFRetained<AXUIWrapper>,
+        config: &Config,
+        bundle_id_for_pid: impl FnOnce(Pid) -> Option<String>,
+    ) -> Result<Self> {
+        Self::new_with_bundle_resolver(element, config, |window| {
+            window.pid().ok().and_then(bundle_id_for_pid)
+        })
     }
 
     /// Creates a new `Window` instance.
@@ -1571,6 +1603,14 @@ impl WindowOS {
         element: &CFRetained<AXUIWrapper>,
         config: &Config,
         bundle_id: Option<&str>,
+    ) -> Result<Self> {
+        Self::new_with_bundle_resolver(element, config, |_| bundle_id.map(str::to_owned))
+    }
+
+    fn new_with_bundle_resolver(
+        element: &CFRetained<AXUIWrapper>,
+        config: &Config,
+        resolve_bundle_id: impl FnOnce(&Self) -> Option<String>,
     ) -> Result<Self> {
         let id = ax_window_id(element.as_ptr())?;
         let window = Self {
@@ -1595,24 +1635,20 @@ impl WindowOS {
             return Err(err);
         }
 
-        let forced = window.is_forced_manage(config, bundle_id);
-
-        if window.is_unknown() && !forced {
-            return Err(Error::invalid_window(&format!(
-                "Ignoring AXUnknown window, id: {}, role {}, subrole {}",
+        let is_unknown = window.is_unknown();
+        let is_real = !is_unknown && window.is_real();
+        if !accepts_window_for_management(is_unknown, is_real, config, || {
+            let bundle_id = resolve_bundle_id(&window);
+            window.is_forced_manage(config, bundle_id.as_deref())
+        }) {
+            let kind = if is_unknown { "AXUnknown" } else { "non-real" };
+            debug!(
+                "Ignoring {kind} window, id: {}, role {}, subrole {}",
                 window.id(),
                 window.role().unwrap_or_default(),
                 window.subrole().unwrap_or_default(),
-            )));
-        }
-
-        if !window.is_real() && !forced {
-            return Err(Error::invalid_window(&format!(
-                "Ignoring non-real window, id: {}, role {}, subrole {}",
-                window.id(),
-                window.role().unwrap_or_default(),
-                window.subrole().unwrap_or_default(),
-            )));
+            );
+            return Err(Error::InvalidWindow);
         }
 
         trace!(
@@ -1635,16 +1671,14 @@ impl WindowOS {
         let role = self.role().ok();
         let subrole = self.subrole().ok();
         let identifier = self.identifier().ok().filter(|id| !id.is_empty());
-        config
-            .find_window_properties(
-                &title,
-                bundle_id.unwrap_or_default(),
-                role.as_deref(),
-                subrole.as_deref(),
-                identifier.as_deref(),
-            )
-            .iter()
-            .any(|params| params.manage.is_some_and(|manage| manage))
+        matches_forced_manage_rule(
+            config,
+            &title,
+            bundle_id,
+            role.as_deref(),
+            subrole.as_deref(),
+            identifier.as_deref(),
+        )
     }
 
     /// Checks if the window's subrole is "`AXUnknownSubrole`".
@@ -3417,5 +3451,85 @@ mod tests {
         assert!(from_ax(accessibility_sys::kAXErrorAPIDisabled));
         assert!(from_ax(accessibility_sys::kAXErrorFailure));
         assert!(from_ax(kAXErrorAttributeUnsupported));
+    }
+
+    #[test]
+    fn forced_manage_rule_admits_non_standard_windows_and_skips_when_unneeded() {
+        let empty = Config::default();
+        assert!(accepts_window_for_management(false, true, &empty, || {
+            panic!("real windows must not query forced-manage rules")
+        }));
+        assert!(!accepts_window_for_management(false, false, &empty, || {
+            panic!("empty config must skip forced-manage AX reads")
+        }));
+
+        let with_rule = Config::try_from(
+            r#"
+[windows.sheet]
+bundle_id = "com.example.app"
+title = "Dialog"
+manage = true
+
+[windows.float_only]
+bundle_id = "com.example.app"
+title = "Inspector"
+floating = true
+"#,
+        )
+        .expect("parse forced-manage rule");
+        assert!(with_rule.has_forced_manage_rules());
+        let bundle_for_pid = |pid| match pid {
+            10 => Some("com.example.app".to_string()),
+            20 => Some("com.other.app".to_string()),
+            _ => None,
+        };
+        assert!(accepts_window_for_management(
+            false,
+            false,
+            &with_rule,
+            || {
+                let bundle = bundle_for_pid(10);
+                matches_forced_manage_rule(
+                    &with_rule,
+                    "Dialog",
+                    bundle.as_deref(),
+                    Some("AXWindow"),
+                    Some("AXDialog"),
+                    None,
+                )
+            },
+        ));
+        assert!(!accepts_window_for_management(
+            false,
+            false,
+            &with_rule,
+            || {
+                let bundle = bundle_for_pid(20);
+                matches_forced_manage_rule(
+                    &with_rule,
+                    "Dialog",
+                    bundle.as_deref(),
+                    Some("AXWindow"),
+                    Some("AXDialog"),
+                    None,
+                )
+            },
+        ));
+        assert!(!accepts_window_for_management(
+            true,
+            false,
+            &with_rule,
+            || {
+                let bundle = bundle_for_pid(10);
+                matches_forced_manage_rule(
+                    &with_rule,
+                    "Inspector",
+                    bundle.as_deref(),
+                    None,
+                    None,
+                    None,
+                )
+            },
+        ));
     }
 }

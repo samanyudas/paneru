@@ -4,6 +4,7 @@ use std::path::Path;
 const DEFAULT_SDK: &str = "MacOSX.sdk";
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
     let sdk_dir = std::env::var("DEVELOPER_DIR").map_or_else(
         |_| "/Library/Developer/CommandLineTools/SDKs".to_string(),
         |x| format!("{x}/Platforms/MacOSX.platform/Developer/SDKs"),

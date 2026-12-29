@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use tracing::{debug, info, warn};
 
 use crate::events::{Event, EventSender};
-use crate::manager::Process;
+use crate::manager::ProcessKvoContext;
 use crate::platform::Pid;
 
 #[derive(Debug, Clone)]
@@ -168,9 +168,10 @@ define_class!(
             context: *mut c_void,
         ) {
             let Some(process) = NonNull::new(context).map(|ptr| {
-                // SAFETY: `Process::observe` registers a pinned `Process` as KVO context,
-                // unregisters on `Drop`, and KVO runs on the main thread between ECS ticks.
-                unsafe { ptr.cast::<Process>().as_mut() }
+                // SAFETY: `ProcessKvoContext::observe` registers a pointer into an
+                // `Arc<ProcessKvoContext>` that is never mutably borrowed and whose
+                // observers are removed before `Process` drops.
+                unsafe { ptr.cast::<ProcessKvoContext>().as_ref() }
             }) else {
                 warn!("null pointer passed as context");
                 return;
@@ -193,10 +194,12 @@ define_class!(
                     let Some(value) = policy else {
                         return;
                     };
-                    if i32::try_from(process.policy.0).is_ok_and(|current| value == current) {
+                    if i32::try_from(process.activation_policy().0)
+                        .is_ok_and(|current| value == current)
+                    {
                         return;
                     }
-                    process.policy = NSApplicationActivationPolicy(value as isize);
+                    process.set_activation_policy(NSApplicationActivationPolicy(value as isize));
                     process.unobserve_activation_policy();
                 }
                 err => {

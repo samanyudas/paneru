@@ -390,6 +390,8 @@ impl InputHandler {
             | (1 << CGEventType::RightMouseUp.0)
             | (1 << CGEventType::RightMouseDragged.0)
             | (1 << CGEventType::OtherMouseDown.0)
+            | (1 << CGEventType::OtherMouseUp.0)
+            | (1 << CGEventType::OtherMouseDragged.0)
             | (1 << CGEventType::ScrollWheel.0)
             | (1 << NSEventType::Gesture.0)
             | (1 << CGEventType::KeyDown.0)
@@ -813,8 +815,7 @@ impl InputHandler {
             OverviewVerdict::Ignore | OverviewVerdict::Shortcut { .. } => {}
         }
 
-        if event_type == CGEventType::OtherMouseDown {
-            self.interrupt_cheat_sheet_hold(CGEvent::flags(Some(event)));
+        if self.handle_other_mouse(event_type, event) {
             return false;
         }
 
@@ -904,6 +905,17 @@ impl InputHandler {
         // Intercept only when the title-bar double-click gate is holding this
         // press for `maximize::double_click_toggle`; otherwise fall through.
         hold.is_some()
+    }
+
+    fn handle_other_mouse(&mut self, event_type: CGEventType, event: &CGEvent) -> bool {
+        match event_type {
+            CGEventType::OtherMouseDown => {
+                self.interrupt_cheat_sheet_hold(CGEvent::flags(Some(event)));
+                true
+            }
+            CGEventType::OtherMouseDragged | CGEventType::OtherMouseUp => true,
+            _ => false,
+        }
     }
 
     fn configured_swipe_fingers(&self) -> Option<usize> {

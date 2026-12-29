@@ -73,15 +73,25 @@ fn continues_scroll(event: &CGEvent) -> bool {
         )
 }
 
+const LEFT_BUTTON_BIT: u64 = 1 << 0;
+const RIGHT_BUTTON_BIT: u64 = 1 << 1;
+
+/// Returns the bit in `OverviewTap::pressed_buttons` for an `OtherMouse*` event,
+/// distinguishing middle and side buttons independently via `MouseEventButtonNumber`.
+fn other_button_bit(event: &CGEvent) -> u64 {
+    let number = CGEvent::integer_value_field(Some(event), CGEventField::MouseEventButtonNumber);
+    let index = u32::try_from(number).unwrap_or(2).clamp(2, 63);
+    1_u64 << index
+}
+
 #[derive(Debug, Default)]
 pub(super) struct OverviewTap {
     /// The key the overview took last. macOS repeats it while it is held,
     /// also after it closed the overview, and an app must not see that.
     held_key: Option<i64>,
-    /// The overview took a press, so the drags and the release are its too.
-    pressed: bool,
-    /// The same for the right button.
-    right_pressed: bool,
+    /// Bitmask of mouse buttons pressed while the overview was open (bit 0 = left,
+    /// bit 1 = right, bits 2..63 = auxiliary buttons by `MouseEventButtonNumber`).
+    pressed_buttons: u64,
     /// The overview took the last scroll, so the rest of it and its momentum
     /// are not for an app either.
     scrolling: bool,
@@ -112,14 +122,27 @@ impl OverviewTap {
 
     pub(super) fn pointer(&mut self, kind: CGEventType, event: &CGEvent) -> Verdict {
         match kind {
-            CGEventType::LeftMouseDragged if self.pressed => Verdict::Swallow,
-            CGEventType::LeftMouseUp if self.pressed => {
-                self.pressed = false;
+            CGEventType::LeftMouseDragged if self.pressed_buttons & LEFT_BUTTON_BIT != 0 => {
                 Verdict::Swallow
             }
-            CGEventType::RightMouseDragged if self.right_pressed => Verdict::Swallow,
-            CGEventType::RightMouseUp if self.right_pressed => {
-                self.right_pressed = false;
+            CGEventType::LeftMouseUp if self.pressed_buttons & LEFT_BUTTON_BIT != 0 => {
+                self.pressed_buttons &= !LEFT_BUTTON_BIT;
+                Verdict::Swallow
+            }
+            CGEventType::RightMouseDragged if self.pressed_buttons & RIGHT_BUTTON_BIT != 0 => {
+                Verdict::Swallow
+            }
+            CGEventType::RightMouseUp if self.pressed_buttons & RIGHT_BUTTON_BIT != 0 => {
+                self.pressed_buttons &= !RIGHT_BUTTON_BIT;
+                Verdict::Swallow
+            }
+            CGEventType::OtherMouseDragged
+                if self.pressed_buttons & other_button_bit(event) != 0 =>
+            {
+                Verdict::Swallow
+            }
+            CGEventType::OtherMouseUp if self.pressed_buttons & other_button_bit(event) != 0 => {
+                self.pressed_buttons &= !other_button_bit(event);
                 Verdict::Swallow
             }
             CGEventType::ScrollWheel if self.scrolling && !is_open() => {
@@ -132,14 +155,17 @@ impl OverviewTap {
             }
             _ if !is_open() => Verdict::Ignore,
             CGEventType::LeftMouseDown => {
-                self.pressed = true;
+                self.pressed_buttons |= LEFT_BUTTON_BIT;
                 Verdict::Send(Input::Click(CGEvent::location(Some(event))))
             }
             CGEventType::RightMouseDown => {
-                self.right_pressed = true;
+                self.pressed_buttons |= RIGHT_BUTTON_BIT;
                 Verdict::Swallow
             }
-            CGEventType::OtherMouseDown => Verdict::Swallow,
+            CGEventType::OtherMouseDown => {
+                self.pressed_buttons |= other_button_bit(event);
+                Verdict::Swallow
+            }
             CGEventType::MouseMoved => Verdict::Pass,
             CGEventType::ScrollWheel => {
                 self.scrolling = true;

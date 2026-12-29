@@ -2,6 +2,7 @@ use accessibility_sys::{AXObserverRef, AXUIElementRef, kAXRoleAttribute};
 use bevy::ecs::component::Component;
 use core::ptr::NonNull;
 use derive_more::{DerefMut, with_trait::Deref};
+#[cfg(any(test, feature = "test-support"))]
 use mockall::automock;
 use objc2_app_kit::NSRunningApplication;
 use objc2_core_foundation::{CFRetained, CFString, kCFRunLoopCommonModes};
@@ -105,7 +106,7 @@ pub struct WindowList {
     pub complete: bool,
 }
 
-#[automock]
+#[cfg_attr(any(test, feature = "test-support"), automock)]
 pub trait ApplicationApi: Send + Sync {
     fn pid(&self) -> Pid;
     fn psn(&self) -> ProcessSerialNumber;

@@ -1751,17 +1751,26 @@ pub fn update_low_power_state(low_power_mode: Option<ResMut<LowPowerMode>>) {
 }
 
 #[instrument(level = Level::DEBUG, skip_all)]
-pub fn window_creation_event(mut messages: MessageReader<Event>, mut commands: Commands) {
+pub fn window_creation_event(
+    mut messages: MessageReader<Event>,
+    mut commands: Commands,
+    config: Res<Config>,
+    apps: Query<&Application>,
+) {
     for event in messages.read() {
         let Event::WindowCreated { element } = event else {
             continue;
         };
 
-        if let Ok(window) = WindowOS::new(element)
-            .inspect_err(|err| {
-                trace!("not adding window {element:?}: {err}");
-            })
-            .map(|window| Window::new(Box::new(window)))
+        if let Ok(window) = WindowOS::new_for_creation(element, &config, |pid| {
+            apps.iter()
+                .find(|app| app.pid() == pid)
+                .and_then(|app| app.bundle_id())
+        })
+        .inspect_err(|err| {
+            trace!("not adding window {element:?}: {err}");
+        })
+        .map(|window| Window::new(Box::new(window)))
         {
             commands.trigger(SpawnWindowTrigger(vec![window]));
         }
