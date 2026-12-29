@@ -1,8 +1,3 @@
-#![allow(
-    clippy::needless_pass_by_value,
-    reason = "Bevy system and mlua callback signatures are by-value by contract"
-)]
-
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 

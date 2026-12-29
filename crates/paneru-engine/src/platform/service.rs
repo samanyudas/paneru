@@ -266,6 +266,10 @@ fn start_commands(service: &launchctl::Service, bootstrapped: bool) -> Vec<Vec<&
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests poll real Mach service startup"
+)]
 mod tests {
     use std::{
         env, fs,

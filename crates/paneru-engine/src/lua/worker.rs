@@ -279,6 +279,10 @@ impl Drop for LuaWorker {
         };
         let mut waited = Duration::ZERO;
         while !thread.is_finished() && waited < SHUTDOWN_GRACE {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "bounded Lua worker shutdown join grace period on Drop"
+            )]
             std::thread::sleep(SHUTDOWN_POLL);
             waited += SHUTDOWN_POLL;
         }
@@ -522,6 +526,10 @@ impl Task<'_> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests wait on real Lua worker thread timing"
+)]
 mod tests {
     use super::*;
     use crate::ecs::state::{PaneruActiveState, PaneruVirtualWorkspaceState, PaneruWindowState};

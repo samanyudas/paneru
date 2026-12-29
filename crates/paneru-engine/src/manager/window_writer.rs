@@ -1802,6 +1802,10 @@ mod tests {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests wait on async writer thread delivery"
+)]
 mod writer_tests {
     use super::*;
     use crate::test_support::{prop_multiplier, prop_seed};

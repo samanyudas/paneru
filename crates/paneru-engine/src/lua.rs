@@ -298,6 +298,10 @@ fn paths_match(changed: &Path, script: &Path) -> bool {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests poll asynchronous Lua worker replies"
+)]
 mod tests {
     use super::*;
     use bevy::ecs::schedule::common_conditions::resource_changed;

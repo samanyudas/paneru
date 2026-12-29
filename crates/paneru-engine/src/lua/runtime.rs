@@ -346,6 +346,10 @@ impl LuaRuntime {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests wait on async Lua timer completion"
+)]
 mod tests {
     use std::future::Future;
     use std::sync::Arc;

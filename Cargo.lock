@@ -1570,7 +1570,9 @@ dependencies = [
  "paneru-bevy",
  "paneru-engine",
  "paneru-types",
+ "proc-macro2",
  "serde_json",
+ "syn 2.0.117",
  "tracing",
  "tracing-subscriber",
 ]

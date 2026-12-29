@@ -16,6 +16,7 @@
     clippy::needless_pass_by_value,
     clippy::wildcard_imports,
     clippy::new_without_default,
+    clippy::disallowed_methods,
     reason = "test-only harness and mock support module"
 )]
 

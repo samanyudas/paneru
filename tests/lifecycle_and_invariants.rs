@@ -18,5 +18,9 @@ mod tests {
     mod scroll_property_invariants;
     mod session_restore;
     mod window_conflict;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "integration tests wait on async window writer threads"
+    )]
     mod window_writes;
 }

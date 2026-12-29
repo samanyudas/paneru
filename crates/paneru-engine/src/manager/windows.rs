@@ -2090,6 +2090,10 @@ fn alive_after_role_read(result: &Result<String>) -> bool {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests simulate slow EnhancedUI AX reads"
+)]
 mod tests {
     use super::*;
     use crate::events::Event;

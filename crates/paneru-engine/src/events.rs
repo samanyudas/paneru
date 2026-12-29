@@ -79,10 +79,6 @@ impl Event {
     }
 }
 
-/// Several variants carry a payload used only by the Lua bridge
-/// (`src/lua/convert.rs`). The dead-code lint is suppressed only when the
-/// `lua` feature is off, so it still applies to the build that ships.
-#[cfg_attr(not(feature = "lua"), allow(dead_code))]
 #[derive(Clone, Debug, Message)]
 pub enum Event {
     /// Signals the application to exit.

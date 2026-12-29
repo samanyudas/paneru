@@ -52,7 +52,10 @@ pub fn show_accessibility_setup(main_thread_marker: MainThreadMarker) -> Accessi
     if objc2::available!(macos = 14.0) {
         app.activate();
     } else {
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "fallback for macOS < 14 before NSApplication::activate"
+        )]
         app.activateIgnoringOtherApps(true);
     }
 
