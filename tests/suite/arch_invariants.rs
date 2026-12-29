@@ -14,7 +14,7 @@ use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
     AttrStyle, Attribute, ExprMethodCall, ForeignItem, Ident, Item, ItemFn, ItemForeignMod,
-    ItemMod, ItemUse, Lit, Macro, Meta, Path as SynPath, Token, UseTree, Visibility,
+    ItemMod, ItemUse, Lit, Meta, Path as SynPath, Token, UseTree, Visibility,
 };
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -50,12 +50,12 @@ fn path_string(path: &SynPath) -> String {
 
 fn has_cfg_test(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
-        if !attr.path().is_ident("cfg") {
+        if path_string(attr.path()) != "cfg" {
             return false;
         }
         let mut is_test = false;
         let _ = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("test") && meta.input.is_empty() {
+            if path_string(&meta.path) == "test" && meta.input.is_empty() {
                 is_test = true;
             }
             Ok(())
@@ -73,7 +73,7 @@ fn cfg_attr_nested_metas(list: &syn::MetaList) -> Vec<Meta> {
 fn attr_targets_tests_rs(attr: &Attribute) -> bool {
     fn check_meta(meta: &Meta) -> bool {
         match meta {
-            Meta::NameValue(nv) if nv.path.is_ident("path") => {
+            Meta::NameValue(nv) if path_string(&nv.path) == "path" => {
                 if let syn::Expr::Lit(expr_lit) = &nv.value
                     && let Lit::Str(lit) = &expr_lit.lit
                 {
@@ -82,7 +82,7 @@ fn attr_targets_tests_rs(attr: &Attribute) -> bool {
                 }
                 false
             }
-            Meta::List(list) if list.path.is_ident("cfg_attr") => {
+            Meta::List(list) if path_string(&list.path) == "cfg_attr" => {
                 cfg_attr_nested_metas(list).iter().any(check_meta)
             }
             _ => false,
@@ -163,7 +163,7 @@ trait ProdVisitor<'ast>: Sized {
     fn check_use_tree(&mut self, _prefix: &[String], _tree: &'ast UseTree) {}
     fn check_path(&mut self, _path: &'ast SynPath) {}
     fn check_method_call(&mut self, _call: &'ast ExprMethodCall) {}
-    fn check_macro(&mut self, _mac: &'ast Macro) {}
+    fn check_token_stream(&mut self, _tokens: &'ast TokenStream) {}
     fn check_attrs(&mut self, _attrs: &'ast [Attribute]) {}
 }
 
@@ -359,9 +359,8 @@ impl<'ast, V: ProdVisitor<'ast>> Visit<'ast> for ProdWalk<'_, V> {
         visit::visit_expr_method_call(self, call);
     }
 
-    fn visit_macro(&mut self, mac: &'ast Macro) {
-        self.0.check_macro(mac);
-        visit::visit_macro(self, mac);
+    fn visit_token_stream(&mut self, tokens: &'ast TokenStream) {
+        self.0.check_token_stream(tokens);
     }
 }
 
@@ -479,8 +478,8 @@ impl ProdVisitor<'_> for EcsBoundaryChecker<'_> {
         self.check_segments(&segs);
     }
 
-    fn check_macro(&mut self, mac: &Macro) {
-        self.check_tokens(mac.tokens.clone());
+    fn check_token_stream(&mut self, tokens: &TokenStream) {
+        self.check_tokens(tokens.clone());
     }
 }
 
@@ -566,8 +565,8 @@ impl ProdVisitor<'_> for AxMethodCounter {
         }
     }
 
-    fn check_macro(&mut self, mac: &Macro) {
-        self.scan_tokens(mac.tokens.clone());
+    fn check_token_stream(&mut self, tokens: &TokenStream) {
+        self.scan_tokens(tokens.clone());
     }
 }
 
@@ -629,7 +628,7 @@ fn ecs_ax_ipc_call_sites_stay_allowlisted() {
     }
 }
 
-fn collect_lint_metas(attr: &Attribute, kind: &str, out: &mut Vec<(Vec<String>, bool)>) {
+fn collect_lint_metas(meta: &Meta, kind: &str, out: &mut Vec<(Vec<String>, bool)>) {
     fn from_meta(meta: &Meta, kind: &str, via_cfg_attr: bool, out: &mut Vec<(Vec<String>, bool)>) {
         let Meta::List(list) = meta else { return };
         let name = path_string(&list.path);
@@ -652,7 +651,7 @@ fn collect_lint_metas(attr: &Attribute, kind: &str, out: &mut Vec<(Vec<String>, 
             }
         }
     }
-    from_meta(&attr.meta, kind, false, out);
+    from_meta(meta, kind, false, out);
 }
 
 struct LintAttrChecker<'a> {
@@ -663,16 +662,10 @@ struct LintAttrChecker<'a> {
     inner_allow_violations: &'a mut Vec<String>,
 }
 
-impl ProdVisitor<'_> for LintAttrChecker<'_> {
-    fn check_attrs(&mut self, attrs: &[Attribute]) {
+impl LintAttrChecker<'_> {
+    fn check_meta(&mut self, meta: &Meta, is_inner: bool) {
         let mut expects = Vec::new();
-        let mut inner_allows = Vec::new();
-        for attr in attrs {
-            collect_lint_metas(attr, "expect", &mut expects);
-            if matches!(attr.style, AttrStyle::Inner(_)) {
-                collect_lint_metas(attr, "allow", &mut inner_allows);
-            }
-        }
+        collect_lint_metas(meta, "expect", &mut expects);
         for (lints, _) in expects {
             for lint in lints {
                 if let Some((&tracked, _)) = self.ceilings.get_key_value(lint.as_str()) {
@@ -683,6 +676,11 @@ impl ProdVisitor<'_> for LintAttrChecker<'_> {
                 }
             }
         }
+        if !is_inner {
+            return;
+        }
+        let mut inner_allows = Vec::new();
+        collect_lint_metas(meta, "allow", &mut inner_allows);
         for (lints, via_cfg_attr) in inner_allows {
             let allowed = !via_cfg_attr
                 && !lints.is_empty()
@@ -699,6 +697,52 @@ impl ProdVisitor<'_> for LintAttrChecker<'_> {
                 ));
             }
         }
+    }
+
+    fn scan_tokens(&mut self, stream: TokenStream) {
+        let trees: Vec<TokenTree> = stream.into_iter().collect();
+        for (i, tree) in trees.iter().enumerate() {
+            match tree {
+                TokenTree::Group(g) => self.scan_tokens(g.stream()),
+                TokenTree::Punct(p) if p.as_char() == '#' => {
+                    let (is_inner, bracket_idx) = match trees.get(i + 1) {
+                        Some(TokenTree::Punct(bang)) if bang.as_char() == '!' => (true, i + 2),
+                        _ => (false, i + 1),
+                    };
+                    let Some(TokenTree::Group(g)) = trees.get(bracket_idx) else {
+                        continue;
+                    };
+                    if g.delimiter() != Delimiter::Bracket {
+                        continue;
+                    }
+                    if let Ok(meta) = syn::parse2::<Meta>(g.stream()) {
+                        self.check_meta(&meta, is_inner);
+                    } else if is_inner
+                        && let Some(TokenTree::Ident(id)) = g.stream().into_iter().next()
+                        && matches!(ident_name(&id).as_str(), "allow" | "cfg_attr")
+                    {
+                        self.inner_allow_violations.push(format!(
+                            "{}: disallowed production inner `#![{}]` inside macro",
+                            self.rel,
+                            g.stream()
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl ProdVisitor<'_> for LintAttrChecker<'_> {
+    fn check_attrs(&mut self, attrs: &[Attribute]) {
+        for attr in attrs {
+            self.check_meta(&attr.meta, matches!(attr.style, AttrStyle::Inner(_)));
+        }
+    }
+
+    fn check_token_stream(&mut self, tokens: &TokenStream) {
+        self.scan_tokens(tokens.clone());
     }
 }
 
@@ -1013,7 +1057,7 @@ fn raw_ax_ffi_is_confined_to_manager_ax_ffi() {
 }
 
 #[test]
-fn syn_helpers_catch_cfg_attr_and_escaped_raw_ax_symbols() {
+fn syn_helpers_check_test_gates_and_lint_attrs() {
     let ast = syn::parse_file(
         r#"
         #[cfg(test)]
@@ -1050,11 +1094,29 @@ fn syn_helpers_catch_cfg_attr_and_escaped_raw_ax_symbols() {
     .unwrap();
     assert!(is_tests_rs_cfg_test_gated(&nested_gated));
 
+    let raw_path_ungated = syn::parse_file(
+        r#"
+        #[cfg(test)]
+        mod tests;
+        #[r#path = "tests.rs"]
+        mod shared;
+        "#,
+    )
+    .unwrap();
+    assert!(!is_tests_rs_cfg_test_gated(&raw_path_ungated));
+
     let expect_ast = syn::parse_file(
         r#"
         #![allow(clippy::too_many_lines, reason = "legacy")]
         #[cfg_attr(not(feature = "lua"), expect(clippy::too_many_lines, reason = "x"))]
         fn f() {}
+        macro_rules! gen_mod {
+            () => {
+                mod generated {
+                    #![allow(clippy::too_many_lines, reason = "legacy")]
+                }
+            };
+        }
         "#,
     )
     .unwrap();
@@ -1074,10 +1136,14 @@ fn syn_helpers_catch_cfg_attr_and_escaped_raw_ax_symbols() {
     };
     ProdWalk(&mut checker).visit_file(&expect_ast);
     assert_eq!(occ.get("clippy::too_many_lines").map(Vec::len), Some(1));
-    assert_eq!(inner_violations.len(), 1);
+    assert_eq!(inner_violations.len(), 2);
+}
 
+#[test]
+fn syn_helpers_catch_macro_ax_calls_and_raw_symbols() {
     let macro_ax_ast = syn::parse_file(
         r#"
+        #[instrument(skip_all, fields(ids = ?app.ax_window_ids()))]
         fn log_it(app: &App) {
             debug!("{:?}", app.ax_window_ids());
             trace!("{:?}", (app.window_list(), app.r#focused_window()));
@@ -1087,7 +1153,7 @@ fn syn_helpers_catch_cfg_attr_and_escaped_raw_ax_symbols() {
     .unwrap();
     let mut counter = AxMethodCounter(0);
     ProdWalk(&mut counter).visit_file(&macro_ax_ast);
-    assert_eq!(counter.0, 3);
+    assert_eq!(counter.0, 4);
 
     let ax_ast = syn::parse_file(
         r##"
