@@ -8,12 +8,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use proc_macro2::{TokenStream, TokenTree};
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, ExprMethodCall, ForeignItem, Ident, Item, ItemFn, ItemForeignMod, ItemMod, ItemUse,
-    Lit, Macro, Meta, Path as SynPath, Token, UseTree, Visibility,
+    AttrStyle, Attribute, ExprMethodCall, ForeignItem, Ident, Item, ItemFn, ItemForeignMod,
+    ItemMod, ItemUse, Lit, Macro, Meta, Path as SynPath, Token, UseTree, Visibility,
 };
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -35,10 +36,14 @@ fn parse_rust_file(path: &Path) -> syn::File {
     syn::parse_file(&text).unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()))
 }
 
+fn ident_name(ident: &Ident) -> String {
+    ident.unraw().to_string()
+}
+
 fn path_string(path: &SynPath) -> String {
     path.segments
         .iter()
-        .map(|seg| seg.ident.to_string())
+        .map(|seg| ident_name(&seg.ident))
         .collect::<Vec<_>>()
         .join("::")
 }
@@ -86,11 +91,16 @@ fn attr_targets_tests_rs(attr: &Attribute) -> bool {
     check_meta(&attr.meta)
 }
 
-fn is_tests_rs_cfg_test_gated(owner: &syn::File) -> bool {
-    let mut saw_gated = false;
-    let mut saw_ungated = false;
+struct TestsModGateChecker {
+    in_cfg_test: bool,
+    saw_gated: bool,
+    saw_ungated: bool,
+}
 
-    for item in &owner.items {
+impl<'ast> Visit<'ast> for TestsModGateChecker {
+    fn visit_item(&mut self, item: &'ast Item) {
+        let prev = self.in_cfg_test;
+        self.in_cfg_test = prev || has_cfg_test(item_attrs(item));
         if let Item::Mod(ItemMod {
             attrs,
             ident,
@@ -98,17 +108,29 @@ fn is_tests_rs_cfg_test_gated(owner: &syn::File) -> bool {
             ..
         }) = item
         {
-            let points_to_tests = ident == "tests" || attrs.iter().any(attr_targets_tests_rs);
+            let points_to_tests =
+                ident_name(ident) == "tests" || attrs.iter().any(attr_targets_tests_rs);
             if points_to_tests {
-                if has_cfg_test(attrs) {
-                    saw_gated = true;
+                if self.in_cfg_test {
+                    self.saw_gated = true;
                 } else {
-                    saw_ungated = true;
+                    self.saw_ungated = true;
                 }
             }
         }
+        visit::visit_item(self, item);
+        self.in_cfg_test = prev;
     }
-    saw_gated && !saw_ungated
+}
+
+fn is_tests_rs_cfg_test_gated(owner: &syn::File) -> bool {
+    let mut checker = TestsModGateChecker {
+        in_cfg_test: false,
+        saw_gated: false,
+        saw_ungated: false,
+    };
+    checker.visit_file(owner);
+    checker.saw_gated && !checker.saw_ungated
 }
 
 fn resolve_tests_rs_owner(manifest_dir: &Path, rel: &str) -> Option<PathBuf> {
@@ -152,7 +174,7 @@ impl<'a, V: ProdVisitor<'a>> ProdWalk<'_, V> {
         self.0.check_use_tree(prefix, tree);
         match tree {
             UseTree::Path(p) => {
-                prefix.push(p.ident.to_string());
+                prefix.push(ident_name(&p.ident));
                 self.walk_use_tree(prefix, &p.tree);
                 prefix.pop();
             }
@@ -416,7 +438,7 @@ impl EcsBoundaryChecker<'_> {
                     self.check_tokens(g.stream());
                 }
                 TokenTree::Ident(id) => {
-                    let s = id.to_string();
+                    let s = ident_name(&id);
                     if saw_colons == 2 && prev_ident == "objc2" && s == "rc" {
                         self.check_segments(&[prev_ident.clone(), s.clone()]);
                     } else {
@@ -440,9 +462,9 @@ impl EcsBoundaryChecker<'_> {
 impl ProdVisitor<'_> for EcsBoundaryChecker<'_> {
     fn check_use_tree(&mut self, prefix: &[String], tree: &UseTree) {
         let leaf = match tree {
-            UseTree::Name(n) => Some(n.ident.to_string()),
-            UseTree::Rename(r) => Some(r.ident.to_string()),
-            UseTree::Path(p) => Some(p.ident.to_string()),
+            UseTree::Name(n) => Some(ident_name(&n.ident)),
+            UseTree::Rename(r) => Some(ident_name(&r.ident)),
+            UseTree::Path(p) => Some(ident_name(&p.ident)),
             UseTree::Glob(_) | UseTree::Group(_) => None,
         };
         if let Some(leaf) = leaf {
@@ -453,7 +475,7 @@ impl ProdVisitor<'_> for EcsBoundaryChecker<'_> {
     }
 
     fn check_path(&mut self, path: &SynPath) {
-        let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        let segs: Vec<String> = path.segments.iter().map(|s| ident_name(&s.ident)).collect();
         self.check_segments(&segs);
     }
 
@@ -503,14 +525,49 @@ fn ecs_modules_do_not_call_appkit_foundation_or_raw_ax_directly() {
 
 struct AxMethodCounter(usize);
 
+impl AxMethodCounter {
+    fn is_tracked(name: &str) -> bool {
+        matches!(name, "window_list" | "focused_window" | "ax_window_ids")
+    }
+
+    fn has_call_suffix(rest: &[TokenTree]) -> bool {
+        match rest {
+            [TokenTree::Group(g), ..] => g.delimiter() == Delimiter::Parenthesis,
+            [TokenTree::Punct(p1), TokenTree::Punct(p2), ..] => {
+                p1.as_char() == ':' && p2.as_char() == ':'
+            }
+            _ => false,
+        }
+    }
+
+    fn scan_tokens(&mut self, stream: TokenStream) {
+        let trees: Vec<TokenTree> = stream.into_iter().collect();
+        for (i, tree) in trees.iter().enumerate() {
+            match tree {
+                TokenTree::Group(g) => self.scan_tokens(g.stream()),
+                TokenTree::Punct(p) if p.as_char() == '.' => {
+                    if let Some(TokenTree::Ident(id)) = trees.get(i + 1)
+                        && Self::is_tracked(&ident_name(id))
+                        && Self::has_call_suffix(&trees[i + 2..])
+                    {
+                        self.0 += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 impl ProdVisitor<'_> for AxMethodCounter {
     fn check_method_call(&mut self, call: &ExprMethodCall) {
-        if matches!(
-            call.method.to_string().as_str(),
-            "window_list" | "focused_window" | "ax_window_ids"
-        ) {
+        if Self::is_tracked(&ident_name(&call.method)) {
             self.0 += 1;
         }
+    }
+
+    fn check_macro(&mut self, mac: &Macro) {
+        self.scan_tokens(mac.tokens.clone());
     }
 }
 
@@ -572,47 +629,74 @@ fn ecs_ax_ipc_call_sites_stay_allowlisted() {
     }
 }
 
-fn collect_expect_lints(attr: &Attribute, out: &mut Vec<String>) {
-    fn from_meta(meta: &Meta, out: &mut Vec<String>) {
+fn collect_lint_metas(attr: &Attribute, kind: &str, out: &mut Vec<(Vec<String>, bool)>) {
+    fn from_meta(meta: &Meta, kind: &str, via_cfg_attr: bool, out: &mut Vec<(Vec<String>, bool)>) {
         let Meta::List(list) = meta else { return };
-        if list.path.is_ident("expect") {
+        let name = path_string(&list.path);
+        if name == kind {
+            let mut lints = Vec::new();
             let _ = list.parse_nested_meta(|inner| {
-                if inner.path.is_ident("reason") {
+                if path_string(&inner.path) == "reason" {
                     let _ = inner
                         .value()
                         .and_then(syn::parse::ParseBuffer::parse::<syn::LitStr>);
                 } else {
-                    out.push(path_string(&inner.path));
+                    lints.push(path_string(&inner.path));
                 }
                 Ok(())
             });
-        } else if list.path.is_ident("cfg_attr") {
+            out.push((lints, via_cfg_attr));
+        } else if name == "cfg_attr" {
             for nested in cfg_attr_nested_metas(list) {
-                from_meta(&nested, out);
+                from_meta(&nested, kind, true, out);
             }
         }
     }
-    from_meta(&attr.meta, out);
+    from_meta(&attr.meta, kind, false, out);
 }
 
-struct ExpectCollector<'a> {
+struct LintAttrChecker<'a> {
     rel: &'a str,
     ceilings: &'a BTreeMap<&'static str, usize>,
+    inner_allowlist: &'a BTreeMap<&'static str, &'static [&'static str]>,
     occurrences: &'a mut BTreeMap<&'static str, Vec<String>>,
+    inner_allow_violations: &'a mut Vec<String>,
 }
 
-impl ProdVisitor<'_> for ExpectCollector<'_> {
+impl ProdVisitor<'_> for LintAttrChecker<'_> {
     fn check_attrs(&mut self, attrs: &[Attribute]) {
-        let mut lints = Vec::new();
+        let mut expects = Vec::new();
+        let mut inner_allows = Vec::new();
         for attr in attrs {
-            collect_expect_lints(attr, &mut lints);
+            collect_lint_metas(attr, "expect", &mut expects);
+            if matches!(attr.style, AttrStyle::Inner(_)) {
+                collect_lint_metas(attr, "allow", &mut inner_allows);
+            }
         }
-        for lint in lints {
-            if let Some((&tracked, _)) = self.ceilings.get_key_value(lint.as_str()) {
-                self.occurrences
-                    .entry(tracked)
-                    .or_default()
-                    .push(format!("{}: #[expect({tracked})]", self.rel));
+        for (lints, _) in expects {
+            for lint in lints {
+                if let Some((&tracked, _)) = self.ceilings.get_key_value(lint.as_str()) {
+                    self.occurrences
+                        .entry(tracked)
+                        .or_default()
+                        .push(format!("{}: #[expect({tracked})]", self.rel));
+                }
+            }
+        }
+        for (lints, via_cfg_attr) in inner_allows {
+            let allowed = !via_cfg_attr
+                && !lints.is_empty()
+                && self
+                    .inner_allowlist
+                    .get(self.rel)
+                    .is_some_and(|ok| lints.iter().all(|lint| ok.contains(&lint.as_str())));
+            if !allowed {
+                let cond = if via_cfg_attr { " via cfg_attr" } else { "" };
+                self.inner_allow_violations.push(format!(
+                    "{}: disallowed production inner `#![allow({})]`{cond}",
+                    self.rel,
+                    lints.join(", ")
+                ));
             }
         }
     }
@@ -643,7 +727,20 @@ fn production_expect_suppressions_stay_within_ratchet() {
         ("clippy::too_many_lines", 0),
         ("clippy::struct_excessive_bools", 0),
     ]);
+    // Clippy's `allow_attributes` permits reasoned inner `#![allow(...)]`, so
+    // keep inner allows restricted by file and lint so submodules cannot
+    // bypass the complexity ratchet with `#![allow(clippy::too_many_lines)]`.
+    let inner_allowlist: BTreeMap<&str, &[&str]> = BTreeMap::from([(
+        "crates/paneru-engine/src/lib.rs",
+        &[
+            "clippy::missing_errors_doc",
+            "clippy::missing_panics_doc",
+            "clippy::must_use_candidate",
+            "clippy::return_self_not_must_use",
+        ][..],
+    )]);
     let mut occurrences: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut inner_allow_violations: Vec<String> = Vec::new();
 
     for path in files {
         let rel = path
@@ -655,13 +752,21 @@ fn production_expect_suppressions_stay_within_ratchet() {
             continue;
         }
         let ast = parse_rust_file(&path);
-        let mut collector = ExpectCollector {
+        let mut checker = LintAttrChecker {
             rel: &rel,
             ceilings: &ceilings,
+            inner_allowlist: &inner_allowlist,
             occurrences: &mut occurrences,
+            inner_allow_violations: &mut inner_allow_violations,
         };
-        ProdWalk(&mut collector).visit_file(&ast);
+        ProdWalk(&mut checker).visit_file(&ast);
     }
+
+    assert!(
+        inner_allow_violations.is_empty(),
+        "Disallowed production inner `#![allow(...)]` attributes:\n{}",
+        inner_allow_violations.join("\n")
+    );
 
     let mut breaches = Vec::new();
     for (&lint, &ceiling) in &ceilings {
@@ -776,7 +881,7 @@ impl RawAxFinder {
             match tree {
                 TokenTree::Group(g) => self.scan_tokens(g.stream()),
                 TokenTree::Ident(id) => {
-                    let s = id.to_string();
+                    let s = ident_name(&id);
                     if s == "note_ax_error" {
                         self.saw_note_ax_error = true;
                     } else if is_raw_ax_ffi_symbol(&s) {
@@ -796,7 +901,7 @@ impl RawAxFinder {
 
 impl<'ast> Visit<'ast> for RawAxFinder {
     fn visit_ident(&mut self, ident: &'ast Ident) {
-        let s = ident.to_string();
+        let s = ident_name(ident);
         if s == "note_ax_error" {
             self.saw_note_ax_error = true;
         } else if is_raw_ax_ffi_symbol(&s) {
@@ -808,9 +913,8 @@ impl<'ast> Visit<'ast> for RawAxFinder {
         self.check_lit(lit);
     }
 
-    fn visit_macro(&mut self, mac: &'ast Macro) {
-        self.scan_tokens(mac.tokens.clone());
-        visit::visit_macro(self, mac);
+    fn visit_token_stream(&mut self, tokens: &'ast TokenStream) {
+        self.scan_tokens(tokens.clone());
     }
 }
 
@@ -843,7 +947,7 @@ fn raw_ax_ffi_is_confined_to_manager_ax_ffi() {
             }
             Item::Fn(ItemFn { vis, sig, .. }) if !matches!(vis, Visibility::Inherited) => {
                 assert!(
-                    !is_raw_ax_ffi_symbol(&sig.ident.to_string()),
+                    !is_raw_ax_ffi_symbol(&ident_name(&sig.ident)),
                     "{AX_FFI_PATH}: raw AX FFI symbol `{}` must remain private",
                     sig.ident
                 );
@@ -921,30 +1025,80 @@ fn syn_helpers_catch_cfg_attr_and_escaped_raw_ax_symbols() {
     .unwrap();
     assert!(!is_tests_rs_cfg_test_gated(&ast));
 
+    let nested_ungated = syn::parse_file(
+        r#"
+        #[cfg(test)]
+        mod tests;
+        mod inner {
+            #[path = "tests.rs"]
+            mod shared;
+        }
+        "#,
+    )
+    .unwrap();
+    assert!(!is_tests_rs_cfg_test_gated(&nested_ungated));
+
+    let nested_gated = syn::parse_file(
+        r#"
+        #[cfg(test)]
+        mod inner {
+            #[path = "tests.rs"]
+            mod shared;
+        }
+        "#,
+    )
+    .unwrap();
+    assert!(is_tests_rs_cfg_test_gated(&nested_gated));
+
     let expect_ast = syn::parse_file(
         r#"
+        #![allow(clippy::too_many_lines, reason = "legacy")]
         #[cfg_attr(not(feature = "lua"), expect(clippy::too_many_lines, reason = "x"))]
         fn f() {}
         "#,
     )
     .unwrap();
     let ceilings = BTreeMap::from([("clippy::too_many_lines", 0)]);
+    let inner_allowlist = BTreeMap::from([(
+        "crates/paneru-engine/src/lib.rs",
+        &["clippy::missing_errors_doc"][..],
+    )]);
     let mut occ = BTreeMap::new();
-    let mut collector = ExpectCollector {
-        rel: "sample.rs",
+    let mut inner_violations = Vec::new();
+    let mut checker = LintAttrChecker {
+        rel: "crates/paneru-engine/src/ecs/foo.rs",
         ceilings: &ceilings,
+        inner_allowlist: &inner_allowlist,
         occurrences: &mut occ,
+        inner_allow_violations: &mut inner_violations,
     };
-    ProdWalk(&mut collector).visit_file(&expect_ast);
+    ProdWalk(&mut checker).visit_file(&expect_ast);
     assert_eq!(occ.get("clippy::too_many_lines").map(Vec::len), Some(1));
+    assert_eq!(inner_violations.len(), 1);
+
+    let macro_ax_ast = syn::parse_file(
+        r#"
+        fn log_it(app: &App) {
+            debug!("{:?}", app.ax_window_ids());
+            trace!("{:?}", (app.window_list(), app.r#focused_window()));
+        }
+        "#,
+    )
+    .unwrap();
+    let mut counter = AxMethodCounter(0);
+    ProdWalk(&mut counter).visit_file(&macro_ax_ast);
+    assert_eq!(counter.0, 3);
 
     let ax_ast = syn::parse_file(
         r##"
         unsafe extern "C" {
             #[link_name = "\x41XObserverCreate"]
             fn aliased(pid: i32) -> i32;
+            #[cfg_attr(target_os = "macos", link_name = "AXObserverCreate")]
+            fn cfg_aliased(pid: i32) -> i32;
         }
         fn f() {
+            let _ = r#AXObserverCreate;
             let _ = b"AXUIElementCopyAttributeValue\0";
             let _ = cr#"_AXUIElementGetWindow"#;
         }
@@ -957,6 +1111,8 @@ fn syn_helpers_catch_cfg_attr_and_escaped_raw_ax_symbols() {
         finder.symbols,
         vec![
             "\"AXObserverCreate\"",
+            "\"AXObserverCreate\"",
+            "AXObserverCreate",
             "b\"AXUIElementCopyAttributeValue\"",
             "c\"_AXUIElementGetWindow\"",
         ]
