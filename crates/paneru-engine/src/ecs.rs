@@ -368,8 +368,7 @@ fn register_post_update_systems(app: &mut bevy::app::App) {
             systems::animate_resize_entities,
             shared_edge::step_slides,
             pacing::pace_rows
-                .run_if(not(resource_exists::<Initializing>))
-                .run_if(pacing::pacing_needs_run),
+                .run_if(not(resource_exists::<Initializing>).and_then(pacing::pacing_needs_run)),
             systems::finish_repositions,
             systems::finish_resizes,
             systems::finish_resize_motions,
@@ -396,14 +395,14 @@ fn register_post_update_systems(app: &mut bevy::app::App) {
                 systems::update_flash_messages,
             )
                 .chain(),
-            crate::menubar::update_menu_bar
-                .run_if(crate::menubar::menu_bar_active)
-                .run_if(
+            crate::menubar::update_menu_bar.run_if(
+                crate::menubar::menu_bar_active.and_then(
                     crate::menubar::menu_bar_dirty
                         .or_eager(crate::menubar::menu_viewport_dirty)
                         .or_eager(resource_changed::<Config>)
                         .or_eager(resource_changed::<crate::menubar::MenuBarVisibility>),
                 ),
+            ),
         )
             .in_set(PostUpdateSet::Ui),
     );

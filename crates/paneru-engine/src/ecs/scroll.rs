@@ -5,7 +5,7 @@ use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::Add;
 use bevy::ecs::message::{Message, MessageReader, MessageWriter};
 use bevy::ecs::observer::On;
-use bevy::ecs::query::{Changed, Has, With, Without};
+use bevy::ecs::query::{Changed, Has, Or, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::SystemCondition as _;
@@ -348,7 +348,8 @@ impl Plugin for ScrollEventsPlugin {
                 .in_set(UpdateSet::Layout)
                 .after(crate::ecs::layout::ensure_visible_in_strip)
                 .after(crate::ecs::strip_cover::cover_swipes)
-                .before(crate::ecs::layout::position_layout_strips),
+                .before(crate::ecs::layout::position_layout_strips)
+                .run_if(strip_scrolling_or_repositioning),
         );
 
         app.add_systems(
@@ -561,6 +562,21 @@ fn reset_paging_on_mission_control(
     }
 }
 
+type ActiveMotionStrips<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    (
+        With<LayoutStrip>,
+        Without<Window>,
+        Or<(With<Scrolling>, With<RepositionMarker>)>,
+    ),
+>;
+
+fn strip_scrolling_or_repositioning(strips: ActiveMotionStrips) -> bool {
+    !strips.is_empty()
+}
+
 /// Reconciles `Scrolling` and `RepositionMarker` on uncovered strips after
 /// layout and cover handoffs have resolved:
 /// - A fresh deliberate reposition (keyboard `Focus`, `Center`, `Snap`) cancels
@@ -571,7 +587,7 @@ fn reset_paging_on_mission_control(
 ///   fingers or abort the swipe on lift.
 #[expect(clippy::type_complexity, reason = "Bevy ECS query filter tuple")]
 fn reconcile_scroll_and_reposition(
-    strips: Populated<
+    strips: Query<
         (
             Entity,
             &Position,
@@ -2556,5 +2572,61 @@ mod paging_tests {
         app.update();
         app.update();
         assert_eq!(app.world().resource::<StateChanges>().0, after_clear);
+    }
+
+    #[test]
+    fn swipe_catching_earlier_reposition_removes_reposition_and_keeps_scrolling() {
+        use bevy::app::{App, Update};
+        use bevy::math::IVec2;
+
+        let mut app = App::new();
+        app.add_systems(
+            Update,
+            reconcile_scroll_and_reposition.run_if(strip_scrolling_or_repositioning),
+        );
+
+        let strip = app
+            .world_mut()
+            .spawn((
+                LayoutStrip::new(1, 0),
+                Position(IVec2::ZERO),
+                RepositionMarker(IVec2::new(-400, 0)),
+            ))
+            .id();
+        // Tick 1: keyboard animation is already in flight without `Scrolling`.
+        app.update();
+        assert!(app.world().get::<RepositionMarker>(strip).is_some());
+
+        // Tick 2: user starts swiping while the earlier reposition is still active.
+        app.world_mut().entity_mut(strip).insert(Scrolling {
+            velocity: 0.0,
+            position: 0.0,
+            is_user_swiping: true,
+            last_event: Duration::ZERO,
+            moved_at: Duration::ZERO,
+            input: ScrollInput::Gesture,
+            anchor: 0.0,
+            settle: None,
+            ease: None,
+            detent: None,
+            origin: 0.0,
+            landing_focus: None,
+            focus_at_start: None,
+            start: None,
+            fingers_down: true,
+            lifted_at: None,
+            caught: None,
+            slope: 1.0,
+            excess: None,
+        });
+        app.update();
+        assert!(
+            app.world().get::<Scrolling>(strip).is_some(),
+            "a swipe catching an older reposition must not be cancelled"
+        );
+        assert!(
+            app.world().get::<RepositionMarker>(strip).is_none(),
+            "the older reposition must be removed when a fresh swipe arrives"
+        );
     }
 }

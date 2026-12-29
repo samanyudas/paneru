@@ -1061,7 +1061,14 @@ type ViewportStrips<'w, 's> = Query<
 
 /// Runs once after `Initializing` clears so `Local` baselines are seeded, then
 /// only when [`Config`] changes.
-fn config_initialized_or_changed(config: Res<Config>, mut seeded: Local<bool>) -> bool {
+fn config_initialized_or_changed(
+    config: Res<Config>,
+    initializing: Option<Res<Initializing>>,
+    mut seeded: Local<bool>,
+) -> bool {
+    if initializing.is_some() {
+        return false;
+    }
     if !*seeded {
         *seeded = true;
         return true;
@@ -2321,4 +2328,49 @@ pub(crate) fn anchored_origin(
         WidthAnchor::Center(_) => {}
     }
     origin
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::app::{App, Update};
+
+    #[test]
+    fn config_initialized_or_changed_waits_for_initializing_before_seeding() {
+        #[derive(Resource, Default)]
+        struct Runs(usize);
+        fn bump(mut runs: ResMut<Runs>) {
+            runs.0 += 1;
+        }
+
+        let mut app = App::new();
+        app.insert_resource(Config::default())
+            .insert_resource(Initializing)
+            .init_resource::<Runs>()
+            .add_systems(
+                Update,
+                (bump.run_if(config_initialized_or_changed),)
+                    .run_if(not(resource_exists::<Initializing>)),
+            );
+
+        // Multiple startup ticks while `Initializing` exists must not mark seeded.
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0, 0);
+
+        // First post-`Initializing` tick seeds the baseline.
+        app.world_mut().remove_resource::<Initializing>();
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0, 1);
+
+        // Subsequent idle ticks stay skipped.
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0, 1);
+
+        // First config change triggers relayout.
+        app.insert_resource(Config::default());
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0, 2);
+    }
 }

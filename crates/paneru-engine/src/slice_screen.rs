@@ -918,6 +918,23 @@ pub(crate) fn capture(
     }
 }
 
+fn image_is_blank(image: &CGImage, sample_grid: impl FnOnce(&CGImage) -> Option<Vec<u8>>) -> bool {
+    if !can_be_blank(image) {
+        return false;
+    }
+    if let Some(grid) = sample_grid(image) {
+        grid_is_blank(&grid)
+    } else {
+        let data = pixels(image);
+        // SAFETY: the bytes stay put while `data` lives, and nothing writes
+        // to an image ScreenCaptureKit handed over.
+        let raw = data
+            .as_deref()
+            .map_or(&[][..], |data| unsafe { data.as_bytes_unchecked() });
+        blank(image, raw)
+    }
+}
+
 /// Runs the requested CPU post-processing on a captured `CGImage`.
 ///
 /// Skips pixel reads entirely when neither `check_blank` nor
@@ -932,22 +949,9 @@ fn process_captured_image(
     image: CFRetained<CGImage>,
     options: CaptureOptions,
 ) -> Result<Photo, PhotoError> {
-    if options.check_blank && can_be_blank(&image) {
-        let is_blank = if let Some(grid) = sample_interior_grid(&image) {
-            grid_is_blank(&grid)
-        } else {
-            let data = pixels(&image);
-            // SAFETY: the bytes stay put while `data` lives, and nothing writes
-            // to an image ScreenCaptureKit handed over.
-            let raw = data
-                .as_deref()
-                .map_or(&[][..], |data| unsafe { data.as_bytes_unchecked() });
-            blank(&image, raw)
-        };
-        if is_blank {
-            debug!("photo is blank");
-            return Err(PhotoError::Blank);
-        }
+    if options.check_blank && image_is_blank(&image, sample_interior_grid) {
+        debug!("photo is blank");
+        return Err(PhotoError::Blank);
     }
     let digest = if options.digest {
         next_photo_digest()
@@ -2150,7 +2154,7 @@ mod tests {
     }
 
     #[test]
-    fn opaque_image_skips_blank_rejection_even_when_all_zero_pixels() {
+    fn opaque_image_skips_interior_grid_sampling() {
         let space = CGColorSpace::new_device_rgb();
         let opaque_info = CGImageAlphaInfo::NoneSkipFirst.0 | CGImageByteOrderInfo::Order32Little.0;
         // SAFETY: a null buffer asks Core Graphics to allocate a zeroed 32-bit opaque buffer.
@@ -2168,18 +2172,10 @@ mod tests {
         .expect("an opaque bitmap context");
         let opaque = CGBitmapContextCreateImage(Some(&ctx)).expect("an opaque CGImage");
         assert!(
-            !super::can_be_blank(&opaque),
-            "NoneSkipFirst images have no alpha channel and cannot be transparent blanks"
+            !super::image_is_blank(&opaque, |_| {
+                panic!("opaque image must not run sample_interior_grid")
+            }),
+            "opaque black image must not be rejected as blank"
         );
-        let photo = process_captured_image(
-            opaque,
-            CaptureOptions {
-                check_blank: true,
-                digest: true,
-                sample_edge_color: false,
-            },
-        )
-        .expect("opaque black image must not be rejected as blank");
-        assert_ne!(photo.digest, Digest(0));
     }
 }

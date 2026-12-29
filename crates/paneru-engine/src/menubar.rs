@@ -45,6 +45,8 @@ pub struct MenuBarVisibility {
     enabled: Option<bool>,
     #[serde(skip)]
     dirty: bool,
+    #[serde(skip)]
+    loaded: bool,
 }
 
 impl MenuBarVisibility {
@@ -53,18 +55,29 @@ impl MenuBarVisibility {
     }
 
     fn load(path: &Path) -> Self {
-        let data = match std::fs::read_to_string(path) {
-            Ok(data) => data,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+        let mut loaded = match std::fs::read_to_string(path) {
+            Ok(data) => serde_json::from_str(&data).unwrap_or_else(|error| {
+                warn!(%error, path = %path.display(), "ignoring invalid menu bar preference");
+                Self::default()
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(error) => {
                 warn!(%error, path = %path.display(), "unable to read menu bar preference");
-                return Self::default();
+                Self::default()
             }
         };
-        serde_json::from_str(&data).unwrap_or_else(|error| {
-            warn!(%error, path = %path.display(), "ignoring invalid menu bar preference");
-            Self::default()
-        })
+        loaded.loaded = true;
+        loaded
+    }
+
+    fn ensure_loaded(&mut self, path: &Path) {
+        if self.loaded {
+            return;
+        }
+        if self.enabled.is_none() {
+            self.enabled = Self::load(path).enabled;
+        }
+        self.loaded = true;
     }
 
     fn save(&self, path: &Path) -> crate::errors::Result<()> {
@@ -76,17 +89,19 @@ impl MenuBarVisibility {
 #[derive(Resource)]
 pub struct MenuBarPreferenceFile(PathBuf);
 
-pub fn load_menu_bar_preference(app: &mut bevy::app::App) {
+pub fn setup_menu_bar(app: &mut bevy::app::App, mtm: MainThreadMarker, events: EventSender) {
     if let Some(path) = xdg::BaseDirectories::with_prefix("paneru").get_state_file("menu-bar.json")
     {
-        app.insert_resource(MenuBarVisibility::load(&path))
-            .insert_resource(MenuBarPreferenceFile(path));
+        app.insert_resource(MenuBarPreferenceFile(path));
     }
-}
-
-pub fn setup_menu_bar(app: &mut bevy::app::App, mtm: MainThreadMarker, events: EventSender) {
     let visible = if app.world().resource::<Config>().menubar_visible() {
-        load_menu_bar_preference(app);
+        if let Some(path) = app
+            .world()
+            .get_resource::<MenuBarPreferenceFile>()
+            .map(|file| file.0.clone())
+        {
+            app.insert_resource(MenuBarVisibility::load(&path));
+        }
         let config = app.world().resource::<Config>();
         app.world().resource::<MenuBarVisibility>().enabled(config)
     } else {
@@ -106,25 +121,38 @@ pub(crate) fn menu_bar_active(
 
 pub fn menu_bar_command_handler(
     mut messages: MessageReader<Event>,
+    config: Res<Config>,
     mut visibility: ResMut<MenuBarVisibility>,
+    file: Option<Res<MenuBarPreferenceFile>>,
 ) {
+    if !config.menubar_visible() {
+        for _ in messages.read() {}
+        return;
+    }
     for event in messages.read() {
         if let Event::Command {
             command: Command::MenuBar(enabled),
         } = event
-            && (visibility.enabled != Some(*enabled) || visibility.dirty)
         {
-            visibility.enabled = Some(*enabled);
-            visibility.dirty = true;
+            if !visibility.loaded
+                && let Some(file) = file.as_deref()
+            {
+                visibility.bypass_change_detection().ensure_loaded(&file.0);
+            }
+            if visibility.enabled != Some(*enabled) || visibility.dirty {
+                visibility.enabled = Some(*enabled);
+                visibility.dirty = true;
+            }
         }
     }
 }
 
 pub fn save_menu_bar_preference(
     mut visibility: ResMut<MenuBarVisibility>,
+    config: Res<Config>,
     file: Option<Res<MenuBarPreferenceFile>>,
 ) {
-    if !visibility.dirty {
+    if !visibility.dirty || !config.menubar_visible() {
         return;
     }
     let Some(file) = file else {
@@ -892,9 +920,16 @@ pub fn update_menu_bar(
     workspaces: Query<&LayoutStrip>,
     focused: Query<(&Bounds, Has<Unmanaged>), With<FocusedMarker>>,
     config: Res<Config>,
-    visibility: Res<MenuBarVisibility>,
+    mut visibility: ResMut<MenuBarVisibility>,
+    file: Option<Res<MenuBarPreferenceFile>>,
     menu_bar: Option<NonSendMut<MenuBarManager>>,
 ) {
+    if config.menubar_visible()
+        && !visibility.loaded
+        && let Some(file) = file.as_deref()
+    {
+        visibility.bypass_change_detection().ensure_loaded(&file.0);
+    }
     let Some(mut menu_bar) = menu_bar else {
         return;
     };
@@ -1569,5 +1604,69 @@ mod tests {
         app.insert_resource(shown);
         app.update();
         assert_eq!(app.world().resource::<Runs>().0, 1);
+    }
+
+    #[test]
+    fn hidden_start_loads_preference_on_visible_reload_and_blocks_saves_while_hidden() {
+        use crate::tests::TestHarness;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "paneru-menu-lazy-pref-{}-{stamp}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, "{ \"enabled\": false }\n").unwrap();
+
+        let hidden = Config::try_from("[decorations.menu]\nvisible = false\n").unwrap();
+        let mut harness = TestHarness::new().with_config(hidden);
+        harness
+            .app
+            .insert_resource(MenuBarPreferenceFile(path.clone()));
+        harness.app.update();
+        assert!(!harness.world().resource::<MenuBarVisibility>().loaded);
+
+        // Commands while hidden must not write to menu-bar.json.
+        harness.world().write_message(Event::Command {
+            command: Command::MenuBar(true),
+        });
+        harness.app.update();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{ \"enabled\": false }\n"
+        );
+
+        // Reloading visible=true loads the saved hide preference and allows subsequent saves.
+        let shown = Config::try_from("[decorations.menu]\nvisible = true\n").unwrap();
+        harness.app.insert_resource(shown);
+        harness.app.update();
+        let world = harness.world();
+        assert!(world.resource::<MenuBarVisibility>().loaded);
+        assert!(
+            !world
+                .resource::<MenuBarVisibility>()
+                .enabled(world.resource::<Config>())
+        );
+
+        harness.world().write_message(Event::Command {
+            command: Command::MenuBar(true),
+        });
+        harness.app.update();
+        assert!(MenuBarVisibility::load(&path).enabled(harness.world().resource::<Config>()));
+
+        // Reloading back to visible=false prevents further writes to menu-bar.json.
+        let hidden_again = Config::try_from("[decorations.menu]\nvisible = false\n").unwrap();
+        harness.app.insert_resource(hidden_again);
+        harness.app.update();
+        let saved_before_hide = std::fs::read_to_string(&path).unwrap();
+        harness.world().write_message(Event::Command {
+            command: Command::MenuBar(false),
+        });
+        harness.app.update();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved_before_hide);
+
+        std::fs::remove_file(path).unwrap();
     }
 }
