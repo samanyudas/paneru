@@ -274,6 +274,15 @@ impl Config {
         matched
     }
 
+    /// Returns `true` if any configured `[windows]` rule sets `manage = true`.
+    pub fn has_forced_manage_rules(&self) -> bool {
+        self.inner().windows.as_ref().is_some_and(|windows| {
+            windows
+                .iter()
+                .any(|(_, params)| params.manage == Some(true))
+        })
+    }
+
     /// Returns `true` if any window rule for the given bundle ID requests that the
     /// process be forcibly managed even when macOS reports it as unobservable.
     pub fn should_force_manage_process(&self, process: &dyn ProcessApi) -> bool {

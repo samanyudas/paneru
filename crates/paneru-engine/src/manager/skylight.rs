@@ -124,13 +124,16 @@ unsafe extern "C" {
 /// failing to launch.
 pub fn set_window_list_brightness(
     cid: ConnID,
-    window_list: *const WinID,
-    brightness_levels: *const c_float,
-    count: isize,
+    window_ids: &[WinID],
+    brightness_levels: &[c_float],
 ) -> Option<CGError> {
     type SetBrightnessFn =
         unsafe extern "C" fn(ConnID, *const WinID, *const c_float, isize) -> CGError;
     static SYMBOL: std::sync::OnceLock<Option<SetBrightnessFn>> = std::sync::OnceLock::new();
+    if window_ids.is_empty() || window_ids.len() != brightness_levels.len() {
+        return None;
+    }
+    let count = isize::try_from(window_ids.len()).ok()?;
     let func = *SYMBOL.get_or_init(|| {
         // SAFETY: `RTLD_DEFAULT` is a valid `dlsym` handle and the C string literal is
         // NUL-terminated.
@@ -145,8 +148,8 @@ pub fn set_window_list_brightness(
         }
     });
     func.map(|f| {
-        // SAFETY: `f` is the resolved `SLSSetWindowListBrightness` symbol; callers pass a valid
-        // connection ID and `window_list`/`brightness_levels` pointers readable for `count` items.
-        unsafe { f(cid, window_list, brightness_levels, count) }
+        // SAFETY: `f` is the resolved `SLSSetWindowListBrightness` symbol; `window_ids`
+        // and `brightness_levels` are both valid slices of length `count`.
+        unsafe { f(cid, window_ids.as_ptr(), brightness_levels.as_ptr(), count) }
     })
 }

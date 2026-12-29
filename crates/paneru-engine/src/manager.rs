@@ -7,6 +7,7 @@ use bevy::math::{IRect, IVec2};
 use bevy::tasks::{AsyncComputeTaskPool, Task};
 use core::ptr::NonNull;
 use derive_more::{DerefMut, with_trait::Deref};
+#[cfg(any(test, feature = "test-support"))]
 use mockall::automock;
 use notify::{RecursiveMode, Watcher};
 use objc2_core_foundation::{
@@ -28,7 +29,6 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::slice::from_raw_parts_mut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -70,7 +70,7 @@ pub mod app;
 pub(crate) mod ax_ffi;
 mod display;
 mod process;
-mod skylight;
+pub(crate) mod skylight;
 pub mod window_writer;
 mod windows;
 
@@ -135,7 +135,7 @@ pub struct ExistingApplicationWindows {
     pub complete: bool,
 }
 
-#[automock]
+#[cfg_attr(any(test, feature = "test-support"), automock)]
 pub trait WindowManagerApi: Send + Sync {
     fn new_application(&self, process: &dyn ProcessApi) -> Result<Application>;
     /// Asks the app with `pid` one Accessibility question on a worker thread.
@@ -779,18 +779,10 @@ impl WindowManagerApi for WindowManagerOS {
         if windows.is_empty() {
             return;
         }
-        let Ok(count) = isize::try_from(windows.len()) else {
-            return;
-        };
         let ids: Vec<WinID> = windows.iter().map(|&(id, _)| id).collect();
         let levels: Vec<f32> = windows.iter().map(|&(_, level)| level).collect();
 
-        if let Some(err) = skylight::set_window_list_brightness(
-            self.main_cid,
-            ids.as_ptr(),
-            levels.as_ptr(),
-            count,
-        ) {
+        if let Some(err) = skylight::set_window_list_brightness(self.main_cid, &ids, &levels) {
             _ = err
                 .to_result(function_name!())
                 .inspect_err(|err| debug!("{err}"));
@@ -1346,18 +1338,20 @@ pub fn bruteforce_windows(
     };
     CFMutableData::increase_length(data_ref.deref().into(), BUFSIZE);
 
-    // SAFETY: `increase_length` extended `data_ref` to `BUFSIZE` zero-initialized bytes, and
-    // `data_ref` is neither resized nor dropped while `data` is in use.
-    let data = unsafe {
-        from_raw_parts_mut(
-            CFMutableData::mutable_byte_ptr(data_ref.deref().into()),
-            BUFSIZE as usize,
-        )
-    };
-    let bytes = pid.to_ne_bytes();
-    data[0x0..bytes.len()].copy_from_slice(&bytes);
-    let bytes = MAGIC.to_ne_bytes();
-    data[0x8..0x8 + bytes.len()].copy_from_slice(&bytes);
+    let data_ptr = CFMutableData::mutable_byte_ptr(data_ref.deref().into());
+    if data_ptr.is_null() {
+        error!("error obtaining mutable data pointer");
+        return Vec::new();
+    }
+    let pid_bytes = pid.to_ne_bytes();
+    let magic_bytes = MAGIC.to_ne_bytes();
+    // SAFETY: `increase_length` extended `data_ref` to `BUFSIZE` (20) bytes,
+    // `data_ptr` is non-null, and writing through raw pointers avoids holding a
+    // `&mut [u8]` slice that aliases `&CFMutableData` across the FFI call below.
+    unsafe {
+        std::ptr::copy_nonoverlapping(pid_bytes.as_ptr(), data_ptr, pid_bytes.len());
+        std::ptr::copy_nonoverlapping(magic_bytes.as_ptr(), data_ptr.add(0x8), magic_bytes.len());
+    }
 
     let deadline = Instant::now() + BRUTEFORCE_BUDGET;
 
@@ -1370,7 +1364,11 @@ pub fn bruteforce_windows(
             |element_id| {
                 // Every call is a synchronous cross-process AX round trip.
                 let bytes = element_id.to_ne_bytes();
-                data[0xc..0xc + bytes.len()].copy_from_slice(&bytes);
+                // SAFETY: `0xc + 8 == 0x14 == BUFSIZE`, `data_ref` is neither
+                // resized nor dropped, and no Rust reference aliases `data_ptr`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), data_ptr.add(0xc), bytes.len());
+                }
                 let element_ref = ax_ffi::create_with_remote_token(data_ref.as_ref()).ok()?;
                 let window_id = try_ax_window_id(element_ref.as_ptr())?;
                 Some((window_id, element_ref))

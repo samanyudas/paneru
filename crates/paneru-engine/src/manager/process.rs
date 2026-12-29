@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "test-support"))]
 use mockall::automock;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
@@ -7,7 +8,7 @@ use objc2_foundation::{
 };
 use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use stdext::function_name;
 use tracing::debug;
 
@@ -36,7 +37,7 @@ pub(super) fn psn_for_pid(pid: Pid) -> Result<ProcessSerialNumber> {
     Ok(psn)
 }
 
-#[automock]
+#[cfg_attr(any(test, feature = "test-support"), automock)]
 pub trait ProcessApi: Send + Sync {
     fn is_observable(&mut self) -> bool;
     fn name(&self) -> &str;
@@ -95,7 +96,7 @@ pub struct Process {
     pub pid: Pid,
     pub name: String,
     pub application: Option<Retained<NSRunningApplication>>,
-    pub policy: NSApplicationActivationPolicy,
+    policy: AtomicIsize,
     pub observer: Retained<WorkspaceObserver>,
     observing_launched: AtomicBool,
     observing_activated: AtomicBool,
@@ -142,12 +143,20 @@ impl Process {
             name,
             pid,
             application: apps,
-            policy: NSApplicationActivationPolicy::Prohibited,
+            policy: AtomicIsize::new(NSApplicationActivationPolicy::Prohibited.0),
             observer,
             observing_launched: AtomicBool::new(false),
             observing_activated: AtomicBool::new(false),
             force_manage: false,
         })
+    }
+
+    pub fn activation_policy(&self) -> NSApplicationActivationPolicy {
+        NSApplicationActivationPolicy(self.policy.load(Ordering::Acquire))
+    }
+
+    pub fn set_activation_policy(&self, policy: NSApplicationActivationPolicy) {
+        self.policy.store(policy.0, Ordering::Release);
     }
 
     pub fn bundle_id(&self) -> Option<String> {
@@ -159,10 +168,11 @@ impl Process {
 
     pub fn is_observable(&mut self) -> bool {
         if let Some(app) = &self.application {
-            self.policy = app.activationPolicy();
-            self.policy == NSApplicationActivationPolicy::Regular
+            let policy = app.activationPolicy();
+            self.set_activation_policy(policy);
+            policy == NSApplicationActivationPolicy::Regular
         } else {
-            self.policy = NSApplicationActivationPolicy::Prohibited;
+            self.set_activation_policy(NSApplicationActivationPolicy::Prohibited);
             false
         }
     }
@@ -291,7 +301,7 @@ mod tests {
             pid,
             name: "TestApp".to_string(),
             application: None,
-            policy: NSApplicationActivationPolicy::Prohibited,
+            policy: AtomicIsize::new(NSApplicationActivationPolicy::Prohibited.0),
             observer: WorkspaceObserver::new(events),
             observing_launched: AtomicBool::new(false),
             observing_activated: AtomicBool::new(false),
@@ -349,5 +359,19 @@ mod tests {
         let mut negative_pid = test_process(-1);
         assert!(!negative_pid.ready());
         assert!(negative_pid.application.is_none());
+    }
+
+    #[test]
+    fn activation_policy_updates_through_shared_reference() {
+        let process = test_process(42);
+        assert_eq!(
+            process.activation_policy(),
+            NSApplicationActivationPolicy::Prohibited
+        );
+        process.set_activation_policy(NSApplicationActivationPolicy::Regular);
+        assert_eq!(
+            process.activation_policy(),
+            NSApplicationActivationPolicy::Regular
+        );
     }
 }

@@ -116,7 +116,6 @@ objc2-core-foundation = { version = "0.3", features = ["CFRunLoop"] }
 objc2-core-graphics = "0.3"
 objc2-foundation = { version = "0.3", features = ["NSBundle"] }
 paneru-engine = { path = "crates/paneru-engine", features = ["test-support"] }
-stdext = "0.3"
 
 [build-dependencies]
 cfg-if = "1.0"

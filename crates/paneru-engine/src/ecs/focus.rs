@@ -400,6 +400,9 @@ impl FocusHistory {
     }
 
     pub fn forget(&mut self, entity: Entity) {
+        if self.confirmed == Some(entity) {
+            self.confirmed = None;
+        }
         self.visits.forget(entity);
         self.window_recency.remove(&entity);
         self.managed_recency.remove(&entity);
@@ -2910,6 +2913,19 @@ mod tests {
         history.forget_workspace(1);
 
         assert_eq!(history.last_managed(1), None);
+    }
+
+    #[test]
+    fn forget_clears_confirmed_entity() {
+        let mut world = World::new();
+        let entity = world.spawn(()).id();
+        let mut history = FocusHistory::default();
+
+        history.record(1, entity, None);
+        assert_eq!(history.confirmed(), Some(entity));
+
+        history.forget(entity);
+        assert_eq!(history.confirmed(), None);
     }
 
     /// Native tabs share a slot: the app answering with a sibling of the tab

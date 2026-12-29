@@ -2577,6 +2577,20 @@ mod overview_tests {
     }
 
     #[test]
+    fn other_mouse_click_does_not_leak_drag_or_release_to_app_below() {
+        let (mut handler, _receiver) = handler();
+        {
+            let _open = Open::new();
+            assert!(mouse(&mut handler, CGEventType::OtherMouseDown));
+        }
+        assert!(mouse(&mut handler, CGEventType::OtherMouseDragged));
+        assert!(mouse(&mut handler, CGEventType::OtherMouseUp));
+        assert!(!mouse(&mut handler, CGEventType::OtherMouseDown));
+        assert!(!mouse(&mut handler, CGEventType::OtherMouseDragged));
+        assert!(!mouse(&mut handler, CGEventType::OtherMouseUp));
+    }
+
+    #[test]
     fn a_scroll_pans_it_and_its_momentum_ends_with_it() {
         let (mut handler, receiver) = handler();
         {

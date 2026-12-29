@@ -10,7 +10,7 @@ use objc2_core_foundation::{
     CFRunLoopSource, CFString, CFType, Type, kCFTypeArrayCallBacks,
 };
 use objc2_core_graphics::{CGDirectDisplayID, CGError};
-use objc2_foundation::{NSNumber, NSString, NSUserDefaults, ns_string};
+use objc2_foundation::{NSNumber, NSUserDefaults, ns_string};
 use std::{
     ffi::{CStr, OsStr, c_int, c_void},
     os::unix::ffi::OsStrExt,
@@ -115,7 +115,7 @@ pub trait AXUIAttributes {
     }
 
     fn identifier(&self) -> Result<String> {
-        let axname = CFString::from_str("AXIdentifier");
+        let axname = CFString::from_static_str("AXIdentifier");
         self.get_attribute::<CFString>(&axname)
             .map(|value| value.to_string())
     }
@@ -127,13 +127,13 @@ pub trait AXUIAttributes {
     }
 
     fn full_screen(&self) -> Result<bool> {
-        let axname = CFString::from_str("AXFullScreen");
+        let axname = CFString::from_static_str("AXFullScreen");
         self.get_attribute::<CFBoolean>(&axname)
             .map(|value| CFBoolean::value(&value))
     }
 
     fn full_screen_button(&self) -> Result<CFRetained<AXUIWrapper>> {
-        let axname = CFString::from_str("AXFullScreenButton");
+        let axname = CFString::from_static_str("AXFullScreenButton");
         self.get_attribute::<AXUIWrapper>(&axname)
     }
 
@@ -306,12 +306,11 @@ where
     F: Fn(Retained<NSScreen>) -> R,
 {
     screens.iter().find_map(|screen| {
-        let dict = screen.deviceDescription();
-        // SAFETY: `NSScreenNumber` maps to an `NSNumber` in `deviceDescription`, and
-        // only that key is looked up here.
-        let numbers = unsafe { dict.cast_unchecked::<NSString, NSNumber>() };
-        let id = numbers.objectForKey(ns_string!("NSScreenNumber"));
-        id.is_some_and(|id| id.as_u32() == display_id)
+        screen
+            .deviceDescription()
+            .objectForKey(ns_string!("NSScreenNumber"))
+            .and_then(|value| value.downcast::<NSNumber>().ok())
+            .is_some_and(|id| id.as_u32() == display_id)
             .then(|| getter(screen))
     })
 }

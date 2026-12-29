@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 
+use bitflags::bitflags;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventType};
 
 use super::swipe::{SwipeMovement, SwipeSampleOutcome};
@@ -73,15 +74,24 @@ fn continues_scroll(event: &CGEvent) -> bool {
         )
 }
 
+bitflags! {
+    /// Mouse buttons whose press the overview swallowed, so their drags and
+    /// release stay swallowed even if the press closed the overview.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    struct PressedButtons: u8 {
+        const LEFT = 1 << 0;
+        const RIGHT = 1 << 1;
+        const OTHER = 1 << 2;
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct OverviewTap {
     /// The key the overview took last. macOS repeats it while it is held,
     /// also after it closed the overview, and an app must not see that.
     held_key: Option<i64>,
-    /// The overview took a press, so the drags and the release are its too.
-    pressed: bool,
-    /// The same for the right button.
-    right_pressed: bool,
+    /// Mouse buttons pressed while the overview was open.
+    pressed: PressedButtons,
     /// The overview took the last scroll, so the rest of it and its momentum
     /// are not for an app either.
     scrolling: bool,
@@ -112,14 +122,25 @@ impl OverviewTap {
 
     pub(super) fn pointer(&mut self, kind: CGEventType, event: &CGEvent) -> Verdict {
         match kind {
-            CGEventType::LeftMouseDragged if self.pressed => Verdict::Swallow,
-            CGEventType::LeftMouseUp if self.pressed => {
-                self.pressed = false;
+            CGEventType::LeftMouseDragged if self.pressed.contains(PressedButtons::LEFT) => {
                 Verdict::Swallow
             }
-            CGEventType::RightMouseDragged if self.right_pressed => Verdict::Swallow,
-            CGEventType::RightMouseUp if self.right_pressed => {
-                self.right_pressed = false;
+            CGEventType::LeftMouseUp if self.pressed.contains(PressedButtons::LEFT) => {
+                self.pressed.remove(PressedButtons::LEFT);
+                Verdict::Swallow
+            }
+            CGEventType::RightMouseDragged if self.pressed.contains(PressedButtons::RIGHT) => {
+                Verdict::Swallow
+            }
+            CGEventType::RightMouseUp if self.pressed.contains(PressedButtons::RIGHT) => {
+                self.pressed.remove(PressedButtons::RIGHT);
+                Verdict::Swallow
+            }
+            CGEventType::OtherMouseDragged if self.pressed.contains(PressedButtons::OTHER) => {
+                Verdict::Swallow
+            }
+            CGEventType::OtherMouseUp if self.pressed.contains(PressedButtons::OTHER) => {
+                self.pressed.remove(PressedButtons::OTHER);
                 Verdict::Swallow
             }
             CGEventType::ScrollWheel if self.scrolling && !is_open() => {
@@ -132,14 +153,17 @@ impl OverviewTap {
             }
             _ if !is_open() => Verdict::Ignore,
             CGEventType::LeftMouseDown => {
-                self.pressed = true;
+                self.pressed.insert(PressedButtons::LEFT);
                 Verdict::Send(Input::Click(CGEvent::location(Some(event))))
             }
             CGEventType::RightMouseDown => {
-                self.right_pressed = true;
+                self.pressed.insert(PressedButtons::RIGHT);
                 Verdict::Swallow
             }
-            CGEventType::OtherMouseDown => Verdict::Swallow,
+            CGEventType::OtherMouseDown => {
+                self.pressed.insert(PressedButtons::OTHER);
+                Verdict::Swallow
+            }
             CGEventType::MouseMoved => Verdict::Pass,
             CGEventType::ScrollWheel => {
                 self.scrolling = true;
