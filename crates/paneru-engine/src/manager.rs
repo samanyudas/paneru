@@ -6,8 +6,6 @@ use bevy::math::{IRect, IVec2};
 use bevy::tasks::{AsyncComputeTaskPool, Task};
 use core::ptr::NonNull;
 use derive_more::{DerefMut, with_trait::Deref};
-#[cfg(any(test, feature = "test-support"))]
-use mockall::automock;
 use notify::{RecursiveMode, Watcher};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFMutableData, CFNumber, CFPreferencesAppSynchronize,
@@ -60,11 +58,6 @@ pub(crate) use windows::forget_enhanced_ui_state;
 pub use windows::{
     Margins, Window, WindowApi, WindowOS, WindowPadding, ax_window_id, try_ax_window_id,
 };
-
-#[cfg(any(test, feature = "test-support"))]
-pub use process::MockProcessApi;
-#[cfg(any(test, feature = "test-support"))]
-pub use windows::MockWindowApi;
 
 pub mod app;
 pub(crate) mod ax_ffi;
@@ -135,7 +128,6 @@ pub struct ExistingApplicationWindows {
     pub complete: bool,
 }
 
-#[cfg_attr(any(test, feature = "test-support"), automock)]
 pub trait WindowManagerApi: Send + Sync {
     fn new_application(&self, process: &dyn ProcessApi) -> Result<Application>;
     /// Asks the app with `pid` one Accessibility question on a worker thread.
@@ -2105,13 +2097,13 @@ mod tests {
 
     #[test]
     fn incomplete_startup_listing_still_computes_offscreen_windows() {
-        let mut answered = super::MockWindowApi::new();
-        answered.expect_id().return_const(10);
+        let state = crate::test_support::MockState::new();
+        let answered = state.spawn_window(1, 0, 10, IRect::default());
 
         let resolved = super::resolve_existing_application_windows(
             vec![10, 20, 30],
             super::app::WindowList {
-                windows: vec![super::Window::new(Box::new(answered))],
+                windows: vec![answered],
                 complete: false,
             },
         );

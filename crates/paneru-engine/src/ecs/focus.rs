@@ -2453,10 +2453,9 @@ pub(super) fn stray_focus_observer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manager::app::MockApplicationApi;
-    use crate::manager::{Answer, MockWindowApi};
+    use crate::manager::Answer;
     use crate::platform::WinID;
-    use crate::test_support::{prop_multiplier, prop_seed};
+    use crate::test_support::{MockState, prop_multiplier, prop_seed};
     use bevy::ecs::system::IntoSystem as _;
     use bevy::ecs::world::World;
     use std::sync::Arc;
@@ -2484,26 +2483,19 @@ mod tests {
         assert_eq!(last_run(harness.world()), before);
     }
 
-    fn spawn_app(world: &mut World, frontmost: bool, focused_id: WinID) -> Entity {
-        let mut api = MockApplicationApi::new();
-        api.expect_is_frontmost().returning(move || frontmost);
-        api.expect_focused_window_id()
-            .returning(move || Ok(focused_id));
-        api.expect_ask_focused_window_id()
-            .returning(move || Answer::ready(Ok(focused_id)));
-        world.spawn(Application::new(Box::new(api))).id()
+    fn spawn_app_state(world: &mut World, frontmost: bool, focused_id: WinID) -> (MockState, Entity) {
+        let state = MockState::new();
+        state.spawn_app(1, "test.app", "TestApp");
+        state.update_app(1, |app| {
+            app.is_frontmost = frontmost;
+            app.focused_window_id = Some(focused_id);
+        });
+        let entity = world.spawn(state.create_application(1)).id();
+        (state, entity)
     }
 
-    /// An app whose focused window the test can change between frames.
-    fn spawn_app_with_focus(world: &mut World, focused_id: Arc<AtomicI32>) -> Entity {
-        let mut api = MockApplicationApi::new();
-        api.expect_is_frontmost().returning(|| true);
-        let answered = focused_id.clone();
-        api.expect_focused_window_id()
-            .returning(move || Ok(focused_id.load(Ordering::SeqCst)));
-        api.expect_ask_focused_window_id()
-            .returning(move || Answer::ready(Ok(answered.load(Ordering::SeqCst))));
-        world.spawn(Application::new(Box::new(api))).id()
+    fn spawn_app(world: &mut World, frontmost: bool, focused_id: WinID) -> Entity {
+        spawn_app_state(world, frontmost, focused_id).1
     }
 
     /// Lets the verify timer run out again, as the next frames would.
@@ -2540,11 +2532,11 @@ mod tests {
     }
 
     fn spawn_window(world: &mut World, app: Entity, id: WinID) -> Entity {
-        let mut api = MockWindowApi::new();
-        api.expect_id().returning(move || id);
+        let state = MockState::new();
+        let window = state.spawn_window(1, 0, id, IRect::new(0, 0, 800, 600));
         world
             .spawn((
-                Window::new(Box::new(api)),
+                window,
                 Position(bevy::math::IVec2::ZERO),
                 Bounds(bevy::math::IVec2::new(800, 600)),
                 ChildOf(app),
@@ -3051,13 +3043,12 @@ mod tests {
     #[test]
     fn a_slow_app_that_answers_late_keeps_the_window_tiled() {
         let mut world = World::new();
-        let focused = Arc::new(AtomicI32::new(2));
-        let app = spawn_app_with_focus(&mut world, focused.clone());
+        let (state, app) = spawn_app_state(&mut world, true, 2);
         let (target, _) = two_columns_verifying(&mut world, app);
         let system_id = world.register_system(detect_focus_rejection);
 
         _ = world.run_system(system_id);
-        focused.store(1, Ordering::SeqCst);
+        state.update_app(1, |app| app.focused_window_id = Some(1));
         expire_verify_timer(&mut world, target);
         _ = world.run_system(system_id);
 
@@ -3100,8 +3091,7 @@ mod tests {
     #[test]
     fn a_late_answer_ends_the_verification_with_the_timer_system() {
         let mut world = World::new();
-        let focused = Arc::new(AtomicI32::new(2));
-        let app = spawn_app_with_focus(&mut world, focused.clone());
+        let (state, app) = spawn_app_state(&mut world, true, 2);
         let (target, _) = two_columns_verifying(&mut world, app);
         arm_fresh_verify(&mut world, target);
         let mut schedule = verify_schedule(&mut world);
@@ -3115,7 +3105,7 @@ mod tests {
             "the retry frame must not expire the verification"
         );
 
-        focused.store(1, Ordering::SeqCst);
+        state.update_app(1, |app| app.focused_window_id = Some(1));
         run_frame(&mut world, &mut schedule, 1100);
         run_frame(&mut world, &mut schedule, 16);
 
@@ -3411,32 +3401,18 @@ bindings_passthrough = ["ctrl-h"]
         world.insert_resource(crate::ecs::FocusFollowsMouse(None));
         world.add_observer(maintain_focus_singleton);
 
-        let mut mock_ghostty = MockApplicationApi::new();
-        mock_ghostty
-            .expect_bundle_id()
-            .returning(|| Some("com.mitchellh.ghostty".to_string()));
-        let ghostty_frontmost = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let ghostty_front_flag = ghostty_frontmost.clone();
-        mock_ghostty
-            .expect_is_frontmost()
-            .returning(move || ghostty_front_flag.load(Ordering::SeqCst));
-        let ghostty_app = world.spawn(Application::new(Box::new(mock_ghostty))).id();
+        let state = MockState::new();
+        state.spawn_app(1, "com.mitchellh.ghostty", "Ghostty");
+        let ghostty_app = world.spawn(state.create_application(1)).id();
 
-        let mut win_api = MockWindowApi::new();
-        win_api.expect_id().returning(|| 10);
-        win_api.expect_title().returning(|| Ok("Ghostty".into()));
-        win_api.expect_role().returning(|| Ok("AXWindow".into()));
-        win_api
-            .expect_subrole()
-            .returning(|| Ok("AXStandardWindow".into()));
-        win_api.expect_identifier().returning(|| Ok(String::new()));
-        win_api.expect_is_resizable().returning(|| true);
-        win_api
-            .expect_is_above_ordinary_windows()
-            .returning(|| false);
+        let ghostty_window = state.spawn_window(1, 0, 10, IRect::new(0, 0, 800, 600));
+        state.update_window(10, |w| {
+            w.title = "Ghostty".into();
+            w.identifier.clear();
+        });
         let ghostty_win = world
             .spawn((
-                Window::new(Box::new(win_api)),
+                ghostty_window,
                 Position(bevy::math::IVec2::ZERO),
                 Bounds(bevy::math::IVec2::new(800, 600)),
                 ChildOf(ghostty_app),
@@ -3460,13 +3436,9 @@ bindings_passthrough = ["ctrl-h"]
 
         // Switching to Finder with no managed window leaves Ghostty's FocusedMarker in place,
         // so a config reload must respect frontmost app rather than restoring Ghostty's keys.
-        ghostty_frontmost.store(false, Ordering::SeqCst);
-        let mut finder_api = MockApplicationApi::new();
-        finder_api
-            .expect_bundle_id()
-            .returning(|| Some("com.apple.finder".to_string()));
-        finder_api.expect_is_frontmost().returning(|| true);
-        let finder = Application::new(Box::new(finder_api));
+        state.update_app(1, |app| app.is_frontmost = false);
+        state.spawn_app(2, "com.apple.finder", "Finder");
+        let finder = state.create_application(2);
         crate::ecs::triggers::update_app_passthrough(&finder, &config);
         assert!(
             crate::platform::input::focused_passthrough().is_empty(),
@@ -3493,74 +3465,43 @@ bindings_passthrough = ["ctrl-h"]
         );
     }
 
-    type DimCalls = std::sync::Arc<std::sync::Mutex<Vec<Vec<(WinID, f32)>>>>;
-
     struct DimmingTestWorld {
         world: World,
-        calls: DimCalls,
-        onscreen_extra: std::sync::Arc<std::sync::Mutex<Vec<WinID>>>,
-        onscreen_all: std::sync::Arc<std::sync::Mutex<Vec<WinID>>>,
+        state: MockState,
         front_app: Entity,
         tiled_a: Entity,
         tiled_b: Entity,
     }
 
-    fn make_dim_win(id: WinID) -> Window {
-        let mut api = MockWindowApi::new();
-        api.expect_id().returning(move || id);
-        Window::new(Box::new(api))
-    }
-
     fn setup_dimming_world_with_config(config: Config) -> DimmingTestWorld {
-        use std::sync::{Arc, Mutex};
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let recorded = calls.clone();
-        let onscreen_extra = Arc::new(Mutex::new(vec![99, 100]));
-        let extra_reader = onscreen_extra.clone();
-        let onscreen_all = Arc::new(Mutex::new(vec![1, 2, 3, 99, 100]));
-        let onscreen_reader = onscreen_all.clone();
+        let state = MockState::new();
+        state.spawn_app(1, "front.app", "FrontApp");
+        state.spawn_app(2, "bg.app", "BgApp");
+        state.update_app(2, |app| app.is_frontmost = false);
+        state.set_floating_overlay_window_ids(vec![99, 100]);
 
-        let mut wm = crate::manager::MockWindowManagerApi::new();
-        wm.expect_floating_overlay_window_ids()
-            .returning(move || extra_reader.lock().unwrap().clone());
-        wm.expect_windows_on_screen()
-            .returning(move || Some(onscreen_reader.lock().unwrap().clone()));
-        wm.expect_all_window_ids()
-            .returning(|| vec![1, 2, 3, 99, 100]);
-        wm.expect_dim_windows().returning(move |entries| {
-            let mut sorted = entries.to_vec();
-            sorted.sort_unstable_by_key(|&(id, _)| id);
-            recorded.lock().unwrap().push(sorted);
-        });
+        let win_a = state.spawn_window(2, 0, 1, IRect::default());
+        let win_b = state.spawn_window(1, 0, 2, IRect::default());
+        let win_c = state.spawn_window(1, 0, 3, IRect::default());
+        let _ = state.spawn_window(1, 0, 99, IRect::default());
+        let _ = state.spawn_window(1, 0, 100, IRect::default());
 
         let mut world = World::new();
         world.init_resource::<Messages<Event>>();
         world.init_resource::<ConfirmedTrackedFocus>();
         world.init_resource::<UnconfirmedFallbackFocus>();
         world.init_resource::<WindowDimState>();
-        world.insert_resource(WindowManager(Box::new(wm)));
+        world.insert_resource(WindowManager(Box::new(state.create_window_manager())));
         world.insert_resource(config);
 
-        let front_app = {
-            let mut app = MockApplicationApi::new();
-            app.expect_is_frontmost().returning(|| true);
-            world.spawn(Application::new(Box::new(app))).id()
-        };
-        let bg_app = {
-            let mut app = MockApplicationApi::new();
-            app.expect_is_frontmost().returning(|| false);
-            world.spawn(Application::new(Box::new(app))).id()
-        };
-        let tiled_a = world
-            .spawn((make_dim_win(1), FocusedMarker, ChildOf(bg_app)))
-            .id();
-        let tiled_b = world.spawn((make_dim_win(2), ChildOf(front_app))).id();
-        world.spawn((make_dim_win(3), Unmanaged::Floating, ChildOf(front_app)));
+        let front_app = world.spawn(state.create_application(1)).id();
+        let bg_app = world.spawn(state.create_application(2)).id();
+        let tiled_a = world.spawn((win_a, FocusedMarker, ChildOf(bg_app))).id();
+        let tiled_b = world.spawn((win_b, ChildOf(front_app))).id();
+        world.spawn((win_c, Unmanaged::Floating, ChildOf(front_app)));
         DimmingTestWorld {
             world,
-            calls,
-            onscreen_extra,
-            onscreen_all,
+            state,
             front_app,
             tiled_a,
             tiled_b,
@@ -3591,9 +3532,7 @@ bindings_passthrough = ["ctrl-h"]
     fn sync_window_dimming_reconciles_focus_floating_and_disable() {
         let DimmingTestWorld {
             mut world,
-            calls,
-            onscreen_extra,
-            onscreen_all,
+            state,
             front_app,
             tiled_a,
             tiled_b,
@@ -3603,21 +3542,19 @@ bindings_passthrough = ["ctrl-h"]
         // Initial run: tiled_b dims; tiled_a (focused) and floating_c (dim_floating=false) stay bright.
         world.run_system(sys).unwrap();
         assert_eq!(
-            *calls.lock().unwrap(),
+            state.take_dim_calls(),
             vec![vec![(1, 0.0), (2, -0.5), (3, 0.0)]]
         );
-        calls.lock().unwrap().clear();
 
         // Idle frame makes zero calls.
         world.run_system(sys).unwrap();
-        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(state.take_dim_calls(), Vec::<Vec<(WinID, f32)>>::new());
 
         // Switch focus to tiled_b: tiled_b undims, tiled_a dims; floating_c unchanged.
         world.entity_mut(tiled_a).remove::<FocusedMarker>();
         world.entity_mut(tiled_b).insert(FocusedMarker);
         world.run_system(sys).unwrap();
-        assert_eq!(*calls.lock().unwrap(), vec![vec![(1, -0.5), (2, 0.0)]]);
-        calls.lock().unwrap().clear();
+        assert_eq!(state.take_dim_calls(), vec![vec![(1, -0.5), (2, 0.0)]]);
 
         // Enable dim_floating: floating_c (ECS) and untracked PiP windows 99, 100 dim immediately.
         world.insert_resource(
@@ -3626,18 +3563,16 @@ bindings_passthrough = ["ctrl-h"]
         );
         world.run_system(sys).unwrap();
         assert_eq!(
-            *calls.lock().unwrap(),
+            state.take_dim_calls(),
             vec![vec![(3, -0.5), (99, -0.5), (100, -0.5)]]
         );
-        calls.lock().unwrap().clear();
 
         // Untracked floating window 99 takes keyboard focus: 99 undims and tiled_b dims.
         world
             .resource_mut::<Messages<Event>>()
             .write(Event::WindowFocused { window_id: 99 });
         world.run_system(sys).unwrap();
-        assert_eq!(*calls.lock().unwrap(), vec![vec![(2, -0.5), (99, 0.0)]]);
-        calls.lock().unwrap().clear();
+        assert_eq!(state.take_dim_calls(), vec![vec![(2, -0.5), (99, 0.0)]]);
 
         // Stale WindowFocused for a tracked window (even with an unconfirmed
         // fallback moving FocusedMarker) must NOT steal focus from 99.
@@ -3645,18 +3580,17 @@ bindings_passthrough = ["ctrl-h"]
         world.entity_mut(tiled_a).insert(FocusedMarker);
         world.resource_mut::<UnconfirmedFallbackFocus>().0 = Some(1);
         world.run_system(sys).unwrap();
-        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(state.take_dim_calls(), Vec::<Vec<(WinID, f32)>>::new());
 
         // Move FocusedMarker back to tiled_b via confirmed focus: tiled_b undims and 99 dims again.
         world.entity_mut(tiled_a).remove::<FocusedMarker>();
         world.entity_mut(tiled_b).insert(FocusedMarker);
         world.resource_mut::<ConfirmedTrackedFocus>().0 += 1;
         world.run_system(sys).unwrap();
-        assert_eq!(*calls.lock().unwrap(), vec![vec![(2, 0.0), (99, -0.5)]]);
-        calls.lock().unwrap().clear();
+        assert_eq!(state.take_dim_calls(), vec![vec![(2, 0.0), (99, -0.5)]]);
 
         // Window 100 loses its elevated level while staying onscreen: undimmed on next poll.
-        *onscreen_extra.lock().unwrap() = vec![99];
+        state.set_floating_overlay_window_ids(vec![99]);
         world
             .resource_mut::<Messages<Event>>()
             .write(Event::WindowFocused { window_id: 2 });
@@ -3665,58 +3599,48 @@ bindings_passthrough = ["ctrl-h"]
                 .unwrap(),
         );
         world.run_system(sys).unwrap();
-        assert_eq!(*calls.lock().unwrap(), vec![vec![(100, 0.0)]]);
-        calls.lock().unwrap().clear();
+        assert_eq!(state.take_dim_calls(), vec![vec![(100, 0.0)]]);
 
         // Window 99 becomes tracked in the same frame dimming is disabled, and tiled_a is hidden:
         // transferred brightness and hidden record both reset to 0.0.
-        *onscreen_extra.lock().unwrap() = vec![];
-        *onscreen_all.lock().unwrap() = vec![1, 2, 3, 100];
-        world.spawn((make_dim_win(99), ChildOf(front_app)));
+        state.set_floating_overlay_window_ids(vec![]);
+        state.window_visible(99, false);
+        world.spawn((state.create_window(99), ChildOf(front_app)));
         world.entity_mut(tiled_a).insert(Unmanaged::Hidden);
         world.insert_resource(Config::default());
         world.run_system(sys).unwrap();
         assert_eq!(
-            *calls.lock().unwrap(),
+            state.take_dim_calls(),
             vec![vec![(1, 0.0), (3, 0.0), (99, 0.0)]]
         );
     }
 
     #[test]
     fn sync_window_dimming_resets_windows_on_startup_when_disabled() {
-        use std::sync::{Arc, Mutex};
-
-        let calls: DimCalls = Arc::new(Mutex::new(Vec::new()));
-        let recorded = calls.clone();
-
-        let mut wm = crate::manager::MockWindowManagerApi::new();
-        wm.expect_all_window_ids().returning(|| vec![10, 20, 99]);
-        wm.expect_dim_windows().returning(move |entries| {
-            let mut sorted = entries.to_vec();
-            sorted.sort_unstable_by_key(|&(id, _)| id);
-            recorded.lock().unwrap().push(sorted);
-        });
+        let state = MockState::new();
+        for id in [10, 20, 99] {
+            let _ = state.spawn_window(1, 0, id, IRect::default());
+        }
 
         let mut world = World::new();
         world.init_resource::<Messages<Event>>();
         world.init_resource::<ConfirmedTrackedFocus>();
         world.init_resource::<UnconfirmedFallbackFocus>();
         world.init_resource::<WindowDimState>();
-        world.insert_resource(WindowManager(Box::new(wm)));
+        world.insert_resource(WindowManager(Box::new(state.create_window_manager())));
         world.insert_resource(Config::default());
 
         // Even with zero tracked ECS windows, startup resets all WindowServer windows.
         let sys = world.register_system(sync_window_dimming);
         world.run_system(sys).unwrap();
         assert_eq!(
-            *calls.lock().unwrap(),
+            state.take_dim_calls(),
             vec![vec![(10, 0.0), (20, 0.0), (99, 0.0)]]
         );
-        calls.lock().unwrap().clear();
 
         // Subsequent idle frame with dimming off makes zero calls.
         world.run_system(sys).unwrap();
-        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(state.take_dim_calls(), Vec::<Vec<(WinID, f32)>>::new());
     }
 
     #[test]
@@ -3726,7 +3650,7 @@ bindings_passthrough = ["ctrl-h"]
 
         let DimmingTestWorld {
             mut world,
-            calls,
+            state,
             tiled_a,
             tiled_b,
             ..
@@ -3749,7 +3673,7 @@ bindings_passthrough = ["ctrl-h"]
             run_fade_tick(&mut world, clock_sys, dim_sys, 8);
         }
         assert!(!world.run_system(mid_frame_sys).unwrap());
-        calls.lock().unwrap().clear();
+        state.clear_dim_calls();
 
         // Switch focus from tiled_a (1) to tiled_b (2) after an idle gap.
         world.entity_mut(tiled_a).remove::<FocusedMarker>();
@@ -3776,7 +3700,7 @@ bindings_passthrough = ["ctrl-h"]
             "fade took {elapsed_ms} ms after first step, expected <= 200 ms"
         );
 
-        let recorded = calls.lock().unwrap().clone();
+        let recorded = state.take_dim_calls();
         let levels_for = |win_id: WinID| -> Vec<f32> {
             recorded
                 .iter()
@@ -3817,11 +3741,10 @@ bindings_passthrough = ["ctrl-h"]
         assert_eq!(b_levels.last().copied(), Some(0.0));
 
         // Once the fade ends, idle ticks emit zero WindowServer calls.
-        calls.lock().unwrap().clear();
         for _ in 0..5 {
             run_fade_tick(&mut world, clock_sys, dim_sys, 500);
         }
-        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(state.take_dim_calls(), Vec::<Vec<(WinID, f32)>>::new());
         assert!(!world.run_system(mid_frame_sys).unwrap());
     }
 
@@ -3831,7 +3754,7 @@ bindings_passthrough = ["ctrl-h"]
 
         let DimmingTestWorld {
             mut world,
-            calls,
+            state,
             tiled_a,
             tiled_b,
             ..
@@ -3851,7 +3774,7 @@ bindings_passthrough = ["ctrl-h"]
         for _ in 0..25 {
             run_fade_tick(&mut world, clock_sys, dim_sys, 8);
         }
-        calls.lock().unwrap().clear();
+        state.clear_dim_calls();
 
         // Start fading A -> dimmed, B -> bright, then reverse after ~48 ms.
         world.entity_mut(tiled_a).remove::<FocusedMarker>();
@@ -3872,7 +3795,7 @@ bindings_passthrough = ["ctrl-h"]
         );
 
         // Reverse focus back to A before the first fade completes.
-        calls.lock().unwrap().clear();
+        state.clear_dim_calls();
         world.entity_mut(tiled_b).remove::<FocusedMarker>();
         world.entity_mut(tiled_a).insert(FocusedMarker);
         for _ in 0..25 {
@@ -3880,7 +3803,7 @@ bindings_passthrough = ["ctrl-h"]
         }
         assert!(!world.resource::<WindowDimState>().is_fading());
 
-        let recorded = calls.lock().unwrap().clone();
+        let recorded = state.take_dim_calls();
         let a_after: Vec<f32> = recorded
             .iter()
             .filter_map(|batch| batch.iter().find(|&&(id, _)| id == 1).map(|&(_, lvl)| lvl))
@@ -3915,7 +3838,7 @@ bindings_passthrough = ["ctrl-h"]
 
         let DimmingTestWorld {
             mut world,
-            calls,
+            state,
             tiled_a,
             tiled_b,
             ..
@@ -3935,14 +3858,14 @@ bindings_passthrough = ["ctrl-h"]
         for _ in 0..25 {
             run_fade_tick(&mut world, clock_sys, dim_sys, 8);
         }
-        calls.lock().unwrap().clear();
+        state.clear_dim_calls();
 
         // Start a fade, then disable animations (Reduce Motion / Animate window movement off).
         world.entity_mut(tiled_a).remove::<FocusedMarker>();
         world.entity_mut(tiled_b).insert(FocusedMarker);
         run_fade_tick(&mut world, clock_sys, dim_sys, 16);
         assert!(world.resource::<WindowDimState>().is_fading());
-        calls.lock().unwrap().clear();
+        state.clear_dim_calls();
 
         world.insert_resource(
             Config::try_from("[decorations.inactive.dim]\nopacity = -0.25\ndim_floating = false")
@@ -3950,15 +3873,14 @@ bindings_passthrough = ["ctrl-h"]
         );
         run_fade_tick(&mut world, clock_sys, dim_sys, 8);
         assert!(!world.resource::<WindowDimState>().is_fading());
-        assert_eq!(*calls.lock().unwrap(), vec![vec![(1, -0.25), (2, 0.0)]]);
-        calls.lock().unwrap().clear();
+        assert_eq!(state.take_dim_calls(), vec![vec![(1, -0.25), (2, 0.0)]]);
 
         // Next focus change with animations disabled snaps in one step.
         world.entity_mut(tiled_b).remove::<FocusedMarker>();
         world.entity_mut(tiled_a).insert(FocusedMarker);
         run_fade_tick(&mut world, clock_sys, dim_sys, 8);
         assert!(!world.resource::<WindowDimState>().is_fading());
-        assert_eq!(*calls.lock().unwrap(), vec![vec![(1, 0.0), (2, -0.25)]]);
+        assert_eq!(state.take_dim_calls(), vec![vec![(1, 0.0), (2, -0.25)]]);
     }
 
     #[test]
@@ -3969,7 +3891,7 @@ bindings_passthrough = ["ctrl-h"]
 
         let DimmingTestWorld {
             mut world,
-            calls,
+            state,
             tiled_a,
             tiled_b,
             ..
@@ -3991,17 +3913,16 @@ bindings_passthrough = ["ctrl-h"]
         // Start initial fade (tracked + extra floating 99, 100) and pause mid-fade.
         run_fade_tick(&mut world, clock_sys, dim_sys, 16);
         assert!(world.resource::<WindowDimState>().is_fading());
-        calls.lock().unwrap().clear();
+        state.clear_dim_calls();
 
         // Turning dimming off mid-fade immediately returns every window to 0.0.
         world.insert_resource(Config::default());
         run_fade_tick(&mut world, clock_sys, dim_sys, 8);
         assert!(!world.resource::<WindowDimState>().is_fading());
         assert_eq!(
-            *calls.lock().unwrap(),
+            state.take_dim_calls(),
             vec![vec![(2, 0.0), (3, 0.0), (99, 0.0), (100, 0.0)]]
         );
-        calls.lock().unwrap().clear();
 
         // Re-enable dimming, start a fade, then hide tiled_b and despawn tiled_a mid-fade:
         // neither may strand a fade in WindowDimState.
@@ -4019,8 +3940,10 @@ bindings_passthrough = ["ctrl-h"]
         assert!(!world.resource::<WindowDimState>().is_fading());
 
         // Start a fresh fade with extra floating windows and run exit cleanup mid-fade.
-        world.spawn((make_dim_win(4), FocusedMarker));
-        world.spawn(make_dim_win(5));
+        let win_4 = state.spawn_window(1, 0, 4, IRect::default());
+        let win_5 = state.spawn_window(1, 0, 5, IRect::default());
+        world.spawn((win_4, FocusedMarker));
+        world.spawn(win_5);
         world.insert_resource(
             Config::try_from(
                 "[options]\nanimation_speed = 14.0\n[decorations.inactive.dim]\nopacity = -0.25\ndim_floating = true",
@@ -4029,27 +3952,17 @@ bindings_passthrough = ["ctrl-h"]
         );
         run_fade_tick(&mut world, clock_sys, dim_sys, 16);
         assert!(world.resource::<WindowDimState>().is_fading());
-        calls.lock().unwrap().clear();
+        state.clear_dim_calls();
 
-        // `cleanup_on_exit` checks `accessibility_trusted` after resetting brightness;
-        // replace with a mock that also answers `accessibility_trusted = false`.
-        let exit_calls: DimCalls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let exit_recorded = exit_calls.clone();
-        let mut exit_wm = crate::manager::MockWindowManagerApi::new();
-        exit_wm.expect_accessibility_trusted().returning(|| false);
-        exit_wm.expect_dim_windows().returning(move |entries| {
-            let mut sorted = entries.to_vec();
-            sorted.sort_unstable_by_key(|&(id, _)| id);
-            exit_recorded.lock().unwrap().push(sorted);
-        });
-        world.insert_resource(WindowManager(Box::new(exit_wm)));
+        // `cleanup_on_exit` checks `accessibility_trusted` after resetting brightness.
+        state.os_set_accessibility_trusted(false);
         world
             .resource_mut::<Messages<bevy::app::AppExit>>()
             .write(bevy::app::AppExit::Success);
         world.run_system(exit_sys).unwrap();
         assert!(!world.resource::<WindowDimState>().is_fading());
         assert_eq!(
-            *exit_calls.lock().unwrap(),
+            state.take_dim_calls(),
             vec![vec![
                 (2, 0.0),
                 (3, 0.0),

@@ -1,71 +1,24 @@
 mod frame_commit_tests {
-    use std::sync::{Arc, Mutex};
-
     use bevy::{ecs::system::RunSystemOnce, prelude::*};
 
     use crate::ecs::layout::LayoutStrip;
     use crate::ecs::{ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, Position, WidthRatio};
-    use crate::manager::window_writer::{PendingWrite, WriteSink, apply};
-    use crate::manager::{Display, MockWindowApi, Origin, Size, Window};
-
-    /// A window whose app limits each size it is given.
-    struct Constrained<F> {
-        frame: Arc<Mutex<IRect>>,
-        constrain: F,
-    }
-
-    impl<F: Fn(IRect, Size) -> Size + Send + 'static> WriteSink for Constrained<F> {
-        type Window = ();
-
-        fn set_position(&mut self, (): &(), origin: Origin) {
-            let mut frame = self.frame.lock().unwrap();
-            *frame = IRect::from_corners(origin, origin + frame.size());
-        }
-
-        fn set_size(&mut self, (): &(), size: Size) {
-            let mut frame = self.frame.lock().unwrap();
-            frame.max = frame.min + (self.constrain)(*frame, size);
-        }
-
-        fn read_frame(&mut self, (): &()) -> Option<IRect> {
-            Some(*self.frame.lock().unwrap())
-        }
-
-        fn raise(&mut self, _window: &()) {}
-
-        fn finish(&mut self) {}
-    }
+    use crate::manager::{Display, Size};
+    use crate::test_support::MockState;
 
     /// Commits `target` to a window at `initial` whose app limits sizes with
     /// `constrain`, through the same write sequence `WindowOS` uses.
     fn commit_with_resize_constraint(
         initial: IRect,
         target: IRect,
-        constrain: impl Fn(IRect, Size) -> Size + Send + Sync + Clone + 'static,
+        constrain: impl Fn(IRect, Size) -> Size + Send + Sync + 'static,
     ) -> IRect {
         bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
-        let native_frame = Arc::new(Mutex::new(initial));
-        let mut window = MockWindowApi::new();
-        let placed = Arc::clone(&native_frame);
-        window.expect_place().times(1).returning(move |to| {
-            let mut app = Constrained {
-                frame: Arc::clone(&placed),
-                constrain: constrain.clone(),
-            };
-            let from = *placed.lock().unwrap();
-            apply(
-                &mut app,
-                &PendingWrite {
-                    window: (),
-                    from,
-                    to,
-                    position: true,
-                    size: true,
-                    size_limited: Arc::default(),
-                    move_first: false,
-                },
-            );
-        });
+        let state = MockState::new();
+        state.spawn_app(1, "test.app", "TestApp");
+        state.track_writes(1);
+        let window = state.spawn_window(1, 0, 1, initial);
+        state.update_window(1, |w| w.size_constraint = Some(Box::new(constrain)));
 
         let mut world = World::new();
         world.spawn((
@@ -74,7 +27,7 @@ mod frame_commit_tests {
         ));
         world.spawn((LayoutStrip::new(1, 0), ActiveWorkspaceMarker));
         world.spawn((
-            Window::new(Box::new(window)),
+            window,
             Position(target.min),
             Bounds(target.size()),
             WidthRatio(0.25),
@@ -82,7 +35,8 @@ mod frame_commit_tests {
         world
             .run_system_once(super::super::commit_window_frame)
             .unwrap();
-        *native_frame.lock().unwrap()
+        assert_eq!(state.place_calls(1), 1);
+        state.ax_frame(1)
     }
 
     #[test]
@@ -234,7 +188,8 @@ mod animation_step_tests {
         use crate::ecs::ease::{PositionEase, SizeEase, SlideEase};
         use crate::ecs::shared_edge::{EdgeSlice, Hold, Slide, step_slides};
         use crate::ecs::{Bounds, Position, PresentedOrigin, RepositionMarker, ResizeMarker};
-        use crate::manager::{Margins, MockWindowApi, Window};
+        use crate::manager::Margins;
+        use crate::test_support::MockState;
 
         let config: Config = (
             MainOptions {
@@ -258,11 +213,11 @@ mod animation_step_tests {
             .expect("edge slice overlaps display");
         let hold = Hold::of(slice, Margins::default());
 
-        let mut mock_window = MockWindowApi::new();
-        mock_window.expect_id().return_const(1);
+        let state = MockState::new();
+        let slide_window = state.spawn_window(1, 0, 1, IRect::default());
         let slide_entity = world
             .spawn((
-                Window::new(Box::new(mock_window)),
+                slide_window,
                 Slide::Moving {
                     at: IVec2::new(1100, 0),
                     from: hold,
@@ -527,19 +482,14 @@ mod pump_timeout_tests {
 
         use crate::ecs::systems::add_existing_process;
         use crate::ecs::{BProcess, ExistingMarker};
-        use crate::errors::Error;
-        use crate::manager::{MockProcessApi, MockWindowManagerApi, WindowManager};
+        use crate::manager::WindowManager;
+        use crate::test_support::{MockState, StubProcess};
 
-        let mut wm = MockWindowManagerApi::new();
-        wm.expect_new_application()
-            .once()
-            .returning(|_| Err(Error::InvalidInput("process exited".to_string())));
-
-        let mut process = MockProcessApi::new();
-        process.expect_name().return_const("gone".to_string());
+        let state = MockState::new();
+        let process = StubProcess::new(99, "gone");
 
         let mut world = World::new();
-        world.insert_resource(WindowManager(Box::new(wm)));
+        world.insert_resource(WindowManager(Box::new(state.create_window_manager())));
         let entity = world
             .spawn((BProcess(Box::new(process)), ExistingMarker))
             .id();
@@ -548,6 +498,7 @@ mod pump_timeout_tests {
         schedule.add_systems(add_existing_process);
         schedule.run(&mut world);
 
+        assert_eq!(state.wm_calls().new_application, 1);
         assert!(
             world.entity(entity).get::<ExistingMarker>().is_none(),
             "ExistingMarker must be removed even when new_application fails"

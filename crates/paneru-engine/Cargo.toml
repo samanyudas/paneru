@@ -16,7 +16,7 @@ workspace = true
 
 [features]
 default = []
-test-support = ["dep:mockall", "dep:tracing-subscriber"]
+test-support = ["dep:tracing-subscriber"]
 vendored = ["mlua?/vendored", "paneru-types/vendored"]
 lua = ["lua-base", "luajit"]
 lua-base = [
@@ -48,7 +48,6 @@ mlua = { version = "0.12", default-features = false, optional = true, features =
   "serialize",
   "async",
 ] }
-mockall = { version = "0.15", optional = true }
 notify = { version = "9.0", features = ["macos_fsevent"] }
 objc2 = { version = "0.6", features = ["catch-all", "exception"] }
 objc2-app-kit = { version = "0.3", features = [
@@ -148,5 +147,4 @@ tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter
 xdg = "3.0"
 
 [dev-dependencies]
-mockall = "0.15"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

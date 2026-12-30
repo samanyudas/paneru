@@ -224,7 +224,7 @@ fn a_held_app_stays_stuck_until_released() {
     swipe(&mut harness);
     run_frames(&mut harness, 3);
     assert!(
-        eventually(FLUSH, || harness.mock_state.is_stuck(SLOW_APP)),
+        harness.mock_state.wait_until_stuck(SLOW_APP, FLUSH),
         "the slow app is stuck in its first write"
     );
 
@@ -261,7 +261,7 @@ fn a_stuck_app_gets_only_the_newest_frame_once_it_answers() {
         // The writer thread may wake late on a loaded machine. Frames asked
         // for before it takes the first one would replace that one.
         assert!(
-            eventually(FLUSH, || harness.mock_state.is_stuck(SLOW_APP)),
+            harness.mock_state.wait_until_stuck(SLOW_APP, FLUSH),
             "the slow app is stuck in its first write"
         );
     }
@@ -286,24 +286,43 @@ fn a_stuck_app_gets_only_the_newest_frame_once_it_answers() {
 /// later than a frame read waits for.
 #[test]
 fn exit_cleanup_returns_only_once_a_slow_app_has_its_exit_frames() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::manager::window_writer::LANDING_TIMEOUT;
+
     let mut harness = harness();
     let parked = engine_frame(harness.world(), 2);
     harness.mock_state.hold_writes(SLOW_APP);
-    // Past the time the cleanup takes to give up on both of the slow app's
-    // windows when it reads instead of waiting for the writes to land, yet
-    // inside its one second budget.
-    let release = {
+    let waited_timeout = Arc::new(Mutex::new(None));
+    {
         let mock_state = harness.mock_state.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(700));
-            mock_state.release_writes(SLOW_APP);
-        })
-    };
+        let observed = waited_timeout.clone();
+        harness
+            .mock_state
+            .on_next_wait_writes_landed(move |timeout| {
+                assert!(
+                    mock_state.wait_until_stuck(SLOW_APP, FLUSH),
+                    "the slow app is stuck in its exit write"
+                );
+                assert_eq!(
+                    mock_state.ax_frame(2),
+                    parked,
+                    "the parked window has not moved before the hold releases"
+                );
+                *observed.lock().unwrap() = Some(timeout);
+                mock_state.release_writes(SLOW_APP);
+            });
+    }
 
     run_exit_cleanup(harness.world());
+    harness.mock_state.release_writes(SLOW_APP);
     let landed = harness.mock_state.ax_frame(2);
-    release.join().unwrap();
 
+    let waited = *waited_timeout.lock().unwrap();
+    assert!(
+        waited.is_some_and(|timeout| timeout > LANDING_TIMEOUT * 2),
+        "exit cleanup must wait on writes with a budget past both per-window read timeouts, got {waited:?}"
+    );
     let exit_frame = engine_frame(harness.world(), 2);
     assert_ne!(exit_frame, parked, "the exit moved the parked window");
     assert_eq!(landed, exit_frame);

@@ -11,7 +11,7 @@ use crate::ecs::state::{
 use crate::ecs::state::{QueryStateParams, SessionStrips};
 use crate::ecs::{ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, SelectedVirtualMarker};
 use crate::events::Event;
-use crate::manager::{Application, Display, WindowManager};
+use crate::manager::{Application, Display};
 use crate::platform::{Pid, ProcessSerialNumber, WinID};
 use crate::tests::{
     TEST_DISPLAY_HEIGHT, TEST_DISPLAY_ID, TEST_DISPLAY_WIDTH, TEST_MENUBAR_HEIGHT,
@@ -1211,8 +1211,6 @@ fn test_query_state_shown_is_the_row_each_space_shows() {
 #[test]
 fn test_query_state_tolerates_workspace_query_failure() {
     use crate::config::{Config, MainOptions, WindowParams};
-    use crate::errors::Error;
-    use crate::manager::MockWindowManagerApi;
     use crate::tests::harness::TestHarness;
 
     let mut params = WindowParams::new(".*", Some("test".to_string()));
@@ -1225,13 +1223,9 @@ fn test_query_state_tolerates_workspace_query_failure() {
     harness.app.update();
     harness.app.update();
 
-    let mut window_manager = MockWindowManagerApi::new();
-    window_manager
-        .expect_windows_in_workspace()
-        .returning(|_| Err(Error::Generic("workspace query failed".to_string())));
     harness
-        .world()
-        .insert_resource(WindowManager(Box::new(window_manager)));
+        .mock_state
+        .fail_membership_reads(TEST_WORKSPACE_ID, u16::MAX);
 
     let state =
         extract_query_state(harness.world()).expect("query state should survive workspace failure");

@@ -9,8 +9,6 @@ use bevy::ecs::component::Component;
 use bevy::math::{IRect, IVec2};
 use core::ptr::NonNull;
 use derive_more::{DerefMut, with_trait::Deref};
-#[cfg(any(test, feature = "test-support"))]
-use mockall::automock;
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
     CGSize, kCFBooleanFalse, kCFBooleanTrue,
@@ -784,7 +782,6 @@ impl Margins {
     }
 }
 
-#[cfg_attr(any(test, feature = "test-support"), automock)]
 pub trait WindowApi: Send + Sync {
     fn id(&self) -> WinID;
     fn frame(&self) -> IRect;

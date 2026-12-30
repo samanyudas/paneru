@@ -1,5 +1,3 @@
-#[cfg(any(test, feature = "test-support"))]
-use mockall::automock;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
 use objc2_core_foundation::{CFRetained, CFString};
@@ -38,7 +36,6 @@ pub(super) fn psn_for_pid(pid: Pid) -> Result<ProcessSerialNumber> {
     Ok(psn)
 }
 
-#[cfg_attr(any(test, feature = "test-support"), automock)]
 pub trait ProcessApi: Send + Sync {
     fn is_observable(&mut self) -> bool;
     fn name(&self) -> &str;
