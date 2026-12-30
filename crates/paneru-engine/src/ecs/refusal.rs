@@ -533,8 +533,9 @@ where
 mod tests {
     use super::*;
     use crate::ecs::layout::StackItem;
-    use crate::manager::{MockWindowApi, Window};
+    use crate::manager::Window;
     use crate::platform::WinID;
+    use crate::test_support::MockState;
     use bevy::ecs::change_detection::DetectChanges;
     use bevy::ecs::system::{Query, RunSystemOnce};
 
@@ -544,11 +545,10 @@ mod tests {
     type TestLimits<'w, 's> = Query<'w, 's, &'static WidthLimits>;
 
     fn test_window(id: WinID) -> Window {
-        let mut api = MockWindowApi::new();
-        api.expect_id().returning(move || id);
-        api.expect_title().returning(|| Ok(String::new()));
-        api.expect_is_resizable().returning(|| true);
-        Window::new(Box::new(api))
+        let state = MockState::new();
+        let window = state.spawn_window(1, 0, id, IRect::default());
+        state.update_window(id, |w| w.title.clear());
+        window
     }
 
     struct SingleColumnAccess<'a, 'w1, 's1, 'w2, 's2, 'w3, 's3> {

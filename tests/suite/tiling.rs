@@ -2038,31 +2038,19 @@ fn test_space_notification_for_dead_window_removes_it() {
 /// `screen_locked_fresh()` before emitting `WindowDestroyed`.
 #[test]
 fn test_cleanup_unordered_windows_rechecks_screen_lock_fresh_before_removing_window() {
-    use crate::manager::{MockWindowManagerApi, WindowManager};
-
     let mut harness = TestHarness::new().with_windows(2);
     harness.advance(Duration::from_millis(100));
 
     harness.mock_state.os_vanish_window(1);
-
-    let mut wm = MockWindowManagerApi::new();
-    wm.expect_window_ordered_in().returning(|id| Ok(id != 1));
-    wm.expect_screen_locked().return_const(false);
-    wm.expect_screen_locked_fresh()
-        .times(1..)
-        .return_const(true);
-    wm.expect_displays_unsettled().return_const(false);
-    wm.expect_active_display_space()
-        .returning(|_| Ok(TEST_WORKSPACE_ID));
-    wm.expect_present_displays().returning(Vec::new);
-    wm.expect_windows_on_screen().returning(|| Some(vec![0]));
-    harness
-        .app
-        .world_mut()
-        .insert_resource(WindowManager(Box::new(wm)));
+    harness.mock_state.os_set_screen_locked_fresh(true);
+    harness.mock_state.reset_wm_calls();
 
     harness.advance(Duration::from_millis(5200));
 
+    assert!(
+        harness.mock_state.wm_calls().screen_locked_fresh >= 1,
+        "cleanup_unordered_windows must query screen_locked_fresh() before removing a window"
+    );
     assert!(
         window_exists(harness.app.world_mut(), 1),
         "fresh screen-lock check must protect locked windows from removal when cached state is stale"
@@ -2073,25 +2061,12 @@ fn test_cleanup_unordered_windows_rechecks_screen_lock_fresh_before_removing_win
 /// so a stale cached `false` on wake does not confirm departure of a locked window.
 #[test]
 fn test_space_notification_rechecks_screen_lock_fresh_before_confirming_departure() {
-    use crate::manager::{MockWindowManagerApi, WindowManager};
-
     let mut harness = TestHarness::new().with_windows(2);
     harness.advance(Duration::from_millis(100));
 
     harness.mock_state.os_vanish_window(1);
-
-    let mut wm = MockWindowManagerApi::new();
-    wm.expect_window_ordered_in().returning(|id| Ok(id != 1));
-    wm.expect_screen_locked().return_const(false);
-    wm.expect_screen_locked_fresh()
-        .times(1..)
-        .return_const(true);
-    wm.expect_displays_unsettled().return_const(false);
-    wm.expect_present_displays().returning(Vec::new);
-    harness
-        .app
-        .world_mut()
-        .insert_resource(WindowManager(Box::new(wm)));
+    harness.mock_state.os_set_screen_locked_fresh(true);
+    harness.mock_state.reset_wm_calls();
 
     harness
         .app
@@ -2102,6 +2077,10 @@ fn test_space_notification_rechecks_screen_lock_fresh_before_confirming_departur
         });
     harness.advance(Duration::from_millis(60));
 
+    assert!(
+        harness.mock_state.wm_calls().screen_locked_fresh >= 1,
+        "confirm_space_departures must query screen_locked_fresh() before confirming departure"
+    );
     assert!(
         window_exists(harness.app.world_mut(), 1),
         "fresh screen-lock check must keep a locked window awaiting handle recovery"

@@ -399,23 +399,15 @@ mod delayed_readiness_tests {
             .mock_state
             .spawn_app(pid, "com.bitwarden.desktop", "Bitwarden");
         let regular = Arc::new(AtomicBool::new(false));
-        let mut process = crate::manager::MockProcessApi::new();
-        process.expect_pid().return_const(pid);
         let psn = crate::platform::ProcessSerialNumber {
             high: 0,
             low: pid.cast_unsigned(),
         };
-        process.expect_psn().return_const(psn);
-        process.expect_name().return_const("Bitwarden".to_string());
-        process.expect_bundle_id().return_const(None);
-        let flag = regular.clone();
-        process
-            .expect_is_observable()
-            .returning(move || flag.load(Ordering::SeqCst));
-        let flag = regular.clone();
-        process
-            .expect_ready()
-            .returning(move || flag.load(Ordering::SeqCst));
+        let observable_flag = regular.clone();
+        let ready_flag = regular.clone();
+        let process = crate::test_support::StubProcess::new(pid, "Bitwarden")
+            .with_is_observable(move || observable_flag.load(Ordering::SeqCst))
+            .with_ready(move || ready_flag.load(Ordering::SeqCst));
 
         {
             let world = harness.world();
@@ -467,18 +459,8 @@ mod delayed_readiness_tests {
         let mut harness = TestHarness::new().with_windows(1);
         harness.advance(Duration::from_secs(1));
         let pid: i32 = 45;
-        let mut process = crate::manager::MockProcessApi::new();
-        process.expect_pid().return_const(pid);
-        process
-            .expect_psn()
-            .return_const(crate::platform::ProcessSerialNumber {
-                high: 0,
-                low: pid.cast_unsigned(),
-            });
-        process
-            .expect_name()
-            .return_const("headless-helper".to_string());
-        process.expect_ready().returning(|| false);
+        let process =
+            crate::test_support::StubProcess::new(pid, "headless-helper").with_ready(|| false);
         harness.world().spawn((
             BProcess(Box::new(process)),
             crate::ecs::systems::PendingWindowRecovery::default(),
@@ -520,20 +502,9 @@ mod delayed_readiness_tests {
         // First readiness check simulates NSRunningApplication still missing the pid;
         // the next poll resolves it and reports the process ready.
         let polls = Arc::new(AtomicUsize::new(0));
-        let mut process = crate::manager::MockProcessApi::new();
-        process.expect_pid().return_const(pid);
-        process
-            .expect_psn()
-            .return_const(crate::platform::ProcessSerialNumber {
-                high: 0,
-                low: pid.cast_unsigned(),
-            });
-        process.expect_name().return_const("Late".to_string());
-        process.expect_bundle_id().return_const(None);
         let poll_counter = polls.clone();
-        process
-            .expect_ready()
-            .returning(move || poll_counter.fetch_add(1, Ordering::SeqCst) >= 1);
+        let process = crate::test_support::StubProcess::new(pid, "Late")
+            .with_ready(move || poll_counter.fetch_add(1, Ordering::SeqCst) >= 1);
 
         harness
             .world()
@@ -578,36 +549,26 @@ mod delayed_readiness_tests {
         let forced = Arc::new(AtomicBool::new(false));
         let ready_calls = Arc::new(AtomicUsize::new(0));
 
-        let mut process = crate::manager::MockProcessApi::new();
-        process.expect_pid().return_const(pid);
-        process
-            .expect_psn()
-            .return_const(crate::platform::ProcessSerialNumber {
-                high: 0,
-                low: pid.cast_unsigned(),
-            });
-        process
-            .expect_name()
-            .return_const("LateAccessory".to_string());
         let resolved_for_bundle = resolved.clone();
-        process.expect_bundle_id().returning(move || {
-            resolved_for_bundle
-                .load(Ordering::SeqCst)
-                .then(|| "com.example.LateAccessory".to_string())
-        });
         let forced_for_setter = forced.clone();
-        process.expect_force_manage().returning(move |value| {
-            forced_for_setter.store(value, Ordering::SeqCst);
-        });
         let resolved_for_ready = resolved.clone();
         let forced_for_ready = forced.clone();
         let calls_for_ready = ready_calls.clone();
-        process.expect_ready().returning(move || {
-            calls_for_ready.fetch_add(1, Ordering::SeqCst);
-            resolved_for_ready.store(true, Ordering::SeqCst);
-            // Accessory app is only ready once `force_manage(true)` has been applied.
-            forced_for_ready.load(Ordering::SeqCst)
-        });
+        let process = crate::test_support::StubProcess::new(pid, "LateAccessory")
+            .with_bundle_id(move || {
+                resolved_for_bundle
+                    .load(Ordering::SeqCst)
+                    .then(|| "com.example.LateAccessory".to_string())
+            })
+            .with_force_manage(move |value| {
+                forced_for_setter.store(value, Ordering::SeqCst);
+            })
+            .with_ready(move || {
+                calls_for_ready.fetch_add(1, Ordering::SeqCst);
+                resolved_for_ready.store(true, Ordering::SeqCst);
+                // Accessory app is only ready once `force_manage(true)` has been applied.
+                forced_for_ready.load(Ordering::SeqCst)
+            });
 
         harness
             .world()

@@ -1541,28 +1541,20 @@ fn test_silent_accessibility_list_does_not_fold_visible_windows() {
 /// `ax_window_ids` on its periodic timer.
 #[test]
 fn test_regroup_stray_native_tabs_skips_os_queries_without_overlapping_columns() {
-    use crate::manager::{MockWindowManagerApi, WindowManager};
     use std::time::Duration;
 
     let mut harness = TestHarness::new().with_windows(2);
     harness.advance(Duration::from_millis(100));
 
-    // Replace WindowManager with a strict mock that panics if
-    // `windows_on_screen` is called when no columns share a frame.
-    let mut wm = MockWindowManagerApi::new();
-    wm.expect_windows_on_screen().never();
-    wm.expect_window_ordered_in().returning(|_| Ok(true));
-    wm.expect_screen_locked().return_const(false);
-    wm.expect_screen_locked_fresh().never();
-    wm.expect_displays_unsettled().never();
-    wm.expect_present_displays().returning(Vec::new);
-    harness
-        .app
-        .world_mut()
-        .insert_resource(WindowManager(Box::new(wm)));
+    harness.mock_state.reset_wm_calls();
 
     // Advance past the 1-second CLOSED_WINDOW_CHECK_FREQ timer.
     harness.advance(Duration::from_millis(1100));
+
+    let calls = harness.mock_state.wm_calls();
+    assert_eq!(calls.windows_on_screen, 0);
+    assert_eq!(calls.screen_locked_fresh, 0);
+    assert_eq!(calls.displays_unsettled, 0);
 }
 
 /// Separate off-screen columns of the same app and width are clamped onto the
@@ -5074,11 +5066,7 @@ fn test_snap_keeps_strip_height_for_shorter_window() {
 }
 
 fn assert_window_moved_dedup_per_frame() {
-    use std::task::Poll;
-
     use bevy::ecs::system::RunSystemOnce as _;
-
-    use crate::manager::{Margins, MockWindowApi, Window};
 
     // Case 1: burst of `WindowMoved` events for a floating window calls
     // `poll_frame()` once and updates its ECS `Position`.
@@ -5093,25 +5081,17 @@ fn assert_window_moved_dedup_per_frame() {
         .insert(crate::ecs::Unmanaged::Floating);
     harness.advance(Duration::from_millis(200));
 
+    let moved_frame = IRect::new(123, 456, 123 + TEST_WINDOW_WIDTH, 456 + TEST_WINDOW_HEIGHT);
+    harness
+        .mock_state
+        .update_window(0, |w| w.frame = moved_frame);
+    let polls_before = harness.mock_state.poll_frame_calls(0);
+
     let world = harness.world();
     assert!(
         world.get::<RepositionMarker>(entity).is_none(),
         "test setup: window 0 must have finished initial positioning"
     );
-    let moved_frame = IRect::new(123, 456, 123 + TEST_WINDOW_WIDTH, 456 + TEST_WINDOW_HEIGHT);
-
-    let mut mock_win = MockWindowApi::new();
-    mock_win.expect_id().return_const(0);
-    mock_win.expect_write_pending().return_const(false);
-    mock_win.expect_margins().return_const(Margins::default());
-    mock_win
-        .expect_poll_frame()
-        .times(1)
-        .returning(move |_| Poll::Ready(Ok(moved_frame)));
-    world
-        .entity_mut(entity)
-        .insert(Window::new(Box::new(mock_win)));
-
     for _ in 0..4 {
         world.write_message(Event::WindowMoved { window_id: 0 });
     }
@@ -5119,19 +5099,21 @@ fn assert_window_moved_dedup_per_frame() {
         .run_system_once(crate::ecs::systems::window_frame_update)
         .expect("running window_frame_update");
 
+    assert_eq!(harness.mock_state.poll_frame_calls(0) - polls_before, 1);
     assert_eq!(
-        world.get::<Position>(entity).expect("window position").0,
+        harness
+            .world()
+            .get::<Position>(entity)
+            .expect("window position")
+            .0,
         moved_frame.min
     );
 }
 
 fn assert_window_resized_dedup_per_frame() {
-    use std::task::Poll;
-
     use bevy::ecs::system::RunSystemOnce as _;
 
     use crate::ecs::Bounds;
-    use crate::manager::{Margins, MockWindowApi, Window};
 
     // Case 2: burst of `WindowResized` events on the bottom window of a stack
     // calls `poll_frame()` once and shrinks the window above by `diff` once.
@@ -5176,7 +5158,6 @@ fn assert_window_resized_dedup_per_frame() {
     });
     harness.app.update();
 
-    let world = harness.world();
     let diff = 20;
     let resized_frame = IRect::from_corners(
         Origin::new(bottom_pos.x, bottom_pos.y - diff),
@@ -5185,19 +5166,12 @@ fn assert_window_resized_dedup_per_frame() {
             bottom_pos.y + bottom_bounds.y,
         ),
     );
+    harness
+        .mock_state
+        .update_window(1, |w| w.frame = resized_frame);
+    let polls_before = harness.mock_state.poll_frame_calls(1);
 
-    let mut mock_win = MockWindowApi::new();
-    mock_win.expect_id().return_const(1);
-    mock_win.expect_write_pending().return_const(false);
-    mock_win.expect_margins().return_const(Margins::default());
-    mock_win
-        .expect_poll_frame()
-        .times(1)
-        .returning(move |_| Poll::Ready(Ok(resized_frame)));
-    world
-        .entity_mut(bottom_entity)
-        .insert(Window::new(Box::new(mock_win)));
-
+    let world = harness.world();
     for _ in 0..4 {
         world.write_message(Event::WindowResized { window_id: 1 });
     }
@@ -5205,6 +5179,8 @@ fn assert_window_resized_dedup_per_frame() {
         .run_system_once(crate::ecs::systems::window_frame_update)
         .expect("running window_frame_update");
 
+    assert_eq!(harness.mock_state.poll_frame_calls(1) - polls_before, 1);
+    let world = harness.world();
     assert_eq!(
         world.get::<Bounds>(bottom_entity).expect("bottom bounds").0,
         resized_frame.size()

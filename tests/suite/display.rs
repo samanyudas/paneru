@@ -5158,7 +5158,6 @@ fn test_window_destroyed_ignored_when_display_has_no_spaces() {
 #[test]
 fn test_window_destroyed_short_circuits_and_caches_display_check() {
     use crate::events::DestroySource;
-    use crate::manager::{MockWindowManagerApi, WindowManager};
 
     // Case 1: locked - neither `displays_unsettled()` nor `present_displays()`
     // is called, and `screen_locked_fresh()` is checked once for the whole burst.
@@ -5167,11 +5166,8 @@ fn test_window_destroyed_short_circuits_and_caches_display_check() {
         harness.run(vec![Event::MenuOpened { window_id: 0 }]);
         harness.advance(Duration::from_millis(100));
 
-        let mut wm = MockWindowManagerApi::new();
-        wm.expect_screen_locked_fresh().times(1).returning(|| true);
-        wm.expect_displays_unsettled().never();
-        wm.expect_present_displays().never();
-        harness.world().insert_resource(WindowManager(Box::new(wm)));
+        harness.mock_state.os_lock_screen(true);
+        harness.mock_state.reset_wm_calls();
 
         for window_id in [0, 1] {
             harness.world().write_message(Event::WindowDestroyed {
@@ -5180,6 +5176,11 @@ fn test_window_destroyed_short_circuits_and_caches_display_check() {
             });
         }
         harness.app.update();
+
+        let calls = harness.mock_state.wm_calls();
+        assert_eq!(calls.screen_locked_fresh, 1);
+        assert_eq!(calls.displays_unsettled, 0);
+        assert_eq!(calls.present_displays, 0);
     }
 
     // Case 2: unlocked with unsettled displays - both `screen_locked_fresh()`
@@ -5190,11 +5191,8 @@ fn test_window_destroyed_short_circuits_and_caches_display_check() {
         harness.run(vec![Event::MenuOpened { window_id: 0 }]);
         harness.advance(Duration::from_millis(100));
 
-        let mut wm = MockWindowManagerApi::new();
-        wm.expect_screen_locked_fresh().times(1).returning(|| false);
-        wm.expect_displays_unsettled().times(1).returning(|| true);
-        wm.expect_present_displays().never();
-        harness.world().insert_resource(WindowManager(Box::new(wm)));
+        harness.mock_state.remove_display(TEST_DISPLAY_ID);
+        harness.mock_state.reset_wm_calls();
 
         for window_id in [0, 1] {
             harness.world().write_message(Event::WindowDestroyed {
@@ -5203,6 +5201,11 @@ fn test_window_destroyed_short_circuits_and_caches_display_check() {
             });
         }
         harness.app.update();
+
+        let calls = harness.mock_state.wm_calls();
+        assert_eq!(calls.screen_locked_fresh, 1);
+        assert_eq!(calls.displays_unsettled, 1);
+        assert_eq!(calls.present_displays, 0);
     }
 }
 
@@ -5211,25 +5214,20 @@ fn test_window_destroyed_short_circuits_and_caches_display_check() {
 /// `displays_unsettled()` or `present_displays()`.
 #[test]
 fn test_cleanup_unordered_windows_skips_present_displays_when_all_windows_ordered() {
-    use crate::manager::{MockWindowManagerApi, WindowManager};
-
     let mut harness = TestHarness::new().with_windows(2);
     harness.run(vec![Event::MenuOpened { window_id: 0 }]);
     harness.advance(Duration::from_millis(100));
 
-    let mut wm = MockWindowManagerApi::new();
-    wm.expect_screen_locked().returning(|| false);
-    wm.expect_screen_locked_fresh().never();
-    wm.expect_window_ordered_in().returning(|_| Ok(true));
-    wm.expect_active_display_space()
-        .returning(|_| Ok(TEST_WORKSPACE_ID));
-    wm.expect_displays_unsettled().never();
-    wm.expect_present_displays().never();
-    wm.expect_windows_on_screen().never();
-    harness.world().insert_resource(WindowManager(Box::new(wm)));
+    harness.mock_state.reset_wm_calls();
 
     // Advance past two 5-second UNORDERED_WINDOW_SWEEP_FREQ ticks.
     harness.advance(Duration::from_secs(11));
+
+    let calls = harness.mock_state.wm_calls();
+    assert_eq!(calls.screen_locked_fresh, 0);
+    assert_eq!(calls.displays_unsettled, 0);
+    assert_eq!(calls.present_displays, 0);
+    assert_eq!(calls.windows_on_screen, 0);
 }
 
 /// Live windows on an inactive native macOS Space (both managed strip windows
@@ -5240,7 +5238,6 @@ fn test_cleanup_unordered_windows_skips_present_displays_when_all_windows_ordere
 #[test]
 fn test_cleanup_unordered_windows_skips_inactive_native_space_windows() {
     use crate::ecs::Unmanaged;
-    use crate::manager::{MockWindowManagerApi, WindowManager};
 
     let inactive_space = TEST_WORKSPACE_ID + 1;
     let mut harness = TestHarness::new()
@@ -5273,28 +5270,16 @@ fn test_cleanup_unordered_windows_skips_inactive_native_space_windows() {
 
     // Both windows on the inactive native Space report unordered while alive.
     // Neither `displays_unsettled()` nor `present_displays()` may be called.
-    {
-        let mut wm = MockWindowManagerApi::new();
-        wm.expect_screen_locked().returning(|| false);
-        wm.expect_screen_locked_fresh().never();
-        wm.expect_window_ordered_in()
-            .returning(|id| Ok(id != 20 && id != 30));
-        wm.expect_active_display_space()
-            .returning(|_| Ok(TEST_WORKSPACE_ID));
-        wm.expect_windows_in_workspace().returning(move |space| {
-            Ok(if space == TEST_WORKSPACE_ID {
-                vec![10]
-            } else {
-                vec![20, 30]
-            })
-        });
-        wm.expect_all_window_ids().returning(|| vec![10, 20, 30]);
-        wm.expect_displays_unsettled().never();
-        wm.expect_present_displays().never();
-        wm.expect_windows_on_screen().never();
-        harness.world().insert_resource(WindowManager(Box::new(wm)));
-    }
+    harness.mock_state.set_window_unordered(20, true);
+    harness.mock_state.set_window_unordered(30, true);
+    harness.mock_state.reset_wm_calls();
     harness.advance(Duration::from_secs(6));
+
+    let calls = harness.mock_state.wm_calls();
+    assert_eq!(calls.screen_locked_fresh, 0);
+    assert_eq!(calls.displays_unsettled, 0);
+    assert_eq!(calls.present_displays, 0);
+    assert_eq!(calls.windows_on_screen, 0);
 
     {
         let world = harness.world();
@@ -5306,14 +5291,9 @@ fn test_cleanup_unordered_windows_skips_inactive_native_space_windows() {
         );
     }
 
-    // Restore default mock WindowManager, then close floating window 30 silently
-    // (removing it from WindowServer without emitting WindowDestroyed). Because
-    // window 30 is no longer present in WindowServer, the 5-second sweep must
-    // reap it.
-    let restored_wm = harness.mock_state.create_window_manager();
-    harness
-        .world()
-        .insert_resource(WindowManager(Box::new(restored_wm)));
+    // Close floating window 30 silently (removing it from WindowServer without
+    // emitting WindowDestroyed). Because window 30 is no longer present in
+    // WindowServer, the 5-second sweep must reap it.
     harness.mock_state.os_vanish_window(30);
     harness.advance(Duration::from_secs(6));
 

@@ -150,6 +150,9 @@ pub struct MockWindowData {
     pub frame_read_delay: std::time::Duration,
     pub resize_writes: usize,
     pub position_writes: usize,
+    pub poll_frame_calls: usize,
+    pub place_calls: usize,
+    pub size_constraint: Option<Box<dyn Fn(IRect, Size) -> Size + Send + Sync>>,
     pub dropped_positions: u16,
     pub frame_read_failures: u8,
     pub title: String,
@@ -219,6 +222,9 @@ impl MockWindowData {
         {
             size.y = self.frame.height();
         }
+        if let Some(constrain) = &self.size_constraint {
+            size = constrain(self.frame, size);
+        }
         size
     }
 }
@@ -241,6 +247,9 @@ impl Default for MockWindowData {
             frame_read_delay: std::time::Duration::ZERO,
             resize_writes: 0,
             position_writes: 0,
+            poll_frame_calls: 0,
+            place_calls: 0,
+            size_constraint: None,
             dropped_positions: 0,
             frame_read_failures: 0,
             title: String::new(),
@@ -302,9 +311,22 @@ struct MockOsState {
     /// While locked, every AX read from another process fails as an invalid
     /// element and every app's window list is empty, as on a real lock screen.
     screen_locked: bool,
+    /// Optional override for `screen_locked_fresh()` so tests can simulate a
+    /// stale cached `screen_locked()` after sleep/wake.
+    screen_locked_fresh: Option<bool>,
     accessibility_trusted: bool,
     /// Whether the window server sees the left mouse button down.
     left_button_down: bool,
+}
+
+/// Counts of selected [`WindowManagerApi`] calls observed by [`FakeWindowManager`].
+#[derive(Default, Clone, Copy, Debug)]
+pub struct MockWmCalls {
+    pub screen_locked_fresh: usize,
+    pub displays_unsettled: usize,
+    pub present_displays: usize,
+    pub windows_on_screen: usize,
+    pub new_application: usize,
 }
 
 /// Simulated macOS window-server behavior toggles.
@@ -400,7 +422,13 @@ struct MockStateInner {
     /// apps have taken since.
     shown_late: HashMap<WinID, IRect>,
     sink_finishes: HashMap<Pid, usize>,
+    wm_calls: MockWmCalls,
+    dim_calls: Vec<Vec<(WinID, f32)>>,
+    floating_overlay_ids: Vec<WinID>,
+    on_wait_writes_landed: Option<WaitWritesLandedHook>,
 }
+
+type WaitWritesLandedHook = Box<dyn FnOnce(&MockState, Duration) + Send + Sync>;
 
 impl MockStateInner {
     /// Where macOS puts window `id` when it is moved to `origin`. A window that
@@ -496,6 +524,7 @@ pub struct MockState {
 struct WriteHolds {
     /// Each held app, and whether a call to it is waiting for the release.
     held: Mutex<HashMap<Pid, bool>>,
+    stuck: Condvar,
     released: Condvar,
 }
 
@@ -518,6 +547,7 @@ impl WriteHolds {
         );
         if let Some(stuck) = held.get_mut(&pid) {
             *stuck = true;
+            self.stuck.notify_all();
         }
         let _ = self
             .released
@@ -801,6 +831,7 @@ impl MockState {
             focused_desktop: None,
             os: MockOsState {
                 screen_locked: false,
+                screen_locked_fresh: None,
                 accessibility_trusted: true,
                 left_button_down: false,
             },
@@ -826,6 +857,10 @@ impl MockState {
             writes_are_reported: false,
             shown_late: HashMap::new(),
             sink_finishes: HashMap::new(),
+            wm_calls: MockWmCalls::default(),
+            dim_calls: Vec::new(),
+            floating_overlay_ids: Vec::new(),
+            on_wait_writes_landed: None,
         }));
         let holds = Arc::new(WriteHolds::default());
         let writers = {
@@ -1504,11 +1539,64 @@ impl MockState {
     }
 
     pub fn os_lock_screen(&self, locked: bool) {
-        self.inner.force_write().os.screen_locked = locked;
+        let mut inner = self.inner.force_write();
+        inner.os.screen_locked = locked;
+        inner.os.screen_locked_fresh = None;
+    }
+
+    /// Overrides only `screen_locked_fresh()` without changing the cached
+    /// `screen_locked()` value, modelling a stale cache after sleep/wake.
+    pub fn os_set_screen_locked_fresh(&self, locked: bool) {
+        self.inner.force_write().os.screen_locked_fresh = Some(locked);
     }
 
     pub fn os_set_accessibility_trusted(&self, trusted: bool) {
         self.inner.force_write().os.accessibility_trusted = trusted;
+    }
+
+    pub fn wm_calls(&self) -> MockWmCalls {
+        self.inner.force_read().wm_calls
+    }
+
+    pub fn reset_wm_calls(&self) {
+        self.inner.force_write().wm_calls = MockWmCalls::default();
+    }
+
+    pub fn take_dim_calls(&self) -> Vec<Vec<(WinID, f32)>> {
+        std::mem::take(&mut self.inner.force_write().dim_calls)
+    }
+
+    pub fn clear_dim_calls(&self) {
+        self.inner.force_write().dim_calls.clear();
+    }
+
+    pub fn set_floating_overlay_window_ids(&self, ids: Vec<WinID>) {
+        self.inner.force_write().floating_overlay_ids = ids;
+    }
+
+    pub fn poll_frame_calls(&self, id: WinID) -> usize {
+        self.inner
+            .force_read()
+            .windows
+            .get(&id)
+            .map_or(0, |w| w.poll_frame_calls)
+    }
+
+    pub fn place_calls(&self, id: WinID) -> usize {
+        self.inner
+            .force_read()
+            .windows
+            .get(&id)
+            .map_or(0, |w| w.place_calls)
+    }
+
+    /// Runs `hook` once with the mock state and requested timeout the next time
+    /// `wait_window_writes_landed` observes writes still in flight.
+    pub fn on_next_wait_writes_landed(
+        &self,
+        hook: impl FnOnce(&MockState, Duration) + Send + Sync + 'static,
+    ) {
+        self.inner.force_write().on_wait_writes_landed = Some(Box::new(hook));
     }
 
     // --- Interaction Helpers ---
@@ -1719,13 +1807,19 @@ impl MockState {
             .or_insert(false);
     }
 
-    /// Whether a call to held app `pid` is waiting for its release. Requests
-    /// made before then can still replace the one the app gets stuck in.
-    pub fn is_stuck(&self, pid: Pid) -> bool {
+    /// Waits up to `timeout` for a call to held app `pid` to enter its hold.
+    pub fn wait_until_stuck(&self, pid: Pid, timeout: Duration) -> bool {
         let held = self
             .holds
             .held
             .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (held, _) = self
+            .holds
+            .stuck
+            .wait_timeout_while(held, timeout, |held| {
+                held.get(&pid).is_some_and(|stuck| !*stuck)
+            })
             .unwrap_or_else(PoisonError::into_inner);
         held.get(&pid).copied().unwrap_or(false)
     }
@@ -1736,6 +1830,7 @@ impl MockState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&pid);
+        self.holds.stuck.notify_all();
         self.holds.released.notify_all();
     }
 
@@ -2175,6 +2270,9 @@ impl WindowApi for FakeWindow {
     }
 
     fn place(&mut self, frame: IRect) {
+        if let Some(w) = self.state.inner.force_write().windows.get_mut(&self.id) {
+            w.place_calls += 1;
+        }
         match &self.writes {
             FakeWindowWrites::Inline => {
                 let frame = fill_margins(&self.state.inner, self.id).shown(frame);
@@ -2230,6 +2328,9 @@ impl WindowApi for FakeWindow {
     }
 
     fn poll_frame(&mut self, fresh: bool) -> Poll<Result<IRect>> {
+        if let Some(w) = self.state.inner.force_write().windows.get_mut(&self.id) {
+            w.poll_frame_calls += 1;
+        }
         let margins = fill_margins(&self.state.inner, self.id);
         match &self.writes {
             FakeWindowWrites::Inline => Poll::Ready(
@@ -2620,7 +2721,16 @@ pub struct FakeWindowManager {
 
 impl WindowManagerApi for FakeWindowManager {
     fn new_application(&self, process: &dyn ProcessApi) -> Result<Application> {
-        Ok(self.state.create_application(process.pid()))
+        let pid = process.pid();
+        let exists = {
+            let mut inner = self.state.inner.force_write();
+            inner.wm_calls.new_application += 1;
+            inner.apps.contains_key(&pid)
+        };
+        if !exists {
+            return Err(Error::InvalidInput(format!("process {pid} exited")));
+        }
+        Ok(self.state.create_application(pid))
     }
 
     fn probe_accessibility(&self, pid: Pid) -> Task<bool> {
@@ -2639,7 +2749,8 @@ impl WindowManagerApi for FakeWindowManager {
     }
 
     fn present_displays(&self) -> Vec<(Display, Vec<WorkspaceId>)> {
-        let inner = self.state.inner.force_read();
+        let mut inner = self.state.inner.force_write();
+        inner.wm_calls.present_displays += 1;
         inner
             .displays
             .values()
@@ -2783,11 +2894,17 @@ impl WindowManagerApi for FakeWindowManager {
     }
 
     fn screen_locked_fresh(&self) -> bool {
-        self.state.inner.force_read().os.screen_locked
+        let mut inner = self.state.inner.force_write();
+        inner.wm_calls.screen_locked_fresh += 1;
+        inner
+            .os
+            .screen_locked_fresh
+            .unwrap_or(inner.os.screen_locked)
     }
 
     fn displays_unsettled(&self) -> bool {
-        let inner = self.state.inner.force_read();
+        let mut inner = self.state.inner.force_write();
+        inner.wm_calls.displays_unsettled += 1;
         inner.displays.is_empty() || inner.displays.values().any(|d| d.workspaces.is_empty())
     }
 
@@ -2824,15 +2941,20 @@ impl WindowManagerApi for FakeWindowManager {
         self.state.inner.force_read().os.left_button_down
     }
 
-    fn dim_windows(&self, _windows: &[(WinID, f32)]) {}
+    fn dim_windows(&self, windows: &[(WinID, f32)]) {
+        let mut sorted = windows.to_vec();
+        sorted.sort_unstable_by_key(|&(id, _)| id);
+        self.state.inner.force_write().dim_calls.push(sorted);
+    }
 
     fn floating_overlay_window_ids(&self) -> Vec<WinID> {
-        Vec::new()
+        self.state.inner.force_read().floating_overlay_ids.clone()
     }
 
     fn windows_on_screen(&self) -> Option<Vec<WinID>> {
         self.state.show_latest_raise();
-        let inner = self.state.inner.force_read();
+        let mut inner = self.state.inner.force_write();
+        inner.wm_calls.windows_on_screen += 1;
         let mut windows = inner
             .windows
             .iter()
@@ -2870,8 +2992,14 @@ impl WindowManagerApi for FakeWindowManager {
     }
 
     fn wait_window_writes_landed(&self, timeout: Duration) -> bool {
-        if !self.state.wait_writes_landed(Duration::ZERO) {
+        let hook = if self.state.wait_writes_landed(Duration::ZERO) {
+            None
+        } else {
             self.state.engine_waits.fetch_add(1, Ordering::Relaxed);
+            self.state.inner.force_write().on_wait_writes_landed.take()
+        };
+        if let Some(hook) = hook {
+            hook(&self.state, timeout);
         }
         self.state.wait_writes_landed(timeout)
     }
@@ -2941,6 +3069,87 @@ impl ProcessApi for FakeProcess {
     }
 
     fn force_manage(&mut self, _force: bool) {}
+}
+
+/// Configurable [`ProcessApi`] test double for launch and adoption tests.
+pub struct StubProcess {
+    pid: Pid,
+    psn: ProcessSerialNumber,
+    name: String,
+    bundle_id: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    is_observable: Box<dyn FnMut() -> bool + Send + Sync>,
+    ready: Box<dyn FnMut() -> bool + Send + Sync>,
+    force_manage: Box<dyn FnMut(bool) + Send + Sync>,
+}
+
+impl StubProcess {
+    pub fn new(pid: Pid, name: impl Into<String>) -> Self {
+        Self {
+            pid,
+            psn: ProcessSerialNumber {
+                high: 0,
+                low: pid.cast_unsigned(),
+            },
+            name: name.into(),
+            bundle_id: Box::new(|| None),
+            is_observable: Box::new(|| true),
+            ready: Box::new(|| true),
+            force_manage: Box::new(|_| {}),
+        }
+    }
+
+    pub fn with_bundle_id(
+        mut self,
+        f: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.bundle_id = Box::new(f);
+        self
+    }
+
+    pub fn with_is_observable(mut self, f: impl FnMut() -> bool + Send + Sync + 'static) -> Self {
+        self.is_observable = Box::new(f);
+        self
+    }
+
+    pub fn with_ready(mut self, f: impl FnMut() -> bool + Send + Sync + 'static) -> Self {
+        self.ready = Box::new(f);
+        self
+    }
+
+    pub fn with_force_manage(mut self, f: impl FnMut(bool) + Send + Sync + 'static) -> Self {
+        self.force_manage = Box::new(f);
+        self
+    }
+}
+
+impl ProcessApi for StubProcess {
+    fn is_observable(&mut self) -> bool {
+        (self.is_observable)()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn pid(&self) -> Pid {
+        self.pid
+    }
+
+    fn psn(&self) -> ProcessSerialNumber {
+        self.psn
+    }
+
+    fn bundle_id(&self) -> Option<String> {
+        (self.bundle_id)()
+    }
+
+    fn ready(&mut self) -> bool {
+        (self.ready)()
+    }
+
+    fn force_manage(&mut self, force: bool) {
+        (self.force_manage)(force);
+    }
 }
 
 /// A stand-in AX element: one per window and element generation, equal only
