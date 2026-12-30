@@ -1815,3 +1815,37 @@ fn the_strip_swipe_keeps_its_fingers() {
         assert_eq!(config.overview_swipe_fingers(), None);
     }
 }
+
+#[test]
+fn select_startup_configuration_is_pure_and_preserves_xdg_default_path() {
+    let root = scratch_config_root("pure-xdg-default");
+    for (xdg_value, expected) in [
+        (
+            "relative-xdg",
+            PathBuf::from("relative-xdg/paneru/paneru.toml"),
+        ),
+        ("", PathBuf::from("paneru/paneru.toml")),
+    ] {
+        let env_lookup = |key: &str| -> Option<std::ffi::OsString> {
+            match key {
+                "HOME" => Some(root.join("home").into_os_string()),
+                "XDG_CONFIG_HOME" => Some(std::ffi::OsString::from(xdg_value)),
+                "XDG_CONFIG_DIRS" => Some(root.join("xdg-dirs").into_os_string()),
+                _ => None,
+            }
+        };
+        let selection = select_startup_configuration(&env_lookup, &root).unwrap();
+        assert_eq!(
+            selection,
+            StartupConfiguration::CreateDefault {
+                reported: expected.clone(),
+                target: root.join(&expected),
+            }
+        );
+        assert!(
+            !root.join(&expected).exists(),
+            "pure selection must not create files"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

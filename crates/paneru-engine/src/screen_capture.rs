@@ -12,10 +12,11 @@ use bevy::math::IVec2;
 use block2::RcBlock;
 use objc2::AnyThread as _;
 use objc2::rc::Retained;
-use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBlendMode, CGColorSpace, CGColorSpaceModel, CGContext, CGImage,
-    CGImageAlphaInfo, CGImageByteOrderInfo, CGInterpolationQuality, CGPreflightScreenCaptureAccess,
+    CGBitmapContextCreate, CGBlendMode, CGColorSpace, CGColorSpaceModel, CGContext, CGDataProvider,
+    CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGInterpolationQuality,
+    CGPreflightScreenCaptureAccess,
 };
 use objc2_foundation::{NSArray, NSError};
 use objc2_io_surface::{
@@ -719,23 +720,97 @@ fn can_be_blank(image: &CGImage) -> bool {
         && CGImage::bytes_per_row(Some(image)) >= CGImage::width(Some(image)) * 4
 }
 
-/// Whether `image` uses 8-bit channels packed into 32 bits, the format
-/// `ScreenCaptureKit` gives.
-fn is_8bit_32bpp(image: &CGImage) -> bool {
+/// The bytes of `image`, when Core Graphics can give them.
+fn pixels(image: &CGImage) -> Option<CFRetained<CFData>> {
+    CGImage::data_provider(Some(image)).and_then(|provider| CGDataProvider::data(Some(&provider)))
+}
+
+/// Whether nearly all of `image` is clear, reading raw provider bytes as a
+/// fallback when compact bitmap sampling cannot run.
+fn blank(image: &CGImage, pixels: &[u8]) -> bool {
+    const STEP: usize = 8;
     let width = CGImage::width(Some(image));
-    let height = CGImage::height(Some(image));
-    width > 0
-        && height > 0
-        && CGImage::bits_per_pixel(Some(image)) == 32
-        && CGImage::bits_per_component(Some(image)) == 8
-        && CGImage::bytes_per_row(Some(image)) >= width * 4
+    let row = CGImage::bytes_per_row(Some(image));
+    if !can_be_blank(image) {
+        return false;
+    }
+    let (mut clear, mut sampled) = (0_usize, 0_usize);
+    for line in pixels.chunks_exact(row).skip(STEP / 2).step_by(STEP) {
+        for x in (STEP / 2..width).step_by(STEP) {
+            sampled += 1;
+            if line[x * 4..x * 4 + 4] == [0; 4] {
+                clear += 1;
+            }
+        }
+    }
+    sampled > 0 && clear * 100 >= sampled * 99
+}
+
+/// How the bytes of one 32-bit pixel hold its channels, used as a provider
+/// fallback when compact BGRA bitmap sampling fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PixelFormat {
+    width: usize,
+    height: usize,
+    row: usize,
+    rgb: [usize; 3],
+    alpha: Option<usize>,
+    premultiplied: bool,
+}
+
+impl PixelFormat {
+    fn of(image: &CGImage) -> Option<Self> {
+        if CGImage::bits_per_pixel(Some(image)) != 32
+            || CGImage::bits_per_component(Some(image)) != 8
+        {
+            return None;
+        }
+        let alpha = CGImage::alpha_info(Some(image));
+        let (first, premultiplied, skip) = match alpha {
+            CGImageAlphaInfo::PremultipliedFirst => (true, true, false),
+            CGImageAlphaInfo::PremultipliedLast => (false, true, false),
+            CGImageAlphaInfo::First => (true, false, false),
+            CGImageAlphaInfo::Last => (false, false, false),
+            CGImageAlphaInfo::NoneSkipFirst => (true, false, true),
+            CGImageAlphaInfo::NoneSkipLast => (false, false, true),
+            _ => return None,
+        };
+        let little = match CGImage::byte_order_info(Some(image)) {
+            CGImageByteOrderInfo::OrderDefault | CGImageByteOrderInfo::Order32Big => false,
+            CGImageByteOrderInfo::Order32Little => true,
+            _ => return None,
+        };
+        let (rgb, a) = if first {
+            ([1, 2, 3], 0)
+        } else {
+            ([0, 1, 2], 3)
+        };
+        let place = |byte: usize| if little { 3 - byte } else { byte };
+        Some(Self {
+            width: CGImage::width(Some(image)),
+            height: CGImage::height(Some(image)),
+            row: CGImage::bytes_per_row(Some(image)),
+            rgb: rgb.map(place),
+            alpha: (!skip).then_some(place(a)),
+            premultiplied,
+        })
+    }
 }
 
 fn image_is_blank(image: &CGImage, sample_grid: impl FnOnce(&CGImage) -> Option<Vec<u8>>) -> bool {
     if !can_be_blank(image) {
         return false;
     }
-    sample_grid(image).is_some_and(|grid| grid_is_blank(&grid))
+    if let Some(grid) = sample_grid(image) {
+        return grid_is_blank(&grid);
+    }
+    let data = pixels(image);
+    // SAFETY: the bytes stay put while `data` lives, and nothing writes
+    // to an image ScreenCaptureKit handed over.
+    let raw = data
+        .as_deref()
+        .map_or(&[][..], |data| unsafe { data.as_bytes_unchecked() });
+    blank(image, raw)
 }
 
 /// Nearest-neighbor samples the interior of `image` (insetting 4 px on each
@@ -789,34 +864,86 @@ fn grid_is_blank(pixels: &[u8]) -> bool {
 
 /// Samples the right-edge surface color of `image` using a tiny `1 x 16`
 /// (64-byte) native BGRA `CGBitmapContext` over a 1-pixel-wide cropped column
-/// instead of copying the full framebuffer.
+/// instead of copying the full framebuffer, falling back to the image data
+/// provider if bitmap sampling fails.
 fn sample_right_edge_color(image: &CGImage) -> Option<[f64; 4]> {
     const SAMPLES: usize = 16;
-    if !is_8bit_32bpp(image) {
+    let format = PixelFormat::of(image)?;
+    if format.width == 0 || format.height == 0 || format.row < format.width * 4 {
         return None;
     }
-    let width = CGImage::width(Some(image));
-    let height = CGImage::height(Some(image));
-    let x = width.saturating_sub((width / 20).clamp(12, 48));
-    let top = height / 5;
-    let span = (height * 3 / 5).max(1);
+    let x = format
+        .width
+        .saturating_sub((format.width / 20).clamp(12, 48));
+    let top = format.height / 5;
+    let span = (format.height * 3 / 5).max(1);
 
-    let xf = f64::from(u32::try_from(x).ok()?);
-    let top_f = f64::from(u32::try_from(top).ok()?);
-    let span_f = f64::from(u32::try_from(span).ok()?);
-    let space = bitmap_rgb_space(image)?;
-    let column = CGImage::with_image_in_rect(
+    if let (Some(xf), Some(top_f), Some(span_f), Some(space)) = (
+        u32::try_from(x).ok().map(f64::from),
+        u32::try_from(top).ok().map(f64::from),
+        u32::try_from(span).ok().map(f64::from),
+        bitmap_rgb_space(image),
+    ) && let Some(column) = CGImage::with_image_in_rect(
         Some(image),
         CGRect::new(CGPoint::new(xf, top_f), CGSize::new(1.0, span_f)),
-    )?;
-    let mut buf = [0_u8; SAMPLES * 4];
-    let dest = CGRect::new(
-        CGPoint::ZERO,
-        CGSize::new(1.0, f64::from(u32::try_from(SAMPLES).unwrap_or(16))),
-    );
-    draw_bgra_bitmap(&mut buf, 1, SAMPLES, &space, &column, dest)
-        .then(|| edge_color_bgra_column(&buf))
-        .flatten()
+    ) {
+        let mut buf = [0_u8; SAMPLES * 4];
+        let dest = CGRect::new(
+            CGPoint::ZERO,
+            CGSize::new(1.0, f64::from(u32::try_from(SAMPLES).unwrap_or(16))),
+        );
+        if draw_bgra_bitmap(&mut buf, 1, SAMPLES, &space, &column, dest) {
+            return edge_color_bgra_column(&buf);
+        }
+    }
+
+    let data = pixels(image);
+    // SAFETY: the bytes stay put while `data` lives, and nothing writes
+    // to an image ScreenCaptureKit handed over.
+    let raw = data
+        .as_deref()
+        .map_or(&[][..], |data| unsafe { data.as_bytes_unchecked() });
+    edge_color(format, raw)
+}
+
+/// Samples the right-edge color directly from raw image provider bytes.
+fn edge_color(format: PixelFormat, pixels: &[u8]) -> Option<[f64; 4]> {
+    const SAMPLES: usize = 16;
+    const OPAQUE: u8 = 200;
+    let PixelFormat {
+        width, height, row, ..
+    } = format;
+    if width == 0 || height == 0 || row < width * 4 {
+        return None;
+    }
+    let x = width.saturating_sub((width / 20).clamp(12, 48));
+    let (top, span) = (height / 5, height * 3 / 5);
+    let (mut sum, mut count) = ([0.0_f64; 3], 0_u32);
+    for sample in 0..SAMPLES {
+        let y = top + span * sample / (SAMPLES - 1);
+        let start = y.min(height - 1) * row + x * 4;
+        let Some(pixel) = pixels.get(start..start + 4) else {
+            continue;
+        };
+        let alpha = format.alpha.map_or(u8::MAX, |byte| pixel[byte]);
+        if alpha < OPAQUE {
+            continue;
+        }
+        let scale = if format.premultiplied {
+            f64::from(alpha)
+        } else {
+            f64::from(u8::MAX)
+        };
+        for (total, byte) in sum.iter_mut().zip(format.rgb) {
+            *total += (f64::from(pixel[byte]) / scale).min(1.0);
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let [r, g, b] = sum.map(|total| total / f64::from(count));
+    Some([r, g, b, 1.0])
 }
 
 /// Averages opaque (`alpha >= 200`) premultiplied BGRA pixels from a 1-column
@@ -850,26 +977,21 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use bevy::math::IVec2;
-    use objc2_core_foundation::{CFData, CFRetained, CGPoint, CGRect, CGSize};
+    use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{
-        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGDataProvider,
-        CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceDisplayP3,
+        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
+        CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceDisplayP3,
     };
     use objc2_io_surface::{IOSurfaceRef, kIOSurfaceColorSpace};
     use objc2_screen_capture_kit::SCStreamConfiguration;
 
     use super::{
         BGRA8888_BITMAP_INFO, CaptureOptions, PREFLIGHT_DENIED_TTL, PREFLIGHT_GRANTED_TTL,
-        PreflightCache, SHAREABLE_CONTENT_TTL, ShareableCache, coalesced_waiter, configuration,
-        image_is_blank, process_captured_image, sample_interior_grid, sample_right_edge_color,
-        shared_picture,
+        PixelFormat, PreflightCache, SHAREABLE_CONTENT_TTL, ShareableCache, coalesced_waiter,
+        configuration, edge_color, image_is_blank, pixels, process_captured_image,
+        sample_interior_grid, sample_right_edge_color, shared_picture,
     };
     use crate::ecs::slice_photos::{Digest, PhotoError, Picture};
-
-    fn pixels(image: &CGImage) -> Option<CFRetained<CFData>> {
-        CGImage::data_provider(Some(image))
-            .and_then(|provider| CGDataProvider::data(Some(&provider)))
-    }
 
     #[test]
     fn a_photo_asks_for_the_whole_window_with_no_source_rectangle() {
@@ -1467,5 +1589,24 @@ mod tests {
             }),
             "opaque black image must not be rejected as blank"
         );
+    }
+
+    #[test]
+    fn failed_bitmap_sampling_falls_back_to_image_provider() {
+        let blank_img = photo(0.0, 0.0);
+        assert!(
+            image_is_blank(&blank_img, |_| None),
+            "transparent image must still be detected as blank when bitmap sampling fails"
+        );
+        let painted_img = photo(64.0, 48.0);
+        assert!(
+            !image_is_blank(&painted_img, |_| None),
+            "painted image must stay non-blank when bitmap sampling falls back to provider"
+        );
+        let format = PixelFormat::of(&painted_img).expect("8-bit 32bpp format");
+        let data = pixels(&painted_img).expect("provider data");
+        // SAFETY: `data` stays alive across the slice borrow.
+        let raw = unsafe { data.as_bytes_unchecked() };
+        assert_eq!(edge_color(format, raw), Some([1.0, 1.0, 1.0, 1.0]));
     }
 }
