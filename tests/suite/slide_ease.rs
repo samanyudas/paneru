@@ -8,7 +8,7 @@ use std::time::Duration;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 
-use crate::commands::{Command, Direction, Operation};
+use crate::commands::{Direction, Operation};
 use crate::config::{Config, MainOptions};
 use crate::ecs::ease;
 use crate::ecs::{RepositionMarker, Scrolling};
@@ -58,9 +58,7 @@ fn harness() -> TestHarness {
 }
 
 fn window(operation: Operation) -> Event {
-    Event::Command {
-        command: Command::Window(operation),
-    }
+    window_command(operation)
 }
 
 /// Runs one pass of the engine that follows a sleep of `delta`.

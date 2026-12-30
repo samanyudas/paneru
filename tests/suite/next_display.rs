@@ -99,9 +99,7 @@ fn arranged(slots: &[IRect], ids: &[u32]) -> TestHarness {
         .position(|&id| id == TEST_DISPLAY_ID)
         .expect("display 1")];
     harness = harness.with_window(TRAVELLER, |window| window.frame = inside(home));
-    harness.run(vec![Event::MenuOpened {
-        window_id: TRAVELLER,
-    }]);
+    harness.settle();
     harness.advance(SETTLE);
     harness
 }
@@ -382,7 +380,7 @@ fn mouse_to_next_display_keeps_first_window_on_tie_and_warps_empty_strip_to_cent
         .with_workspace_window(30, 30, |window| {
             window.frame = IRect::new(2024, 40, 2524, 540);
         });
-    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.settle();
     harness.advance(SETTLE);
 
     // Stack window 11 into window 10's column on display 2 so the stack is [10, 11] with equal widths.

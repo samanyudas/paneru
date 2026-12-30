@@ -89,7 +89,7 @@ fn beside_with(
                 IRect::from_corners(min, min + IVec2::new(DESTINATION_COLUMN_WIDTH, 800));
         });
     }
-    harness.run(vec![Event::MenuOpened { window_id: A }]);
+    harness.settle();
     harness.advance(SETTLE);
     arrange(&mut harness);
     click(&mut harness, Y, EXT_DISPLAY_ID);
@@ -258,9 +258,7 @@ fn stacked_edge(side: Side, start: WinID, edge: WinID, last: WinID) -> TestHarne
             Side::West => vec![Operation::Stack(Side::West)],
         };
         for operation in joins {
-            harness.run(vec![Event::Command {
-                command: Command::Window(operation),
-            }]);
+            harness.run_cmd(operation);
             harness.advance(SETTLE);
         }
         click(harness, last, EXT_DISPLAY_ID);

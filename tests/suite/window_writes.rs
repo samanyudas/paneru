@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
 
-use crate::commands::{Command, Direction, Operation};
+use crate::commands::{Direction, Operation};
 use crate::config::{Config, MainOptions};
 use crate::ecs::SpawnWindowTrigger;
 use crate::events::Event;
@@ -63,9 +63,7 @@ fn harness_with(setup: impl FnOnce(TestHarness) -> TestHarness) -> TestHarness {
     }
     harness.run(vec![
         Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::First)),
-        },
+        window_command(Operation::Focus(Direction::First)),
     ]);
     assert!(harness.mock_state.flush_writes(FLUSH));
     harness
@@ -183,9 +181,9 @@ fn a_raise_the_app_is_slow_to_answer_does_not_hold_up_the_slide() {
     let other_before = engine_frame(harness.world(), 1);
     harness.mock_state.hold_writes(SLOW_APP);
 
-    harness.world().write_message::<Event>(Event::Command {
-        command: Command::Window(Operation::Focus(Direction::Last)),
-    });
+    harness
+        .world()
+        .write_message::<Event>(window_command(Operation::Focus(Direction::Last)));
     assert_no_frame_waited(&mut harness, 1);
 
     let other = engine_frame(harness.world(), 1);
@@ -359,9 +357,7 @@ fn exit_cleanup_finishes_responsive_app_sink_when_another_app_raise_is_blocked()
     }
     harness.run(vec![
         Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::First)),
-        },
+        window_command(Operation::Focus(Direction::First)),
     ]);
     assert!(harness.mock_state.flush_writes(FLUSH));
 
@@ -373,9 +369,9 @@ fn exit_cleanup_finishes_responsive_app_sink_when_another_app_raise_is_blocked()
     // Block SLOW_APP inside a raise so `wait_window_writes_landed` consumes
     // the full exit retry budget while OTHER_APP still has an exit target.
     harness.mock_state.hold_writes(SLOW_APP);
-    harness.world().write_message::<Event>(Event::Command {
-        command: Command::Window(Operation::Focus(Direction::Last)),
-    });
+    harness
+        .world()
+        .write_message::<Event>(window_command(Operation::Focus(Direction::Last)));
     harness.advance(FRAME);
 
     run_exit_cleanup(harness.world());
@@ -635,9 +631,11 @@ fn handle_recovery_waits_for_the_engines_pending_write() {
 fn a_width_command_does_not_wait_for_a_pending_write() {
     let mut harness = harness();
     pend_move(&mut harness, 0, 40);
-    harness.world().write_message(Event::Command {
-        command: Command::Window(Operation::Resize(crate::commands::ResizeDirection::Grow)),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::Resize(
+            crate::commands::ResizeDirection::Grow,
+        )));
 
     assert_no_frame_waited(&mut harness, 3);
     release_slow_app(&mut harness);
@@ -833,9 +831,9 @@ fn a_front_switch_to_a_busy_app_holds_up_no_frame() {
 #[test]
 fn a_focus_check_of_a_busy_app_holds_up_no_frame() {
     let mut harness = harness();
-    harness.world().write_message::<Event>(Event::Command {
-        command: Command::Window(Operation::Focus(Direction::Last)),
-    });
+    harness
+        .world()
+        .write_message::<Event>(window_command(Operation::Focus(Direction::Last)));
     run_frames(&mut harness, 1);
     assert!(has::<crate::ecs::VerifyFocus>(harness.world(), 2));
     hold_slow_app_reads(&mut harness);
@@ -1039,9 +1037,9 @@ fn a_focus_command_cancels_a_pending_window_focus_question() {
     );
 
     // Focus window 2 via keyboard command while window 0's question is pending.
-    harness.world().write_message::<Event>(Event::Command {
-        command: Command::Window(Operation::Focus(Direction::Last)),
-    });
+    harness
+        .world()
+        .write_message::<Event>(window_command(Operation::Focus(Direction::Last)));
     run_frames(&mut harness, 1);
 
     assert_eq!(

@@ -16,7 +16,7 @@ use crate::platform::{Pid, ProcessSerialNumber, WinID};
 use crate::tests::{
     TEST_DISPLAY_HEIGHT, TEST_DISPLAY_ID, TEST_DISPLAY_WIDTH, TEST_MENUBAR_HEIGHT,
     TEST_WORKSPACE_ID, TestHarness, apply_reply_channel, find_window_entity, test_saved_state,
-    test_saved_window_for,
+    test_saved_window_for, window_command,
 };
 use bevy::ecs::query::Has;
 use bevy::ecs::system::SystemState;
@@ -859,7 +859,7 @@ fn current_window(
 /// A tiled window reports the share it was given; a floating one none.
 #[test]
 fn test_query_state_reports_a_tiled_windows_width_share() {
-    use crate::commands::{Command, Operation};
+    use crate::commands::Operation;
     use crate::tests::{TestHarness, find_window_entity};
 
     let mut harness = TestHarness::new().with_windows(2);
@@ -894,9 +894,9 @@ fn test_query_state_reports_a_tiled_windows_width_share() {
 
     harness.mock_state.focus_window(1);
     harness.advance(std::time::Duration::from_millis(500));
-    harness.world().write_message(Event::Command {
-        command: Command::Window(Operation::Manage),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::Manage));
     harness.advance(std::time::Duration::from_millis(500));
     let state = extract_query_state(harness.world()).expect("query state extraction");
     let floating = state
@@ -1008,14 +1008,15 @@ fn test_query_state_exposes_window_role_and_subrole() {
 
 #[test]
 fn test_query_state_includes_floating_windows() {
-    use crate::commands::{Command, Operation};
+    use crate::commands::Operation;
     use crate::tests::harness::TestHarness;
 
     let mut harness = TestHarness::new().with_windows(1);
     harness.app.update();
-    harness.app.world_mut().write_message(Event::Command {
-        command: Command::Window(Operation::Manage),
-    });
+    harness
+        .app
+        .world_mut()
+        .write_message(window_command(Operation::Manage));
     harness.app.update();
 
     let state = extract_query_state(harness.world()).expect("query state extraction");
@@ -1097,14 +1098,15 @@ fn test_query_state_reports_a_stack_shown_as_tabs() {
 
 #[test]
 fn test_query_state_assigns_float_only_to_active_row() {
-    use crate::commands::{Command, Operation};
+    use crate::commands::Operation;
     use crate::tests::harness::TestHarness;
 
     let mut harness = TestHarness::new().with_windows(1);
     harness.app.update();
-    harness.app.world_mut().write_message(Event::Command {
-        command: Command::Window(Operation::Manage),
-    });
+    harness
+        .app
+        .world_mut()
+        .write_message(window_command(Operation::Manage));
     harness.app.update();
 
     let world = harness.world();
@@ -1256,7 +1258,7 @@ fn test_query_state_includes_configured_floating_windows() {
 
 #[test]
 fn test_query_state_tracks_float_after_virtual_workspace_is_reaped() {
-    use crate::commands::{Command, MoveFocus, Operation};
+    use crate::commands::{MoveFocus, Operation};
     use crate::config::{Config, MainOptions};
     use crate::tests::harness::TestHarness;
 
@@ -1269,7 +1271,7 @@ fn test_query_state_tracks_float_after_virtual_workspace_is_reaped() {
     )
         .into();
 
-    let harness = TestHarness::new()
+    let mut harness = TestHarness::new()
         .with_config(config)
         .with_display(
             TEST_DISPLAY_ID,
@@ -1278,66 +1280,55 @@ fn test_query_state_tracks_float_after_virtual_workspace_is_reaped() {
         )
         .with_windows(1);
 
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::VirtualMoveNumber(1, MoveFocus::Follow)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Manage),
-        },
-        Event::Command {
-            command: Command::Window(Operation::VirtualNumber(0)),
-        },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
+    harness.settle();
+    harness.run_cmd(Operation::VirtualMoveNumber(1, MoveFocus::Follow));
+    harness.run_cmd(Operation::Manage);
+    harness.run_cmd(Operation::VirtualNumber(0));
 
+    {
+        let state = extract_query_state(harness.world()).expect("query state extraction");
+        let active = state
+            .virtual_workspaces
+            .iter()
+            .find(|workspace| workspace.active)
+            .expect("active virtual workspace");
+
+        assert_eq!(state.active.virtual_workspace_number, Some(1));
+        assert_eq!(state.active.focused_window_id, Some(0));
+        assert!(
+            !state.virtual_workspaces.iter().any(|workspace| {
+                workspace.native_workspace_id == TEST_WORKSPACE_ID && workspace.number == 2
+            }),
+            "the empty remembered row should be reaped"
+        );
+        assert_eq!(active.windows.len(), 1);
+        assert!(active.windows[0].presence.focused);
+        assert!(active.windows[0].floating);
+    }
+
+    harness.settle();
     harness
-        .on_iteration(3, |world, _state| {
-            let state = extract_query_state(world).expect("query state extraction");
-            let active = state
-                .virtual_workspaces
-                .iter()
-                .find(|workspace| workspace.active)
-                .expect("active virtual workspace");
+        .mock_state
+        .update_window(0, |window| window.workspace_id = TEST_WORKSPACE_ID + 1);
+    let moved = extract_query_state(harness.world()).expect("query state extraction");
+    let original_workspace = moved
+        .virtual_workspaces
+        .iter()
+        .find(|workspace| workspace.native_workspace_id == TEST_WORKSPACE_ID)
+        .expect("original native workspace");
+    let live_workspace = moved
+        .virtual_workspaces
+        .iter()
+        .find(|workspace| workspace.native_workspace_id == TEST_WORKSPACE_ID + 1)
+        .expect("live native workspace");
 
-            assert_eq!(state.active.virtual_workspace_number, Some(1));
-            assert_eq!(state.active.focused_window_id, Some(0));
-            assert!(
-                !state.virtual_workspaces.iter().any(|workspace| {
-                    workspace.native_workspace_id == TEST_WORKSPACE_ID && workspace.number == 2
-                }),
-                "the empty remembered row should be reaped"
-            );
-            assert_eq!(active.windows.len(), 1);
-            assert!(active.windows[0].presence.focused);
-            assert!(active.windows[0].floating);
-        })
-        .on_iteration(4, |world, state| {
-            state.update_window(0, |window| window.workspace_id = TEST_WORKSPACE_ID + 1);
-            let moved = extract_query_state(world).expect("query state extraction");
-            let original_workspace = moved
-                .virtual_workspaces
-                .iter()
-                .find(|workspace| workspace.native_workspace_id == TEST_WORKSPACE_ID)
-                .expect("original native workspace");
-            let live_workspace = moved
-                .virtual_workspaces
-                .iter()
-                .find(|workspace| workspace.native_workspace_id == TEST_WORKSPACE_ID + 1)
-                .expect("live native workspace");
-
-            assert!(
-                original_workspace.windows.is_empty(),
-                "{:?}",
-                original_workspace.windows
-            );
-            assert_eq!(live_workspace.windows.len(), 1);
-            assert!(live_workspace.windows[0].floating);
-        })
-        .run(commands);
+    assert!(
+        original_workspace.windows.is_empty(),
+        "{:?}",
+        original_workspace.windows
+    );
+    assert_eq!(live_workspace.windows.len(), 1);
+    assert!(live_workspace.windows[0].floating);
 }
 
 /// Builds the `WindowSet` a Lua handler would be given, from the live world.
@@ -1416,14 +1407,15 @@ fn test_window_set_reports_focus_and_window_identity() {
 
 #[test]
 fn test_window_set_marks_floating_windows_outside_the_strip() {
-    use crate::commands::{Command, Operation};
+    use crate::commands::Operation;
     use crate::tests::harness::TestHarness;
 
     let mut harness = TestHarness::new().with_windows(1);
     harness.app.update();
-    harness.app.world_mut().write_message(Event::Command {
-        command: Command::Window(Operation::Manage),
-    });
+    harness
+        .app
+        .world_mut()
+        .write_message(window_command(Operation::Manage));
     harness.app.update();
 
     let set = extract_window_set(harness.world()).expect("window set extraction");
@@ -1711,15 +1703,13 @@ fn test_query_state_reports_live_manual_placement_override() {
 
     let mut harness = TestHarness::new().with_windows(1);
     harness.settle();
-    harness.run(vec![Event::WindowFocused { window_id: 0 }]);
+    harness.run_event(Event::WindowFocused { window_id: 0 });
 
     let before = extract_query_state(harness.world()).expect("query state extraction");
     let before_win = &before.virtual_workspaces[0].windows[0];
     assert_eq!(before_win.manual_override, Some(false));
 
-    harness.run(vec![Event::Command {
-        command: crate::commands::Command::Window(crate::commands::Operation::Manage),
-    }]);
+    harness.run_cmd(crate::commands::Operation::Manage);
     let after = extract_query_state(harness.world()).expect("query state extraction");
     let after_win = &after.virtual_workspaces[0].windows[0];
     assert!(after_win.floating);
@@ -1738,12 +1728,8 @@ fn test_query_state_includes_minimized_tiled_and_floating_windows() {
     harness.settle();
 
     // Float window 2, then minimize both tiled window 0 and floating window 2.
-    harness.run(vec![
-        Event::WindowFocused { window_id: 2 },
-        Event::Command {
-            command: crate::commands::Command::Window(crate::commands::Operation::Manage),
-        },
-    ]);
+    harness.run_event(Event::WindowFocused { window_id: 2 });
+    harness.run_cmd(crate::commands::Operation::Manage);
     harness.mock_state.os_minimize_window(0, true);
     harness.mock_state.os_minimize_window(2, true);
     harness.settle();
@@ -1787,7 +1773,7 @@ fn test_query_state_includes_minimized_tiled_and_floating_windows() {
 
 #[test]
 fn test_query_state_reports_column_active_from_focus_history() {
-    use crate::commands::{Command, Direction, Operation, Side};
+    use crate::commands::{Direction, Operation, Side};
     use crate::tests::harness::TestHarness;
 
     let mut harness = TestHarness::new().with_windows(3);
@@ -1795,18 +1781,10 @@ fn test_query_state_reports_column_active_from_focus_history() {
 
     // Stack window 1 onto column 0 (windows [0, 1]) while window 2 remains in column 1,
     // leaving window 1 (row 1) as the last-focused window of column 0, then move east to column 1.
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Stack(Side::West)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::East));
+    harness.run_cmd(Operation::Stack(Side::West));
+    harness.run_cmd(Operation::Focus(Direction::East));
     harness.settle();
 
     let state = extract_query_state(harness.world()).expect("query state extraction");

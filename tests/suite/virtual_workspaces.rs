@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bevy::prelude::*;
 
-use crate::commands::{Command, Direction, Operation, Side};
+use crate::commands::{Direction, Operation, Side};
 use crate::ecs::ActiveWorkspaceMarker;
 use crate::ecs::layout::LayoutStrip;
 use crate::events::Event;
@@ -38,15 +38,9 @@ fn virtual_workspace_commands_change_nothing() {
     // still focused stack neighbours would move focus.
     harness.run(vec![
         Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Stack(Side::West)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::North)),
-        },
+        window_command(Operation::Focus(Direction::East)),
+        window_command(Operation::Stack(Side::West)),
+        window_command(Operation::Focus(Direction::North)),
     ]);
     harness.advance(Duration::from_secs(1));
     let before = layout(&mut harness);

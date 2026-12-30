@@ -174,10 +174,8 @@ fn laid_out_padded(
     harness
         .world()
         .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
-    let mut events = vec![
-        Event::MenuOpened { window_id: 0 },
-        command(Operation::Focus(Direction::First)),
-    ];
+    harness.settle();
+    let mut events = vec![command(Operation::Focus(Direction::First))];
     events.extend(focus.map(|direction| command(Operation::Focus(direction))));
     harness.run(events);
     harness.advance(SETTLE);
@@ -1616,8 +1614,8 @@ fn assert_stack_leaves_together_when(
     harness
         .world()
         .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
+    harness.settle();
     harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
         command(Operation::Focus(Direction::Last)),
         command(Operation::Stack(Side::West)),
     ]);
@@ -1774,10 +1772,8 @@ fn with_the_switch_off_a_column_held_by_a_slow_neighbour_waits_in_view() {
             .world()
             .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
     }
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        command(Operation::Focus(Direction::First)),
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::First));
     for _ in 0..100 {
         harness.advance(Duration::from_millis(20));
         harness.mock_state.flush_writes(Duration::from_secs(1));
@@ -2691,10 +2687,8 @@ fn wide(beside: IRect, widths: &[i32], focus: &[Direction]) -> (TestHarness, Scr
     harness
         .world()
         .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
-    let mut events = vec![
-        Event::MenuOpened { window_id: 0 },
-        command(Operation::Focus(Direction::First)),
-    ];
+    harness.settle();
+    let mut events = vec![command(Operation::Focus(Direction::First))];
     events.extend(
         focus
             .iter()
@@ -3082,24 +3076,57 @@ fn wallpaper_at_edge(edge: &[WinID], runs: &[Run]) -> Option<(i32, i32)> {
     None
 }
 
-/// Sam's recording: East presses push two columns past the shared edge, the
-/// last press landing just as the farther column's photo covers it. The
-/// nearer column's app takes its tuck two frames late, so its photo holds
-/// still, and the farther photo must not slide away from the edge under it.
-#[test]
-fn rapid_east_presses_that_tuck_two_columns_leave_no_wallpaper_at_the_edge() {
-    const OTHER_APP: crate::platform::Pid = 2;
-    const LATE_TUCK: usize = 2;
-    let ids = [0, 1, 2, 3, 4, 5];
+const FAST_APP: crate::platform::Pid = 2;
+
+struct SlowAppSetup<'a> {
+    config: Config,
+    beside: IRect,
+    queued_pids: &'a [crate::platform::Pid],
+    windows: &'a [(crate::platform::Pid, i32)],
+    hold_during_initial: bool,
+    initial_focus: Direction,
+    paint_during_settle: &'a [WinID],
+}
+
+impl Default for SlowAppSetup<'_> {
+    fn default() -> Self {
+        Self {
+            config: animated(),
+            beside: LEFT,
+            queued_pids: &[TEST_PROCESS_ID],
+            windows: &[],
+            hold_during_initial: false,
+            initial_focus: Direction::First,
+            paint_during_settle: &[],
+        }
+    }
+}
+
+/// Advances 100 frames (2 s) while flushing queued mock app writes after each frame.
+fn flush_settle(harness: &mut TestHarness) {
+    for _ in 0..100 {
+        harness.advance(Duration::from_millis(20));
+        assert!(harness.mock_state.flush_writes(Duration::from_secs(1)));
+    }
+}
+
+/// Builds a display + `RecordingScreen` harness for slow-app pacing and slice
+/// tests, spawns `(pid, width)` windows as already open at launch, runs initial
+/// focus, and settles for 100 frames (flushing queued writes when configured).
+fn slow_app_recording_harness(setup: SlowAppSetup<'_>) -> (TestHarness, ScreenLog) {
     let log = Rc::new(RefCell::new(Screen::default()));
-    let mut harness = TestHarness::new()
-        .with_config(animated())
-        .with_display(EXT_DISPLAY_ID, LEFT, vec![EXT_WORKSPACE_ID])
-        .with_app(OTHER_APP, "other", "OtherApp", |_| {});
-    harness.mock_state.queue_writes(TEST_PROCESS_ID);
-    harness.mock_state.queue_writes(OTHER_APP);
-    for (id, width) in (0..).zip([410, 670, 296, 700, 300, 300]) {
-        let pid = if id == 0 { OTHER_APP } else { TEST_PROCESS_ID };
+    let mut harness = TestHarness::new().with_config(setup.config).with_display(
+        EXT_DISPLAY_ID,
+        setup.beside,
+        vec![EXT_WORKSPACE_ID],
+    );
+    if setup.windows.iter().any(|&(pid, _)| pid == FAST_APP) {
+        harness = harness.with_app(FAST_APP, "fast", "FastApp", |_| {});
+    }
+    for &pid in setup.queued_pids {
+        harness.mock_state.queue_writes(pid);
+    }
+    for (id, &(pid, width)) in (0..).zip(setup.windows) {
         let frame = IRect::new(0, 0, width, TEST_WINDOW_HEIGHT);
         let window = harness
             .mock_state
@@ -3112,28 +3139,66 @@ fn rapid_east_presses_that_tuck_two_columns_leave_no_wallpaper_at_the_edge() {
     harness
         .world()
         .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        command(Operation::Focus(Direction::First)),
-    ]);
-    let settle = |harness: &mut TestHarness| {
-        for _ in 0..100 {
-            harness.advance(Duration::from_millis(20));
-            harness.mock_state.flush_writes(Duration::from_secs(1));
+    if setup.hold_during_initial {
+        harness.mock_state.hold_writes(TEST_PROCESS_ID);
+    }
+    harness.settle();
+    harness.run_cmd(Operation::Focus(setup.initial_focus));
+    if setup.hold_during_initial {
+        harness.mock_state.release_writes(TEST_PROCESS_ID);
+    }
+    for _ in 0..100 {
+        harness.advance(Duration::from_millis(20));
+        if !setup.paint_during_settle.is_empty() {
+            paint_asked(&mut harness, &log, setup.paint_during_settle);
         }
-    };
-    settle(&mut harness);
+        if !setup.queued_pids.is_empty() {
+            assert!(harness.mock_state.flush_writes(Duration::from_secs(1)));
+        }
+    }
+    (harness, log)
+}
+
+/// `beside` with queued writes on `TEST_PROCESS_ID` and 4 default-width windows.
+fn late_beside() -> (TestHarness, ScreenLog) {
+    slow_app_recording_harness(SlowAppSetup {
+        beside: RIGHT,
+        windows: &[(TEST_PROCESS_ID, TEST_WINDOW_WIDTH); 4],
+        ..SlowAppSetup::default()
+    })
+}
+
+/// Sam's recording: East presses push two columns past the shared edge, the
+/// last press landing just as the farther column's photo covers it. The
+/// nearer column's app takes its tuck two frames late, so its photo holds
+/// still, and the farther photo must not slide away from the edge under it.
+#[test]
+fn rapid_east_presses_that_tuck_two_columns_leave_no_wallpaper_at_the_edge() {
+    const LATE_TUCK: usize = 2;
+    let ids = [0, 1, 2, 3, 4, 5];
+    let (mut harness, log) = slow_app_recording_harness(SlowAppSetup {
+        queued_pids: &[TEST_PROCESS_ID, FAST_APP],
+        windows: &[
+            (FAST_APP, 410),
+            (TEST_PROCESS_ID, 670),
+            (TEST_PROCESS_ID, 296),
+            (TEST_PROCESS_ID, 700),
+            (TEST_PROCESS_ID, 300),
+            (TEST_PROCESS_ID, 300),
+        ],
+        ..SlowAppSetup::default()
+    });
     for _ in 1..ids.len() {
         harness
             .world()
             .write_message(command(Operation::Focus(Direction::East)));
-        settle(&mut harness);
+        flush_settle(&mut harness);
         paint_asked(&mut harness, &log, &ids);
     }
     harness
         .world()
         .write_message(command(Operation::Focus(Direction::First)));
-    settle(&mut harness);
+    flush_settle(&mut harness);
     assert!(
         in_view(harness.mock_state.ax_frame(0)) && in_view(harness.mock_state.ax_frame(1)),
         "windows 0 and 1 rest in view"
@@ -3211,24 +3276,7 @@ fn photo_of_three(log: &ScreenLog) -> Option<IRect> {
 /// `beside` with window 3's photo painted, from an app that takes each move
 /// some time after the engine asks for it.
 fn painted_late_beside() -> (TestHarness, ScreenLog) {
-    let log = Rc::new(RefCell::new(Screen::default()));
-    let harness = TestHarness::new().with_config(animated()).with_display(
-        EXT_DISPLAY_ID,
-        RIGHT,
-        vec![EXT_WORKSPACE_ID],
-    );
-    harness.mock_state.queue_writes(TEST_PROCESS_ID);
-    let mut harness = harness.with_windows(4);
-    harness
-        .world()
-        .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        command(Operation::Focus(Direction::First)),
-    ]);
-    for _ in 0..100 {
-        queued_frame(&mut harness, true);
-    }
+    let (mut harness, log) = late_beside();
     paint_asked(&mut harness, &log, &[3]);
     assert!(photo_of_three(&log).is_some(), "window 3 shows its sliver");
     (harness, log)
@@ -3432,45 +3480,73 @@ fn a_press_while_a_revealed_photo_waits_never_shows_its_window_beside_it() {
     assert_eq!(photo_of_three(&log), None, "the photo handed over");
 }
 
+struct FlushCadence {
+    direction: Direction,
+    initial_hold_frames: usize,
+    steps: usize,
+    flush_every: usize,
+}
+
+/// Holds writes for `TEST_PROCESS_ID`, sends `cadence.direction` on frame 0,
+/// watches `cadence.initial_hold_frames`, then steps `cadence.steps` frames
+/// releasing and flushing writes between frames every `cadence.flush_every`
+/// frames.
+fn watch_with_slow_app_cadence(
+    harness: &mut TestHarness,
+    log: &ScreenLog,
+    ids: &[WinID],
+    cadence: FlushCadence,
+) -> Vec<Vec<Run>> {
+    harness.mock_state.hold_writes(TEST_PROCESS_ID);
+    let mut seen = watch(
+        harness,
+        log,
+        ids,
+        &[(0, cadence.direction)],
+        cadence.initial_hold_frames,
+    );
+    for step in 0..cadence.steps {
+        if step.is_multiple_of(cadence.flush_every) {
+            harness.mock_state.release_writes(TEST_PROCESS_ID);
+            assert!(harness.mock_state.flush_writes(Duration::from_secs(5)));
+            harness.mock_state.hold_writes(TEST_PROCESS_ID);
+        }
+        harness.advance(Duration::from_millis(20));
+        seen.push(scanline(harness, log, ids));
+    }
+    harness.mock_state.release_writes(TEST_PROCESS_ID);
+    assert!(harness.mock_state.flush_writes(Duration::from_secs(5)));
+    seen
+}
+
+/// Asserts that whenever both `left_id` and `right_id` (or their photos) show
+/// in a scanline frame, `left_id` ends exactly where `right_id` starts.
+fn assert_adjacent_in_scanlines(seen: &[Vec<Run>], left_id: WinID, right_id: WinID, context: &str) {
+    for (frame, runs) in seen.iter().enumerate() {
+        let left = runs.iter().find(|run| run.window == left_id);
+        let right = runs.iter().find(|run| run.window == right_id);
+        if let (Some(left), Some(right)) = (left, right) {
+            assert_eq!(
+                left.to, right.from,
+                "{context} after frame {frame}: {runs:?}"
+            );
+        }
+    }
+}
+
 /// A window that leaves past the shared edge waits, with its photo, for a
 /// slower window behind it, so no wallpaper shows between them while the
 /// slower app has yet to take its move.
 #[test]
 fn a_window_leaving_past_the_edge_waits_for_a_slow_window_behind_it() {
-    const FAST_APP: crate::platform::Pid = 2;
     let ids = [0, 1, 2];
-    let log = Rc::new(RefCell::new(Screen::default()));
-    let mut harness = TestHarness::new()
-        .with_config(animated())
-        .with_display(EXT_DISPLAY_ID, LEFT, vec![EXT_WORKSPACE_ID])
-        .with_app(FAST_APP, "fast", "FastApp", |_| {});
-    harness.mock_state.queue_writes(TEST_PROCESS_ID);
-    for (id, width) in (0..).zip([600, 900, 400]) {
-        let pid = if id == 1 { TEST_PROCESS_ID } else { FAST_APP };
-        let frame = IRect::new(0, 0, width, TEST_WINDOW_HEIGHT);
-        let window = harness
-            .mock_state
-            .spawn_window(pid, TEST_WORKSPACE_ID, id, frame);
-        harness.existed_at_launch([id]);
-        harness
-            .world()
-            .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
-    }
-    harness
-        .world()
-        .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
     // Keep the slow app held during initial placement so pacing never marks it
     // as a prompt app before the test's focus move begins.
-    harness.mock_state.hold_writes(TEST_PROCESS_ID);
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        command(Operation::Focus(Direction::First)),
-    ]);
-    harness.mock_state.release_writes(TEST_PROCESS_ID);
-    for _ in 0..100 {
-        harness.advance(Duration::from_millis(20));
-        harness.mock_state.flush_writes(Duration::from_secs(1));
-    }
+    let (mut harness, log) = slow_app_recording_harness(SlowAppSetup {
+        windows: &[(FAST_APP, 600), (TEST_PROCESS_ID, 900), (FAST_APP, 400)],
+        hold_during_initial: true,
+        ..SlowAppSetup::default()
+    });
     assert!(
         in_view(harness.mock_state.ax_frame(0)),
         "window 0 rests in view"
@@ -3479,37 +3555,26 @@ fn a_window_leaving_past_the_edge_waits_for_a_slow_window_behind_it() {
     // Pacing stops waiting for a window shown late for `LANDING_TIMEOUT` of
     // engine time, and the slow app takes its raise before its first move.
     // Hold its writes for little enough of that time that the raise and move
-    // still fit.
-    harness.mock_state.hold_writes(TEST_PROCESS_ID);
-    let mut seen = watch(&mut harness, &log, &ids, &[(0, Direction::East)], 5);
-    // Then the slow app shows each move one frame late, through its last
-    // one: its writes land between frames, never during one. A real write
-    // delay let a loaded machine run the frames past `LANDING_TIMEOUT`
-    // before the app answered (miri#496).
-    for _ in 0..40 {
-        harness.mock_state.release_writes(TEST_PROCESS_ID);
-        assert!(harness.mock_state.flush_writes(Duration::from_secs(5)));
-        harness.mock_state.hold_writes(TEST_PROCESS_ID);
-        harness.advance(Duration::from_millis(20));
-        seen.push(scanline(&harness, &log, &ids));
-    }
-    harness.mock_state.release_writes(TEST_PROCESS_ID);
-    assert!(harness.mock_state.flush_writes(Duration::from_secs(5)));
+    // still fit, then show each move one frame late (miri#496).
+    let seen = watch_with_slow_app_cadence(
+        &mut harness,
+        &log,
+        &ids,
+        FlushCadence {
+            direction: Direction::East,
+            initial_hold_frames: 5,
+            steps: 40,
+            flush_every: 1,
+        },
+    );
 
-    for (frame, runs) in seen.iter().enumerate() {
-        let left = runs.iter().find(|run| run.window == 0);
-        let right = runs.iter().find(|run| run.window == 1);
-        if let (Some(left), Some(right)) = (left, right) {
-            assert_eq!(
-                left.to, right.from,
-                "window 0, or its photo, shows beside the slow window 1 after frame {frame}: {runs:?}"
-            );
-        }
-    }
-    for _ in 0..100 {
-        harness.advance(Duration::from_millis(20));
-        harness.mock_state.flush_writes(Duration::from_secs(1));
-    }
+    assert_adjacent_in_scanlines(
+        &seen,
+        0,
+        1,
+        "window 0, or its photo, shows beside the slow window 1",
+    );
+    flush_settle(&mut harness);
     assert!(
         !in_view(harness.mock_state.ax_frame(0)),
         "window 0 tucks once window 1 has moved"
@@ -3523,74 +3588,39 @@ fn a_window_leaving_past_the_edge_waits_for_a_slow_window_behind_it() {
 /// between them until the slow app takes its move.
 #[test]
 fn the_column_ahead_waits_for_a_slow_window_leaving_past_the_edge() {
-    const FAST_APP: crate::platform::Pid = 2;
     let ids = [0, 1, 2];
-    let log = Rc::new(RefCell::new(Screen::default()));
-    let mut harness = TestHarness::new()
-        .with_config(animated())
-        .with_display(EXT_DISPLAY_ID, LEFT, vec![EXT_WORKSPACE_ID])
-        .with_app(FAST_APP, "fast", "FastApp", |_| {});
-    harness.mock_state.queue_writes(TEST_PROCESS_ID);
-    for (id, width) in (0..).zip([300, 300, 900]) {
-        let pid = if id == 1 { TEST_PROCESS_ID } else { FAST_APP };
-        let frame = IRect::new(0, 0, width, TEST_WINDOW_HEIGHT);
-        let window = harness
-            .mock_state
-            .spawn_window(pid, TEST_WORKSPACE_ID, id, frame);
-        harness.existed_at_launch([id]);
-        harness
-            .world()
-            .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
-    }
-    harness
-        .world()
-        .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
     // Keep the slow app held during initial placement so pacing never marks it
     // as a prompt app before the test's focus move begins.
-    harness.mock_state.hold_writes(TEST_PROCESS_ID);
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        command(Operation::Focus(Direction::First)),
-    ]);
-    harness.mock_state.release_writes(TEST_PROCESS_ID);
-    for _ in 0..100 {
-        harness.advance(Duration::from_millis(20));
-        harness.mock_state.flush_writes(Duration::from_secs(1));
-    }
+    let (mut harness, log) = slow_app_recording_harness(SlowAppSetup {
+        windows: &[(FAST_APP, 300), (TEST_PROCESS_ID, 300), (FAST_APP, 900)],
+        hold_during_initial: true,
+        ..SlowAppSetup::default()
+    });
     assert!(
         in_view(harness.mock_state.ax_frame(0)) && in_view(harness.mock_state.ax_frame(1)),
         "windows 0 and 1 rest in view"
     );
 
-    harness.mock_state.hold_writes(TEST_PROCESS_ID);
-    let mut seen = watch(&mut harness, &log, &ids, &[(0, Direction::Last)], 10);
     // Let the slow app land one frame of queued writes every second frame.
-    for step in 0..60 {
-        if step % 2 == 0 {
-            harness.mock_state.release_writes(TEST_PROCESS_ID);
-            assert!(harness.mock_state.flush_writes(Duration::from_secs(5)));
-            harness.mock_state.hold_writes(TEST_PROCESS_ID);
-        }
-        harness.advance(Duration::from_millis(20));
-        seen.push(scanline(&harness, &log, &ids));
-    }
-    harness.mock_state.release_writes(TEST_PROCESS_ID);
-    assert!(harness.mock_state.flush_writes(Duration::from_secs(5)));
+    let seen = watch_with_slow_app_cadence(
+        &mut harness,
+        &log,
+        &ids,
+        FlushCadence {
+            direction: Direction::Last,
+            initial_hold_frames: 10,
+            steps: 60,
+            flush_every: 2,
+        },
+    );
 
-    for (frame, runs) in seen.iter().enumerate() {
-        let ahead = runs.iter().find(|run| run.window == 0);
-        let slow = runs.iter().find(|run| run.window == 1);
-        if let (Some(ahead), Some(slow)) = (ahead, slow) {
-            assert_eq!(
-                ahead.to, slow.from,
-                "window 0, or its photo, shows beside the slow window 1 leaving after frame {frame}: {runs:?}"
-            );
-        }
-    }
-    for _ in 0..100 {
-        harness.advance(Duration::from_millis(20));
-        harness.mock_state.flush_writes(Duration::from_secs(1));
-    }
+    assert_adjacent_in_scanlines(
+        &seen,
+        0,
+        1,
+        "window 0, or its photo, shows beside the slow window 1 leaving",
+    );
+    flush_settle(&mut harness);
     assert!(
         !in_view(harness.mock_state.ax_frame(0)) && !in_view(harness.mock_state.ax_frame(1)),
         "windows 0 and 1 tuck once the row has moved"
@@ -3604,42 +3634,19 @@ fn the_column_ahead_waits_for_a_slow_window_leaving_past_the_edge() {
 /// photo shows it, not as if the landing window were at rest.
 #[test]
 fn the_column_ahead_waits_for_a_slow_window_landing_under_its_photo() {
-    const FAST_APP: crate::platform::Pid = 2;
     const SLOW: WinID = 2;
     let ids = [0, 1, 2, 3];
-    let log = Rc::new(RefCell::new(Screen::default()));
-    let mut harness = TestHarness::new()
-        .with_config(animated())
-        .with_display(EXT_DISPLAY_ID, LEFT, vec![EXT_WORKSPACE_ID])
-        .with_app(FAST_APP, "fast", "FastApp", |_| {});
-    harness.mock_state.queue_writes(TEST_PROCESS_ID);
-    for (id, width) in (0..).zip([300, 300, 300, 900]) {
-        let pid = if id == SLOW {
-            TEST_PROCESS_ID
-        } else {
-            FAST_APP
-        };
-        let frame = IRect::new(0, 0, width, TEST_WINDOW_HEIGHT);
-        let window = harness
-            .mock_state
-            .spawn_window(pid, TEST_WORKSPACE_ID, id, frame);
-        harness.existed_at_launch([id]);
-        harness
-            .world()
-            .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
-    }
-    harness
-        .world()
-        .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        command(Operation::Focus(Direction::Last)),
-    ]);
-    for _ in 0..100 {
-        harness.advance(Duration::from_millis(20));
-        paint_asked(&mut harness, &log, &ids);
-        harness.mock_state.flush_writes(Duration::from_secs(1));
-    }
+    let (mut harness, log) = slow_app_recording_harness(SlowAppSetup {
+        windows: &[
+            (FAST_APP, 300),
+            (FAST_APP, 300),
+            (TEST_PROCESS_ID, 300),
+            (FAST_APP, 900),
+        ],
+        initial_focus: Direction::Last,
+        paint_during_settle: &ids,
+        ..SlowAppSetup::default()
+    });
     assert!(
         !in_view(harness.mock_state.ax_frame(SLOW)),
         "window 2 rests tucked"
@@ -3690,16 +3697,12 @@ fn the_column_ahead_waits_for_a_slow_window_landing_under_its_photo() {
     }
     harness.mock_state.release_writes(TEST_PROCESS_ID);
 
-    for (frame, runs) in seen.iter().enumerate() {
-        let slow = runs.iter().find(|run| run.window == SLOW);
-        let ahead = runs.iter().find(|run| run.window == 3);
-        if let (Some(slow), Some(ahead)) = (slow, ahead) {
-            assert_eq!(
-                slow.to, ahead.from,
-                "the slow window 2, or its photo, shows beside window 3 after frame {frame}: {runs:?}"
-            );
-        }
-    }
+    assert_adjacent_in_scanlines(
+        &seen,
+        SLOW,
+        3,
+        "the slow window 2, or its photo, shows beside window 3",
+    );
     assert!(
         harness.mock_state.ax_frame(SLOW).min.x > rest.shown.min.x,
         "window 2 moved on from where its photo rested, to {:?}",
@@ -3714,26 +3717,7 @@ fn the_column_ahead_waits_for_a_slow_window_landing_under_its_photo() {
 /// would cover window 2 for the rest of the slide (miri#500).
 #[test]
 fn a_window_pushed_by_a_photo_sliding_in_keeps_its_slide_while_its_app_shows_nothing() {
-    let log: ScreenLog = Rc::new(RefCell::new(Screen::default()));
-    let harness = TestHarness::new().with_config(animated()).with_display(
-        EXT_DISPLAY_ID,
-        RIGHT,
-        vec![EXT_WORKSPACE_ID],
-    );
-    harness.mock_state.queue_writes(TEST_PROCESS_ID);
-    let mut harness = harness.with_windows(4);
-    harness
-        .world()
-        .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        command(Operation::Focus(Direction::First)),
-    ]);
-    for _ in 0..100 {
-        harness.advance(Duration::from_millis(20));
-        harness.mock_state.flush_writes(Duration::from_secs(1));
-    }
-    let (mut harness, log) = painted((harness, log), 3);
+    let (mut harness, log) = painted(late_beside(), 3);
     let asked_right = |world: &mut World| {
         world
             .query::<&Window>()
@@ -3767,10 +3751,7 @@ fn a_window_pushed_by_a_photo_sliding_in_keeps_its_slide_while_its_app_shows_not
         places.push((photo, asked_right(harness.world())));
     }
     harness.mock_state.release_writes(TEST_PROCESS_ID);
-    for _ in 0..100 {
-        harness.advance(Duration::from_millis(20));
-        harness.mock_state.flush_writes(Duration::from_secs(1));
-    }
+    flush_settle(&mut harness);
 
     assert!(
         in_view(harness.mock_state.ax_frame(3)),
@@ -3811,34 +3792,10 @@ fn step_slides_holds_zero_step_while_tucking_waits_with_animation_off() {
     use crate::ecs::shared_edge::Slide;
     use crate::manager::Window;
 
-    const FAST_APP: crate::platform::Pid = 2;
-    let log = Rc::new(RefCell::new(Screen::default()));
-    let mut harness = TestHarness::new()
-        .with_config(animated())
-        .with_display(EXT_DISPLAY_ID, LEFT, vec![EXT_WORKSPACE_ID])
-        .with_app(FAST_APP, "fast", "FastApp", |_| {});
-    harness.mock_state.queue_writes(TEST_PROCESS_ID);
-    for (id, width) in (0..).zip([600, 900, 400]) {
-        let pid = if id == 0 { TEST_PROCESS_ID } else { FAST_APP };
-        let frame = IRect::new(0, 0, width, TEST_WINDOW_HEIGHT);
-        let window = harness
-            .mock_state
-            .spawn_window(pid, TEST_WORKSPACE_ID, id, frame);
-        harness.existed_at_launch([id]);
-        harness
-            .world()
-            .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
-    }
-    harness
-        .world()
-        .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        command(Operation::Focus(Direction::First)),
-    ]);
-    for _ in 0..100 {
-        queued_frame(&mut harness, true);
-    }
+    let (mut harness, log) = slow_app_recording_harness(SlowAppSetup {
+        windows: &[(TEST_PROCESS_ID, 600), (FAST_APP, 900), (FAST_APP, 400)],
+        ..SlowAppSetup::default()
+    });
     assert!(
         in_view(harness.mock_state.ax_frame(0)),
         "window 0 rests in view"
@@ -3891,9 +3848,7 @@ fn step_slides_holds_zero_step_while_tucking_waits_with_animation_off() {
     );
 
     harness.mock_state.release_writes(TEST_PROCESS_ID);
-    for _ in 0..100 {
-        queued_frame(&mut harness, true);
-    }
+    flush_settle(&mut harness);
     assert!(
         !in_view(harness.mock_state.ax_frame(0)),
         "window 0 finishes tucking once writes release"
@@ -3905,32 +3860,15 @@ fn leaving_to_tucking_eases_photo_from_rest_after_edge_wait() {
     use crate::ecs::shared_edge::Slide;
     use crate::manager::Window;
 
-    let log = Rc::new(RefCell::new(Screen::default()));
-    let mut harness = TestHarness::new().with_config(animated()).with_display(
-        EXT_DISPLAY_ID,
-        LEFT,
-        vec![EXT_WORKSPACE_ID],
-    );
-    for (id, width) in (0..).zip([600, 900, 400]) {
-        let frame = IRect::new(0, 0, width, TEST_WINDOW_HEIGHT);
-        let window = harness
-            .mock_state
-            .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, id, frame);
-        harness.existed_at_launch([id]);
-        harness
-            .world()
-            .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
-    }
-    harness
-        .world()
-        .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        command(Operation::Focus(Direction::First)),
-    ]);
-    for _ in 0..100 {
-        harness.advance(Duration::from_millis(20));
-    }
+    let (mut harness, log) = slow_app_recording_harness(SlowAppSetup {
+        queued_pids: &[],
+        windows: &[
+            (TEST_PROCESS_ID, 600),
+            (TEST_PROCESS_ID, 900),
+            (TEST_PROCESS_ID, 400),
+        ],
+        ..SlowAppSetup::default()
+    });
 
     harness
         .world()
@@ -3974,7 +3912,6 @@ fn moving_photo_held_by_pacing_eases_after_hold_releases() {
     use crate::ecs::shared_edge::Slide;
     use crate::manager::Window;
 
-    const FAST_APP: crate::platform::Pid = 2;
     let faster: Config = (
         MainOptions {
             shared_edge_slices: Some(true),
@@ -3985,33 +3922,18 @@ fn moving_photo_held_by_pacing_eases_after_hold_releases() {
         vec![],
     )
         .into();
-    let log = Rc::new(RefCell::new(Screen::default()));
-    let mut harness = TestHarness::new()
-        .with_config(faster)
-        .with_display(EXT_DISPLAY_ID, RIGHT, vec![EXT_WORKSPACE_ID])
-        .with_app(FAST_APP, "fast", "FastApp", |_| {});
-    harness.mock_state.queue_writes(TEST_PROCESS_ID);
-    for (id, width) in (0..).zip([200, 400, 424, 200, 200]) {
-        let pid = if id == 1 { TEST_PROCESS_ID } else { FAST_APP };
-        let frame = IRect::new(0, 0, width, TEST_WINDOW_HEIGHT);
-        let window = harness
-            .mock_state
-            .spawn_window(pid, TEST_WORKSPACE_ID, id, frame);
-        harness.existed_at_launch([id]);
-        harness
-            .world()
-            .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
-    }
-    harness
-        .world()
-        .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        command(Operation::Focus(Direction::First)),
-    ]);
-    for _ in 0..100 {
-        queued_frame(&mut harness, true);
-    }
+    let (mut harness, log) = slow_app_recording_harness(SlowAppSetup {
+        config: faster,
+        beside: RIGHT,
+        windows: &[
+            (FAST_APP, 200),
+            (TEST_PROCESS_ID, 400),
+            (FAST_APP, 424),
+            (FAST_APP, 200),
+            (FAST_APP, 200),
+        ],
+        ..SlowAppSetup::default()
+    });
     paint_asked(&mut harness, &log, &[3]);
 
     // Slide window 3 left into view and push slow window 1 past x = 0, then hold
@@ -4085,10 +4007,8 @@ fn a_1x_window_sliding_toward_a_2x_neighbor_tucks_at_the_backing_pixel_boundary(
         .world()
         .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
     harness.mock_state.os_activate_display(EXT_DISPLAY_ID);
-    harness.run(vec![
-        Event::MenuOpened { window_id: 11 },
-        command(Operation::Focus(Direction::Last)),
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::Last));
     harness.advance(SETTLE);
     let os_frame = |harness: &TestHarness, id: WinID| {
         let mut frame = None;

@@ -33,9 +33,7 @@ fn harness_beside(width: i32, windows: i32) -> TestHarness {
 fn run(h: &mut TestHarness, focused: WinID, operation: Operation) {
     h.mock_state.focus_window(focused);
     h.advance(SETTLE);
-    h.world().write_message(Event::Command {
-        command: Command::Window(operation),
-    });
+    h.world().write_message(window_command(operation));
     h.advance(SETTLE * 3);
 }
 
@@ -160,9 +158,7 @@ fn balance_uses_the_width_a_resize_is_heading_for() {
     world
         .entity_mut(entity)
         .insert(ResizeMarker(size.with_x(target)));
-    world.write_message(Event::Command {
-        command: Command::Window(Operation::Balance),
-    });
+    world.write_message(window_command(Operation::Balance));
     h.advance(SETTLE);
     for id in [0, 1, 2] {
         assert_eq!(width(&h, id), target);

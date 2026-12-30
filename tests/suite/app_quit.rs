@@ -5,7 +5,7 @@ use std::time::Duration;
 use bevy::math::IRect;
 use bevy::prelude::Entity;
 
-use crate::commands::{Command, Direction, Operation};
+use crate::commands::{Direction, Operation};
 use crate::ecs::SpawnWindowTrigger;
 use crate::ecs::layout::LayoutStrip;
 use crate::events::Event;
@@ -60,9 +60,7 @@ fn quit_app(harness: &mut TestHarness) {
 
 /// Moves focus one column right, as Control-Option-Right does.
 fn focus_east(harness: &mut TestHarness) {
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::Focus(Direction::East)),
-    }]);
+    harness.run_cmd(Operation::Focus(Direction::East));
     harness.advance(Duration::from_secs(1));
 }
 
@@ -208,9 +206,7 @@ fn closing_rightmost_window_with_offscreen_left_columns_focuses_immediate_left_n
     harness.mock_state.focus_window(3);
     harness.advance(Duration::from_secs(1));
     // Maximize window 3 so columns 0, 1, and 2 all park off-screen left at the same x.
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::Maximize),
-    }]);
+    harness.run_cmd(Operation::Maximize);
     harness.advance(Duration::from_secs(1));
     crate::assert_focused!(harness.world(), 3);
 
@@ -257,9 +253,7 @@ fn closing_stacked_window_focuses_remaining_window_in_same_stack() {
     harness.mock_state.focus_window(2);
     harness.advance(Duration::from_secs(1));
     // Stack window 2 into column 1 (which holds window 1).
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::Stack(crate::commands::Side::West)),
-    }]);
+    harness.run_cmd(Operation::Stack(crate::commands::Side::West));
     harness.advance(Duration::from_secs(1));
     crate::assert_focused!(harness.world(), 2);
 

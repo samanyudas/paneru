@@ -6,7 +6,7 @@ use std::time::Duration;
 use bevy::prelude::*;
 
 use crate::assert_focused;
-use crate::commands::{Command, Direction, Operation, Side};
+use crate::commands::{Direction, Operation, Side};
 use crate::config::{Config, MainOptions};
 use crate::ecs::Scrolling;
 use crate::events::Event;
@@ -52,9 +52,7 @@ fn harness_with_config(widths: &[i32], config: Config) -> TestHarness {
 }
 
 fn focus(direction: Direction) -> Event {
-    Event::Command {
-        command: Command::Window(Operation::Focus(direction)),
-    }
+    window_command(Operation::Focus(direction))
 }
 
 fn swipe(delta: f64) -> Event {
@@ -324,9 +322,7 @@ fn swipe_onto_a_stack_focuses_its_last_focused_window() {
     harness.run(vec![
         focus(Direction::East),
         // Column 0 becomes [0, 1], with window 1 focused at the bottom.
-        Event::Command {
-            command: Command::Window(Operation::Stack(Side::West)),
-        },
+        window_command(Operation::Stack(Side::West)),
         focus(Direction::Last),
     ]);
     assert_focused!(harness.world(), 3);
@@ -680,9 +676,7 @@ fn center_command_still_centers() {
     let mut harness = harness_with_widths(&[400, 400, 400, 400, 400], None);
     harness.run(vec![
         focus(Direction::East),
-        Event::Command {
-            command: Command::Window(Operation::Center),
-        },
+        window_command(Operation::Center),
     ]);
     harness.advance(SETTLE);
 
@@ -1888,12 +1882,7 @@ fn wide_auto_center_centers_on_wide_display_and_reveals_on_narrow_display() {
     );
 
     // Manual Centre column still centers on the narrow display.
-    send(
-        &mut harness,
-        Event::Command {
-            command: Command::Window(Operation::Center),
-        },
-    );
+    send(&mut harness, window_command(Operation::Center));
     harness.advance(SETTLE);
     assert_eq!(
         window_x(harness.world(), 12),
@@ -1969,9 +1958,7 @@ fn wide_auto_center_cross_display_focus_uses_target_display_bounds() {
     // Focus west onto the narrow display via keyboard command.
     send(
         &mut harness,
-        Event::Command {
-            command: Command::Window(Operation::FocusDisplay(Direction::West)),
-        },
+        window_command(Operation::FocusDisplay(Direction::West)),
     );
     harness.advance(ONE_FRAME);
     assert_eq!(
@@ -1993,9 +1980,7 @@ fn wide_auto_center_cross_display_focus_uses_target_display_bounds() {
     harness.advance(ONE_FRAME);
     send(
         &mut harness,
-        Event::Command {
-            command: Command::Window(Operation::FocusDisplay(Direction::East)),
-        },
+        window_command(Operation::FocusDisplay(Direction::East)),
     );
     harness.advance(SETTLE);
     assert_focused!(harness.world(), 20);

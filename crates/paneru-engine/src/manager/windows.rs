@@ -2187,42 +2187,41 @@ mod tests {
         .unwrap();
         drop(guard);
 
-        TestHarness::new()
-            .with_app(pid, "terminated", "TerminatedApp", |_| {})
-            .on_iteration(0, move |world, _| {
-                assert!(
-                    world
-                        .query::<&crate::ecs::BProcess>()
-                        .iter(world)
-                        .all(|process| process.psn() != psn)
-                );
-                let enabled = AtomicBool::new(false);
-                let reads = AtomicUsize::new(0);
-                let replacement = acquire_enhanced_ui(
-                    enhanced_ui_state(pid),
-                    pid,
-                    Instant::now(),
-                    || {
-                        reads.fetch_add(1, Ordering::Relaxed);
-                        Ok(flag_from(enabled.load(Ordering::Relaxed)))
-                    },
-                    || {
-                        enabled.store(false, Ordering::Relaxed);
-                        Ok(())
-                    },
-                    || {
-                        || {
-                            enabled.store(true, Ordering::Relaxed);
-                            Ok(())
-                        }
-                    },
-                )
-                .unwrap();
-                drop(replacement);
-                assert_eq!(reads.load(Ordering::Relaxed), 1);
-                assert!(!enabled.load(Ordering::Relaxed));
-            })
-            .run(vec![Event::ApplicationTerminated { psn }]);
+        let mut harness =
+            TestHarness::new().with_app(pid, "terminated", "TerminatedApp", |_| {});
+        harness.run_event(Event::ApplicationTerminated { psn });
+        let world = harness.world();
+        assert!(
+            world
+                .query::<&crate::ecs::BProcess>()
+                .iter(world)
+                .all(|process| process.psn() != psn)
+        );
+        let enabled = AtomicBool::new(false);
+        let reads = AtomicUsize::new(0);
+        let replacement = acquire_enhanced_ui(
+            enhanced_ui_state(pid),
+            pid,
+            Instant::now(),
+            || {
+                reads.fetch_add(1, Ordering::Relaxed);
+                Ok(flag_from(enabled.load(Ordering::Relaxed)))
+            },
+            || {
+                enabled.store(false, Ordering::Relaxed);
+                Ok(())
+            },
+            || {
+                || {
+                    enabled.store(true, Ordering::Relaxed);
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        drop(replacement);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert!(!enabled.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -2239,37 +2238,35 @@ mod tests {
         .unwrap();
         assert!(guard.is_none());
 
-        TestHarness::new()
-            .with_app(pid, "terminated", "TerminatedApp", |_| {})
-            .on_iteration(0, move |_, _| {
-                let enabled = AtomicBool::new(true);
-                let replacement = acquire_enhanced_ui(
-                    enhanced_ui_state(pid),
-                    pid,
-                    Instant::now(),
-                    || Ok(flag_from(enabled.load(Ordering::Relaxed))),
-                    || {
-                        enabled.store(false, Ordering::Relaxed);
-                        Ok(())
-                    },
-                    || {
-                        || {
-                            enabled.store(true, Ordering::Relaxed);
-                            Ok(())
-                        }
-                    },
-                )
-                .unwrap();
-                assert!(!enabled.load(Ordering::Relaxed));
-                drop(replacement);
-                assert!(enabled.load(Ordering::Relaxed));
-            })
-            .run(vec![Event::ApplicationTerminated {
-                psn: ProcessSerialNumber {
-                    high: 0,
-                    low: pid.cast_unsigned(),
-                },
-            }]);
+        let mut harness =
+            TestHarness::new().with_app(pid, "terminated", "TerminatedApp", |_| {});
+        harness.run_event(Event::ApplicationTerminated {
+            psn: ProcessSerialNumber {
+                high: 0,
+                low: pid.cast_unsigned(),
+            },
+        });
+        let enabled = AtomicBool::new(true);
+        let replacement = acquire_enhanced_ui(
+            enhanced_ui_state(pid),
+            pid,
+            Instant::now(),
+            || Ok(flag_from(enabled.load(Ordering::Relaxed))),
+            || {
+                enabled.store(false, Ordering::Relaxed);
+                Ok(())
+            },
+            || {
+                || {
+                    enabled.store(true, Ordering::Relaxed);
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert!(!enabled.load(Ordering::Relaxed));
+        drop(replacement);
+        assert!(enabled.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -2294,45 +2291,43 @@ mod tests {
         .unwrap();
         let mut old_guard = Some(old_guard);
 
-        TestHarness::new()
-            .with_app(pid, "terminated", "TerminatedApp", |_| {})
-            .on_iteration(0, move |_, _| {
-                let enabled = AtomicBool::new(true);
-                let restorations = AtomicUsize::new(0);
-                let replacement = acquire_enhanced_ui(
-                    enhanced_ui_state(pid),
-                    pid,
-                    Instant::now(),
-                    || Ok(flag_from(enabled.load(Ordering::Relaxed))),
-                    || {
-                        enabled.store(false, Ordering::Relaxed);
-                        Ok(())
-                    },
-                    || {
-                        || {
-                            restorations.fetch_add(1, Ordering::Relaxed);
-                            enabled.store(true, Ordering::Relaxed);
-                            Ok(())
-                        }
-                    },
-                )
-                .unwrap()
-                .unwrap();
-                assert!(!enabled.load(Ordering::Relaxed));
-                drop(old_guard.take());
-                assert_eq!(old_restorations.load(Ordering::Relaxed), 1);
-                assert_eq!(restorations.load(Ordering::Relaxed), 0);
-                assert!(!enabled.load(Ordering::Relaxed));
-                drop(replacement);
-                assert_eq!(restorations.load(Ordering::Relaxed), 1);
-                assert!(enabled.load(Ordering::Relaxed));
-            })
-            .run(vec![Event::ApplicationTerminated {
-                psn: ProcessSerialNumber {
-                    high: 0,
-                    low: pid.cast_unsigned(),
-                },
-            }]);
+        let mut harness =
+            TestHarness::new().with_app(pid, "terminated", "TerminatedApp", |_| {});
+        harness.run_event(Event::ApplicationTerminated {
+            psn: ProcessSerialNumber {
+                high: 0,
+                low: pid.cast_unsigned(),
+            },
+        });
+        let enabled = AtomicBool::new(true);
+        let restorations = AtomicUsize::new(0);
+        let replacement = acquire_enhanced_ui(
+            enhanced_ui_state(pid),
+            pid,
+            Instant::now(),
+            || Ok(flag_from(enabled.load(Ordering::Relaxed))),
+            || {
+                enabled.store(false, Ordering::Relaxed);
+                Ok(())
+            },
+            || {
+                || {
+                    restorations.fetch_add(1, Ordering::Relaxed);
+                    enabled.store(true, Ordering::Relaxed);
+                    Ok(())
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!enabled.load(Ordering::Relaxed));
+        drop(old_guard.take());
+        assert_eq!(old_restorations.load(Ordering::Relaxed), 1);
+        assert_eq!(restorations.load(Ordering::Relaxed), 0);
+        assert!(!enabled.load(Ordering::Relaxed));
+        drop(replacement);
+        assert_eq!(restorations.load(Ordering::Relaxed), 1);
+        assert!(enabled.load(Ordering::Relaxed));
     }
 
     #[test]

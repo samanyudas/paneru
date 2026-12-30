@@ -7,7 +7,7 @@ use std::time::Duration;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 
-use crate::commands::{Command, Direction, Operation, ResizeDirection, Side};
+use crate::commands::{Direction, Operation, ResizeDirection, Side};
 use crate::config::{Config, MainOptions};
 use crate::ecs::{RepositionMarker, SpawnWindowTrigger, WidthLimits};
 use crate::events::Event;
@@ -81,9 +81,7 @@ fn harness_with(widths: [i32; 3], animation_speed: Option<f64>) -> TestHarness {
 }
 
 fn focus(direction: Direction) -> Event {
-    Event::Command {
-        command: Command::Window(Operation::Focus(direction)),
-    }
+    window_command(Operation::Focus(direction))
 }
 
 /// The frame the engine asked window `id` to have.
@@ -541,9 +539,7 @@ fn the_window_ahead_does_not_pass_a_slow_window_on_a_pass_too_short_to_move_it()
 const DESKTOP_APP: Pid = 3;
 
 fn window(operation: Operation) -> Event {
-    Event::Command {
-        command: Command::Window(operation),
-    }
+    window_command(operation)
 }
 
 /// [`harness`] with window 1 focused, its app at the front and counted as

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -46,11 +45,9 @@ const IDLE_FRAME: Duration = Duration::from_millis(200);
 /// play out.
 const COMMAND_WINDOW: Duration = Duration::from_millis(500);
 
-type VerifierFunc = Box<dyn FnMut(&mut World, MockState)>;
 pub struct TestHarness {
     pub app: App,
     pub mock_state: MockState,
-    pub verifiers: HashMap<usize, VerifierFunc>,
     activity: SystemState<FrameActivity<'static, 'static>>,
 }
 
@@ -91,7 +88,6 @@ impl TestHarness {
         Self {
             app,
             mock_state,
-            verifiers: HashMap::new(),
             activity,
         }
     }
@@ -213,14 +209,6 @@ impl TestHarness {
         self
     }
 
-    pub fn on_iteration<F>(mut self, iteration: usize, verifier: F) -> Self
-    where
-        F: FnMut(&mut World, MockState) + 'static,
-    {
-        self.verifiers.insert(iteration, Box::new(verifier));
-        self
-    }
-
     fn is_mid_frame(&mut self) -> bool {
         self.activity
             .get(self.app.world())
@@ -315,25 +303,18 @@ impl TestHarness {
         self.run(vec![window_command(operation)]);
     }
 
+    /// Runs a single [`Event`] and lets it settle for one command window.
+    pub fn run_event(&mut self, event: Event) {
+        self.run(vec![event]);
+    }
+
     /// Returns the ECS entity for window `id`, panicking if absent.
     pub fn window_entity(&mut self, id: WinID) -> Entity {
         find_window_entity(id, self.world())
     }
 
     pub fn run(&mut self, commands: Vec<Event>) {
-        if let Some(step) = self
-            .verifiers
-            .keys()
-            .copied()
-            .filter(|step| *step >= commands.len())
-            .min()
-        {
-            panic!(
-                "verifier at iteration {step} never runs: there are only {} commands",
-                commands.len()
-            );
-        }
-        for (iteration, command) in commands.into_iter().enumerate() {
+        for command in commands {
             let world = self.app.world_mut();
             let open = world.resource::<crate::ecs::overview::Overview>().is_open();
             // As the event pump does before the engine sees the event.
@@ -341,10 +322,6 @@ impl TestHarness {
                 world.write_message::<Event>(event);
             }
             self.advance(COMMAND_WINDOW);
-
-            if let Some(mut verifier) = self.verifiers.remove(&iteration) {
-                verifier(self.app.world_mut(), self.mock_state.clone());
-            }
         }
     }
 }
