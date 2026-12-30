@@ -853,20 +853,20 @@ impl AxObserverHandler {
 
 #[cfg(test)]
 mod tests {
-    use std::{mem::ManuallyDrop, ptr::NonNull, sync::Arc};
+    use std::{mem::ManuallyDrop, sync::Arc};
 
     use super::{NotificationQueue, NotificationQueueState, ObserverType, WindowResolverSender};
-    use crate::{events::EventSender, manager::app::AxObserverHandler, util::AXUIWrapper};
+    use crate::{
+        events::EventSender,
+        manager::{app::AxObserverHandler, ax_ffi},
+    };
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Condvar, Mutex};
 
     #[test]
     fn same_observer_type_reuses_stable_context_pointer() {
-        let fake_ptr = NonNull::<AXUIWrapper>::dangling().as_ptr();
-        // SAFETY: `observer` is wrapped in `ManuallyDrop` below and never dereferenced or
-        // passed to CoreFoundation, so `CFRelease` never runs on `fake_ptr`.
-        let observer = unsafe { AXUIWrapper::from_retained(fake_ptr) }.unwrap();
+        let observer = ax_ffi::create_system_wide().expect("system-wide AXUIElement");
         let (events, _receiver) = EventSender::new();
         let resolver = WindowResolverSender::new(Arc::new(NotificationQueue {
             state: Mutex::new(NotificationQueueState {

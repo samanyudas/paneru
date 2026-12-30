@@ -37,9 +37,12 @@ pub fn is_dark_mode() -> bool {
     })
 }
 
+#[repr(C)]
 #[derive(Debug)]
-pub struct AXUIWrapper;
-// SAFETY: `AXUIWrapper` is a zero-sized opaque wrapper representing CoreFoundation `AXUIElementRef` / `AXObserverRef` objects.
+pub struct AXUIWrapper {
+    _private: [u8; 0],
+}
+// SAFETY: `AXUIWrapper` is an opaque CoreFoundation wrapper representing `AXUIElementRef` / `AXObserverRef` / `AXValueRef` objects.
 unsafe impl objc2_core_foundation::Type for AXUIWrapper {}
 
 /// `CFEqual`, which for AX elements compares the UI element they name rather

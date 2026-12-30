@@ -1267,14 +1267,30 @@ impl AxTopBarTree {
         element: &CFRetained<AXUIWrapper>,
         attribute: &'static str,
     ) -> Result<Option<CFRetained<AXUIWrapper>>> {
-        Ok(Self::read_raw(element, attribute)?.and_then(|raw| ax_ffi::downcast_value(raw).ok()))
+        Self::read_raw(element, attribute)?
+            .map(|raw| {
+                ax_ffi::downcast_value(raw).map_err(|_| {
+                    Error::InvalidInput(format!(
+                        "unexpected CFType while getting attribute {attribute}."
+                    ))
+                })
+            })
+            .transpose()
     }
 
     fn read_element(
         element: &CFRetained<AXUIWrapper>,
         attribute: &'static str,
     ) -> Result<Option<CFRetained<AXUIWrapper>>> {
-        Ok(Self::read_raw(element, attribute)?.and_then(|raw| ax_ffi::downcast_element(raw).ok()))
+        Self::read_raw(element, attribute)?
+            .map(|raw| {
+                ax_ffi::downcast_element(raw).map_err(|_| {
+                    Error::InvalidInput(format!(
+                        "unexpected CFType while getting attribute {attribute}."
+                    ))
+                })
+            })
+            .transpose()
     }
 }
 
@@ -1292,15 +1308,28 @@ impl TopBarTree for AxTopBarTree {
     }
 
     fn children(&self, node: &Self::Node) -> Result<Vec<Self::Node>> {
-        Ok(Self::read_raw(node, kAXChildrenAttribute)?
-            .and_then(ax_ffi::downcast_element_array)
-            .unwrap_or_default())
+        match Self::read_raw(node, kAXChildrenAttribute)? {
+            Some(raw) => ax_ffi::downcast_element_array(raw).ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "unexpected CFType while getting attribute {kAXChildrenAttribute}."
+                ))
+            }),
+            None => Ok(Vec::new()),
+        }
     }
 
     fn role(&self, node: &Self::Node) -> Result<Option<String>> {
-        Ok(Self::read_raw(node, kAXRoleAttribute)?
-            .and_then(|raw| raw.downcast::<CFString>().ok())
-            .map(|role| role.to_string()))
+        Self::read_raw(node, kAXRoleAttribute)?
+            .map(|raw| {
+                raw.downcast::<CFString>()
+                    .map(|role| role.to_string())
+                    .map_err(|_| {
+                        Error::InvalidInput(format!(
+                            "unexpected CFType while getting attribute {kAXRoleAttribute}."
+                        ))
+                    })
+            })
+            .transpose()
     }
 }
 
@@ -1619,7 +1648,7 @@ impl WindowOS {
     /// # Returns
     ///
     /// `Ok(Window)` if the window is created successfully, otherwise `Err(Error)`.
-    #[instrument(level = Level::TRACE, skip(config), ret)]
+    #[instrument(level = Level::TRACE, skip(config))]
     pub fn new_with_config(
         element: &CFRetained<AXUIWrapper>,
         config: &Config,
