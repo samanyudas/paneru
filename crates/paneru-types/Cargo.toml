@@ -11,7 +11,7 @@ workspace = true
 
 [features]
 default = []
-lua-base = ["dep:mlua"]
+lua-base = ["dep:mlua", "dep:regex"]
 vendored = ["mlua?/vendored"]
 module = ["lua-base", "mlua/module"]
 luajit = ["mlua?/luajit"]
@@ -26,7 +26,7 @@ mlua = { version = "0.12", default-features = false, optional = true, features =
   "serialize",
   "async",
 ] }
-regex = "1.13"
+regex = { version = "1.13", optional = true }
 rmp-serde = "1.3"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"

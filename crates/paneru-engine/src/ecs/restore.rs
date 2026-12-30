@@ -1302,7 +1302,7 @@ fn current_window_identities(
                 entity,
                 window_id: window.id(),
                 pid: window.pid().ok()?,
-                bundle_id: app.bundle_id().unwrap_or_default().clone(),
+                bundle_id: app.bundle_id().unwrap_or_default(),
                 title: String::new(),
                 identifier: String::new(),
                 role: String::new(),
