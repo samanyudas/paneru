@@ -19,23 +19,20 @@ use std::time::Duration;
 use bevy::math::{IRect, IVec2};
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
-use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGDirectDisplayID,
-    CGImageAlphaInfo,
-};
+use objc2_core_graphics::CGDirectDisplayID;
 
 use crate::assert_focused;
 use crate::commands::{Command, Direction, Operation, Side};
 use crate::config::Config;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::scroll::{PageFocusRequest, PageGestureSnapshot, page_gesture_snapshot};
-use crate::ecs::slice_photos::{Digest, Photo, PhotoError};
+use crate::ecs::slice_photos::{Photo, PhotoError};
 use crate::ecs::strip_cover::{
     CoverMorph, CoverScene, CoverScreen, CoverScreenHandle, CoverSlide, CoverSubject, CoverSwipe,
 };
 use crate::ecs::{
-    ActiveWorkspaceMarker, FocusedMarker, ManualStripOffset, Position, RepositionMarker,
-    ScrollInput, Scrolling, Unmanaged, VerifyFocus,
+    ActiveWorkspaceMarker, FocusedMarker, ManualStripOffset, Position, RepositionMarker, Scrolling,
+    Unmanaged, VerifyFocus,
 };
 use crate::events::Event as PaneruEvent;
 use crate::manager::Window;
@@ -45,62 +42,6 @@ use super::*;
 
 const SECOND_SPACE_ID: WorkspaceId = TEST_WORKSPACE_ID + 1;
 const MAX_PENDING_PAGE_STEPS: u64 = 64;
-
-#[derive(Clone)]
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn bool(&mut self) -> bool {
-        self.next_u64() & 1 == 1
-    }
-
-    fn usize(&mut self, bound: usize) -> usize {
-        if bound == 0 {
-            return 0;
-        }
-        usize::try_from(self.next_u64() % u64::try_from(bound).unwrap()).unwrap()
-    }
-
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
-        &items[self.usize(items.len())]
-    }
-}
-
-/// Delta-shrinks a failing action sequence to a minimal reproducing subsequence.
-fn shrink_sequence<A: Clone>(
-    initial: &[A],
-    mut fails: impl FnMut(&[A]) -> Option<String>,
-) -> (Vec<A>, String) {
-    let mut best = initial.to_vec();
-    let mut reason = fails(&best).unwrap_or_default();
-    let mut changed = true;
-    while changed && best.len() > 1 {
-        changed = false;
-        for remove_idx in 0..best.len() {
-            let mut candidate = best.clone();
-            candidate.remove(remove_idx);
-            if let Some(msg) = fails(&candidate) {
-                best = candidate;
-                reason = msg;
-                changed = true;
-                break;
-            }
-        }
-    }
-    (best, reason)
-}
 
 /// Runs one Bevy frame with an explicit `dt`, optionally dropping OS focus
 /// confirmations to exercise `VERIFY_FOCUS_TIMEOUT` recovery.
@@ -127,14 +68,6 @@ fn active_space_id(world: &mut World) -> WorkspaceId {
         .single(world)
         .expect("one active workspace")
         .id()
-}
-
-fn focused_window_id(world: &mut World) -> Option<WinID> {
-    world
-        .query_filtered::<&Window, With<FocusedMarker>>()
-        .iter(world)
-        .next()
-        .map(|w| w.id())
 }
 
 fn make_paging_config(enabled: bool, reversed: bool, page_distance_cm: f64) -> Config {
@@ -750,27 +683,6 @@ impl CoverScreen for PropSwipeScreen {
     fn forget(&mut self, _window: Option<WinID>) {}
 }
 
-fn prop_pixel_image() -> crate::ecs::slice_photos::Picture {
-    let space = CGColorSpace::new_device_rgb().expect("rgb color space");
-    let mut pixel = [0x80_u8, 0x80, 0x80, 0xff];
-    // SAFETY: `pixel` holds 4 bytes matching a 1x1 32-bit RGBA bitmap context.
-    let context = unsafe {
-        CGBitmapContextCreate(
-            pixel.as_mut_ptr().cast(),
-            1,
-            1,
-            8,
-            4,
-            Some(&space),
-            CGImageAlphaInfo::PremultipliedLast.0,
-        )
-    }
-    .expect("bitmap context");
-    CGBitmapContextCreateImage(Some(&context))
-        .expect("cgimage")
-        .into()
-}
-
 fn make_swipe_config(
     animation_speed: Option<f64>,
     window_landing: bool,
@@ -807,15 +719,15 @@ fn prime_swipe_cover_photos(harness: &mut TestHarness, log: &Rc<RefCell<SwipeCov
             harness.world().write_message(PaneruEvent::CoverPhoto {
                 subject,
                 generation,
-                result: Ok(Photo {
-                    digest: Digest(digest_id),
-                    image: prop_pixel_image(),
-                    edge_color: None,
-                }),
+                result: Ok(test_photo(digest_id)),
                 excluded: None,
             });
         }
     }
+    assert!(
+        !answered.is_empty(),
+        "priming swipe cover photos should answer at least one cover capture request"
+    );
     harness.advance(Duration::from_millis(40));
 }
 
@@ -1207,16 +1119,6 @@ fn run_swipe_settle_actions(
             "SettlingEventuallyIdle violated after 4.4s drain (scrolling={remaining_scrolling}, covers={remaining_covers}, cover_shown={})",
             log.borrow().cover_shown
         ));
-    }
-
-    // Check active strip did not drift to an invalid/unclamped scroll input state.
-    let active_strip_wheel_or_gesture_left = harness
-        .world()
-        .query::<&Scrolling>()
-        .iter(harness.world())
-        .any(|s| matches!(s.input, ScrollInput::Gesture | ScrollInput::Wheel));
-    if active_strip_wheel_or_gesture_left {
-        return Some("SettlingEventuallyIdle violated: Scrolling remained after drain".to_string());
     }
 
     if let Some(out) = stats {

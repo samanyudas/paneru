@@ -19,6 +19,7 @@ use crate::tests::{
     EXT_DISPLAY_HEIGHT, EXT_DISPLAY_ID, EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID, MockState,
     TEST_DISPLAY_HEIGHT, TEST_DISPLAY_ID, TEST_DISPLAY_WIDTH, TEST_MENUBAR_HEIGHT, TEST_PROCESS_ID,
     TEST_WINDOW_HEIGHT, TEST_WINDOW_WIDTH, TEST_WORKSPACE_ID, TestHarness, find_window_entity,
+    test_saved_state, test_saved_window,
 };
 
 #[test]
@@ -1570,18 +1571,15 @@ fn saved_display(display_id: u32, active: bool) -> SavedDisplay {
 }
 
 fn state_with_strips(strips: Vec<SavedStrip>) -> PaneruState {
-    PaneruState {
-        version: 2,
-        timestamp: 123_456_789,
-        active_display_id: Some(TEST_DISPLAY_ID),
-        displays: vec![saved_display(TEST_DISPLAY_ID, true)],
-        workspaces: vec![SavedWorkspace {
+    test_saved_state(
+        vec![saved_display(TEST_DISPLAY_ID, true)],
+        vec![SavedWorkspace {
             workspace_id: TEST_WORKSPACE_ID,
             display_id: Some(TEST_DISPLAY_ID),
             active_virtual_index: Some(0),
             strips,
         }],
-    }
+    )
 }
 
 fn restored_strip_display_parent(
@@ -1608,18 +1606,7 @@ fn restored_strip_display_parent(
 }
 
 fn saved_window(window_id: i32) -> SavedWindow {
-    SavedWindow {
-        window_id,
-        pid: TEST_PROCESS_ID,
-        psn: ProcessSerialNumber { high: 1, low: 2 },
-        bundle_id: "test".to_string(),
-        title: String::new(),
-        identifier: String::new(),
-        role: "AXWindow".to_string(),
-        subrole: "AXStandardWindow".to_string(),
-        maximized: None,
-        width: None,
-    }
+    test_saved_window(window_id)
 }
 
 /// A harness whose floating rule matches window 1, with both windows saved as

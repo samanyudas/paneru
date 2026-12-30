@@ -15,7 +15,8 @@ use crate::manager::{Application, Display, WindowManager};
 use crate::platform::{Pid, ProcessSerialNumber, WinID};
 use crate::tests::{
     TEST_DISPLAY_HEIGHT, TEST_DISPLAY_ID, TEST_DISPLAY_WIDTH, TEST_MENUBAR_HEIGHT,
-    TEST_WORKSPACE_ID, TestHarness, apply_reply_channel, find_window_entity,
+    TEST_WORKSPACE_ID, TestHarness, apply_reply_channel, find_window_entity, test_saved_state,
+    test_saved_window_for,
 };
 use bevy::ecs::query::Has;
 use bevy::ecs::system::SystemState;
@@ -82,6 +83,73 @@ fn test_state_serialization() {
     let deserialized: PaneruState = serde_json::from_str(&json).expect("Failed to deserialize");
 
     assert_eq!(state, deserialized);
+}
+
+#[test]
+fn test_state_serialization_covers_all_variants() {
+    use crate::ecs::state::SavedView;
+
+    let mut maximized_window = saved_window(1, 10, "com.example.max", "Maximized");
+    maximized_window.maximized = Some(SavedMaximize {
+        width: ViewportShare::of(480, 1024),
+        height: ViewportShare::of(600, 1024),
+        anchor: ViewportAnchor::Center(ViewportShare::of(512, 1024)),
+        stack: Some(SavedStackHome {
+            mates: vec![2, 3],
+            slot: 1,
+        }),
+    });
+    let mut sized_window = saved_window(2, 10, "com.example.sized", "Sized");
+    sized_window.width = Some(ViewportShare::of(640, 1024));
+
+    let state = PaneruState {
+        version: 2,
+        timestamp: 1_700_000_001,
+        active_display_id: Some(TEST_DISPLAY_ID),
+        displays: vec![SavedDisplay {
+            display_id: TEST_DISPLAY_ID,
+            bounds: SavedRect {
+                min_x: 0,
+                min_y: TEST_MENUBAR_HEIGHT,
+                max_x: TEST_DISPLAY_WIDTH,
+                max_y: TEST_DISPLAY_HEIGHT,
+            },
+            active: true,
+            workspace_ids: vec![TEST_WORKSPACE_ID],
+            display_uuid: Some("UUID-DISPLAY-1".to_string()),
+        }],
+        workspaces: vec![SavedWorkspace {
+            workspace_id: TEST_WORKSPACE_ID,
+            display_id: Some(TEST_DISPLAY_ID),
+            active_virtual_index: Some(0),
+            strips: vec![SavedStrip {
+                virtual_index: 0,
+                view: Some(SavedView {
+                    window_id: 1,
+                    x: -120,
+                }),
+                columns: vec![
+                    SavedColumn::Single(maximized_window),
+                    SavedColumn::Stack(vec![
+                        SavedStackItem::Single(sized_window),
+                        SavedStackItem::Tabs(vec![
+                            saved_window(3, 11, "com.example.tabs", "Tab A"),
+                            saved_window(4, 11, "com.example.tabs", "Tab B"),
+                        ]),
+                    ]),
+                    SavedColumn::Tabs(vec![
+                        saved_window(5, 12, "com.example.tabs2", "Tab C"),
+                        saved_window(6, 12, "com.example.tabs2", "Tab D"),
+                    ]),
+                    SavedColumn::Fullscreen(saved_window(7, 13, "com.example.fs", "Fullscreen")),
+                ],
+            }],
+        }],
+    };
+
+    let json = serde_json::to_string(&state).expect("Failed to serialize");
+    let decoded: PaneruState = serde_json::from_str(&json).expect("Failed to deserialize");
+    assert_eq!(decoded, state);
 }
 
 #[test]
@@ -745,28 +813,11 @@ fn restore_plan_respects_trust_saved_tabs_flag() {
 }
 
 fn restore_state(workspaces: Vec<SavedWorkspace>) -> PaneruState {
-    PaneruState {
-        version: 2,
-        timestamp: 123_456_789,
-        active_display_id: Some(TEST_DISPLAY_ID),
-        displays: Vec::new(),
-        workspaces,
-    }
+    test_saved_state(Vec::new(), workspaces)
 }
 
 fn saved_window(window_id: WinID, pid: Pid, bundle_id: &str, title: &str) -> SavedWindow {
-    SavedWindow {
-        window_id,
-        pid,
-        psn: ProcessSerialNumber { high: 0, low: 1 },
-        bundle_id: bundle_id.to_string(),
-        title: title.to_string(),
-        identifier: "main".to_string(),
-        role: "AXWindow".to_string(),
-        subrole: "AXStandardWindow".to_string(),
-        maximized: None,
-        width: None,
-    }
+    test_saved_window_for(window_id, pid, bundle_id, title)
 }
 
 fn current_window(

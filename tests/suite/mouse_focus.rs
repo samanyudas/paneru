@@ -2,8 +2,9 @@ use crate::commands::{Command, Direction, MoveFocus, Operation};
 use crate::config::{Config, MainOptions};
 use crate::events::Event;
 use crate::manager::{Origin, Window};
-use crate::platform::Modifiers;
+use crate::platform::{Modifiers, WinID};
 use crate::{assert_focused, assert_on_workspace};
+use bevy::ecs::world::World;
 use bevy::math::IRect;
 use objc2_core_foundation::CGPoint;
 use std::time::Duration;
@@ -463,14 +464,109 @@ fn to_next_display_warps_mouse_only_when_it_follows_focus() {
     }
 }
 
-#[test]
-fn clicking_already_focused_window_does_not_recenter_strip() {
+fn position_strip_and_windows(world: &mut World, strip_x: i32, window_xs: &[(WinID, i32)]) {
     use crate::ecs::layout::LayoutStrip;
     use crate::ecs::{ActiveWorkspaceMarker, Position, RepositionMarker};
-    use crate::events::MouseButton;
     use bevy::ecs::entity::Entity;
     use bevy::ecs::query::With;
 
+    let strip_entity = world
+        .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
+        .single(world)
+        .expect("active strip");
+    world.entity_mut(strip_entity).remove::<RepositionMarker>();
+    world.get_mut::<Position>(strip_entity).unwrap().0.x = strip_x;
+    for &(id, x) in window_xs {
+        let entity = find_window_entity(id, world);
+        world.entity_mut(entity).remove::<RepositionMarker>();
+        world.get_mut::<Position>(entity).unwrap().0.x = x;
+        world
+            .get_mut::<Window>(entity)
+            .unwrap()
+            .reposition(Origin::new(x, 0));
+    }
+}
+
+fn send_left_pointer_gesture(
+    world: &mut World,
+    down: CGPoint,
+    down_window: Option<WinID>,
+    drag: Option<CGPoint>,
+    up: CGPoint,
+) {
+    use crate::events::MouseButton;
+
+    world.write_message(Event::MouseDown {
+        point: down,
+        modifiers: Modifiers::empty(),
+        button: MouseButton::Left,
+        window_id: down_window,
+        clicks: 1,
+        hold: None,
+    });
+    if let Some(point) = drag {
+        world.write_message(Event::MouseDragged {
+            point,
+            delta_y: 0,
+            timestamp: std::time::Instant::now(),
+            modifiers: Modifiers::empty(),
+            button: MouseButton::Left,
+        });
+    }
+    world.write_message(Event::MouseUp {
+        point: up,
+        modifiers: Modifiers::empty(),
+        button: MouseButton::Left,
+    });
+}
+
+fn assert_strip_stationary(world: &mut World, expected_x: i32, context: &str) {
+    use crate::ecs::layout::LayoutStrip;
+    use crate::ecs::{ActiveWorkspaceMarker, Position, RepositionMarker};
+    use bevy::ecs::entity::Entity;
+    use bevy::ecs::query::With;
+
+    let strip_entity = world
+        .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
+        .single(world)
+        .expect("active strip");
+    assert_eq!(
+        world.get::<Position>(strip_entity).unwrap().0.x,
+        expected_x,
+        "{context}: strip position must remain unchanged"
+    );
+    assert!(
+        world.get::<RepositionMarker>(strip_entity).is_none(),
+        "{context}: must not schedule a strip reposition"
+    );
+}
+
+fn hidden_ratio_off_config() -> Config {
+    (
+        MainOptions {
+            auto_center: Some(crate::config::AutoCenter::Off),
+            window_hidden_ratio: Some(0.1),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into()
+}
+
+fn print_state_commands() -> Vec<Event> {
+    vec![
+        Event::MenuOpened { window_id: 0 },
+        Event::Command {
+            command: Command::PrintState,
+        },
+        Event::Command {
+            command: Command::PrintState,
+        },
+    ]
+}
+
+#[test]
+fn clicking_already_focused_window_does_not_recenter_strip() {
     let config: Config = (
         MainOptions {
             auto_center: Some(crate::config::AutoCenter::Always),
@@ -480,131 +576,39 @@ fn clicking_already_focused_window_does_not_recenter_strip() {
         vec![],
     )
         .into();
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
 
     TestHarness::new()
         .with_config(config)
         .with_windows(2)
         .on_iteration(0, |world, _state| {
             assert_focused!(world, 0);
-            // Simulate the user swiping the active strip slightly off-center (x = 80).
-            let strip_entity = world
-                .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
-                .single(world)
-                .expect("active strip");
-            world.entity_mut(strip_entity).remove::<RepositionMarker>();
-            world.get_mut::<Position>(strip_entity).unwrap().0.x = 80;
-            let focused = find_window_entity(0, world);
-            world.entity_mut(focused).remove::<RepositionMarker>();
-            world.get_mut::<Position>(focused).unwrap().0.x = 80;
-            world
-                .get_mut::<Window>(focused)
-                .unwrap()
-                .reposition(Origin::new(80, 0));
-
+            position_strip_and_windows(world, 80, &[(0, 80)]);
             let point = CGPoint { x: 100.0, y: 100.0 };
-            world.write_message(Event::MouseDown {
-                point,
-                modifiers: Modifiers::empty(),
-                button: MouseButton::Left,
-                window_id: Some(0),
-                clicks: 1,
-                hold: None,
-            });
-            world.write_message(Event::MouseUp {
-                point,
-                modifiers: Modifiers::empty(),
-                button: MouseButton::Left,
-            });
+            send_left_pointer_gesture(world, point, Some(0), None, point);
         })
         .on_iteration(2, |world, _state| {
             assert_focused!(world, 0);
-            let strip_entity = world
-                .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
-                .single(world)
-                .expect("active strip");
-            assert_eq!(
-                world.get::<Position>(strip_entity).unwrap().0.x,
-                80,
-                "clicking inside an already-focused window must not snap the strip back to center"
-            );
-            assert!(
-                world.get::<RepositionMarker>(strip_entity).is_none(),
-                "clicking inside an already-focused window must not schedule a strip reposition"
-            );
+            assert_strip_stationary(world, 80, "clicking inside an already-focused window");
         })
-        .run(commands);
+        .run(print_state_commands());
 }
 
 #[test]
 fn clicking_partially_offscreen_focused_window_brings_it_into_view() {
     use crate::ecs::layout::LayoutStrip;
     use crate::ecs::{ActiveWorkspaceMarker, Position, RepositionMarker};
-    use crate::events::MouseButton;
     use bevy::ecs::entity::Entity;
     use bevy::ecs::query::With;
 
-    let config: Config = (
-        MainOptions {
-            auto_center: Some(crate::config::AutoCenter::Off),
-            window_hidden_ratio: Some(0.1),
-            ..Default::default()
-        },
-        vec![],
-    )
-        .into();
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
-
     TestHarness::new()
-        .with_config(config)
+        .with_config(hidden_ratio_off_config())
         .with_windows(2)
         .on_iteration(0, |world, _state| {
             assert_focused!(world, 0);
-            // Move the active strip to x = -150 so 150px of the 500px window (30% > 10%) is off-screen.
-            let strip_entity = world
-                .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
-                .single(world)
-                .expect("active strip");
-            world.entity_mut(strip_entity).remove::<RepositionMarker>();
-            world.get_mut::<Position>(strip_entity).unwrap().0.x = -150;
-            let focused = find_window_entity(0, world);
-            world.entity_mut(focused).remove::<RepositionMarker>();
-            world.get_mut::<Position>(focused).unwrap().0.x = -150;
-            world
-                .get_mut::<Window>(focused)
-                .unwrap()
-                .reposition(Origin::new(-150, 0));
-
+            // Move strip to x = -150 so 150px of the 500px window (30% > 10%) is off-screen.
+            position_strip_and_windows(world, -150, &[(0, -150)]);
             let point = CGPoint { x: 100.0, y: 100.0 };
-            world.write_message(Event::MouseDown {
-                point,
-                modifiers: Modifiers::empty(),
-                button: MouseButton::Left,
-                window_id: Some(0),
-                clicks: 1,
-                hold: None,
-            });
-            world.write_message(Event::MouseUp {
-                point,
-                modifiers: Modifiers::empty(),
-                button: MouseButton::Left,
-            });
+            send_left_pointer_gesture(world, point, Some(0), None, point);
         })
         .on_iteration(2, |world, _state| {
             let strip_entity = world
@@ -620,7 +624,7 @@ fn clicking_partially_offscreen_focused_window_brings_it_into_view() {
                 "clicking a partially off-screen focused window must bring it fully into view"
             );
         })
-        .run(commands);
+        .run(print_state_commands());
 }
 
 #[test]
@@ -721,176 +725,65 @@ fn pump_flushes_mouse_move_before_non_input_window_resized() {
 
 #[test]
 fn dragging_from_partially_offscreen_window_into_neighbor_does_not_scroll_on_release() {
-    use crate::ecs::layout::LayoutStrip;
-    use crate::ecs::{ActiveWorkspaceMarker, Position, RepositionMarker};
-    use crate::events::MouseButton;
-    use bevy::ecs::entity::Entity;
-    use bevy::ecs::query::With;
-
-    let config: Config = (
-        MainOptions {
-            auto_center: Some(crate::config::AutoCenter::Off),
-            window_hidden_ratio: Some(0.1),
-            ..Default::default()
-        },
-        vec![],
-    )
-        .into();
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
-
     TestHarness::new()
-        .with_config(config)
+        .with_config(hidden_ratio_off_config())
         .with_windows(2)
         .on_iteration(0, |world, _state| {
             // Position strip at x = -150 so window 0 (width 500) is 30% off-screen left
             // while window 1 (x = 350..850) sits beside it on screen.
-            let strip_entity = world
-                .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
-                .single(world)
-                .expect("active strip");
-            world.entity_mut(strip_entity).remove::<RepositionMarker>();
-            world.get_mut::<Position>(strip_entity).unwrap().0.x = -150;
-
-            let win0 = find_window_entity(0, world);
-            world.entity_mut(win0).remove::<RepositionMarker>();
-            world.get_mut::<Position>(win0).unwrap().0.x = -150;
-            world
-                .get_mut::<Window>(win0)
-                .unwrap()
-                .reposition(Origin::new(-150, 0));
-
-            let win1 = find_window_entity(1, world);
-            world.entity_mut(win1).remove::<RepositionMarker>();
-            world.get_mut::<Position>(win1).unwrap().0.x = 350;
-            world
-                .get_mut::<Window>(win1)
-                .unwrap()
-                .reposition(Origin::new(350, 0));
-
+            position_strip_and_windows(world, -150, &[(0, -150), (1, 350)]);
             // Press inside window 0's visible content area, drag across into window 1, and release.
-            world.write_message(Event::MouseDown {
-                point: CGPoint { x: 100.0, y: 100.0 },
-                modifiers: Modifiers::empty(),
-                button: MouseButton::Left,
-                window_id: Some(0),
-                clicks: 1,
-                hold: None,
-            });
-            world.write_message(Event::MouseDragged {
-                point: CGPoint { x: 500.0, y: 100.0 },
-                delta_y: 0,
-                timestamp: std::time::Instant::now(),
-                modifiers: Modifiers::empty(),
-                button: MouseButton::Left,
-            });
-            world.write_message(Event::MouseUp {
-                point: CGPoint { x: 500.0, y: 100.0 },
-                modifiers: Modifiers::empty(),
-                button: MouseButton::Left,
-            });
+            send_left_pointer_gesture(
+                world,
+                CGPoint { x: 100.0, y: 100.0 },
+                Some(0),
+                Some(CGPoint { x: 500.0, y: 100.0 }),
+                CGPoint { x: 500.0, y: 100.0 },
+            );
         })
         .on_iteration(2, |world, _state| {
-            let strip_entity = world
-                .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
-                .single(world)
-                .expect("active strip");
-            assert_eq!(
-                world.get::<Position>(strip_entity).unwrap().0.x,
-                -150,
-                "releasing a drag outside the pressed window must not scroll the strip back to it"
-            );
-            assert!(
-                world.get::<RepositionMarker>(strip_entity).is_none(),
-                "releasing a drag outside the pressed window must not schedule a strip reposition"
-            );
+            assert_strip_stationary(world, -150, "releasing a drag outside the pressed window");
         })
-        .run(commands);
+        .run(print_state_commands());
 }
 
 #[test]
 fn dragging_out_of_partially_offscreen_window_suppresses_trailing_focus_scroll() {
-    use crate::ecs::layout::LayoutStrip;
-    use crate::ecs::{ActiveWorkspaceMarker, Position, RepositionMarker};
-    use crate::events::MouseButton;
-    use bevy::ecs::entity::Entity;
-    use bevy::ecs::query::With;
-
-    let config: Config = (
-        MainOptions {
-            auto_center: Some(crate::config::AutoCenter::Off),
-            window_hidden_ratio: Some(0.1),
-            ..Default::default()
-        },
-        vec![],
-    )
-        .into();
-
-    let mut harness = TestHarness::new().with_config(config).with_windows(2);
+    let mut harness = TestHarness::new()
+        .with_config(hidden_ratio_off_config())
+        .with_windows(2);
     harness.run(vec![
         Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
+        window_command(Operation::Focus(Direction::East)),
     ]);
     harness.advance(Duration::from_millis(200));
     assert_focused!(harness.world(), 1);
 
     // Position strip at x = -150 so window 0 is 30% off-screen left while window 1 is focused.
-    {
-        let world = harness.world();
-        let strip_entity = world
-            .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
-            .single(world)
-            .expect("active strip");
-        world.entity_mut(strip_entity).remove::<RepositionMarker>();
-        world.get_mut::<Position>(strip_entity).unwrap().0.x = -150;
-
-        let win0 = find_window_entity(0, world);
-        world.entity_mut(win0).remove::<RepositionMarker>();
-        world.get_mut::<Position>(win0).unwrap().0.x = -150;
-        world
-            .get_mut::<Window>(win0)
-            .unwrap()
-            .reposition(Origin::new(-150, 0));
-
-        let win1 = find_window_entity(1, world);
-        world.entity_mut(win1).remove::<RepositionMarker>();
-        world.get_mut::<Position>(win1).unwrap().0.x = 350;
-        world
-            .get_mut::<Window>(win1)
-            .unwrap()
-            .reposition(Origin::new(350, 0));
-    }
+    position_strip_and_windows(harness.world(), -150, &[(0, -150), (1, 350)]);
 
     // Press inside unfocused window 0, drag into focused window 1, and release.
+    let release_pt = CGPoint { x: 500.0, y: 100.0 };
     harness.world().write_message(Event::MouseDown {
         point: CGPoint { x: 100.0, y: 100.0 },
         modifiers: Modifiers::empty(),
-        button: MouseButton::Left,
+        button: crate::events::MouseButton::Left,
         window_id: Some(0),
         clicks: 1,
         hold: None,
     });
     harness.advance(Duration::from_millis(20));
     harness.world().write_message(Event::MouseDragged {
-        point: CGPoint { x: 500.0, y: 100.0 },
+        point: release_pt,
         delta_y: 0,
         timestamp: std::time::Instant::now(),
         modifiers: Modifiers::empty(),
-        button: MouseButton::Left,
+        button: crate::events::MouseButton::Left,
     });
     harness.world().write_message(Event::MouseUp {
-        point: CGPoint { x: 500.0, y: 100.0 },
+        point: release_pt,
         modifiers: Modifiers::empty(),
-        button: MouseButton::Left,
+        button: crate::events::MouseButton::Left,
     });
     harness.advance(Duration::from_millis(20));
 
@@ -907,68 +800,22 @@ fn dragging_out_of_partially_offscreen_window_suppresses_trailing_focus_scroll()
     harness.advance(Duration::from_millis(50));
 
     assert_focused!(harness.world(), 0);
-    let world = harness.world();
-    let strip_entity = world
-        .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
-        .single(world)
-        .expect("active strip");
-    assert_eq!(
-        world.get::<Position>(strip_entity).unwrap().0.x,
+    assert_strip_stationary(
+        harness.world(),
         -150,
-        "trailing focus-on-mouse-up after a cross-window drag must not scroll the strip"
-    );
-    assert!(
-        world.get::<RepositionMarker>(strip_entity).is_none(),
-        "trailing focus-on-mouse-up after a cross-window drag must not schedule a strip reposition"
+        "trailing focus-on-mouse-up after a cross-window drag",
     );
 }
 
 #[test]
 fn releasing_drag_in_window_padding_does_not_scroll_back() {
-    use crate::ecs::layout::LayoutStrip;
-    use crate::ecs::{ActiveWorkspaceMarker, Position, RepositionMarker};
-    use crate::events::MouseButton;
-    use bevy::ecs::entity::Entity;
-    use bevy::ecs::query::With;
-
-    let config: Config = (
-        MainOptions {
-            auto_center: Some(crate::config::AutoCenter::Off),
-            window_hidden_ratio: Some(0.1),
-            ..Default::default()
-        },
-        vec![],
-    )
-        .into();
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
-
     TestHarness::new()
-        .with_config(config)
+        .with_config(hidden_ratio_off_config())
         .with_windows(2)
         .on_iteration(0, |world, state| {
-            let strip_entity = world
-                .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
-                .single(world)
-                .expect("active strip");
-            world.entity_mut(strip_entity).remove::<RepositionMarker>();
-            world.get_mut::<Position>(strip_entity).unwrap().0.x = -150;
+            position_strip_and_windows(world, -150, &[(0, -150)]);
 
             let win0 = find_window_entity(0, world);
-            world.entity_mut(win0).remove::<RepositionMarker>();
-            world.get_mut::<Position>(win0).unwrap().0.x = -150;
-            world
-                .get_mut::<Window>(win0)
-                .unwrap()
-                .reposition(Origin::new(-150, 0));
-
             let padded_frame = world.get::<Window>(win0).unwrap().frame();
             let shown_right = padded_frame.max.x - 20;
             // Shrink the OS/WindowServer shown frame by 20px of padding on the right
@@ -987,39 +834,25 @@ fn releasing_drag_in_window_padding_does_not_scroll_back() {
                 "release point must lie inside the padded frame"
             );
             // Press inside window 0, release in its right padding outside its shown bounds.
-            world.write_message(Event::MouseDown {
-                point: CGPoint { x: 100.0, y: 100.0 },
-                modifiers: Modifiers::empty(),
-                button: MouseButton::Left,
-                window_id: Some(0),
-                clicks: 1,
-                hold: None,
-            });
-            world.write_message(Event::MouseUp {
-                point: CGPoint {
+            send_left_pointer_gesture(
+                world,
+                CGPoint { x: 100.0, y: 100.0 },
+                Some(0),
+                None,
+                CGPoint {
                     x: f64::from(release_pt.x),
                     y: f64::from(release_pt.y),
                 },
-                modifiers: Modifiers::empty(),
-                button: MouseButton::Left,
-            });
+            );
         })
         .on_iteration(2, |world, _state| {
-            let strip_entity = world
-                .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
-                .single(world)
-                .expect("active strip");
-            assert_eq!(
-                world.get::<Position>(strip_entity).unwrap().0.x,
+            assert_strip_stationary(
+                world,
                 -150,
-                "releasing in window padding outside shown bounds must not scroll back"
-            );
-            assert!(
-                world.get::<RepositionMarker>(strip_entity).is_none(),
-                "releasing in window padding must not schedule a strip reposition"
+                "releasing in window padding outside shown bounds",
             );
         })
-        .run(commands);
+        .run(print_state_commands());
 }
 
 /// Hovering a window that belongs to a hidden (non-active, non-selected)

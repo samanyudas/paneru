@@ -1,24 +1,29 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, Weak};
+use std::task::Poll;
+use std::time::Duration;
 
 use bevy::prelude::*;
+use bevy::tasks::Task;
+use notify::Watcher;
 use objc2_core_foundation::{CFNumber, CFRetained, CGPoint};
 use objc2_core_graphics::CGDirectDisplayID;
 use stdext::prelude::RwLockExt;
 
-use crate::errors::Error;
+use crate::config::Config;
+use crate::errors::{Error, Result};
 use crate::events::{DestroySource, Event, MouseButton};
-use crate::manager::app::{MockApplicationApi, WindowList};
+use crate::manager::app::{ApplicationApi, WindowList};
 use crate::manager::window_writer::{Answer, FrameWrites, WindowWriters, WriteSink};
 use crate::manager::{
-    Application, Display, Margins, MockProcessApi, MockWindowApi, MockWindowManagerApi, Origin,
-    Size, Window, WindowPadding, origin_from, origin_to,
+    Application, Display, DockFrame, ExistingApplicationWindows, Margins, Origin, ProcessApi, Size,
+    Window, WindowApi, WindowManagerApi, WindowPadding, origin_from, origin_to,
 };
 use crate::platform::slice_tap::SlicePress;
-use crate::platform::{Modifiers, Pid, ProcessSerialNumber, WinID, WorkspaceId};
+use crate::platform::{ConnID, Modifiers, Pid, ProcessSerialNumber, WinID, WorkspaceId};
 use crate::util::AXUIWrapper;
-use std::task::Poll;
 
 use super::*;
 
@@ -1828,566 +1833,43 @@ impl MockState {
         self.inner.force_read().windows[&id].workspace_id
     }
 
-    /// Frame expectations for a window whose app applies each write before
-    /// the call returns.
-    fn expect_inline_writes(&self, mw: &mut MockWindowApi, id: WinID, ax_generation: u32) {
-        let s = self.clone();
-        mw.expect_frame().returning(move || {
-            let margins = fill_margins(&s.inner, id);
-            s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .map(|w| margins.tracked(w.frame))
-                .unwrap_or_default()
-        });
-
-        let s = self.clone();
-        mw.expect_resize().returning(move |size| {
-            let margins = fill_margins(&s.inner, id);
-            s.mock_resize(id, ax_generation, size - margins.min - margins.max);
-        });
-
-        let s = self.clone();
-        mw.expect_reposition().returning(move |origin| {
-            let margins = fill_margins(&s.inner, id);
-            s.mock_reposition(id, ax_generation, origin + margins.min);
-        });
-
-        // The order `WindowOS` writes a frame in: an app may limit a size at
-        // the old position, so the size is set again once the window moved.
-        let s = self.clone();
-        mw.expect_place().returning(move |frame: IRect| {
-            let frame = fill_margins(&s.inner, id).shown(frame);
-            s.mock_resize(id, ax_generation, frame.size());
-            s.mock_reposition(id, ax_generation, frame.min);
-            s.mock_resize(id, ax_generation, frame.size());
-        });
-        // Under a picture cover the window moves first and is sized once.
-        let s = self.clone();
-        mw.expect_place_moved_first()
-            .returning(move |frame: IRect| {
-                let frame = fill_margins(&s.inner, id).shown(frame);
-                s.mock_reposition(id, ax_generation, frame.min);
-                s.mock_resize(id, ax_generation, frame.size());
-            });
-
-        let s = self.clone();
-        mw.expect_update_frame().returning(move || {
-            let margins = fill_margins(&s.inner, id);
-            mock_read_frame(&s.inner, id, ax_generation).map(|frame| margins.tracked(frame))
-        });
-        let s = self.clone();
-        mw.expect_poll_frame().returning(move |_fresh| {
-            let margins = fill_margins(&s.inner, id);
-            Poll::Ready(
-                mock_read_frame(&s.inner, id, ax_generation).map(|frame| margins.tracked(frame)),
-            )
-        });
-
-        let s = self.clone();
-        mw.expect_set_fill().returning(move |fill| {
-            if let Some(window) = s.inner.force_write().windows.get_mut(&id) {
-                window.fill = fill;
-            }
-        });
-
-        mw.expect_write_pending().return_const(false);
-    }
-
-    /// Frame and raise expectations for a window whose app gets its writes
-    /// and raises through the engine's per-app writers, the way `WindowOS`
-    /// sends them. Without a `queue` each write lands before the call returns.
-    fn expect_engine_writes(
-        &self,
-        mw: &mut MockWindowApi,
-        id: WinID,
-        pid: Pid,
-        queue: Option<Pid>,
-        ax_generation: u32,
-    ) {
-        let writes = Arc::new(Mutex::new(
-            FrameWrites::new(self.writers.clone()).starting_at(self.ax_frame(id)),
-        ));
-        let s = self.clone();
-        let window = move || (id, ax_generation, fill_margins(&s.inner, id));
-
-        let w = writes.clone();
-        mw.expect_frame().returning(move || lock(&w).frame());
-        let w = writes.clone();
-        let to = window.clone();
-        mw.expect_resize()
-            .returning(move |size| lock(&w).resize(queue, &to, size));
-        let w = writes.clone();
-        let to = window.clone();
-        mw.expect_reposition()
-            .returning(move |origin| lock(&w).reposition(queue, &to, origin));
-        let w = writes.clone();
-        mw.expect_write_pending()
-            .returning(move || lock(&w).write_pending(queue));
-        let s = self.clone();
-        let w = writes.clone();
-        let to = window.clone();
-        mw.expect_focus_with_raise().returning(move |_psn| {
-            s.inner
-                .force_write()
-                .focus_ops
-                .push(MockFocusOp::FocusWithRaise(id));
-            s.focus_window(id);
-            if !s.inner.force_read().behavior.lags {
-                lock(&w).raise(queue, to());
-            }
-        });
-        let w = writes.clone();
-        let to = window.clone();
-        mw.expect_place()
-            .returning(move |frame: IRect| lock(&w).place(queue, &to, frame));
-        let w = writes.clone();
-        mw.expect_place_moved_first()
-            .returning(move |frame: IRect| {
-                lock(&w).place_moved_first(queue, &window, frame);
-            });
-        let s = self.clone();
-        let w = writes.clone();
-        mw.expect_update_frame().returning(move || {
-            let margins = fill_margins(&s.inner, id);
-            let mut writes = lock(&w);
-            if writes.write_pending(queue) {
-                s.engine_waits.fetch_add(1, Ordering::Relaxed);
-            }
-            writes.update_frame(queue, || {
-                s.read_waits(pid);
-                mock_read_frame(&s.inner, id, ax_generation).map(|frame| margins.tracked(frame))
-            })
-        });
-        let s = self.clone();
-        let w = writes.clone();
-        mw.expect_poll_frame().returning(move |fresh| {
-            let margins = fill_margins(&s.inner, id);
-            let s = s.clone();
-            lock(&w).poll_frame(queue, fresh, move || {
-                s.read_waits(pid);
-                mock_read_frame(&s.inner, id, ax_generation).map(|frame| margins.tracked(frame))
-            })
-        });
-        let s = self.clone();
-        mw.expect_set_fill().returning(move |fill| {
-            let shown = fill_margins(&s.inner, id).shown(lock(&writes).frame());
-            if let Some(window) = s.inner.force_write().windows.get_mut(&id) {
-                window.fill = fill;
-            }
-            lock(&writes).track(fill_margins(&s.inner, id).tracked(shown));
-        });
+    /// Upper bound on how long a held writer blocks before releasing.
+    pub const fn write_hold_limit() -> Duration {
+        WriteHolds::LIMIT
     }
 
     pub fn create_window(&self, id: WinID) -> Window {
-        let mut mw = MockWindowApi::new();
-        let ax_generation = self
-            .inner
-            .force_read()
-            .windows
-            .get(&id)
-            .map_or(0, |w| w.ax_generation);
-
-        mw.expect_id().return_const(id);
-
-        let s = self.clone();
-        mw.expect_pid().returning(move || {
-            s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .map(|w| w.pid)
-                .ok_or(Error::InvalidWindow)
-        });
-
-        let engine_writes = {
+        let (ax_generation, engine_writes) = {
             let inner = self.inner.force_read();
-            inner.windows.get(&id).and_then(|w| {
+            let ax_generation = inner.windows.get(&id).map_or(0, |w| w.ax_generation);
+            let engine_writes = inner.windows.get(&id).and_then(|w| {
                 let writes = &inner.apps.get(&w.pid)?.writes;
                 (writes.queued || writes.tracked).then(|| (w.pid, writes.queued.then_some(w.pid)))
-            })
+            });
+            (ax_generation, engine_writes)
         };
-        if let Some((pid, queue)) = engine_writes {
-            self.expect_engine_writes(&mut mw, id, pid, queue, ax_generation);
-        } else {
-            self.expect_inline_writes(&mut mw, id, ax_generation);
-            let s = self.clone();
-            mw.expect_focus_with_raise().returning(move |_psn| {
-                s.inner
-                    .force_write()
-                    .focus_ops
-                    .push(MockFocusOp::FocusWithRaise(id));
-                if !s.inner.force_read().behavior.lags {
-                    s.raise_window(id);
-                }
-                s.focus_window(id);
-            });
-        }
-
-        let s = self.clone();
-        mw.expect_title().returning(move || {
-            Ok(s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .map(|w| w.title.clone())
-                .unwrap_or_default())
-        });
-        // The mock reads its title from shared state every time, so there's
-        // nothing to invalidate — but the call still needs an expectation.
-        mw.expect_invalidate_title().return_const(());
-
-        let s = self.clone();
-        mw.expect_is_minimized().returning(move || {
-            s.inner.force_write().windows.get_mut(&id).is_some_and(|w| {
-                if w.minimized_read_failures > 0 {
-                    w.minimized_read_failures -= 1;
-                    return false;
-                }
-                w.minimized
-            })
-        });
-
-        let s = self.clone();
-        mw.expect_unminimize().returning(move || {
-            let held = s.inner.force_read().held_deminimize.contains(&id);
-            if !held {
-                s.os_minimize_window(id, false);
-            }
-            Ok(())
-        });
-
-        let s = self.clone();
-        mw.expect_identifier().returning(move || {
-            Ok(s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .map(|w| w.identifier.clone())
-                .unwrap_or_default())
-        });
-
-        let s = self.clone();
-        // Cached after the first successful read, like `WindowOS::role`, so a
-        // closed window keeps reporting its role here too.
-        let cached_role = Arc::new(OnceLock::<String>::new());
-        mw.expect_role().returning(move || {
-            if let Some(role) = cached_role.get() {
-                return Ok(role.clone());
-            }
-            let role = s
-                .inner
-                .force_read()
-                .windows
-                .get(&id)
-                .filter(|w| w.ax_generation == ax_generation)
-                .map(|w| w.role.clone())
-                .ok_or_else(|| crate::errors::Error::Generic(format!("window {id} not found")))?;
-            if role != accessibility_sys::kAXUnknownRole {
-                let _ = cached_role.set(role.clone());
-            }
-            Ok(role)
-        });
-
-        let s = self.clone();
-        mw.expect_read_role().returning(move || {
-            if let Some(left) = s.inner.force_write().unanswered_role_reads.get_mut(&id)
-                && *left > 0
-            {
-                *left -= 1;
-                return Err(crate::errors::Error::CannotComplete(format!(
-                    "window {id} role"
-                )));
-            }
-            let inner = s.inner.force_read();
-            let busy = inner
-                .windows
-                .get(&id)
-                .and_then(|window| inner.apps.get(&window.pid))
-                .is_some_and(|app| app.ax.busy);
-            if busy {
-                return Err(crate::errors::Error::CannotComplete(format!(
-                    "window {id} role"
-                )));
-            }
-            if inner.os.screen_locked {
-                return Err(crate::errors::Error::InvalidUIElement(format!(
-                    "window {id} role: invalid element while locked"
-                )));
-            }
-            inner
-                .windows
-                .get(&id)
-                .filter(|window| window.ax_generation == ax_generation)
-                .map(|window| window.role.clone())
-                .ok_or_else(|| {
-                    crate::errors::Error::InvalidUIElement(format!("window {id} not found"))
-                })
-        });
-
-        let s = self.clone();
-        // An empty subrole models a window without an `AXSubrole` attribute,
-        // which AX reports as an error rather than an empty string.
-        let cached_subrole = Arc::new(OnceLock::<String>::new());
-        mw.expect_subrole().returning(move || {
-            if let Some(subrole) = cached_subrole.get() {
-                return Ok(subrole.clone());
-            }
-            let subrole = s
-                .inner
-                .force_read()
-                .windows
-                .get(&id)
-                .map(|w| w.subrole.clone())
-                .filter(|subrole| !subrole.is_empty())
-                .ok_or_else(|| {
-                    crate::errors::Error::Generic(format!("window {id} has no subrole"))
-                })?;
-            if subrole != accessibility_sys::kAXUnknownSubrole {
-                let _ = cached_subrole.set(subrole.clone());
-            }
-            Ok(subrole)
-        });
-
-        let s = self.clone();
-        mw.expect_horizontal_padding().returning(move || {
-            s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .map(|w| w.horizontal_padding)
-                .unwrap_or_default()
-        });
-
-        let s = self.clone();
-        mw.expect_vertical_padding().returning(move || {
-            s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .map(|w| w.vertical_padding)
-                .unwrap_or_default()
-        });
-
-        let s = self.clone();
-        mw.expect_margins().returning(move || {
-            s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .map(|w| {
-                    w.fill.map_or_else(
-                        || Margins::padding(IVec2::new(w.horizontal_padding, w.vertical_padding)),
-                        Margins::filling,
-                    )
-                })
-                .unwrap_or_default()
-        });
-
-        let s = self.clone();
-        mw.expect_fill()
-            .returning(move || s.inner.force_read().windows.get(&id).and_then(|w| w.fill));
-
-        let s = self.clone();
-        mw.expect_is_full_screen().returning(move || {
-            s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .is_some_and(|w| w.is_full_screen)
-        });
-
-        let s = self.clone();
-        mw.expect_has_full_screen_button().returning(move || {
-            !s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .is_some_and(|w| w.traits.no_full_screen_button)
-        });
-
-        let s = self.clone();
-        mw.expect_is_resizable().returning(move || {
-            !s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .is_some_and(|w| w.traits.fixed_size && !w.is_full_screen)
-        });
-
-        let s = self.clone();
-        // Cached like the real window: a later raise shows only after a
-        // refresh.
-        let cached_above = Arc::new(Mutex::new(None::<bool>));
-        let read_above = move || {
-            s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .is_some_and(|w| w.traits.above_ordinary)
+        let writes = match engine_writes {
+            Some((pid, queue)) => FakeWindowWrites::Engine {
+                pid,
+                queue,
+                writes: Mutex::new(
+                    FrameWrites::new(self.writers.clone()).starting_at(self.ax_frame(id)),
+                ),
+            },
+            None => FakeWindowWrites::Inline,
         };
-        let (cache, read) = (cached_above.clone(), read_above.clone());
-        mw.expect_is_above_ordinary_windows()
-            .returning(move || *cache.lock().unwrap().get_or_insert_with(&read));
-        mw.expect_refresh_above_ordinary_windows()
-            .returning(move || {
-                let above = read_above();
-                *cached_above.lock().unwrap() = Some(above);
-                above
-            });
-
-        let s = self.clone();
-        mw.expect_is_mounted_disk_image().returning(move || {
-            s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .is_some_and(|w| w.quirks.mounted_disk_image)
-        });
-
-        let s = self.clone();
-        mw.expect_border_radius().returning(move || {
-            s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .and_then(|w| w.border_radius)
-        });
-
-        // Fill in remaining defaults
-        mw.expect_element()
-            .return_const(Some(mock_element(id, ax_generation)));
-        let s = self.clone();
-        mw.expect_raise_without_focus()
-            .returning(move || s.raise_without_focus(id));
-
-        let s = self.clone();
-        mw.expect_top_bar_height().returning(move || {
-            let mut inner = s.inner.force_write();
-            let window = inner
-                .windows
-                .get_mut(&id)
-                .ok_or_else(|| Error::NotFound(format!("window {id} is gone")))?;
-            window.top_bar_reads += 1;
-            if window.quirks.top_bar_unreadable {
-                return Err(Error::Generic(format!("window {id} is unreadable")));
-            }
-            Ok(window.top_bar_height)
-        });
-
-        let s = self.clone();
-        mw.expect_control_at().returning(move |point| {
-            Ok(s.inner
-                .force_read()
-                .windows
-                .get(&id)
-                .is_some_and(|w| w.controls.iter().any(|control| control.contains(point))))
-        });
-
-        // Focusing without raising still moves the OS focus, it just leaves the
-        // window order alone. Only the app's idea of its focused window changes
-        // here: the notification that follows in the real thing is what
-        // `focus_window` models, and callers of this already act on their own
-        // request. Dropping even this much left the app reporting the previous
-        // window, which made `window_focused_trigger` discard events for the
-        // window that had actually been focused.
-        let s = self.clone();
-        mw.expect_deactivate_window().returning(move |_psn| {
-            s.inner
-                .force_write()
-                .focus_ops
-                .push(MockFocusOp::Deactivate(id));
-        });
-
-        let s = self.clone();
-        mw.expect_focus_without_raise()
-            .returning(move |_psn, activate| {
-                s.inner
-                    .force_write()
-                    .focus_ops
-                    .push(MockFocusOp::FocusWithoutRaise { id, activate });
-                s.set_focused_window(id);
-            });
-        let s = self.clone();
-        mw.expect_set_padding().returning(move |padding| {
-            if let Some(window) = s.inner.force_write().windows.get_mut(&id) {
-                match padding {
-                    WindowPadding::Horizontal(padding) => window.padding_set.0 = Some(padding),
-                    WindowPadding::Vertical(padding) => window.padding_set.1 = Some(padding),
-                }
-            }
-        });
-
-        Window::new(Box::new(mw))
+        Window::new(Box::new(FakeWindow {
+            state: self.clone(),
+            id,
+            ax_generation,
+            writes,
+            cached_role: OnceLock::new(),
+            cached_subrole: OnceLock::new(),
+            cached_above: Mutex::new(None),
+        }))
     }
 
     pub fn create_application(&self, pid: Pid) -> Application {
-        self.create_application_with_observer(pid, || Ok(true))
-    }
-
-    pub fn create_application_with_observer(
-        &self,
-        pid: Pid,
-        _observe: impl FnMut() -> crate::errors::Result<bool> + Send + 'static,
-    ) -> Application {
-        let mut ma = MockApplicationApi::new();
-        let s = self.clone();
-
-        ma.expect_pid().return_const(pid);
-        ma.expect_psn()
-            .returning(move || s.inner.force_read().apps.get(&pid).map(|a| a.psn).unwrap());
-
-        let s = self.clone();
-        ma.expect_focused_window_id().returning(move || {
-            s.read_waits(pid);
-            s.focused_window_id_of(pid)
-        });
-        let s = self.clone();
-        ma.expect_ask_focused_window_id().returning(move || {
-            let queued = s
-                .inner
-                .force_read()
-                .apps
-                .get(&pid)
-                .is_some_and(|app| app.writes.queued);
-            if !queued {
-                return Answer::ready(s.focused_window_id_of(pid));
-            }
-            // Asked on the app's writer, as `ApplicationOS` asks it.
-            let asked = s.clone();
-            let answer = s.writers.ask(pid, move || {
-                asked.read_waits(pid);
-                asked.focused_window_id_of(pid)
-            });
-            s.writers.wait_briefly(pid, &answer);
-            answer
-        });
-
-        let s = self.clone();
-        ma.expect_focused_window().returning(move |_config| {
-            let focused_id = {
-                let mut inner = s.inner.force_write();
-                *inner.focused_window_reads.entry(pid).or_default() += 1;
-                let focused_id = inner.apps.get(&pid).and_then(|a| a.focused_window_id)?;
-                inner
-                    .windows
-                    .get(&focused_id)
-                    .is_some_and(|w| !w.ax.unanswered)
-                    .then_some(focused_id)
-            }?;
-            Some(s.create_window(focused_id))
-        });
-
-        let s = self.clone();
-        ma.expect_bundle_id().returning(move || {
-            s.inner
-                .force_read()
-                .apps
-                .get(&pid)
-                .map(|a| a.bundle_id.clone())
-        });
-
         let name = self
             .inner
             .force_read()
@@ -2395,416 +1877,1070 @@ impl MockState {
             .get(&pid)
             .map(|a| a.name.clone())
             .unwrap();
-        ma.expect_name().return_const(name);
-
-        let s = self.clone();
-        ma.expect_is_frontmost().returning(move || {
-            s.inner
-                .force_read()
-                .apps
-                .get(&pid)
-                .is_some_and(|a| a.is_frontmost)
-        });
-
-        let s = self.clone();
-        ma.expect_is_hidden().returning(move || {
-            s.inner
-                .force_read()
-                .apps
-                .get(&pid)
-                .is_some_and(|a| a.is_hidden)
-        });
-
-        let s = self.clone();
-        ma.expect_connection().returning(move || {
-            s.inner
-                .force_read()
-                .apps
-                .get(&pid)
-                .and_then(|a| a.connection)
-        });
-
-        let s = self.clone();
-        ma.expect_observe().returning(move || {
-            let mut inner = s.inner.force_write();
-            *inner.observe_calls.entry(pid).or_default() += 1;
-            if inner.apps.get(&pid).is_some_and(|a| a.ax.observe_error) {
-                return Err(Error::PermissionDenied("observer refused".to_string()));
-            }
-            Ok(!inner.apps.get(&pid).is_some_and(|a| a.ax.busy))
-        });
-        ma.expect_observe_window().returning(|_| Ok(true));
-        ma.expect_unobserve_window().return_const(());
-        let s = self.clone();
-        let window_ids = move || {
-            let inner = s.inner.force_read();
-            if inner.os.screen_locked {
-                return Vec::new();
-            }
-            inner
-                .windows
-                .values()
-                .filter(|w| w.pid == pid && !w.ax.unlisted)
-                .map(|w| w.id)
-                .chain(
-                    inner
-                        .stale_window_ids
-                        .iter()
-                        .filter(|&(_, &owner)| owner == pid)
-                        .map(|(&id, _)| id),
-                )
-                .collect::<Vec<_>>()
-        };
-
-        let (s, ids) = (self.clone(), window_ids.clone());
-        ma.expect_window_list().returning(move |_| {
-            let busy = {
-                let mut inner = s.inner.force_write();
-                *inner.window_list_reads.entry(pid).or_default() += 1;
-                inner.apps.get(&pid).is_some_and(|a| a.ax.busy)
-            };
-            if busy {
-                return WindowList {
-                    windows: Vec::new(),
-                    complete: false,
-                };
-            }
-            let unanswered = |id| {
-                s.inner
-                    .force_read()
-                    .windows
-                    .get(&id)
-                    .is_some_and(|w| w.ax.unanswered)
-            };
-            let rejected = |id| {
-                s.inner
-                    .force_read()
-                    .windows
-                    .get(&id)
-                    .is_some_and(|w| w.ax.listed_as_dialog)
-            };
-            let ids: Vec<_> = ids().into_iter().filter(|&id| !rejected(id)).collect();
-            WindowList {
-                complete: !ids.iter().any(|&id| unanswered(id)),
-                windows: ids
-                    .into_iter()
-                    .filter(|&id| !unanswered(id))
-                    .map(|id| s.create_window(id))
-                    .collect(),
-            }
-        });
-
-        let (s, ids) = (self.clone(), window_ids.clone());
-        ma.expect_ax_window_ids().returning(move || {
-            let background = s.inner.force_read().background_tabs.clone();
-            ids()
-                .into_iter()
-                .filter(|id| !background.contains(id))
-                .collect()
-        });
-
-        Application::new(Box::new(ma))
+        Application::new(Box::new(FakeApplication {
+            state: self.clone(),
+            pid,
+            name,
+        }))
     }
 
-    pub fn create_window_manager(&self) -> MockWindowManagerApi {
-        let mut wm = MockWindowManagerApi::new();
-
-        wm.expect_dim_windows().returning(|_| ());
-        wm.expect_floating_overlay_window_ids().returning(Vec::new);
-
-        let s = self.clone();
-        wm.expect_new_application()
-            .returning(move |process| Ok(s.create_application(process.pid())));
-
-        let s = self.clone();
-        wm.expect_probe_accessibility().returning(move |pid| {
-            let answers = !s
-                .inner
-                .force_read()
-                .apps
-                .get(&pid)
-                .is_some_and(|a| a.ax.busy && !a.ax.answers_probes);
-            let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move { answers });
-            while !task.is_finished() {
-                std::thread::yield_now();
-            }
-            task
-        });
-
-        let s = self.clone();
-        wm.expect_window_ordered_in().returning(move |window_id| {
-            let inner = s.inner.force_read();
-            Ok(inner.windows.contains_key(&window_id)
-                && !inner.unordered_windows.contains(&window_id))
-        });
-
-        let s = self.clone();
-        wm.expect_screen_locked()
-            .returning(move || s.inner.force_read().os.screen_locked);
-
-        let s = self.clone();
-        wm.expect_screen_locked_fresh()
-            .returning(move || s.inner.force_read().os.screen_locked);
-
-        let s = self.clone();
-        wm.expect_displays_unsettled().returning(move || {
-            let inner = s.inner.force_read();
-            inner.displays.is_empty() || inner.displays.values().any(|d| d.workspaces.is_empty())
-        });
-
-        let s = self.clone();
-        wm.expect_accessibility_trusted()
-            .returning(move || s.inner.force_read().os.accessibility_trusted);
-
-        let s = self.clone();
-        wm.expect_dock_frame()
-            .returning(move || s.inner.force_read().dock_frame);
-
-        let s = self.clone();
-        wm.expect_display_menubar_height().returning(move |id| {
-            s.inner
-                .force_read()
-                .display_menubar_heights
-                .get(&id)
-                .copied()
-        });
-
-        let s = self.clone();
-        wm.expect_active_display_id()
-            .returning(move || Ok(s.inner.force_read().active_display_id));
-
-        let s = self.clone();
-        wm.expect_active_display_space().returning(move |id| {
-            s.inner
-                .force_read()
-                .displays
-                .get(&id)
-                .and_then(|d| d.workspaces.first().copied())
-                .ok_or(Error::InvalidWindow)
-        });
-
-        let s = self.clone();
-        wm.expect_is_fullscreen_space()
-            .returning(move |display_id| {
-                let inner = s.inner.force_read();
-                inner
-                    .displays
-                    .get(&display_id)
-                    .and_then(|display| display.workspaces.first())
-                    .is_some_and(|workspace_id| inner.fullscreen_spaces.contains(workspace_id))
-            });
-
-        let s = self.clone();
-        wm.expect_present_displays().returning(move || {
-            let inner = s.inner.force_read();
-            inner
-                .displays
-                .values()
-                .map(|d| {
-                    let identity = inner
-                        .display_identities
-                        .get(&d.id)
-                        .cloned()
-                        .unwrap_or_default();
-                    (
-                        Display::new(d.id, d.bounds, TEST_MENUBAR_HEIGHT)
-                            .with_uuid(identity.uuid)
-                            .with_builtin(identity.is_builtin)
-                            .with_name(identity.name)
-                            .with_backing_scale(d.backing_scale),
-                        d.workspaces.clone(),
-                    )
-                })
-                .collect()
-        });
-
-        let s = self.clone();
-        wm.expect_find_existing_application_windows()
-            .returning(move |app, spaces, config| {
-                let listed = app.window_list(config);
-                let inner = s.inner.force_read();
-                let mut windows = listed
-                    .windows
-                    .into_iter()
-                    .filter(|w| {
-                        inner
-                            .windows
-                            .get(&w.id())
-                            .is_some_and(|data| spaces.contains(&data.workspace_id))
-                    })
-                    .collect::<Vec<_>>();
-                windows.sort_unstable_by_key(|w| w.id());
-                Ok(crate::manager::ExistingApplicationWindows {
-                    windows,
-                    offscreen: vec![],
-                    complete: listed.complete,
-                })
-            });
-
-        let s = self.clone();
-        wm.expect_windows_in_workspace()
-            .returning(move |workspace_id| {
-                let mut inner = s.inner.force_write();
-                *inner.membership_reads.entry(workspace_id).or_default() += 1;
-                if let Some(failures) = inner.membership_failures.get_mut(&workspace_id)
-                    && *failures > 0
-                {
-                    *failures -= 1;
-                    return Err(Error::InvalidWindow);
-                }
-                let mut windows = inner
-                    .windows
-                    .values()
-                    .filter_map(|w| {
-                        (w.quirks.on_all_spaces || w.workspace_id == workspace_id).then_some(w.id)
-                    })
-                    .collect::<Vec<_>>();
-                // Sort the windows to keep the tests consistent
-                windows.sort_unstable();
-                Ok(windows)
-            });
-
-        let s = self.clone();
-        wm.expect_windows_on_screen().returning(move || {
-            s.show_latest_raise();
-            let inner = s.inner.force_read();
-            let mut windows = inner
-                .windows
-                .iter()
-                .filter_map(|(id, window)| window.visible.then_some(id))
-                .copied()
-                .collect::<Vec<_>>();
-            // Front to back, as the window server lists them.
-            windows.sort_by_key(|id| {
-                let raised = inner.raised.iter().position(|raised| raised == id);
-                std::cmp::Reverse((raised, std::cmp::Reverse(*id)))
-            });
-            Some(windows)
-        });
-
-        let s = self.clone();
-        wm.expect_all_window_ids()
-            .returning(move || s.inner.force_read().windows.keys().copied().collect());
-
-        let s = self.clone();
-        wm.expect_window_owner().returning(move |window_id| {
-            let inner = s.inner.force_read();
-            inner
-                .windows
-                .get(&window_id)
-                .map(|w| w.pid)
-                .or_else(|| inner.stale_window_ids.get(&window_id).copied())
-        });
-
-        let s = self.clone();
-        wm.expect_warp_mouse()
-            .returning(move |origin| s.inner.force_write().cursor_position = origin);
-
-        let s = self.clone();
-        wm.expect_focus_desktop().returning(move |bounds| {
-            let mut inner = s.inner.force_write();
-            inner.focused_desktop = Some(bounds);
-            let shown = inner
-                .displays
-                .values()
-                .find(|display| display.bounds.contains(bounds.center()))
-                .map(|display| display.id);
-            if !inner.behavior.ignores_desktop_focus
-                && let Some(id) = shown
-            {
-                inner.active_display_id = id;
-                inner.event_queue.push_back(Event::DisplayChanged);
-            }
-            Ok(())
-        });
-
-        let s = self.clone();
-        wm.expect_cursor_position()
-            .returning(move || Some(origin_to(s.inner.force_read().cursor_position)));
-
-        let s = self.clone();
-        wm.expect_left_button_down()
-            .returning(move || s.inner.force_read().os.left_button_down);
-
-        let s = self.clone();
-        wm.expect_finish_window_sinks_except()
-            .returning(move |keep_open| s.finish_sinks_except(keep_open));
-
-        let s = self.clone();
-        wm.expect_wait_window_writes_landed()
-            .returning(move |timeout| {
-                if !s.wait_writes_landed(std::time::Duration::ZERO) {
-                    s.engine_waits.fetch_add(1, Ordering::Relaxed);
-                }
-                s.wait_writes_landed(timeout)
-            });
-
-        let s = self.clone();
-        wm.expect_flush_window_writes().returning(move |timeout| {
-            if !s.flush_writes(std::time::Duration::ZERO) {
-                s.engine_waits.fetch_add(1, Ordering::Relaxed);
-            }
-            s.flush_writes(timeout)
-        });
-
-        let s = self.clone();
-        wm.expect_abort_window_writes().returning(move |timeout| {
-            if !timeout.is_zero() && !s.abort_writes(std::time::Duration::ZERO) {
-                s.engine_waits.fetch_add(1, Ordering::Relaxed);
-            }
-            s.abort_writes(timeout)
-        });
-
-        let s = self.clone();
-        wm.expect_post_press().returning(move |press, point| {
-            s.inner.force_write().posted_presses.push((*press, point));
-        });
-
-        let s = self.clone();
-        wm.expect_cancel_press().returning(move |press_id| {
-            s.inner.force_write().cancelled_presses.push(press_id);
-        });
-
-        let s = self.clone();
-        wm.expect_find_window_at_point().returning(move |at_point| {
-            let point = origin_from(*at_point);
-            top_window_at(&s.inner.force_read(), point)
-                .ok_or(Error::NotFound(format!("no window found at point {point}")))
-        });
-
-        wm
+    pub fn create_window_manager(&self) -> FakeWindowManager {
+        FakeWindowManager {
+            state: self.clone(),
+        }
     }
 
-    pub fn create_process(&self, pid: Pid) -> MockProcessApi {
-        let mut mp = MockProcessApi::new();
-        let s = self.clone();
-
+    pub fn create_process(&self, pid: Pid) -> FakeProcess {
         let (name, bundle_id) = {
             let inner = self.inner.force_read();
             let app = inner.apps.get(&pid).unwrap();
             (app.name.clone(), app.bundle_id.clone())
         };
-        mp.expect_name().return_const(name);
-
-        mp.expect_pid().return_const(pid);
-        mp.expect_psn()
-            .returning(move || s.inner.force_read().apps.get(&pid).map(|a| a.psn).unwrap());
-        let regular = move |s: &MockState| {
-            s.inner
-                .force_read()
-                .apps
-                .get(&pid)
-                .is_some_and(|a| a.regular)
-        };
-        let s = self.clone();
-        mp.expect_is_observable().returning(move || regular(&s));
-        mp.expect_bundle_id().return_const(Some(bundle_id));
-        let s = self.clone();
-        mp.expect_ready().returning(move || regular(&s));
-        mp.expect_force_manage().return_const(());
-
-        mp
+        FakeProcess {
+            state: self.clone(),
+            pid,
+            name,
+            bundle_id,
+        }
     }
+}
+
+enum FakeWindowWrites {
+    Inline,
+    Engine {
+        pid: Pid,
+        queue: Option<Pid>,
+        writes: Mutex<FrameWrites<MockApp>>,
+    },
+}
+
+struct FakeWindow {
+    state: MockState,
+    id: WinID,
+    ax_generation: u32,
+    writes: FakeWindowWrites,
+    cached_role: OnceLock<String>,
+    cached_subrole: OnceLock<String>,
+    cached_above: Mutex<Option<bool>>,
+}
+
+impl FakeWindow {
+    fn write_target(&self) -> (WinID, u32, Margins) {
+        (
+            self.id,
+            self.ax_generation,
+            fill_margins(&self.state.inner, self.id),
+        )
+    }
+
+    fn read_above_ordinary(&self) -> bool {
+        self.state
+            .inner
+            .force_read()
+            .windows
+            .get(&self.id)
+            .is_some_and(|w| w.traits.above_ordinary)
+    }
+}
+
+impl WindowApi for FakeWindow {
+    fn id(&self) -> WinID {
+        self.id
+    }
+
+    fn frame(&self) -> IRect {
+        match &self.writes {
+            FakeWindowWrites::Inline => {
+                let margins = fill_margins(&self.state.inner, self.id);
+                self.state
+                    .inner
+                    .force_read()
+                    .windows
+                    .get(&self.id)
+                    .map(|w| margins.tracked(w.frame))
+                    .unwrap_or_default()
+            }
+            FakeWindowWrites::Engine { writes, .. } => lock(writes).frame(),
+        }
+    }
+
+    fn element(&self) -> Option<CFRetained<AXUIWrapper>> {
+        Some(mock_element(self.id, self.ax_generation))
+    }
+
+    fn title(&self) -> Result<String> {
+        Ok(self
+            .state
+            .inner
+            .force_read()
+            .windows
+            .get(&self.id)
+            .map(|w| w.title.clone())
+            .unwrap_or_default())
+    }
+
+    fn invalidate_title(&self) {}
+
+    fn identifier(&self) -> Result<String> {
+        Ok(self
+            .state
+            .inner
+            .force_read()
+            .windows
+            .get(&self.id)
+            .map(|w| w.identifier.clone())
+            .unwrap_or_default())
+    }
+
+    fn role(&self) -> Result<String> {
+        if let Some(role) = self.cached_role.get() {
+            return Ok(role.clone());
+        }
+        let role = self
+            .state
+            .inner
+            .force_read()
+            .windows
+            .get(&self.id)
+            .filter(|w| w.ax_generation == self.ax_generation)
+            .map(|w| w.role.clone())
+            .ok_or_else(|| Error::Generic(format!("window {} not found", self.id)))?;
+        if role != accessibility_sys::kAXUnknownRole {
+            let _ = self.cached_role.set(role.clone());
+        }
+        Ok(role)
+    }
+
+    fn subrole(&self) -> Result<String> {
+        if let Some(subrole) = self.cached_subrole.get() {
+            return Ok(subrole.clone());
+        }
+        let subrole = self
+            .state
+            .inner
+            .force_read()
+            .windows
+            .get(&self.id)
+            .map(|w| w.subrole.clone())
+            .filter(|subrole| !subrole.is_empty())
+            .ok_or_else(|| Error::Generic(format!("window {} has no subrole", self.id)))?;
+        if subrole != accessibility_sys::kAXUnknownSubrole {
+            let _ = self.cached_subrole.set(subrole.clone());
+        }
+        Ok(subrole)
+    }
+
+    fn read_role(&self) -> Result<String> {
+        if let Some(left) = self
+            .state
+            .inner
+            .force_write()
+            .unanswered_role_reads
+            .get_mut(&self.id)
+            && *left > 0
+        {
+            *left -= 1;
+            return Err(Error::CannotComplete(format!("window {} role", self.id)));
+        }
+        let inner = self.state.inner.force_read();
+        let busy = inner
+            .windows
+            .get(&self.id)
+            .and_then(|window| inner.apps.get(&window.pid))
+            .is_some_and(|app| app.ax.busy);
+        if busy {
+            return Err(Error::CannotComplete(format!("window {} role", self.id)));
+        }
+        if inner.os.screen_locked {
+            return Err(Error::InvalidUIElement(format!(
+                "window {} role: invalid element while locked",
+                self.id
+            )));
+        }
+        inner
+            .windows
+            .get(&self.id)
+            .filter(|window| window.ax_generation == self.ax_generation)
+            .map(|window| window.role.clone())
+            .ok_or_else(|| Error::InvalidUIElement(format!("window {} not found", self.id)))
+    }
+
+    fn is_minimized(&self) -> bool {
+        self.state
+            .inner
+            .force_write()
+            .windows
+            .get_mut(&self.id)
+            .is_some_and(|w| {
+                if w.minimized_read_failures > 0 {
+                    w.minimized_read_failures -= 1;
+                    return false;
+                }
+                w.minimized
+            })
+    }
+
+    fn unminimize(&self) -> Result<()> {
+        let held = self
+            .state
+            .inner
+            .force_read()
+            .held_deminimize
+            .contains(&self.id);
+        if !held {
+            self.state.os_minimize_window(self.id, false);
+        }
+        Ok(())
+    }
+
+    fn is_full_screen(&self) -> bool {
+        self.state
+            .inner
+            .force_read()
+            .windows
+            .get(&self.id)
+            .is_some_and(|w| w.is_full_screen)
+    }
+
+    fn has_full_screen_button(&self) -> bool {
+        !self
+            .state
+            .inner
+            .force_read()
+            .windows
+            .get(&self.id)
+            .is_some_and(|w| w.traits.no_full_screen_button)
+    }
+
+    fn is_resizable(&self) -> bool {
+        !self
+            .state
+            .inner
+            .force_read()
+            .windows
+            .get(&self.id)
+            .is_some_and(|w| w.traits.fixed_size && !w.is_full_screen)
+    }
+
+    fn is_mounted_disk_image(&self) -> bool {
+        self.state
+            .inner
+            .force_read()
+            .windows
+            .get(&self.id)
+            .is_some_and(|w| w.quirks.mounted_disk_image)
+    }
+
+    fn is_above_ordinary_windows(&self) -> bool {
+        *self
+            .cached_above
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| self.read_above_ordinary())
+    }
+
+    fn refresh_above_ordinary_windows(&self) -> bool {
+        let above = self.read_above_ordinary();
+        *self.cached_above.lock().unwrap() = Some(above);
+        above
+    }
+
+    fn reposition(&mut self, origin: Origin) {
+        match &self.writes {
+            FakeWindowWrites::Inline => {
+                let margins = fill_margins(&self.state.inner, self.id);
+                self.state
+                    .mock_reposition(self.id, self.ax_generation, origin + margins.min);
+            }
+            FakeWindowWrites::Engine { queue, writes, .. } => {
+                lock(writes).reposition(*queue, || self.write_target(), origin);
+            }
+        }
+    }
+
+    fn resize(&mut self, size: Size) {
+        match &self.writes {
+            FakeWindowWrites::Inline => {
+                let margins = fill_margins(&self.state.inner, self.id);
+                self.state.mock_resize(
+                    self.id,
+                    self.ax_generation,
+                    size - margins.min - margins.max,
+                );
+            }
+            FakeWindowWrites::Engine { queue, writes, .. } => {
+                lock(writes).resize(*queue, || self.write_target(), size);
+            }
+        }
+    }
+
+    fn place(&mut self, frame: IRect) {
+        match &self.writes {
+            FakeWindowWrites::Inline => {
+                let frame = fill_margins(&self.state.inner, self.id).shown(frame);
+                self.state
+                    .mock_resize(self.id, self.ax_generation, frame.size());
+                self.state
+                    .mock_reposition(self.id, self.ax_generation, frame.min);
+                self.state
+                    .mock_resize(self.id, self.ax_generation, frame.size());
+            }
+            FakeWindowWrites::Engine { queue, writes, .. } => {
+                lock(writes).place(*queue, || self.write_target(), frame);
+            }
+        }
+    }
+
+    fn place_moved_first(&mut self, frame: IRect) {
+        match &self.writes {
+            FakeWindowWrites::Inline => {
+                let frame = fill_margins(&self.state.inner, self.id).shown(frame);
+                self.state
+                    .mock_reposition(self.id, self.ax_generation, frame.min);
+                self.state
+                    .mock_resize(self.id, self.ax_generation, frame.size());
+            }
+            FakeWindowWrites::Engine { queue, writes, .. } => {
+                lock(writes).place_moved_first(*queue, || self.write_target(), frame);
+            }
+        }
+    }
+
+    fn update_frame(&mut self) -> Result<IRect> {
+        let margins = fill_margins(&self.state.inner, self.id);
+        match &self.writes {
+            FakeWindowWrites::Inline => {
+                mock_read_frame(&self.state.inner, self.id, self.ax_generation)
+                    .map(|frame| margins.tracked(frame))
+            }
+            FakeWindowWrites::Engine {
+                pid, queue, writes, ..
+            } => {
+                let mut writes = lock(writes);
+                if writes.write_pending(*queue) {
+                    self.state.engine_waits.fetch_add(1, Ordering::Relaxed);
+                }
+                writes.update_frame(*queue, || {
+                    self.state.read_waits(*pid);
+                    mock_read_frame(&self.state.inner, self.id, self.ax_generation)
+                        .map(|frame| margins.tracked(frame))
+                })
+            }
+        }
+    }
+
+    fn poll_frame(&mut self, fresh: bool) -> Poll<Result<IRect>> {
+        let margins = fill_margins(&self.state.inner, self.id);
+        match &self.writes {
+            FakeWindowWrites::Inline => Poll::Ready(
+                mock_read_frame(&self.state.inner, self.id, self.ax_generation)
+                    .map(|frame| margins.tracked(frame)),
+            ),
+            FakeWindowWrites::Engine {
+                pid, queue, writes, ..
+            } => {
+                let s = self.state.clone();
+                let id = self.id;
+                let pid = *pid;
+                let ax_generation = self.ax_generation;
+                lock(writes).poll_frame(*queue, fresh, move || {
+                    s.read_waits(pid);
+                    mock_read_frame(&s.inner, id, ax_generation).map(|frame| margins.tracked(frame))
+                })
+            }
+        }
+    }
+
+    fn write_pending(&self) -> bool {
+        match &self.writes {
+            FakeWindowWrites::Inline => false,
+            FakeWindowWrites::Engine { queue, writes, .. } => lock(writes).write_pending(*queue),
+        }
+    }
+
+    fn deactivate_window(&self, _psn: ProcessSerialNumber) {
+        self.state
+            .inner
+            .force_write()
+            .focus_ops
+            .push(MockFocusOp::Deactivate(self.id));
+    }
+
+    fn focus_without_raise(&self, _psn: ProcessSerialNumber, activate: bool) {
+        self.state
+            .inner
+            .force_write()
+            .focus_ops
+            .push(MockFocusOp::FocusWithoutRaise {
+                id: self.id,
+                activate,
+            });
+        self.state.set_focused_window(self.id);
+    }
+
+    fn focus_with_raise(&self, _psn: ProcessSerialNumber) {
+        self.state
+            .inner
+            .force_write()
+            .focus_ops
+            .push(MockFocusOp::FocusWithRaise(self.id));
+        match &self.writes {
+            FakeWindowWrites::Inline => {
+                if !self.state.inner.force_read().behavior.lags {
+                    self.state.raise_window(self.id);
+                }
+                self.state.focus_window(self.id);
+            }
+            FakeWindowWrites::Engine { queue, writes, .. } => {
+                self.state.focus_window(self.id);
+                if !self.state.inner.force_read().behavior.lags {
+                    lock(writes).raise(*queue, self.write_target());
+                }
+            }
+        }
+    }
+
+    fn raise_without_focus(&self) {
+        self.state.raise_without_focus(self.id);
+    }
+
+    fn pid(&self) -> Result<Pid> {
+        self.state
+            .inner
+            .force_read()
+            .windows
+            .get(&self.id)
+            .map(|w| w.pid)
+            .ok_or(Error::InvalidWindow)
+    }
+
+    fn set_padding(&mut self, padding: WindowPadding) {
+        if let Some(window) = self.state.inner.force_write().windows.get_mut(&self.id) {
+            match padding {
+                WindowPadding::Horizontal(padding) => window.padding_set.0 = Some(padding),
+                WindowPadding::Vertical(padding) => window.padding_set.1 = Some(padding),
+            }
+        }
+    }
+
+    fn horizontal_padding(&self) -> i32 {
+        self.state
+            .inner
+            .force_read()
+            .windows
+            .get(&self.id)
+            .map(|w| w.horizontal_padding)
+            .unwrap_or_default()
+    }
+
+    fn vertical_padding(&self) -> i32 {
+        self.state
+            .inner
+            .force_read()
+            .windows
+            .get(&self.id)
+            .map(|w| w.vertical_padding)
+            .unwrap_or_default()
+    }
+
+    fn margins(&self) -> Margins {
+        self.state
+            .inner
+            .force_read()
+            .windows
+            .get(&self.id)
+            .map(|w| {
+                w.fill.map_or_else(
+                    || Margins::padding(IVec2::new(w.horizontal_padding, w.vertical_padding)),
+                    Margins::filling,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    fn set_fill(&mut self, fill: Option<Margins>) {
+        match &self.writes {
+            FakeWindowWrites::Inline => {
+                if let Some(window) = self.state.inner.force_write().windows.get_mut(&self.id) {
+                    window.fill = fill;
+                }
+            }
+            FakeWindowWrites::Engine { writes, .. } => {
+                let shown = fill_margins(&self.state.inner, self.id).shown(lock(writes).frame());
+                if let Some(window) = self.state.inner.force_write().windows.get_mut(&self.id) {
+                    window.fill = fill;
+                }
+                lock(writes).track(fill_margins(&self.state.inner, self.id).tracked(shown));
+            }
+        }
+    }
+
+    fn fill(&self) -> Option<Margins> {
+        self.state
+            .inner
+            .force_read()
+            .windows
+            .get(&self.id)
+            .and_then(|w| w.fill)
+    }
+
+    fn border_radius(&self) -> Option<f64> {
+        self.state
+            .inner
+            .force_read()
+            .windows
+            .get(&self.id)
+            .and_then(|w| w.border_radius)
+    }
+
+    fn top_bar_height(&self) -> Result<Option<i32>> {
+        let mut inner = self.state.inner.force_write();
+        let window = inner
+            .windows
+            .get_mut(&self.id)
+            .ok_or_else(|| Error::NotFound(format!("window {} is gone", self.id)))?;
+        window.top_bar_reads += 1;
+        if window.quirks.top_bar_unreadable {
+            return Err(Error::Generic(format!("window {} is unreadable", self.id)));
+        }
+        Ok(window.top_bar_height)
+    }
+
+    fn control_at(&self, point: Origin) -> Result<bool> {
+        Ok(self
+            .state
+            .inner
+            .force_read()
+            .windows
+            .get(&self.id)
+            .is_some_and(|w| w.controls.iter().any(|control| control.contains(point))))
+    }
+}
+
+struct FakeApplication {
+    state: MockState,
+    pid: Pid,
+    name: String,
+}
+
+impl FakeApplication {
+    fn window_ids(&self) -> Vec<WinID> {
+        let inner = self.state.inner.force_read();
+        if inner.os.screen_locked {
+            return Vec::new();
+        }
+        inner
+            .windows
+            .values()
+            .filter(|w| w.pid == self.pid && !w.ax.unlisted)
+            .map(|w| w.id)
+            .chain(
+                inner
+                    .stale_window_ids
+                    .iter()
+                    .filter(|&(_, &owner)| owner == self.pid)
+                    .map(|(&id, _)| id),
+            )
+            .collect()
+    }
+}
+
+impl ApplicationApi for FakeApplication {
+    fn pid(&self) -> Pid {
+        self.pid
+    }
+
+    fn psn(&self) -> ProcessSerialNumber {
+        self.state
+            .inner
+            .force_read()
+            .apps
+            .get(&self.pid)
+            .map(|a| a.psn)
+            .unwrap()
+    }
+
+    fn connection(&self) -> Option<ConnID> {
+        self.state
+            .inner
+            .force_read()
+            .apps
+            .get(&self.pid)
+            .and_then(|a| a.connection)
+    }
+
+    fn focused_window_id(&self) -> Result<WinID> {
+        self.state.read_waits(self.pid);
+        self.state.focused_window_id_of(self.pid)
+    }
+
+    fn ask_focused_window_id(&self) -> Answer<Result<WinID>> {
+        let queued = self
+            .state
+            .inner
+            .force_read()
+            .apps
+            .get(&self.pid)
+            .is_some_and(|app| app.writes.queued);
+        if !queued {
+            return Answer::ready(self.state.focused_window_id_of(self.pid));
+        }
+        let asked = self.state.clone();
+        let pid = self.pid;
+        let answer = self.state.writers.ask(pid, move || {
+            asked.read_waits(pid);
+            asked.focused_window_id_of(pid)
+        });
+        self.state.writers.wait_briefly(pid, &answer);
+        answer
+    }
+
+    fn focused_window(&self, _config: &Config) -> Option<Window> {
+        let focused_id = {
+            let mut inner = self.state.inner.force_write();
+            *inner.focused_window_reads.entry(self.pid).or_default() += 1;
+            let focused_id = inner
+                .apps
+                .get(&self.pid)
+                .and_then(|a| a.focused_window_id)?;
+            inner
+                .windows
+                .get(&focused_id)
+                .is_some_and(|w| !w.ax.unanswered)
+                .then_some(focused_id)
+        }?;
+        Some(self.state.create_window(focused_id))
+    }
+
+    fn window_list(&self, _config: &Config) -> WindowList {
+        let busy = {
+            let mut inner = self.state.inner.force_write();
+            *inner.window_list_reads.entry(self.pid).or_default() += 1;
+            inner.apps.get(&self.pid).is_some_and(|a| a.ax.busy)
+        };
+        if busy {
+            return WindowList {
+                windows: Vec::new(),
+                complete: false,
+            };
+        }
+        let unanswered = |id| {
+            self.state
+                .inner
+                .force_read()
+                .windows
+                .get(&id)
+                .is_some_and(|w| w.ax.unanswered)
+        };
+        let rejected = |id| {
+            self.state
+                .inner
+                .force_read()
+                .windows
+                .get(&id)
+                .is_some_and(|w| w.ax.listed_as_dialog)
+        };
+        let ids: Vec<_> = self
+            .window_ids()
+            .into_iter()
+            .filter(|&id| !rejected(id))
+            .collect();
+        WindowList {
+            complete: !ids.iter().any(|&id| unanswered(id)),
+            windows: ids
+                .into_iter()
+                .filter(|&id| !unanswered(id))
+                .map(|id| self.state.create_window(id))
+                .collect(),
+        }
+    }
+
+    fn ax_window_ids(&self) -> Vec<WinID> {
+        let background = self.state.inner.force_read().background_tabs.clone();
+        self.window_ids()
+            .into_iter()
+            .filter(|id| !background.contains(id))
+            .collect()
+    }
+
+    fn observe(&mut self) -> Result<bool> {
+        let mut inner = self.state.inner.force_write();
+        *inner.observe_calls.entry(self.pid).or_default() += 1;
+        if inner
+            .apps
+            .get(&self.pid)
+            .is_some_and(|a| a.ax.observe_error)
+        {
+            return Err(Error::PermissionDenied("observer refused".to_string()));
+        }
+        Ok(!inner.apps.get(&self.pid).is_some_and(|a| a.ax.busy))
+    }
+
+    fn observe_window(&mut self, _window: &Window) -> Result<bool> {
+        Ok(true)
+    }
+
+    fn unobserve_window(&mut self, _window: &Window) {}
+
+    fn is_frontmost(&self) -> bool {
+        self.state
+            .inner
+            .force_read()
+            .apps
+            .get(&self.pid)
+            .is_some_and(|a| a.is_frontmost)
+    }
+
+    fn is_hidden(&self) -> bool {
+        self.state
+            .inner
+            .force_read()
+            .apps
+            .get(&self.pid)
+            .is_some_and(|a| a.is_hidden)
+    }
+
+    fn bundle_id(&self) -> Option<String> {
+        self.state
+            .inner
+            .force_read()
+            .apps
+            .get(&self.pid)
+            .map(|a| a.bundle_id.clone())
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+pub struct FakeWindowManager {
+    state: MockState,
+}
+
+impl WindowManagerApi for FakeWindowManager {
+    fn new_application(&self, process: &dyn ProcessApi) -> Result<Application> {
+        Ok(self.state.create_application(process.pid()))
+    }
+
+    fn probe_accessibility(&self, pid: Pid) -> Task<bool> {
+        let answers = !self
+            .state
+            .inner
+            .force_read()
+            .apps
+            .get(&pid)
+            .is_some_and(|a| a.ax.busy && !a.ax.answers_probes);
+        let task = bevy::tasks::AsyncComputeTaskPool::get().spawn(async move { answers });
+        while !task.is_finished() {
+            std::thread::yield_now();
+        }
+        task
+    }
+
+    fn present_displays(&self) -> Vec<(Display, Vec<WorkspaceId>)> {
+        let inner = self.state.inner.force_read();
+        inner
+            .displays
+            .values()
+            .map(|d| {
+                let identity = inner
+                    .display_identities
+                    .get(&d.id)
+                    .cloned()
+                    .unwrap_or_default();
+                (
+                    Display::new(d.id, d.bounds, TEST_MENUBAR_HEIGHT)
+                        .with_uuid(identity.uuid)
+                        .with_builtin(identity.is_builtin)
+                        .with_name(identity.name)
+                        .with_backing_scale(d.backing_scale),
+                    d.workspaces.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn active_display_id(&self) -> Result<u32> {
+        Ok(self.state.inner.force_read().active_display_id)
+    }
+
+    fn active_display_space(&self, id: CGDirectDisplayID) -> Result<WorkspaceId> {
+        self.state
+            .inner
+            .force_read()
+            .displays
+            .get(&id)
+            .and_then(|d| d.workspaces.first().copied())
+            .ok_or(Error::InvalidWindow)
+    }
+
+    fn is_fullscreen_space(&self, display_id: CGDirectDisplayID) -> bool {
+        let inner = self.state.inner.force_read();
+        inner
+            .displays
+            .get(&display_id)
+            .and_then(|display| display.workspaces.first())
+            .is_some_and(|workspace_id| inner.fullscreen_spaces.contains(workspace_id))
+    }
+
+    fn warp_mouse(&self, origin: Origin) {
+        self.state.inner.force_write().cursor_position = origin;
+    }
+
+    fn focus_desktop(&self, bounds: IRect) -> Result<()> {
+        let mut inner = self.state.inner.force_write();
+        inner.focused_desktop = Some(bounds);
+        let shown = inner
+            .displays
+            .values()
+            .find(|display| display.bounds.contains(bounds.center()))
+            .map(|display| display.id);
+        if !inner.behavior.ignores_desktop_focus
+            && let Some(id) = shown
+        {
+            inner.active_display_id = id;
+            inner.event_queue.push_back(Event::DisplayChanged);
+        }
+        Ok(())
+    }
+
+    fn find_existing_application_windows(
+        &self,
+        app: &mut Application,
+        spaces: &[WorkspaceId],
+        config: &Config,
+    ) -> Result<ExistingApplicationWindows> {
+        let listed = app.window_list(config);
+        let inner = self.state.inner.force_read();
+        let mut windows = listed
+            .windows
+            .into_iter()
+            .filter(|w| {
+                inner
+                    .windows
+                    .get(&w.id())
+                    .is_some_and(|data| spaces.contains(&data.workspace_id))
+            })
+            .collect::<Vec<_>>();
+        windows.sort_unstable_by_key(|w| w.id());
+        Ok(ExistingApplicationWindows {
+            windows,
+            offscreen: vec![],
+            complete: listed.complete,
+        })
+    }
+
+    fn find_window_at_point(&self, at_point: &CGPoint) -> Result<WinID> {
+        let point = origin_from(*at_point);
+        top_window_at(&self.state.inner.force_read(), point)
+            .ok_or(Error::NotFound(format!("no window found at point {point}")))
+    }
+
+    fn post_press(&self, press: &SlicePress, point: CGPoint) {
+        self.state
+            .inner
+            .force_write()
+            .posted_presses
+            .push((*press, point));
+    }
+
+    fn cancel_press(&self, press_id: u32) {
+        self.state
+            .inner
+            .force_write()
+            .cancelled_presses
+            .push(press_id);
+    }
+
+    fn windows_in_workspace(&self, workspace_id: WorkspaceId) -> Result<Vec<WinID>> {
+        let mut inner = self.state.inner.force_write();
+        *inner.membership_reads.entry(workspace_id).or_default() += 1;
+        if let Some(failures) = inner.membership_failures.get_mut(&workspace_id)
+            && *failures > 0
+        {
+            *failures -= 1;
+            return Err(Error::InvalidWindow);
+        }
+        let mut windows = inner
+            .windows
+            .values()
+            .filter_map(|w| {
+                (w.quirks.on_all_spaces || w.workspace_id == workspace_id).then_some(w.id)
+            })
+            .collect::<Vec<_>>();
+        windows.sort_unstable();
+        Ok(windows)
+    }
+
+    fn window_ordered_in(&self, window_id: WinID) -> Result<bool> {
+        let inner = self.state.inner.force_read();
+        Ok(inner.windows.contains_key(&window_id) && !inner.unordered_windows.contains(&window_id))
+    }
+
+    fn screen_locked(&self) -> bool {
+        self.state.inner.force_read().os.screen_locked
+    }
+
+    fn screen_locked_fresh(&self) -> bool {
+        self.state.inner.force_read().os.screen_locked
+    }
+
+    fn displays_unsettled(&self) -> bool {
+        let inner = self.state.inner.force_read();
+        inner.displays.is_empty() || inner.displays.values().any(|d| d.workspaces.is_empty())
+    }
+
+    fn accessibility_trusted(&self) -> bool {
+        self.state.inner.force_read().os.accessibility_trusted
+    }
+
+    fn dock_frame(&self) -> Option<DockFrame> {
+        self.state.inner.force_read().dock_frame
+    }
+
+    fn display_menubar_height(&self, id: CGDirectDisplayID) -> Option<i32> {
+        self.state
+            .inner
+            .force_read()
+            .display_menubar_heights
+            .get(&id)
+            .copied()
+    }
+
+    fn quit(&self) -> Result<()> {
+        panic!("FakeWindowManager::quit is not expected in tests")
+    }
+
+    fn setup_config_watcher(&self, _path: &Path) -> Result<Box<dyn Watcher>> {
+        panic!("FakeWindowManager::setup_config_watcher is not expected in tests")
+    }
+
+    fn cursor_position(&self) -> Option<CGPoint> {
+        Some(origin_to(self.state.inner.force_read().cursor_position))
+    }
+
+    fn left_button_down(&self) -> bool {
+        self.state.inner.force_read().os.left_button_down
+    }
+
+    fn dim_windows(&self, _windows: &[(WinID, f32)]) {}
+
+    fn floating_overlay_window_ids(&self) -> Vec<WinID> {
+        Vec::new()
+    }
+
+    fn windows_on_screen(&self) -> Option<Vec<WinID>> {
+        self.state.show_latest_raise();
+        let inner = self.state.inner.force_read();
+        let mut windows = inner
+            .windows
+            .iter()
+            .filter_map(|(id, window)| window.visible.then_some(id))
+            .copied()
+            .collect::<Vec<_>>();
+        windows.sort_by_key(|id| {
+            let raised = inner.raised.iter().position(|raised| raised == id);
+            std::cmp::Reverse((raised, std::cmp::Reverse(*id)))
+        });
+        Some(windows)
+    }
+
+    fn all_window_ids(&self) -> Vec<WinID> {
+        self.state
+            .inner
+            .force_read()
+            .windows
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    fn window_owner(&self, window_id: WinID) -> Option<Pid> {
+        let inner = self.state.inner.force_read();
+        inner
+            .windows
+            .get(&window_id)
+            .map(|w| w.pid)
+            .or_else(|| inner.stale_window_ids.get(&window_id).copied())
+    }
+
+    fn finish_window_sinks_except(&self, keep_open: &[Pid]) {
+        self.state.finish_sinks_except(keep_open);
+    }
+
+    fn wait_window_writes_landed(&self, timeout: Duration) -> bool {
+        if !self.state.wait_writes_landed(Duration::ZERO) {
+            self.state.engine_waits.fetch_add(1, Ordering::Relaxed);
+        }
+        self.state.wait_writes_landed(timeout)
+    }
+
+    fn flush_window_writes(&self, timeout: Duration) -> bool {
+        if !self.state.flush_writes(Duration::ZERO) {
+            self.state.engine_waits.fetch_add(1, Ordering::Relaxed);
+        }
+        self.state.flush_writes(timeout)
+    }
+
+    fn abort_window_writes(&self, timeout: Duration) -> bool {
+        if !timeout.is_zero() && !self.state.abort_writes(Duration::ZERO) {
+            self.state.engine_waits.fetch_add(1, Ordering::Relaxed);
+        }
+        self.state.abort_writes(timeout)
+    }
+}
+
+pub struct FakeProcess {
+    state: MockState,
+    pid: Pid,
+    name: String,
+    bundle_id: String,
+}
+
+impl FakeProcess {
+    fn is_regular(&self) -> bool {
+        self.state
+            .inner
+            .force_read()
+            .apps
+            .get(&self.pid)
+            .is_some_and(|a| a.regular)
+    }
+}
+
+impl ProcessApi for FakeProcess {
+    fn is_observable(&mut self) -> bool {
+        self.is_regular()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn pid(&self) -> Pid {
+        self.pid
+    }
+
+    fn psn(&self) -> ProcessSerialNumber {
+        self.state
+            .inner
+            .force_read()
+            .apps
+            .get(&self.pid)
+            .map(|a| a.psn)
+            .unwrap()
+    }
+
+    fn bundle_id(&self) -> Option<String> {
+        Some(self.bundle_id.clone())
+    }
+
+    fn ready(&mut self) -> bool {
+        self.is_regular()
+    }
+
+    fn force_manage(&mut self, _force: bool) {}
 }
 
 /// A stand-in AX element: one per window and element generation, equal only

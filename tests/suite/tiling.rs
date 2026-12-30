@@ -2182,17 +2182,6 @@ fn test_closing_unfocused_popup_preserves_editor_focus() {
         ]);
 }
 
-fn window_x(world: &mut World, id: i32) -> i32 {
-    let mut query = world.query::<&crate::manager::Window>();
-    query
-        .iter(world)
-        .find(|window| window.id() == id)
-        .unwrap_or_else(|| panic!("window {id} not found"))
-        .frame()
-        .min
-        .x
-}
-
 fn window_exists(world: &mut World, id: i32) -> bool {
     let mut query = world.query::<&crate::manager::Window>();
     query.iter(world).any(|window| window.id() == id)
@@ -3803,28 +3792,29 @@ fn test_closing_window_left_of_focus_keeps_focused_window_stationary() {
         .run(commands);
 }
 
+fn half_width_config(options: MainOptions) -> Config {
+    let mut half = WindowParams::new(".*", None);
+    half.width = Some(InitialWindowWidth::Ratio(0.5));
+    (options, vec![half]).into()
+}
+
 /// With `auto_center = true`, closing the column to the left of a centered
 /// focused window must not clamp the strip origin to `viewport.min.x` and pull
 /// the focused window off-center.
 #[test]
 fn test_closing_window_left_of_focus_preserves_auto_center() {
-    let mut half = WindowParams::new(".*", None);
-    half.width = Some(InitialWindowWidth::Ratio(0.5));
-    let options = MainOptions {
+    let config = half_width_config(MainOptions {
         auto_center: Some(crate::config::AutoCenter::Always),
         ..MainOptions::default()
-    };
-    let config: Config = (options, vec![half]).into();
+    });
     let centered_x = (TEST_DISPLAY_WIDTH - TEST_DISPLAY_WIDTH / 2) / 2;
 
     let commands = vec![
         Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        }, // 1: focus window 1 (centered)
+        window_command(Operation::Focus(Direction::Last)),
         Event::Command {
             command: Command::PrintState,
-        }, // 2: after closing window 0
+        },
     ];
 
     TestHarness::new()
@@ -3852,22 +3842,16 @@ fn test_closing_window_left_of_focus_preserves_auto_center() {
 /// the left viewport edge.
 #[test]
 fn test_closing_window_left_of_focus_preserves_manual_center() {
-    let mut half = WindowParams::new(".*", None);
-    half.width = Some(InitialWindowWidth::Ratio(0.5));
-    let config: Config = (MainOptions::default(), vec![half]).into();
+    let config = half_width_config(MainOptions::default());
     let centered_x = (TEST_DISPLAY_WIDTH - TEST_DISPLAY_WIDTH / 2) / 2;
 
     let commands = vec![
         Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        }, // 1: focus window 1
-        Event::Command {
-            command: Command::Window(Operation::Center),
-        }, // 2: manually center window 1
+        window_command(Operation::Focus(Direction::Last)),
+        window_command(Operation::Center),
         Event::Command {
             command: Command::PrintState,
-        }, // 3: after closing window 0
+        },
     ];
 
     TestHarness::new()
@@ -3894,24 +3878,16 @@ fn test_closing_window_left_of_focus_preserves_manual_center() {
 /// intact, so the strip origin must not shift rightward.
 #[test]
 fn test_closing_stack_member_left_of_focus_does_not_shift_strip() {
-    let mut half = WindowParams::new(".*", None);
-    half.width = Some(InitialWindowWidth::Ratio(0.5));
-    let config: Config = (MainOptions::default(), vec![half]).into();
+    let config = half_width_config(MainOptions::default());
 
     let commands = vec![
         Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Nth(2))),
-        }, // 1: focus window 2
-        Event::Command {
-            command: Command::Window(Operation::Stack(Side::West)),
-        }, // 2: stack window 2 onto window 1 -> [0, Stack(1, 2), 3]
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        }, // 3: focus window 3 -> Stack(1, 2) at 0..512, 3 at 512..1024, 0 off-screen left
+        window_command(Operation::Focus(Direction::Nth(2))),
+        window_command(Operation::Stack(Side::West)),
+        window_command(Operation::Focus(Direction::Last)),
         Event::Command {
             command: Command::PrintState,
-        }, // 4: after closing window 2 (stack still survives with window 1)
+        },
     ];
 
     TestHarness::new()
@@ -3946,24 +3922,20 @@ fn test_closing_stack_member_left_of_focus_does_not_shift_strip() {
 fn test_float_and_minimize_left_of_focus_keep_focused_stationary() {
     use crate::types::windowset::LayoutOp;
 
-    let mut half = WindowParams::new(".*", None);
-    half.width = Some(InitialWindowWidth::Ratio(0.5));
-    let config: Config = (MainOptions::default(), vec![half]).into();
+    let config = half_width_config(MainOptions::default());
 
     let commands = vec![
         Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        }, // 1: focus window 3 (2 at 0..512, 3 at 512..1024, 0..=1 off-screen left)
+        window_command(Operation::Focus(Direction::Last)),
         Event::Command {
             command: Command::Layout(vec![LayoutOp::SetFloating {
                 window: 2,
                 floating: true,
             }]),
-        }, // 2: float unfocused window 2
+        },
         Event::Command {
             command: Command::PrintState,
-        }, // 3: after minimizing unfocused window 1
+        },
     ];
 
     TestHarness::new()
@@ -4002,21 +3974,17 @@ fn test_float_and_minimize_left_of_focus_keep_focused_stationary() {
 fn test_closing_window_while_scrolled_away_does_not_yank_viewport_to_focused() {
     use crate::ecs::Position;
 
-    let mut half = WindowParams::new(".*", None);
-    half.width = Some(InitialWindowWidth::Ratio(0.5));
-    let config: Config = (MainOptions::default(), vec![half]).into();
+    let config = half_width_config(MainOptions::default());
 
     let commands = vec![
         Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        }, // 1: focus window 3
+        window_command(Operation::Focus(Direction::Last)),
         Event::Command {
             command: Command::PrintState,
-        }, // 2: settle after scrolling strip back to x=0
+        },
         Event::Command {
             command: Command::PrintState,
-        }, // 3: after closing window 1 while scrolled at x=0
+        },
     ];
 
     TestHarness::new()
@@ -4057,9 +4025,7 @@ fn test_closing_window_left_of_focus_clamps_to_secondary_display_origin() {
     const EXT_MIN_X: i32 = 1024;
     const EXT_WIDTH: i32 = 1024;
 
-    let mut half = WindowParams::new(".*", None);
-    half.width = Some(InitialWindowWidth::Ratio(0.5));
-    let config: Config = (MainOptions::default(), vec![half]).into();
+    let config = half_width_config(MainOptions::default());
 
     let commands = vec![
         Event::MenuOpened { window_id: 0 },
@@ -4793,20 +4759,53 @@ floating = false
     assert_eq!(total_columns, 5);
 }
 
+fn padded_3px_config(animation_speed: Option<f64>, rules: Vec<WindowParams>) -> Config {
+    (
+        MainOptions {
+            padding_left: Some(3),
+            padding_right: Some(3),
+            animation_speed,
+            ..MainOptions::default()
+        },
+        rules,
+    )
+        .into()
+}
+
+fn wide_and_narrow_displays_harness(rules: Vec<WindowParams>) -> TestHarness {
+    const WIDE_WIDTH: i32 = 2048;
+    const NARROW_WIDTH: i32 = 1920;
+    const NARROW_DISPLAY_ID: u32 = 2;
+    const NARROW_SPACE_ID: u64 = 200;
+
+    let mut harness = TestHarness::new()
+        .with_config(padded_3px_config(None, rules))
+        .with_display(
+            TEST_DISPLAY_ID,
+            IRect::new(0, 0, WIDE_WIDTH, 1286),
+            vec![TEST_WORKSPACE_ID],
+        )
+        .with_display(
+            NARROW_DISPLAY_ID,
+            IRect::new(-NARROW_WIDTH, 0, 0, 1050),
+            vec![NARROW_SPACE_ID],
+        )
+        .with_windows(1)
+        .with_focused_window(0);
+    harness.advance(Duration::from_secs(2));
+    harness
+}
+
 /// A window already wider than its display's tiling area when the engine starts
 /// (for example a 2042-pt window from a 2048-pt display landing on a 1920-pt
 /// display with 3-pt padding) must clamp to the display's tiling width.
 #[test]
 fn a_window_wider_than_its_display_at_startup_fits_the_tiling_area() {
-    let options = MainOptions {
-        padding_left: Some(3),
-        padding_right: Some(3),
-        ..MainOptions::default()
-    };
-    let config: Config = (options, vec![]).into();
-    let mut harness = TestHarness::new().with_config(config).with_window(0, |w| {
-        w.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, TEST_DISPLAY_WIDTH + 128, 700);
-    });
+    let mut harness = TestHarness::new()
+        .with_config(padded_3px_config(None, vec![]))
+        .with_window(0, |w| {
+            w.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, TEST_DISPLAY_WIDTH + 128, 700);
+        });
     harness.advance(Duration::from_secs(2));
 
     let expected_width = TEST_DISPLAY_WIDTH - 6;
@@ -4821,14 +4820,8 @@ fn a_window_wider_than_its_display_at_startup_fits_the_tiling_area() {
 /// native resize must be clamped back to the display's tiling width.
 #[test]
 fn an_app_widening_a_tiled_window_past_the_display_is_clamped_back() {
-    let options = MainOptions {
-        padding_left: Some(3),
-        padding_right: Some(3),
-        ..MainOptions::default()
-    };
-    let config: Config = (options, vec![]).into();
     let mut harness = TestHarness::new()
-        .with_config(config)
+        .with_config(padded_3px_config(None, vec![]))
         .with_windows(1)
         .with_focused_window(0);
     harness.advance(Duration::from_secs(2));
@@ -4853,19 +4846,15 @@ fn an_app_widening_a_tiled_window_past_the_display_is_clamped_back() {
 #[test]
 fn a_window_refusing_to_shrink_below_viewport_width_settles_without_looping() {
     let min_width = TEST_DISPLAY_WIDTH + 100;
-    let options = MainOptions {
-        padding_left: Some(3),
-        padding_right: Some(3),
-        ..MainOptions::default()
-    };
-    let config: Config = (options, vec![]).into();
-    let mut harness = TestHarness::new().with_config(config).with_window(0, |w| {
-        w.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, min_width, 700);
-        w.minimum_size = Some(crate::manager::Size::new(min_width, 300));
-    });
+    let mut harness = TestHarness::new()
+        .with_config(padded_3px_config(None, vec![]))
+        .with_window(0, |w| {
+            w.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, min_width, 700);
+            w.minimum_size = Some(crate::manager::Size::new(min_width, 300));
+        });
     harness.advance(Duration::from_secs(3));
 
-    let entity = find_window_entity(0, harness.world());
+    let entity = harness.window_entity(0);
     assert_eq!(
         harness.mock_state.ax_frame(0).width(),
         min_width,
@@ -4895,31 +4884,9 @@ fn a_window_refusing_to_shrink_below_viewport_width_settles_without_looping() {
 fn a_new_window_opening_on_an_inactive_narrower_display_fits_that_display() {
     const WIDE_WIDTH: i32 = 2048;
     const NARROW_WIDTH: i32 = 1920;
-    const NARROW_DISPLAY_ID: u32 = 2;
     const NARROW_SPACE_ID: u64 = 200;
 
-    let options = MainOptions {
-        padding_left: Some(3),
-        padding_right: Some(3),
-        ..MainOptions::default()
-    };
-    let config: Config = (options, vec![]).into();
-    let mut harness = TestHarness::new()
-        .with_config(config)
-        .with_display(
-            TEST_DISPLAY_ID,
-            IRect::new(0, 0, WIDE_WIDTH, 1286),
-            vec![TEST_WORKSPACE_ID],
-        )
-        .with_display(
-            NARROW_DISPLAY_ID,
-            IRect::new(-NARROW_WIDTH, 0, 0, 1050),
-            vec![NARROW_SPACE_ID],
-        )
-        .with_windows(1)
-        .with_focused_window(0);
-    harness.advance(Duration::from_secs(2));
-
+    let mut harness = wide_and_narrow_displays_harness(vec![]);
     let opened = IRect::new(
         -NARROW_WIDTH,
         TEST_MENUBAR_HEIGHT,
@@ -4946,23 +4913,14 @@ fn a_new_window_opening_on_an_inactive_narrower_display_fits_that_display() {
 /// exemption and clamps the column back to the display's tiling width.
 #[test]
 fn an_app_widening_after_explicit_oversized_width_is_clamped_back() {
-    let options = MainOptions {
-        padding_left: Some(3),
-        padding_right: Some(3),
-        animation_speed: Some(10000.0),
-        ..MainOptions::default()
-    };
-    let config: Config = (options, vec![]).into();
     let tiling_width = TEST_DISPLAY_WIDTH - 6;
     let mut harness = TestHarness::new()
-        .with_config(config)
+        .with_config(padded_3px_config(Some(10000.0), vec![]))
         .with_windows(1)
         .with_focused_window(0);
     harness.run(vec![
         Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::SetWidth(1.25)),
-        },
+        window_command(Operation::SetWidth(1.25)),
     ]);
     harness.advance(Duration::from_secs(2));
     let settled = harness.mock_state.ax_frame(0);
@@ -4996,34 +4954,12 @@ fn an_app_widening_after_explicit_oversized_width_is_clamped_back() {
 /// the active display's.
 #[test]
 fn a_width_rule_on_an_inactive_narrower_display_uses_that_displays_width() {
-    const WIDE_WIDTH: i32 = 2048;
     const NARROW_WIDTH: i32 = 1920;
-    const NARROW_DISPLAY_ID: u32 = 2;
     const NARROW_SPACE_ID: u64 = 200;
 
-    let options = MainOptions {
-        padding_left: Some(3),
-        padding_right: Some(3),
-        ..MainOptions::default()
-    };
     let mut rule = WindowParams::new("^Window 1$", None);
     rule.width = Some(InitialWindowWidth::Ratio(0.5));
-    let config: Config = (options, vec![rule]).into();
-    let mut harness = TestHarness::new()
-        .with_config(config)
-        .with_display(
-            TEST_DISPLAY_ID,
-            IRect::new(0, 0, WIDE_WIDTH, 1286),
-            vec![TEST_WORKSPACE_ID],
-        )
-        .with_display(
-            NARROW_DISPLAY_ID,
-            IRect::new(-NARROW_WIDTH, 0, 0, 1050),
-            vec![NARROW_SPACE_ID],
-        )
-        .with_windows(1)
-        .with_focused_window(0);
-    harness.advance(Duration::from_secs(2));
+    let mut harness = wide_and_narrow_displays_harness(vec![rule]);
 
     let opened = IRect::new(-NARROW_WIDTH, TEST_MENUBAR_HEIGHT, -NARROW_WIDTH + 600, 700);
     let window = harness
@@ -5044,16 +4980,9 @@ fn a_width_rule_on_an_inactive_narrower_display_uses_that_displays_width() {
 /// viewport.
 #[test]
 fn dragging_the_left_edge_past_the_viewport_keeps_the_right_edge_anchored() {
-    let options = MainOptions {
-        padding_left: Some(3),
-        padding_right: Some(3),
-        animation_speed: Some(10000.0),
-        ..MainOptions::default()
-    };
-    let config: Config = (options, vec![]).into();
     let tiling_width = TEST_DISPLAY_WIDTH - 6;
     let mut harness = TestHarness::new()
-        .with_config(config)
+        .with_config(padded_3px_config(Some(10000.0), vec![]))
         .with_window(0, |w| {
             w.frame = IRect::new(3, TEST_MENUBAR_HEIGHT, 3 + tiling_width, 700);
         })
@@ -5082,15 +5011,9 @@ fn dragging_the_left_edge_past_the_viewport_keeps_the_right_edge_anchored() {
     // Lower row in a stack widened past the viewport from its left edge must
     // also keep its right edge anchored when layout restores it to the top
     // row's narrower column width (Sol R2 S3).
-    let options = MainOptions {
-        padding_left: Some(3),
-        padding_right: Some(3),
-        animation_speed: Some(10000.0),
-        ..MainOptions::default()
-    };
     let stack_width = 600;
     let mut stack_harness = TestHarness::new()
-        .with_config((options, vec![]).into())
+        .with_config(padded_3px_config(Some(10000.0), vec![]))
         .with_window(0, |w| {
             w.frame = IRect::new(3, TEST_MENUBAR_HEIGHT, 3 + stack_width, 700);
         })

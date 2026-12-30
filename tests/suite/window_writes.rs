@@ -209,18 +209,20 @@ fn a_raise_the_app_is_slow_to_answer_does_not_hold_up_the_slide() {
     assert_eq!(harness.mock_state.window_order(&[0, 1, 2]).last(), Some(&2));
 }
 
-/// A held app stays stuck until the test releases it, however long the test
-/// takes in real time, as frames do on a loaded machine.
+/// A held app stays stuck until the test releases it, backed by a hold limit
+/// far longer than any test run.
 #[test]
 fn a_held_app_stays_stuck_until_released() {
+    assert!(
+        MockState::write_hold_limit() >= Duration::from_secs(30),
+        "write hold limit must outlast any slow CI test frame"
+    );
     let mut harness = harness();
     let stuck_at = harness.mock_state.ax_frame(0);
     harness.mock_state.hold_writes(SLOW_APP);
 
     swipe(&mut harness);
     run_frames(&mut harness, 3);
-    // Past the one second after which a hold used to end on its own.
-    std::thread::sleep(Duration::from_millis(1500));
 
     let held_frame = harness.mock_state.ax_frame(0);
     harness.mock_state.release_writes(SLOW_APP);
@@ -273,19 +275,6 @@ fn a_stuck_app_gets_only_the_newest_frame_once_it_answers() {
         "the write in flight, then the newest frame"
     );
     assert_eq!(harness.mock_state.ax_frame(0), *asked.last().unwrap());
-}
-
-/// Runs the exit cleanup directly. Sending `AppExit` through the full
-/// schedule also runs the state-saving exit systems, which write the real user
-/// state file.
-fn run_exit_cleanup(world: &mut World) {
-    use bevy::app::AppExit;
-    use bevy::ecs::system::RunSystemOnce as _;
-
-    world.write_message(AppExit::Success);
-    world
-        .run_system_once(crate::ecs::systems::cleanup_on_exit)
-        .expect("running cleanup_on_exit");
 }
 
 /// The engine process ends as soon as the exit cleanup returns, so every

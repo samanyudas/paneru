@@ -17,7 +17,6 @@ use std::time::Duration;
 use bevy::math::{IRect, IVec2};
 use bevy::prelude::{ChildOf, Entity, Has, Or, With};
 
-use super::property_invariants::{SplitMix64, shrink_sequence};
 use super::*;
 use crate::commands::{Direction, MoveFocus, Operation, ResizeDirection, Side};
 use crate::config::{Config, MainOptions};
@@ -27,8 +26,8 @@ use crate::ecs::conflict::{
 };
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{
-    DockPosition, FocusedMarker, Position, RepositionMarker, Scrolling, SelectedVirtualMarker,
-    SpawnWindowTrigger, Unmanaged,
+    DockPosition, Position, RepositionMarker, Scrolling, SelectedVirtualMarker, SpawnWindowTrigger,
+    Unmanaged,
 };
 use crate::events::Event;
 use crate::manager::{Display, DockFrame, Size, Window};
@@ -1207,38 +1206,7 @@ impl Mac {
     /// What must hold whenever the engine has had time to settle, even while
     /// an app is not answering.
     fn check_structure(&mut self) -> Result<(), String> {
-        let world = self.harness.world();
-        let windows: HashMap<Entity, (WinID, bool)> = world
-            .query::<(Entity, &Window, Has<Unmanaged>)>()
-            .iter(world)
-            .map(|(entity, window, unmanaged)| (entity, (window.id(), unmanaged)))
-            .collect();
-        let focused = world
-            .query_filtered::<Entity, With<FocusedMarker>>()
-            .iter(world)
-            .count();
-        if focused > 1 {
-            return Err(format!("{focused} windows have focus"));
-        }
-        let mut seen = HashSet::new();
-        for strip in world.query::<&LayoutStrip>().iter(world) {
-            for column in strip.columns() {
-                if column.window_iter().next().is_none() {
-                    return Err(format!("Space {} has an empty column", strip.id()));
-                }
-            }
-            for entity in strip.all_windows() {
-                let Some((id, unmanaged)) = windows.get(&entity) else {
-                    return Err(format!("Space {} holds a closed window", strip.id()));
-                };
-                if *unmanaged {
-                    return Err(format!("window {id} is unmanaged but still tiled"));
-                }
-                if !seen.insert(entity) {
-                    return Err(format!("window {id} is tiled twice"));
-                }
-            }
-        }
+        check_world_strip_structure(self.harness.world())?;
         for &id in &self.windows {
             if self.full_screen(id)
                 && let Some((_, bounds)) = self.display_of(id)

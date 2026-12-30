@@ -2585,26 +2585,13 @@ fn assert_constrained_heights_seed(
 #[test]
 fn prop_constrained_stack_height_invariants() {
     let multiplier = prop_multiplier();
-    let mut state: u64 = 0x4249_4E50_4143 ^ prop_seed();
-    let next_u64 = |state: &mut u64| {
-        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = *state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    };
-    let range_i32 = |state: &mut u64, lo: i32, hi: i32| {
-        let span = u64::try_from(i64::from(hi) - i64::from(lo) + 1).unwrap();
-        lo + i32::try_from(next_u64(state) % span).unwrap()
-    };
+    let mut rng = crate::test_support::SplitMix64::new(0x4249_4E50_4143 ^ prop_seed());
 
     for seed in 0..(200 * multiplier) {
-        let count = usize::try_from(1 + (next_u64(&mut state) % 7)).unwrap();
-        let total_height = range_i32(&mut state, 150, 2200);
-        let raw_heights: Vec<i32> = (0..count)
-            .map(|_| range_i32(&mut state, -20, 1400))
-            .collect();
-        let min_height = range_i32(&mut state, 0, 300);
+        let count = usize::try_from(1 + (rng.next_u64() % 7)).unwrap();
+        let total_height = rng.range_i32(150, 2200);
+        let raw_heights: Vec<i32> = (0..count).map(|_| rng.range_i32(-20, 1400)).collect();
+        let min_height = rng.range_i32(0, 300);
 
         if let Some(packed) = binpack_heights(&raw_heights, min_height, total_height) {
             assert_eq!(packed.len(), count, "seed={seed}: packed length mismatch");
@@ -2622,19 +2609,19 @@ fn prop_constrained_stack_height_invariants() {
         }
 
         let maximums: Vec<Option<i32>> = (0..count)
-            .map(|_| ((next_u64(&mut state) % 3) == 0).then(|| range_i32(&mut state, 40, 900)))
+            .map(|_| {
+                rng.next_u64()
+                    .is_multiple_of(3)
+                    .then(|| rng.range_i32(40, 900))
+            })
             .collect();
         let effective_mins: Vec<i32> = (0..count)
             .map(|i| {
-                let raw = if (next_u64(&mut state) % 2) == 0 {
-                    range_i32(&mut state, 0, 600)
-                } else {
-                    0
-                };
+                let raw = if rng.bool() { rng.range_i32(0, 600) } else { 0 };
                 maximums[i].map_or(raw, |m| raw.min(m))
             })
             .collect();
-        let top_bars: Vec<i32> = (0..count).map(|_| range_i32(&mut state, 24, 96)).collect();
+        let top_bars: Vec<i32> = (0..count).map(|_| rng.range_i32(24, 96)).collect();
         assert_constrained_heights_seed(seed, total_height, &effective_mins, &maximums, &top_bars);
     }
 }

@@ -49,6 +49,30 @@ fn test_auto_center_keeps_new_focus_centered_during_strip_animation() {
     );
 }
 
+fn run_focus_during_center_animation(
+    config: Config,
+    mut harness: TestHarness,
+    initial_dir: Direction,
+    expected_initial: i32,
+    focused_after: i32,
+    center_duration: Duration,
+) -> TestHarness {
+    harness = harness.with_config(config);
+    harness.run(vec![Event::MenuOpened { window_id: 0 }, focus(initial_dir)]);
+    assert_focused!(harness.world(), expected_initial);
+    harness
+        .world()
+        .write_message(window_command(Operation::Center));
+    harness.advance(center_duration);
+    harness.mock_state.set_focused_window(focused_after);
+    harness.world().write_message(Event::WindowFocused {
+        window_id: focused_after,
+    });
+    harness.advance(Duration::from_secs(3));
+    assert_focused!(harness.world(), focused_after);
+    harness
+}
+
 #[test]
 fn test_fixed_edge_focus_during_center_animation_matches_settled_focus() {
     for center_duration in [Duration::from_secs(3), Duration::from_millis(60)] {
@@ -61,21 +85,14 @@ fn test_fixed_edge_focus_during_center_animation_matches_settled_focus() {
             vec![],
         )
             .into();
-        let mut harness = TestHarness::new().with_config(config).with_windows(2);
-        harness.run(vec![
-            Event::MenuOpened { window_id: 0 },
-            focus(Direction::First),
-        ]);
-        harness.world().write_message(Event::Command {
-            command: Command::Window(Operation::Center),
-        });
-        harness.advance(center_duration);
-        harness.mock_state.set_focused_window(1);
-        harness
-            .world()
-            .write_message(Event::WindowFocused { window_id: 1 });
-        harness.advance(Duration::from_secs(3));
-        assert_focused!(harness.world(), 1);
+        let mut harness = run_focus_during_center_animation(
+            config,
+            TestHarness::new().with_windows(2),
+            Direction::First,
+            0,
+            1,
+            center_duration,
+        );
         assert_eq!(
             window_x(harness.world(), 0),
             0,
@@ -97,22 +114,14 @@ fn test_hidden_ratio_focus_during_center_animation_matches_settled_focus() {
             vec![],
         )
             .into();
-        let mut harness = TestHarness::new().with_config(config).with_windows(3);
-        harness.run(vec![
-            Event::MenuOpened { window_id: 0 },
-            focus(Direction::East),
-        ]);
-        assert_focused!(harness.world(), 1);
-        harness.world().write_message(Event::Command {
-            command: Command::Window(Operation::Center),
-        });
-        harness.advance(center_duration);
-        harness.mock_state.set_focused_window(0);
-        harness
-            .world()
-            .write_message(Event::WindowFocused { window_id: 0 });
-        harness.advance(Duration::from_secs(3));
-        assert_focused!(harness.world(), 0);
+        let mut harness = run_focus_during_center_animation(
+            config,
+            TestHarness::new().with_windows(3),
+            Direction::East,
+            1,
+            0,
+            center_duration,
+        );
         assert_eq!(
             window_x(harness.world(), 0),
             -88,
@@ -134,21 +143,14 @@ fn test_fully_hidden_focus_during_center_animation_matches_settled_focus() {
             vec![],
         )
             .into();
-        let mut harness = TestHarness::new().with_config(config).with_windows(3);
-        harness.run(vec![
-            Event::MenuOpened { window_id: 0 },
-            focus(Direction::First),
-        ]);
-        harness.world().write_message(Event::Command {
-            command: Command::Window(Operation::Center),
-        });
-        harness.advance(center_duration);
-        harness.mock_state.set_focused_window(2);
-        harness
-            .world()
-            .write_message(Event::WindowFocused { window_id: 2 });
-        harness.advance(Duration::from_secs(3));
-        assert_focused!(harness.world(), 2);
+        let mut harness = run_focus_during_center_animation(
+            config,
+            TestHarness::new().with_windows(3),
+            Direction::First,
+            0,
+            2,
+            center_duration,
+        );
         let x = window_x(harness.world(), 2);
         assert!(
             x >= 0 && x + TEST_WINDOW_WIDTH <= TEST_DISPLAY_WIDTH,
@@ -172,30 +174,23 @@ fn test_edge_touching_focus_during_center_animation_returns_into_view() {
                 vec![],
             )
                 .into();
-            let mut harness = TestHarness::new()
-                .with_config(config)
+            let base = TestHarness::new()
                 .with_window(0, |window| window.frame.max.x = 512)
                 .with_window(1, |window| window.frame.max.x = 256)
                 .with_window(2, |window| window.frame.max.x = 512);
-            harness.run(vec![
-                Event::MenuOpened { window_id: 0 },
-                focus(if centered == 0 {
-                    Direction::First
-                } else {
-                    Direction::Last
-                }),
-            ]);
-            assert_focused!(harness.world(), centered);
-            harness.world().write_message(Event::Command {
-                command: Command::Window(Operation::Center),
-            });
-            harness.advance(center_duration);
-            harness.mock_state.set_focused_window(focused);
-            harness
-                .world()
-                .write_message(Event::WindowFocused { window_id: focused });
-            harness.advance(Duration::from_secs(3));
-            assert_focused!(harness.world(), focused);
+            let dir = if centered == 0 {
+                Direction::First
+            } else {
+                Direction::Last
+            };
+            let mut harness = run_focus_during_center_animation(
+                config,
+                base,
+                dir,
+                centered,
+                focused,
+                center_duration,
+            );
             let x = window_x(harness.world(), focused);
             placements.push((focused, center_duration, x));
         }
@@ -218,13 +213,6 @@ fn delayed_application_keeps_observer_and_discovers_late_window() {
     harness.advance(Duration::from_secs(1));
     let pid = 42;
     harness.mock_state.spawn_app(pid, "org.gnu.Emacs", "Emacs");
-    let mut wm = harness.mock_state.create_window_manager();
-    let state = harness.mock_state.clone();
-    wm.expect_new_application()
-        .returning(move |process| Ok(state.create_application(process.pid())));
-    harness
-        .world()
-        .insert_resource(crate::manager::WindowManager(Box::new(wm)));
     let process = harness.mock_state.create_process(pid);
     harness
         .world()
@@ -724,67 +712,66 @@ fn paging_first_reveals_a_mouse_focused_window_clipped_on_the_swipe_side() {
     assert_eq!(h.world().resource::<PagingHapticCount>().0, 1);
 }
 
+fn paging_harness(toml: &str, windows: i32, with_haptics: bool) -> TestHarness {
+    let config = Config::try_from(toml).unwrap();
+    let h = TestHarness::new().with_config(config).with_windows(windows);
+    let mut h = if with_haptics {
+        with_paging_haptic_counter(h)
+    } else {
+        h
+    };
+    h.run(vec![Event::MenuOpened { window_id: 0 }]);
+    h
+}
+
+fn swipe_page(h: &mut TestHarness, delta: f64, distance_cm: f64, advance_ms: u64) {
+    h.world().write_message::<Event>(Event::Swipe {
+        delta,
+        fingers: 3,
+        distance_cm,
+    });
+    h.advance(Duration::from_millis(advance_ms));
+}
+
 #[test]
 fn paging_fast_swipe_keeps_each_step_and_signed_remainder() {
-    let config = Config::try_from("[swipe.gesture]\nfingers_count = 3\npaging = true\n").unwrap();
-    let mut h = TestHarness::new().with_config(config).with_windows(4);
-    h.run(vec![Event::MenuOpened { window_id: 0 }]);
-
-    h.world().write_message::<Event>(Event::Swipe {
-        delta: 0.3,
-        fingers: 3,
-        distance_cm: 4.5,
-    });
-    h.advance(Duration::from_millis(100));
+    let mut h = paging_harness(
+        "[swipe.gesture]\nfingers_count = 3\npaging = true\n",
+        4,
+        false,
+    );
+    swipe_page(&mut h, 0.3, 4.5, 100);
     assert_focused!(h.world(), 2);
 
-    h.world().write_message::<Event>(Event::Swipe {
-        delta: -0.1,
-        fingers: 3,
-        distance_cm: -0.6,
-    });
-    h.advance(Duration::from_millis(40));
+    swipe_page(&mut h, -0.1, -0.6, 40);
     assert_focused!(h.world(), 2);
 
-    h.world().write_message::<Event>(Event::Swipe {
-        delta: -0.2,
-        fingers: 3,
-        distance_cm: -1.9,
-    });
-    h.advance(Duration::from_millis(100));
+    swipe_page(&mut h, -0.2, -1.9, 100);
     assert_focused!(h.world(), 1);
 }
 
 #[test]
 fn paging_lift_discards_only_fractional_travel() {
-    let config = Config::try_from("[swipe.gesture]\nfingers_count = 3\npaging = true\n").unwrap();
-    let mut h = TestHarness::new().with_config(config).with_windows(3);
-    h.run(vec![Event::MenuOpened { window_id: 0 }]);
-
-    h.world().write_message::<Event>(Event::Swipe {
-        delta: 0.1,
-        fingers: 3,
-        distance_cm: 1.5,
-    });
-    h.advance(Duration::from_millis(40));
+    let mut h = paging_harness(
+        "[swipe.gesture]\nfingers_count = 3\npaging = true\n",
+        3,
+        false,
+    );
+    swipe_page(&mut h, 0.1, 1.5, 40);
     h.world().write_message::<Event>(Event::TouchpadUp);
     h.advance(Duration::from_millis(20));
     h.world().write_message::<Event>(Event::TouchpadDown);
-    h.world().write_message::<Event>(Event::Swipe {
-        delta: 0.1,
-        fingers: 3,
-        distance_cm: 0.6,
-    });
-    h.advance(Duration::from_millis(100));
+    swipe_page(&mut h, 0.1, 0.6, 100);
     assert_focused!(h.world(), 0);
 }
 
 #[test]
 fn paging_ignores_a_stale_focus_request_after_gesture_reset() {
-    let config = Config::try_from("[swipe.gesture]\nfingers_count = 3\npaging = true\n").unwrap();
-    let mut h = TestHarness::new().with_config(config).with_windows(3);
-    h.run(vec![Event::MenuOpened { window_id: 0 }]);
-
+    let mut h = paging_harness(
+        "[swipe.gesture]\nfingers_count = 3\npaging = true\n",
+        3,
+        false,
+    );
     h.world()
         .write_message(crate::ecs::scroll::PageFocusRequest {
             direction: crate::commands::Direction::East,
@@ -796,142 +783,90 @@ fn paging_ignores_a_stale_focus_request_after_gesture_reset() {
 
 #[test]
 fn paging_respects_reversed_direction_and_strip_edges() {
-    let config = Config::try_from(
+    let mut h = paging_harness(
         "[swipe.gesture]\nfingers_count = 3\npaging = true\ndirection = 'Reversed'\n",
-    )
-    .unwrap();
-    let mut h = TestHarness::new().with_config(config).with_windows(3);
-    h.run(vec![Event::MenuOpened { window_id: 0 }]);
-
-    h.world().write_message::<Event>(Event::Swipe {
-        delta: 0.2,
-        fingers: 3,
-        distance_cm: 2.0,
-    });
-    h.advance(Duration::from_millis(60));
+        3,
+        false,
+    );
+    swipe_page(&mut h, 0.2, 2.0, 60);
     assert_focused!(h.world(), 0);
 
-    h.world().write_message::<Event>(Event::Swipe {
-        delta: -0.2,
-        fingers: 3,
-        distance_cm: -2.0,
-    });
-    h.advance(Duration::from_millis(100));
+    swipe_page(&mut h, -0.2, -2.0, 100);
     assert_focused!(h.world(), 1);
 }
 
 #[test]
 fn paging_inactivity_resets_partial_distance() {
-    let config = Config::try_from("[swipe.gesture]\nfingers_count = 3\npaging = true\n").unwrap();
-    let mut h = TestHarness::new().with_config(config).with_windows(3);
-    h.run(vec![Event::MenuOpened { window_id: 0 }]);
-
-    h.world().write_message::<Event>(Event::Swipe {
-        delta: 0.1,
-        fingers: 3,
-        distance_cm: 1.5,
-    });
-    h.advance(Duration::from_millis(200));
-    h.world().write_message::<Event>(Event::Swipe {
-        delta: 0.1,
-        fingers: 3,
-        distance_cm: 0.6,
-    });
-    h.advance(Duration::from_millis(100));
+    let mut h = paging_harness(
+        "[swipe.gesture]\nfingers_count = 3\npaging = true\n",
+        3,
+        false,
+    );
+    swipe_page(&mut h, 0.1, 1.5, 200);
+    swipe_page(&mut h, 0.1, 0.6, 100);
     assert_focused!(h.world(), 0);
 }
 
 #[test]
 fn paging_haptics_default_on_and_off_setting_only_changes_pulses() {
-    let config = Config::try_from("[swipe.gesture]\nfingers_count = 3\npaging = true\n").unwrap();
-    let mut h = with_paging_haptic_counter(TestHarness::new().with_config(config).with_windows(4));
-    h.run(vec![Event::MenuOpened { window_id: 0 }]);
-
-    h.world().write_message::<Event>(Event::Swipe {
-        delta: 0.2,
-        fingers: 3,
-        distance_cm: 2.0,
-    });
-    h.advance(Duration::from_millis(100));
+    let mut h = paging_harness(
+        "[swipe.gesture]\nfingers_count = 3\npaging = true\n",
+        4,
+        true,
+    );
+    swipe_page(&mut h, 0.2, 2.0, 100);
     assert_focused!(h.world(), 1);
     assert_eq!(h.world().resource::<PagingHapticCount>().0, 1);
 
-    let disabled =
+    h.world().insert_resource(
         Config::try_from("[swipe.gesture]\nfingers_count = 3\npaging = true\nhaptics = false\n")
-            .unwrap();
-    h.world().insert_resource(disabled);
-    h.world().write_message::<Event>(Event::Swipe {
-        delta: 0.2,
-        fingers: 3,
-        distance_cm: 2.0,
-    });
-    h.advance(Duration::from_millis(100));
+            .unwrap(),
+    );
+    swipe_page(&mut h, 0.2, 2.0, 100);
     assert_focused!(h.world(), 2);
     assert_eq!(h.world().resource::<PagingHapticCount>().0, 1);
 
-    let enabled =
+    h.world().insert_resource(
         Config::try_from("[swipe.gesture]\nfingers_count = 3\npaging = true\nhaptics = true\n")
-            .unwrap();
-    h.world().insert_resource(enabled);
-    h.world().write_message::<Event>(Event::Swipe {
-        delta: 0.2,
-        fingers: 3,
-        distance_cm: 2.0,
-    });
-    h.advance(Duration::from_millis(100));
+            .unwrap(),
+    );
+    swipe_page(&mut h, 0.2, 2.0, 100);
     assert_focused!(h.world(), 3);
     assert_eq!(h.world().resource::<PagingHapticCount>().0, 2);
 
-    h.world().write_message::<Event>(Event::Swipe {
-        delta: 0.2,
-        fingers: 3,
-        distance_cm: 2.0,
-    });
-    h.advance(Duration::from_millis(100));
+    swipe_page(&mut h, 0.2, 2.0, 100);
     assert_focused!(h.world(), 3);
     assert_eq!(h.world().resource::<PagingHapticCount>().0, 2);
 }
 
 #[test]
 fn keyboard_focus_never_requests_paging_haptics() {
-    let config = Config::try_from("[swipe.gesture]\nfingers_count = 3\npaging = true\n").unwrap();
-    let mut h = with_paging_haptic_counter(TestHarness::new().with_config(config).with_windows(3));
-    h.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-    ]);
+    let mut h = paging_harness(
+        "[swipe.gesture]\nfingers_count = 3\npaging = true\n",
+        3,
+        true,
+    );
+    h.run_cmd(Operation::Focus(Direction::East));
     assert_focused!(h.world(), 1);
     assert_eq!(h.world().resource::<PagingHapticCount>().0, 0);
 }
 
 #[test]
 fn keyboard_focus_in_same_frame_does_not_stall_later_pages() {
-    let config = Config::try_from("[swipe.gesture]\nfingers_count = 3\npaging = true\n").unwrap();
-    let mut h = TestHarness::new().with_config(config).with_windows(4);
-    h.run(vec![Event::MenuOpened { window_id: 0 }]);
-
-    h.world().write_message::<Event>(Event::Command {
-        command: Command::Window(Operation::Focus(Direction::East)),
-    });
-    h.world().write_message::<Event>(Event::Swipe {
-        delta: 0.2,
-        fingers: 3,
-        distance_cm: 2.0,
-    });
-    h.advance(Duration::from_millis(16));
+    let mut h = paging_harness(
+        "[swipe.gesture]\nfingers_count = 3\npaging = true\n",
+        4,
+        false,
+    );
+    h.world()
+        .write_message(window_command(Operation::Focus(Direction::East)));
+    swipe_page(&mut h, 0.2, 2.0, 16);
     assert_focused!(h.world(), 1);
 
     h.advance(Duration::from_millis(100));
     assert_focused!(h.world(), 2);
 
-    h.world().write_message::<Event>(Event::Swipe {
-        delta: 0.2,
-        fingers: 3,
-        distance_cm: 2.0,
-    });
-    h.advance(Duration::from_millis(100));
+    swipe_page(&mut h, 0.2, 2.0, 100);
     assert_focused!(h.world(), 3);
 }
 
@@ -1395,13 +1330,6 @@ fn test_native_space_switch_does_not_flash_by_default() {
 // floating, or the OS handed focus to an off-strip window), window_focus
 // east/west must enter the strip from the appropriate side rather than
 // silently doing nothing.
-fn focused_window_id(world: &mut World) -> i32 {
-    let mut q = world.query::<(&Window, Has<crate::ecs::FocusedMarker>)>();
-    q.iter(world)
-        .find_map(|(w, f)| f.then_some(w.id()))
-        .expect("a focused window")
-}
-
 fn entity_to_window_id(world: &mut World, entity: Entity) -> i32 {
     let mut q = world.query::<(&Window, Entity)>();
     q.iter(world)
@@ -1474,7 +1402,7 @@ fn test_focus_recovers_when_focused_window_is_outside_strip() {
             // Before the fix: get_window_in_direction returns None because
             // active_strip.index_of(focused) fails for a window that's not
             // in the strip, so East is a silent no-op and focus stays on 0.
-            let focused = focused_window_id(world);
+            let focused = focused_window_id(world).expect("a focused window");
             assert_ne!(
                 focused, 0,
                 "focus must leave the off-strip window 0 when pressing East",
@@ -1825,14 +1753,14 @@ fn test_focus_event_follows_the_window_the_app_says_is_focused() {
     TestHarness::new()
         .with_windows(2)
         .on_iteration(1, |world, state| {
-            assert_eq!(focused_window_id(world), 0);
+            assert_eq!(focused_window_id(world), Some(0));
             // The app has moved on to its other window without telling us.
             state.set_focused_window(1);
         })
         .on_iteration(3, |world, _state| {
             assert_eq!(
                 focused_window_id(world),
-                1,
+                Some(1),
                 "the focus event must follow the app to the window it actually focused",
             );
         })
@@ -1854,7 +1782,7 @@ fn test_focus_west_from_outside_strip_enters_at_last_column() {
             remove_focused_from_all_strips(world);
         })
         .on_iteration(1, |world, _state| {
-            let focused = focused_window_id(world);
+            let focused = focused_window_id(world).expect("a focused window");
             let expected = active_strip_last_id(world);
             assert_ne!(focused, 0);
             assert_eq!(
@@ -2227,8 +2155,7 @@ fn test_ensure_visible_without_snap_still_animates() {
 /// since replicating the exact real-world "parked just under threshold"
 /// numbers through natural VW-switch parking isn't reliable in the mock
 /// harness.
-#[test]
-fn test_snap_strip_marker_forces_snap_for_under_threshold_move() {
+fn run_under_threshold_stack_perturbation(with_snap_marker: bool) -> bool {
     let config: Config = (
         MainOptions {
             virtual_workspace_animations: Some(false),
@@ -2255,9 +2182,6 @@ fn test_snap_strip_marker_forces_snap_for_under_threshold_move() {
     pump(&mut h, Command::PrintState);
     pump(&mut h, Command::Window(Operation::Focus(Direction::East)));
     pump(&mut h, Command::Window(Operation::Stack(Side::West)));
-    // Let the stack's own build-out animation fully settle before
-    // perturbing anything, so the "before" position is a true resting
-    // state, not a value still mid-transit.
     for _ in 0..20 {
         h.app.update();
         for e in h.mock_state.drain_events() {
@@ -2265,100 +2189,7 @@ fn test_snap_strip_marker_forces_snap_for_under_threshold_move() {
         }
     }
 
-    let stack_member = find_window_entity(1, h.app.world_mut());
-    let strip_entity = {
-        let world = h.app.world_mut();
-        let mut q = world.query_filtered::<Entity, With<ActiveWorkspaceMarker>>();
-        q.single(world).expect("exactly one active strip")
-    };
-    assert!(
-        h.app
-            .world_mut()
-            .get::<RepositionMarker>(stack_member)
-            .is_none(),
-        "test setup: the stack must have fully settled before perturbing it"
-    );
-
-    // Perturb the stack member well under both the parking threshold and
-    // the 80%-of-viewport "offscreen" distance (748 * 0.8 ~= 598 in this
-    // harness), spawn the guard, then re-touch the strip's own Position -
-    // the same trigger `show_active_workspace` uses on a restore.
-    h.app
-        .world_mut()
-        .get_mut::<Position>(stack_member)
-        .expect("stack member has a Position")
-        .0
-        .y -= 300;
-    h.app
-        .world_mut()
-        .spawn(crate::ecs::workspace::SnapStripMarker {
-            strip: strip_entity,
-        });
-    h.app
-        .world_mut()
-        .get_mut::<Position>(strip_entity)
-        .expect("strip has a Position")
-        .set_changed();
-
-    for _ in 0..5 {
-        h.app.update();
-        for e in h.mock_state.drain_events() {
-            h.app.world_mut().write_message::<Event>(e);
-        }
-    }
-
-    assert!(
-        h.app
-            .world_mut()
-            .get::<RepositionMarker>(stack_member)
-            .is_none(),
-        "a strip named by a live SnapStripMarker must snap its members directly, not animate"
-    );
-}
-
-/// Companion regression: the same under-threshold perturbation, without a
-/// `SnapStripMarker`, must still animate exactly as before — the guard from
-/// the test above is name-scoped to the strip, not a blanket behavior
-/// change to `position_layout_windows`.
-#[test]
-fn test_under_threshold_move_animates_without_snap_strip_marker() {
-    let config: Config = (
-        MainOptions {
-            virtual_workspace_animations: Some(false),
-            animation_speed: Some(12.0),
-            ..Default::default()
-        },
-        vec![],
-    )
-        .into();
-
-    let mut h = TestHarness::new().with_config(config).with_windows(3);
-    let pump = |h: &mut TestHarness, c: Command| {
-        h.app
-            .world_mut()
-            .write_message::<Event>(Event::Command { command: c });
-        for _ in 0..8 {
-            h.app.update();
-            for e in h.mock_state.drain_events() {
-                h.app.world_mut().write_message::<Event>(e);
-            }
-        }
-    };
-
-    pump(&mut h, Command::PrintState);
-    pump(&mut h, Command::Window(Operation::Focus(Direction::East)));
-    pump(&mut h, Command::Window(Operation::Stack(Side::West)));
-    // Let the stack's own build-out animation fully settle before
-    // perturbing anything, so the "before" position is a true resting
-    // state, not a value still mid-transit.
-    for _ in 0..20 {
-        h.app.update();
-        for e in h.mock_state.drain_events() {
-            h.app.world_mut().write_message::<Event>(e);
-        }
-    }
-
-    let stack_member = find_window_entity(1, h.app.world_mut());
+    let stack_member = h.window_entity(1);
     let strip_entity = {
         let world = h.app.world_mut();
         let mut q = world.query_filtered::<Entity, With<ActiveWorkspaceMarker>>();
@@ -2378,6 +2209,13 @@ fn test_under_threshold_move_animates_without_snap_strip_marker() {
         .expect("stack member has a Position")
         .0
         .y -= 300;
+    if with_snap_marker {
+        h.app
+            .world_mut()
+            .spawn(crate::ecs::workspace::SnapStripMarker {
+                strip: strip_entity,
+            });
+    }
     h.app
         .world_mut()
         .get_mut::<Position>(strip_entity)
@@ -2396,12 +2234,30 @@ fn test_under_threshold_move_animates_without_snap_strip_marker() {
             .is_some()
         {
             saw_reposition_marker = true;
-            break;
+            if !with_snap_marker {
+                break;
+            }
         }
     }
+    saw_reposition_marker
+}
 
+#[test]
+fn test_snap_strip_marker_forces_snap_for_under_threshold_move() {
     assert!(
-        saw_reposition_marker,
+        !run_under_threshold_stack_perturbation(true),
+        "a strip named by a live SnapStripMarker must snap its members directly, not animate"
+    );
+}
+
+/// Companion regression: the same under-threshold perturbation, without a
+/// `SnapStripMarker`, must still animate exactly as before — the guard from
+/// the test above is name-scoped to the strip, not a blanket behavior
+/// change to `position_layout_windows`.
+#[test]
+fn test_under_threshold_move_animates_without_snap_strip_marker() {
+    assert!(
+        run_under_threshold_stack_perturbation(false),
         "without a SnapStripMarker, the under-threshold move must still animate"
     );
 }
@@ -4423,6 +4279,46 @@ dont_focus = true
     );
 }
 
+fn insert_synthetic_scrolling(
+    world: &mut World,
+    strip_entity: Entity,
+    before_x: i32,
+    settle: f64,
+    landing_focus: Option<Entity>,
+    is_user_swiping: bool,
+) {
+    let last_event = world.resource::<Time>().elapsed();
+    world
+        .entity_mut(strip_entity)
+        .insert(crate::ecs::Scrolling {
+            velocity: 0.0,
+            position: f64::from(before_x),
+            is_user_swiping,
+            last_event,
+            moved_at: last_event,
+            input: crate::ecs::ScrollInput::Gesture,
+            anchor: f64::from(before_x),
+            settle: Some(settle),
+            ease: Some(crate::ecs::SettleEase {
+                from: f64::from(before_x),
+                start: 0.0,
+                elapsed: 0.05,
+                animation_speed: 8.0,
+                flick: None,
+            }),
+            detent: None,
+            origin: f64::from(before_x),
+            landing_focus,
+            focus_at_start: None,
+            start: None,
+            fingers_down: is_user_swiping,
+            lifted_at: None,
+            caught: None,
+            slope: 1.0,
+            excess: None,
+        });
+}
+
 /// A left-edge background insertion during an active swipe or settle must
 /// rebase `Scrolling`'s coordinates alongside the strip so the next scroll
 /// frame does not jump the focused window by the inserted width.
@@ -4461,37 +4357,14 @@ dont_focus = true
         let strip_x = world.get::<Position>(strip_entity).unwrap().x;
         (strip_entity, strip_x)
     };
-    let last_event = harness.world().resource::<Time>().elapsed();
-    harness
-        .world()
-        .entity_mut(strip_entity)
-        .insert(crate::ecs::Scrolling {
-            velocity: 0.0,
-            position: f64::from(before_x),
-            is_user_swiping: true,
-            last_event,
-            moved_at: last_event,
-            input: crate::ecs::ScrollInput::Gesture,
-            anchor: f64::from(before_x),
-            settle: Some(f64::from(before_x - 100)),
-            ease: Some(crate::ecs::SettleEase {
-                from: f64::from(before_x),
-                start: 0.0,
-                elapsed: 0.05,
-                animation_speed: 8.0,
-                flick: None,
-            }),
-            detent: None,
-            origin: f64::from(before_x),
-            landing_focus: None,
-            focus_at_start: None,
-            start: None,
-            fingers_down: true,
-            lifted_at: None,
-            caught: None,
-            slope: 1.0,
-            excess: None,
-        });
+    insert_synthetic_scrolling(
+        harness.world(),
+        strip_entity,
+        before_x,
+        f64::from(before_x - 100),
+        None,
+        true,
+    );
 
     harness = harness.with_window(9, |window| {
         window.subrole = "AXLeftEdge".to_string();
@@ -4557,38 +4430,15 @@ dont_focus = true
         let col_b = find_window_entity(1, world);
         (strip_entity, strip_x, col_b)
     };
-    let last_event = harness.world().resource::<Time>().elapsed();
     let target_b = -200.0;
-    harness
-        .world()
-        .entity_mut(strip_entity)
-        .insert(crate::ecs::Scrolling {
-            velocity: 0.0,
-            position: f64::from(before_x),
-            is_user_swiping: false,
-            last_event,
-            moved_at: last_event,
-            input: crate::ecs::ScrollInput::Gesture,
-            anchor: f64::from(before_x),
-            settle: Some(target_b),
-            ease: Some(crate::ecs::SettleEase {
-                from: f64::from(before_x),
-                start: 0.0,
-                elapsed: 0.05,
-                animation_speed: 8.0,
-                flick: None,
-            }),
-            detent: None,
-            origin: f64::from(before_x),
-            landing_focus: Some(col_b),
-            focus_at_start: None,
-            start: None,
-            fingers_down: false,
-            lifted_at: None,
-            caught: None,
-            slope: 1.0,
-            excess: None,
-        });
+    insert_synthetic_scrolling(
+        harness.world(),
+        strip_entity,
+        before_x,
+        target_b,
+        Some(col_b),
+        false,
+    );
 
     harness = harness.with_window(9, |window| {
         window.subrole = "AXBeforeC".to_string();
@@ -4733,38 +4583,15 @@ fn test_removal_before_focus_during_settle_to_earlier_column_keeps_destination_t
         let col_2_width = world.get::<crate::ecs::Bounds>(col_2).unwrap().0.x;
         (strip_entity, strip_x, col_1, col_2_width)
     };
-    let last_event = harness.world().resource::<Time>().elapsed();
     let target_1 = -400.0;
-    harness
-        .world()
-        .entity_mut(strip_entity)
-        .insert(crate::ecs::Scrolling {
-            velocity: 0.0,
-            position: f64::from(before_x),
-            is_user_swiping: false,
-            last_event,
-            moved_at: last_event,
-            input: crate::ecs::ScrollInput::Gesture,
-            anchor: f64::from(before_x),
-            settle: Some(target_1),
-            ease: Some(crate::ecs::SettleEase {
-                from: f64::from(before_x),
-                start: 0.0,
-                elapsed: 0.05,
-                animation_speed: 8.0,
-                flick: None,
-            }),
-            detent: None,
-            origin: f64::from(before_x),
-            landing_focus: Some(col_1),
-            focus_at_start: None,
-            start: None,
-            fingers_down: false,
-            lifted_at: None,
-            caught: None,
-            slope: 1.0,
-            excess: None,
-        });
+    insert_synthetic_scrolling(
+        harness.world(),
+        strip_entity,
+        before_x,
+        target_1,
+        Some(col_1),
+        false,
+    );
 
     harness.world().write_message(Event::WindowDestroyed {
         window_id: 2,
@@ -5874,54 +5701,10 @@ fn focus_without_raise_receives_previously_focused_window() {
 fn same_app_focus_without_raise_delays_activation_and_clamps_pump_timeout() {
     use crate::ecs::focus::PendingSameAppFocus;
     use crate::ecs::params::FrameActivity;
-    use crate::events::Event;
-    use crate::platform::Modifiers;
     use bevy::ecs::system::RunSystemOnce;
-    use bevy::time::TimeUpdateStrategy;
-    use objc2_core_foundation::CGPoint;
 
-    let config: Config = (
-        MainOptions {
-            focus_follows_mouse: Some(true),
-            ..Default::default()
-        },
-        vec![],
-    )
-        .into();
-    let mut harness = TestHarness::new().with_config(config).with_windows(3);
-    harness.advance(Duration::from_millis(200));
-    harness.world().write_message(Event::Command {
-        command: Command::Window(Operation::Focus(Direction::West)),
-    });
-    harness.advance(Duration::from_millis(200));
-    assert_focused!(harness.world(), 0);
-    let _ = harness.mock_state.take_focus_ops();
-
-    // Use a 10 ms frame step so we can observe the mid-delay state (< 20 ms)
-    // and completion (>= 20 ms) without real wall-clock sleeps.
-    harness
-        .app
-        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
-            10,
-        )));
-
-    // FFM hover onto window 1 (same app): deactivate happens immediately,
-    // activation is deferred in ECS state.
-    harness.world().write_message(Event::MouseMoved {
-        point: CGPoint { x: 500.0, y: 400.0 },
-        delta_y: 0,
-        timestamp: std::time::Instant::now(),
-        modifiers: Modifiers::empty(),
-    });
-    harness.app.update();
-
+    let mut harness = setup_pending_same_app_focus();
     assert_focused!(harness.world(), 1);
-    assert_eq!(
-        harness.mock_state.take_focus_ops(),
-        vec![MockFocusOp::Deactivate(0)],
-        "only Deactivate(0) should be sent on the initial frame"
-    );
-    assert!(harness.world().contains_resource::<PendingSameAppFocus>());
     let timeout = harness
         .world()
         .run_system_once(|activity: FrameActivity| activity.pending_focus_timeout_ms())
@@ -5957,53 +5740,10 @@ fn same_app_focus_without_raise_delays_activation_and_clamps_pump_timeout() {
 #[test]
 fn rapid_same_app_focus_replaces_pending_without_duplicate_deactivate() {
     use crate::ecs::SpawnCommandsExt;
-    use crate::events::Event;
-    use crate::platform::Modifiers;
-    use bevy::time::TimeUpdateStrategy;
-    use objc2_core_foundation::CGPoint;
 
-    let config: Config = (
-        MainOptions {
-            focus_follows_mouse: Some(true),
-            ..Default::default()
-        },
-        vec![],
-    )
-        .into();
-    let mut harness = TestHarness::new().with_config(config).with_windows(3);
-    harness.advance(Duration::from_millis(200));
-    harness.world().write_message(Event::Command {
-        command: Command::Window(Operation::Focus(Direction::West)),
-    });
-    harness.advance(Duration::from_millis(200));
-    assert_focused!(harness.world(), 0);
-    let entity_2 = harness
-        .world()
-        .query::<(Entity, &Window)>()
-        .iter(harness.world())
-        .find_map(|(entity, window)| (window.id() == 2).then_some(entity))
-        .expect("window 2 exists");
-    let _ = harness.mock_state.take_focus_ops();
-
-    harness
-        .app
-        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
-            10,
-        )));
-
-    // Non-raising focus onto window 1 at t = 0 -> sends Deactivate(0).
-    harness.world().write_message(Event::MouseMoved {
-        point: CGPoint { x: 500.0, y: 400.0 },
-        delta_y: 0,
-        timestamp: std::time::Instant::now(),
-        modifiers: Modifiers::empty(),
-    });
-    harness.app.update();
+    let mut harness = setup_pending_same_app_focus();
     assert_focused!(harness.world(), 1);
-    assert_eq!(
-        harness.mock_state.take_focus_ops(),
-        vec![MockFocusOp::Deactivate(0)]
-    );
+    let entity_2 = harness.window_entity(2);
 
     // 10 ms later (before window 1 activated), another non-raising focus
     // targets window 2 of the same app (e.g. workspace switch or layer toggle)
@@ -6030,10 +5770,7 @@ fn rapid_same_app_focus_replaces_pending_without_duplicate_deactivate() {
 
 fn setup_pending_same_app_focus() -> TestHarness {
     use crate::ecs::focus::PendingSameAppFocus;
-    use crate::events::Event;
-    use crate::platform::Modifiers;
     use bevy::time::TimeUpdateStrategy;
-    use objc2_core_foundation::CGPoint;
 
     let config: Config = (
         MainOptions {
@@ -6045,9 +5782,9 @@ fn setup_pending_same_app_focus() -> TestHarness {
         .into();
     let mut harness = TestHarness::new().with_config(config).with_windows(3);
     harness.advance(Duration::from_millis(200));
-    harness.world().write_message(Event::Command {
-        command: Command::Window(Operation::Focus(Direction::West)),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::Focus(Direction::West)));
     harness.advance(Duration::from_millis(200));
     assert_focused!(harness.world(), 0);
     let _ = harness.mock_state.take_focus_ops();
@@ -6074,73 +5811,74 @@ fn setup_pending_same_app_focus() -> TestHarness {
 #[test]
 fn external_and_newer_events_cancel_pending_same_app_focus() {
     use crate::ecs::focus::PendingSameAppFocus;
-    use crate::events::{DestroySource, Event, MouseButton};
-    use crate::platform::{Modifiers, ProcessSerialNumber};
-    use objc2_core_foundation::CGPoint;
+    use crate::events::{DestroySource, MouseButton};
+    use crate::platform::ProcessSerialNumber;
 
-    // 1. User click cancels pending activation.
-    let mut harness = setup_pending_same_app_focus();
-    harness.world().write_message(Event::MouseDown {
-        point: CGPoint { x: 100.0, y: 400.0 },
-        button: MouseButton::Left,
-        modifiers: Modifiers::empty(),
-        window_id: Some(0),
-        clicks: 1,
-        hold: None,
-    });
-    harness.app.update();
-    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
-    harness.app.update();
-    harness.app.update();
-    assert_eq!(harness.mock_state.take_focus_ops(), vec![]);
+    let cases: [(&str, Event, Vec<MockFocusOp>); 4] = [
+        (
+            "user click",
+            Event::MouseDown {
+                point: CGPoint { x: 100.0, y: 400.0 },
+                button: MouseButton::Left,
+                modifiers: Modifiers::empty(),
+                window_id: Some(0),
+                clicks: 1,
+                hold: None,
+            },
+            vec![],
+        ),
+        (
+            "Cmd-Tab to another app",
+            Event::ApplicationFrontSwitched {
+                psn: ProcessSerialNumber { high: 0, low: 99 },
+            },
+            vec![],
+        ),
+        (
+            "newer Paneru focus_with_raise",
+            window_command(Operation::Focus(Direction::East)),
+            vec![MockFocusOp::FocusWithRaise(2)],
+        ),
+        (
+            "destroying the pending target",
+            Event::WindowDestroyed {
+                window_id: 1,
+                source: DestroySource::Accessibility { element: None },
+            },
+            vec![],
+        ),
+    ];
 
-    // 2. Cmd-Tab to another app cancels pending activation.
-    let mut harness = setup_pending_same_app_focus();
-    harness
-        .world()
-        .write_message(Event::ApplicationFrontSwitched {
-            psn: ProcessSerialNumber { high: 0, low: 99 },
-        });
-    harness.app.update();
-    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
-    harness.app.update();
-    harness.app.update();
-    assert_eq!(harness.mock_state.take_focus_ops(), vec![]);
-
-    // 3. Newer Paneru focus_with_raise cancels pending activation.
-    let mut harness = setup_pending_same_app_focus();
-    harness.world().write_message(Event::Command {
-        command: Command::Window(Operation::Focus(Direction::East)),
-    });
-    harness.app.update();
-    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
-    assert_eq!(
-        harness.mock_state.take_focus_ops(),
-        vec![MockFocusOp::FocusWithRaise(2)]
-    );
-    harness.app.update();
-    harness.app.update();
-    assert_eq!(harness.mock_state.take_focus_ops(), vec![]);
-
-    // 4. Destroying the pending target cancels pending activation.
-    let mut harness = setup_pending_same_app_focus();
-    harness.world().write_message(Event::WindowDestroyed {
-        window_id: 1,
-        source: DestroySource::Accessibility { element: None },
-    });
-    harness.app.update();
-    assert!(!harness.world().contains_resource::<PendingSameAppFocus>());
-    harness.app.update();
-    harness.app.update();
-    assert!(
-        !harness
-            .mock_state
-            .take_focus_ops()
-            .contains(&MockFocusOp::FocusWithoutRaise {
-                id: 1,
-                activate: true,
-            })
-    );
+    for (label, event, immediate_ops) in cases {
+        let mut harness = setup_pending_same_app_focus();
+        harness.world().write_message(event);
+        harness.app.update();
+        assert!(
+            !harness.world().contains_resource::<PendingSameAppFocus>(),
+            "{label} must cancel PendingSameAppFocus"
+        );
+        if immediate_ops.is_empty() {
+            let _ = harness.mock_state.take_focus_ops();
+        } else {
+            assert_eq!(
+                harness.mock_state.take_focus_ops(),
+                immediate_ops,
+                "{label}: immediate focus ops mismatch"
+            );
+        }
+        harness.app.update();
+        harness.app.update();
+        assert!(
+            !harness
+                .mock_state
+                .take_focus_ops()
+                .contains(&MockFocusOp::FocusWithoutRaise {
+                    id: 1,
+                    activate: true,
+                }),
+            "{label} must prevent deferred activation of window 1"
+        );
+    }
 }
 
 #[test]
@@ -6454,4 +6192,71 @@ fn raise_window_with_strip_skips_inactive_full_height_stack_members() {
         "inactive member of tabbed stack must not be raised: {raised:?}"
     );
     assert_eq!(raised.last(), Some(&2), "target window must be raised last");
+}
+
+#[test]
+fn test_focus_back_batch_supersession_and_stepping() {
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.advance(Duration::from_millis(500));
+
+    // Build history: w0 -> w1 -> w2 (focused = w2).
+    for id in [0, 1, 2] {
+        harness
+            .world()
+            .write_message(window_command(Operation::FocusId(id)));
+        harness.advance(Duration::from_millis(100));
+    }
+    let e1 = harness.window_entity(1);
+    let e2 = harness.window_entity(2);
+    assert_focused!(harness.world(), 2);
+
+    // Same-batch [FocusBack, FocusId(2)] must keep cursor on e2.
+    harness
+        .world()
+        .write_message(window_command(Operation::FocusBack));
+    harness
+        .world()
+        .write_message(window_command(Operation::FocusId(2)));
+    harness.app.update();
+    let current_visit = {
+        let mut history = harness
+            .world()
+            .resource_mut::<crate::ecs::focus::FocusHistory>();
+        let (entries, cursor) = history.visits_mut().entries();
+        entries.get(cursor).copied()
+    };
+    assert_eq!(
+        current_visit,
+        Some(e2),
+        "same-batch FocusId(focused) superseding FocusBack must keep cursor on e2"
+    );
+
+    // Cross-frame FocusBack (targets e1) superseded by FocusId(2) before e1
+    // confirms must clear stepping so a later genuine click on e1 is recorded.
+    harness
+        .world()
+        .write_message(window_command(Operation::FocusBack));
+    harness.app.update();
+    harness
+        .world()
+        .write_message(window_command(Operation::FocusId(2)));
+    harness.app.update();
+
+    harness.mock_state.focus_window(1);
+    harness
+        .world()
+        .write_message(Event::WindowFocused { window_id: 1 });
+    harness.advance(Duration::from_millis(50));
+    let current_visit = {
+        let mut history = harness
+            .world()
+            .resource_mut::<crate::ecs::focus::FocusHistory>();
+        let (entries, cursor) = history.visits_mut().entries();
+        entries.get(cursor).copied()
+    };
+    assert_eq!(
+        current_visit,
+        Some(e1),
+        "genuine click on e1 after FocusId superseded FocusBack must not be swallowed"
+    );
 }

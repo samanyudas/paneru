@@ -15,7 +15,7 @@ use crate::ecs::Unmanaged;
 use crate::ecs::overview::{
     CardScene, Input, Motion, Overview, OverviewScreen, OverviewScreenHandle, Scene,
 };
-use crate::ecs::slice_photos::{Digest, Photo, PhotoError};
+use crate::ecs::slice_photos::{Photo, PhotoError};
 use crate::events::Event;
 use crate::platform::WinID;
 use paneru_engine::{assert_focused, assert_on_workspace};
@@ -177,33 +177,6 @@ fn frames(harness: &mut TestHarness, count: i32) -> Vec<IRect> {
 fn sorted(mut windows: Vec<WinID>) -> Vec<WinID> {
     windows.sort_unstable();
     windows
-}
-
-fn photo() -> Photo {
-    use objc2_core_graphics::{
-        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
-    };
-    let space = CGColorSpace::new_device_rgb();
-    // SAFETY: a null buffer asks Core Graphics to allocate its own.
-    let context = unsafe {
-        CGBitmapContextCreate(
-            std::ptr::null_mut(),
-            1,
-            1,
-            8,
-            4,
-            space.as_deref(),
-            CGImageAlphaInfo::PremultipliedLast.0,
-        )
-    }
-    .expect("a bitmap context");
-    Photo {
-        digest: Digest(1),
-        image: CGBitmapContextCreateImage(Some(&context))
-            .expect("an image")
-            .into(),
-        edge_color: None,
-    }
 }
 
 fn answer(window_id: WinID, generation: u32, result: Result<Photo, PhotoError>) -> Event {
@@ -482,7 +455,7 @@ fn it_photographs_each_window_and_streams_a_few() {
         assert_eq!(sorted(screen.live.clone()), sorted(strip[..4].to_vec()));
     }
     let (_, generation) = log.borrow().asked[0];
-    harness.run(vec![answer(strip[0], generation, Ok(photo()))]);
+    harness.run(vec![answer(strip[0], generation, Ok(test_photo(1)))]);
     assert_eq!(log.borrow().photos, [strip[0]]);
 
     harness.run(vec![focus(Direction::Last)]);
@@ -494,7 +467,7 @@ fn it_photographs_each_window_and_streams_a_few() {
     harness.run(vec![Event::Overview(Input::Close)]);
     assert_eq!(log.borrow().live, NO_WINDOWS);
     // One that comes too late is dropped.
-    harness.run(vec![answer(strip[1], generation, Ok(photo()))]);
+    harness.run(vec![answer(strip[1], generation, Ok(test_photo(1)))]);
     assert_eq!(log.borrow().photos, NO_WINDOWS);
 }
 
@@ -521,7 +494,7 @@ fn the_switch_works_while_it_is_open() {
     assert!(is_open(&mut harness));
     assert_eq!(log.borrow().cleared, 1);
     assert_eq!(log.borrow().live, NO_WINDOWS);
-    harness.run(vec![answer(0, generation, Ok(photo()))]);
+    harness.run(vec![answer(0, generation, Ok(test_photo(1)))]);
     assert_eq!(log.borrow().photos, NO_WINDOWS, "a late picture is dropped");
 
     harness.world().insert_resource(config(PREVIEWS));

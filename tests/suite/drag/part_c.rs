@@ -464,19 +464,16 @@ fn app_moves_back_to_ext(harness: &mut TestHarness, id: WinID) {
         .os_move_window(id, Origin::new(ext.min.x + 100, now.min.y));
 }
 
-/// A drop in its own column of a window macOS carried to another display,
-/// with a slow slide back. The app moves the window back once, a moment
-/// after the slide lands, and the window still goes home.
-#[test]
-fn a_carried_window_moved_back_after_a_slow_slide_home_stays_in_its_strip() {
-    let mut harness = two_displays("[options]\nanimation_speed = 5\n", EXT_DISPLAY_HEIGHT);
+/// Drags window 2 while macOS carries it to the external display, drops it
+/// back in its own column, and waits for any return slide to finish.
+fn drop_carried_window_2_home(harness: &mut TestHarness) -> Duration {
     harness.mock_state.set_spaces_follow_frames(true);
     let home = middle_of(harness.world(), 2, 600);
-    press_and_drag(&mut harness, 2, home);
-    macos_moves_to_ext(&mut harness, 2);
+    press_and_drag(harness, 2, home);
+    macos_moves_to_ext(harness, 2);
     harness.advance(FRAME);
-    release(&mut harness, home);
-    let entity = find_window_entity(2, harness.world());
+    release(harness, home);
+    let entity = harness.window_entity(2);
     let mut slid = Duration::ZERO;
     while harness
         .world()
@@ -487,11 +484,10 @@ fn a_carried_window_moved_back_after_a_slow_slide_home_stays_in_its_strip() {
         harness.advance(FRAME);
         slid += FRAME;
     }
-    assert!(slid > ms(500), "the slide took {slid:?}");
-    harness.advance(ms(240));
-    app_moves_back_to_ext(&mut harness, 2);
-    harness.advance(SETTLE);
+    slid
+}
 
+fn assert_carried_stayed_home(harness: &mut TestHarness, placed: Option<Origin>) {
     assert_eq!(
         layout_on(harness.world(), TEST_WORKSPACE_ID),
         vec![vec![0], vec![1], vec![2]]
@@ -500,6 +496,24 @@ fn a_carried_window_moved_back_after_a_slow_slide_home_stays_in_its_strip() {
         layout_on(harness.world(), EXT_WORKSPACE_ID),
         vec![vec![100]]
     );
+    if let Some(placed) = placed {
+        let now = harness.mock_state.create_window(2).frame();
+        assert_eq!(now.min, placed, "{now:?}");
+    }
+}
+
+/// A drop in its own column of a window macOS carried to another display,
+/// with a slow slide back. The app moves the window back once, a moment
+/// after the slide lands, and the window still goes home.
+#[test]
+fn a_carried_window_moved_back_after_a_slow_slide_home_stays_in_its_strip() {
+    let mut harness = two_displays("[options]\nanimation_speed = 5\n", EXT_DISPLAY_HEIGHT);
+    let slid = drop_carried_window_2_home(&mut harness);
+    assert!(slid > ms(500), "the slide took {slid:?}");
+    harness.advance(ms(240));
+    app_moves_back_to_ext(&mut harness, 2);
+    harness.advance(SETTLE);
+    assert_carried_stayed_home(&mut harness, None);
 }
 
 /// A drop in its own column of a window macOS carried to another display.
@@ -512,23 +526,7 @@ fn a_carried_window_moved_back_after_a_slow_slide_home_stays_in_its_strip() {
 #[test]
 fn a_carried_window_moved_away_and_back_between_frames_stays_in_its_strip() {
     let mut harness = two_displays("", EXT_DISPLAY_HEIGHT);
-    harness.mock_state.set_spaces_follow_frames(true);
-    let home = middle_of(harness.world(), 2, 600);
-    press_and_drag(&mut harness, 2, home);
-    macos_moves_to_ext(&mut harness, 2);
-    harness.advance(FRAME);
-    release(&mut harness, home);
-    let entity = find_window_entity(2, harness.world());
-    let mut slid = Duration::ZERO;
-    while harness
-        .world()
-        .get::<crate::ecs::RepositionMarker>(entity)
-        .is_some()
-        && slid < Duration::from_secs(5)
-    {
-        harness.advance(FRAME);
-        slid += FRAME;
-    }
+    drop_carried_window_2_home(&mut harness);
     harness.advance(ms(350));
 
     let placed = harness.mock_state.create_window(2).frame().min;
@@ -540,17 +538,7 @@ fn a_carried_window_moved_away_and_back_between_frames_stays_in_its_strip() {
     harness.advance(ms(250));
     app_moves_back_to_ext(&mut harness, 2);
     harness.advance(SETTLE);
-
-    assert_eq!(
-        layout_on(harness.world(), TEST_WORKSPACE_ID),
-        vec![vec![0], vec![1], vec![2]]
-    );
-    assert_eq!(
-        layout_on(harness.world(), EXT_WORKSPACE_ID),
-        vec![vec![100]]
-    );
-    let now = harness.mock_state.create_window(2).frame();
-    assert_eq!(now.min, placed, "{now:?}");
+    assert_carried_stayed_home(&mut harness, Some(placed));
 }
 
 /// A drop in its own column of a window macOS carried to another display.
@@ -604,17 +592,7 @@ fn a_carried_window_moved_away_without_a_notification_stays_in_its_strip() {
         .world_mut()
         .write_message(Event::WindowMoved { window_id: 2 });
     settle(&mut harness, SETTLE);
-
-    assert_eq!(
-        layout_on(harness.world(), TEST_WORKSPACE_ID),
-        vec![vec![0], vec![1], vec![2]]
-    );
-    assert_eq!(
-        layout_on(harness.world(), EXT_WORKSPACE_ID),
-        vec![vec![100]]
-    );
-    let now = harness.mock_state.create_window(2).frame();
-    assert_eq!(now.min, placed, "{now:?}");
+    assert_carried_stayed_home(&mut harness, Some(placed));
 }
 
 /// A drop in its own column of a window macOS carried to another display. A
@@ -624,38 +602,12 @@ fn a_carried_window_moved_away_without_a_notification_stays_in_its_strip() {
 #[test]
 fn a_carried_window_its_app_moves_back_late_stays_in_its_strip() {
     let mut harness = two_displays("", EXT_DISPLAY_HEIGHT);
-    harness.mock_state.set_spaces_follow_frames(true);
-    let home = middle_of(harness.world(), 2, 600);
-    press_and_drag(&mut harness, 2, home);
-    macos_moves_to_ext(&mut harness, 2);
-    harness.advance(FRAME);
-    release(&mut harness, home);
-    let entity = find_window_entity(2, harness.world());
-    let mut slid = Duration::ZERO;
-    while harness
-        .world()
-        .get::<crate::ecs::RepositionMarker>(entity)
-        .is_some()
-        && slid < Duration::from_secs(5)
-    {
-        harness.advance(FRAME);
-        slid += FRAME;
-    }
+    drop_carried_window_2_home(&mut harness);
     let placed = harness.mock_state.create_window(2).frame().min;
     harness.advance(ms(800));
     app_moves_back_to_ext(&mut harness, 2);
     harness.advance(SETTLE);
-
-    assert_eq!(
-        layout_on(harness.world(), TEST_WORKSPACE_ID),
-        vec![vec![0], vec![1], vec![2]]
-    );
-    assert_eq!(
-        layout_on(harness.world(), EXT_WORKSPACE_ID),
-        vec![vec![100]]
-    );
-    let now = harness.mock_state.create_window(2).frame();
-    assert_eq!(now.min, placed, "{now:?}");
+    assert_carried_stayed_home(&mut harness, Some(placed));
 }
 
 /// A person who grabs a carried window again while its drop still holds it
@@ -2330,12 +2282,7 @@ fn review_display_reconciliation_preserves_refused_drag_source() {
 }
 
 fn window_entity(harness: &mut TestHarness, id: WinID) -> Entity {
-    harness
-        .world()
-        .query::<(Entity, &Window)>()
-        .iter(harness.world())
-        .find_map(|(entity, window)| (window.id() == id).then_some(entity))
-        .unwrap()
+    harness.window_entity(id)
 }
 
 fn refused_return_with_native_echo() -> TestHarness {
@@ -3779,103 +3726,57 @@ fn explicit_resize_of_another_window_keeps_a_pending_native_animation_slot() {
 }
 
 #[test]
-fn explicit_resize_vertical_replaces_slots_for_both_stack_members() {
+fn explicit_resize_vertical_and_equalize_replace_slots_for_both_stack_members() {
     use crate::commands::ResizeDirection::{Grow, Shrink};
 
-    let mut harness = harness_with(
-        "[options]\nauto_center = false\npreset_stack_heights = [0.333333, 0.5, 0.666667]\n",
-        TEST_DISPLAY_HEIGHT,
-        2,
-    );
-    harness.run(vec![
-        command(Operation::Focus(Direction::Last)),
-        command(Operation::Stack(Side::West)),
-        command(Operation::Focus(Direction::North)),
-        command(Operation::SetWidth(0.5)),
-        command(Operation::ResizeVertical(Shrink)),
-    ]);
-    harness.advance(SETTLE);
-    assert_eq!(frame(harness.world(), 0), IRect::new(0, 20, 512, 269));
-    assert_eq!(frame(harness.world(), 1), IRect::new(0, 269, 512, 768));
-    for (id, app_frame) in [
-        (1, IRect::new(0, 320, 512, 768)),
-        (0, IRect::new(0, 20, 512, 320)),
-    ] {
-        harness
-            .mock_state
-            .update_window(id, |window| window.frame = app_frame);
-        harness
-            .world()
-            .write_message(Event::WindowResized { window_id: id });
+    for operation in [Operation::ResizeVertical(Grow), Operation::Equalize] {
+        let mut harness = harness_with(
+            "[options]\nauto_center = false\npreset_stack_heights = [0.333333, 0.5, 0.666667]\n",
+            TEST_DISPLAY_HEIGHT,
+            2,
+        );
+        harness.run(vec![
+            command(Operation::Focus(Direction::Last)),
+            command(Operation::Stack(Side::West)),
+            command(Operation::Focus(Direction::North)),
+            command(Operation::SetWidth(0.5)),
+            command(Operation::ResizeVertical(Shrink)),
+        ]);
+        harness.advance(SETTLE);
+        assert_eq!(frame(harness.world(), 0), IRect::new(0, 20, 512, 269));
+        assert_eq!(frame(harness.world(), 1), IRect::new(0, 269, 512, 768));
+        for (id, app_frame) in [
+            (1, IRect::new(0, 320, 512, 768)),
+            (0, IRect::new(0, 20, 512, 320)),
+        ] {
+            harness
+                .mock_state
+                .update_window(id, |window| window.frame = app_frame);
+            harness
+                .world()
+                .write_message(Event::WindowResized { window_id: id });
+        }
+        harness.advance(FRAME);
+        harness.world().write_message(command(operation.clone()));
+        harness.advance(FRAME * 2);
+        let expected = [IRect::new(0, 20, 512, 394), IRect::new(0, 394, 512, 768)];
+        assert_eq!(
+            [frame(harness.world(), 0), frame(harness.world(), 1)],
+            expected,
+            "{operation:?}"
+        );
+        for id in [0, 1] {
+            harness
+                .world()
+                .write_message(Event::WindowResized { window_id: id });
+        }
+        harness.advance(SETTLE);
+        assert_eq!(
+            [frame(harness.world(), 0), frame(harness.world(), 1)],
+            expected,
+            "{operation:?}"
+        );
     }
-    harness.advance(FRAME);
-    harness
-        .world()
-        .write_message(command(Operation::ResizeVertical(Grow)));
-    harness.advance(FRAME * 2);
-    let expected = [IRect::new(0, 20, 512, 394), IRect::new(0, 394, 512, 768)];
-    assert_eq!(
-        [frame(harness.world(), 0), frame(harness.world(), 1)],
-        expected
-    );
-    for id in [0, 1] {
-        harness
-            .world()
-            .write_message(Event::WindowResized { window_id: id });
-    }
-    harness.advance(SETTLE);
-    assert_eq!(
-        [frame(harness.world(), 0), frame(harness.world(), 1)],
-        expected,
-    );
-}
-
-#[test]
-fn explicit_resize_equalize_replaces_slots_for_both_stack_members() {
-    use crate::commands::ResizeDirection::Shrink;
-
-    let mut harness = harness_with(
-        "[options]\nauto_center = false\npreset_stack_heights = [0.333333, 0.5, 0.666667]\n",
-        TEST_DISPLAY_HEIGHT,
-        2,
-    );
-    harness.run(vec![
-        command(Operation::Focus(Direction::Last)),
-        command(Operation::Stack(Side::West)),
-        command(Operation::Focus(Direction::North)),
-        command(Operation::SetWidth(0.5)),
-        command(Operation::ResizeVertical(Shrink)),
-    ]);
-    harness.advance(SETTLE);
-    for (id, app_frame) in [
-        (1, IRect::new(0, 320, 512, 768)),
-        (0, IRect::new(0, 20, 512, 320)),
-    ] {
-        harness
-            .mock_state
-            .update_window(id, |window| window.frame = app_frame);
-        harness
-            .world()
-            .write_message(Event::WindowResized { window_id: id });
-    }
-    harness.advance(FRAME);
-    harness.world().write_message(command(Operation::Equalize));
-    harness.advance(FRAME * 2);
-    let expected = [IRect::new(0, 20, 512, 394), IRect::new(0, 394, 512, 768)];
-    assert_eq!(
-        [frame(harness.world(), 0), frame(harness.world(), 1)],
-        expected
-    );
-    for id in [0, 1] {
-        harness
-            .world()
-            .write_message(Event::WindowResized { window_id: id });
-    }
-    harness.advance(SETTLE);
-    assert_eq!(
-        [frame(harness.world(), 0), frame(harness.world(), 1)],
-        expected
-    );
 }
 
 #[test]
@@ -5277,6 +5178,50 @@ fn a_late_resize_echo_after_a_stack_to_column_drop_does_not_undo_the_drop() {
 /// A delayed third-party snap (such as Magnet's middle third or a same-origin
 /// left third arriving as late as 850 ms after the drop) after a wider window
 /// joins a narrower stack can land at a size between `before` and `target`.
+fn set_column_widths(harness: &mut TestHarness, widths: &[(WinID, i32)]) {
+    for &(id, width) in widths {
+        let mut f = frame(harness.world(), id);
+        f.max.x = f.min.x + width;
+        harness.mock_state.update_window(id, |w| w.frame = f);
+        let entity = harness.window_entity(id);
+        harness
+            .world()
+            .get_mut::<crate::ecs::Bounds>(entity)
+            .unwrap()
+            .0
+            .x = width;
+    }
+    harness.advance(SETTLE);
+}
+
+fn drop_undo_pending(harness: &mut TestHarness) -> bool {
+    harness
+        .world()
+        .resource::<crate::ecs::drag::DropUndo>()
+        .is_pending()
+}
+
+fn drop_window_2_onto_col_0(harness: &mut TestHarness, advance: Duration) {
+    let target = middle_of(harness.world(), 0, 600);
+    press_and_drag(harness, 2, target);
+    release(harness, target);
+    harness.advance(advance);
+}
+
+fn setup_deferred_drop_undo_during_press() -> (TestHarness, Origin) {
+    let mut harness = three_columns();
+    drop_window_2_onto_col_0(&mut harness, ms(800));
+    let title = grab(frame(harness.world(), 1));
+    press_at(&mut harness, title);
+    harness.advance(ms(100));
+    macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
+    harness.advance(FRAME);
+    for _ in 0..12 {
+        harness.advance(ms(100));
+    }
+    (harness, title)
+}
+
 /// Both different-origin and same-origin third snaps must still undo the drop.
 #[test]
 fn a_delayed_third_snap_after_joining_a_narrower_stack_undoes_the_drop() {
@@ -5301,26 +5246,7 @@ fn a_delayed_third_snap_after_joining_a_narrower_stack_undoes_the_drop() {
         ),
     ] {
         let mut harness = three_columns();
-        // Widen column 1 to 600 pt and narrow column 0 to 300 pt (so column 0
-        // sits at the leftmost origin (0, 20) for the same-origin cases).
-        for (id, width) in [(0, 300), (1, 600)] {
-            let mut f = frame(harness.world(), id);
-            f.max.x = f.min.x + width;
-            harness.mock_state.update_window(id, |w| w.frame = f);
-            let entity = harness
-                .world()
-                .query::<(Entity, &Window)>()
-                .iter(harness.world())
-                .find_map(|(e, w)| (w.id() == id).then_some(e))
-                .unwrap();
-            harness
-                .world()
-                .get_mut::<crate::ecs::Bounds>(entity)
-                .unwrap()
-                .0
-                .x = width;
-        }
-        harness.advance(SETTLE);
+        set_column_widths(&mut harness, &[(0, 300), (1, 600)]);
 
         // Drop the 600 pt window 1 into the 300 pt leftmost column 0.
         let into_col0 = middle_of(harness.world(), 0, target_y);
@@ -5353,24 +5279,7 @@ fn a_delayed_third_snap_after_joining_a_narrower_stack_undoes_the_drop() {
 #[test]
 fn an_in_range_one_third_echo_that_clears_to_landed_does_not_undo_the_drop() {
     let mut harness = three_columns();
-    for (id, width) in [(0, 300), (1, 600)] {
-        let mut f = frame(harness.world(), id);
-        f.max.x = f.min.x + width;
-        harness.mock_state.update_window(id, |w| w.frame = f);
-        let entity = harness
-            .world()
-            .query::<(Entity, &Window)>()
-            .iter(harness.world())
-            .find_map(|(e, w)| (w.id() == id).then_some(e))
-            .unwrap();
-        harness
-            .world()
-            .get_mut::<crate::ecs::Bounds>(entity)
-            .unwrap()
-            .0
-            .x = width;
-    }
-    harness.advance(SETTLE);
+    set_column_widths(&mut harness, &[(0, 300), (1, 600)]);
 
     let into_col0_top = middle_of(harness.world(), 0, 30);
     press_and_drag(&mut harness, 1, into_col0_top);
@@ -5406,16 +5315,10 @@ fn an_in_range_one_third_echo_that_clears_to_landed_does_not_undo_the_drop() {
 #[test]
 fn a_late_snap_on_a_dropped_window_does_not_corrupt_a_second_drag() {
     let mut harness = three_columns();
-    let target = middle_of(harness.world(), 0, 600);
-    press_and_drag(&mut harness, 2, target);
-    release(&mut harness, target);
-    harness.advance(ms(100));
+    drop_window_2_onto_col_0(&mut harness, ms(100));
     assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
     assert!(
-        harness
-            .world()
-            .resource::<crate::ecs::drag::DropUndo>()
-            .is_pending(),
+        drop_undo_pending(&mut harness),
         "dropping W1 must arm DropUndo"
     );
 
@@ -5424,15 +5327,12 @@ fn a_late_snap_on_a_dropped_window_does_not_corrupt_a_second_drag() {
         .world()
         .write_message(Event::WindowFocused { window_id: 1 });
     harness.advance(FRAME);
-    let w1 = window_entity(&mut harness, 1);
+    let w1 = harness.window_entity(1);
     press_and_drag(&mut harness, 1, Origin::new(300, 300));
     assert!(drag_state(harness.world()).is_dragging());
     assert_eq!(drag_state(harness.world()).window(), Some(w1));
     assert!(
-        !harness
-            .world()
-            .resource::<crate::ecs::drag::DropUndo>()
-            .is_pending(),
+        !drop_undo_pending(&mut harness),
         "starting a second drag must clear stale DropUndo"
     );
     crate::assert_focused!(harness.world(), 1);
@@ -5570,19 +5470,7 @@ fn a_1px_jitter_past_the_drop_window_does_not_drop_a_pending_thirds_snap_undo() 
         [(341, 342, false), (343, 344, false), (343, 344, true)]
     {
         let mut harness = three_columns();
-        for (id, width) in [(0, 300), (1, 600)] {
-            let mut f = frame(harness.world(), id);
-            f.max.x = f.min.x + width;
-            harness.mock_state.update_window(id, |w| w.frame = f);
-            let entity = window_entity(&mut harness, id);
-            harness
-                .world()
-                .get_mut::<crate::ecs::Bounds>(entity)
-                .unwrap()
-                .0
-                .x = width;
-        }
-        harness.advance(SETTLE);
+        set_column_widths(&mut harness, &[(0, 300), (1, 600)]);
 
         let into_col0_top = middle_of(harness.world(), 0, 30);
         press_and_drag(&mut harness, 1, into_col0_top);
@@ -5918,155 +5806,81 @@ fn snap_during_pressed_title_bar_defers_undo_until_release_or_cancels_on_drag() 
     }
 }
 
-/// #603 (Sol R7 S10): A strip-reordering command (such as swapping columns)
-/// while a title-bar press holds must clear a qualified deferred `DropUndo` so
-/// releasing the press cannot overwrite the newer layout.
+/// #603 (Sol R7 S10, R8 S11, R9 S13): Layout or width mutations while a
+/// title-bar press holds (column swap, width command, or native settled resize)
+/// must clear a qualified deferred `DropUndo` so releasing the press preserves
+/// the newer layout and widths.
 #[test]
-fn column_swap_during_pressed_title_bar_clears_deferred_drop_undo() {
-    let mut harness = three_columns();
-    let target = middle_of(harness.world(), 0, 600);
-    press_and_drag(&mut harness, 2, target);
-    release(&mut harness, target);
-    harness.advance(ms(800));
-
-    let title = grab(frame(harness.world(), 1));
-    press_at(&mut harness, title);
-    harness.advance(ms(100));
-    macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
-    harness.advance(FRAME);
-    for _ in 0..12 {
-        harness.advance(ms(100));
+fn mutations_during_pressed_title_bar_clear_deferred_drop_undo() {
+    // 1. Column swap
+    {
+        let (mut harness, title) = setup_deferred_drop_undo_during_press();
+        harness.mock_state.focus_window(1);
+        harness.settle();
+        harness.run_cmd(Operation::Swap(Direction::West));
+        assert_eq!(layout(harness.world()), vec![vec![1], vec![0, 2]]);
+        assert!(
+            !drop_undo_pending(&mut harness),
+            "swapping columns while a press holds must clear deferred DropUndo"
+        );
+        release(&mut harness, title);
+        harness.advance(FRAME);
+        assert_eq!(
+            layout(harness.world()),
+            vec![vec![1], vec![0, 2]],
+            "releasing the title-bar press after a column swap must preserve the swap"
+        );
     }
 
-    harness.mock_state.focus_window(1);
-    harness.settle();
-    harness.world().write_message(Event::Command {
-        command: crate::commands::Command::Window(crate::commands::Operation::Swap(
-            crate::commands::Direction::West,
-        )),
-    });
-    harness.settle();
-    assert_eq!(layout(harness.world()), vec![vec![1], vec![0, 2]]);
-    assert!(
-        !harness
+    // 2. Width command
+    {
+        let (mut harness, title) = setup_deferred_drop_undo_during_press();
+        harness.mock_state.focus_window(0);
+        harness.settle();
+        harness.run_cmd(Operation::SetWidth(0.75));
+        assert_eq!(frame(harness.world(), 0).width(), 768);
+        assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+        assert!(
+            !drop_undo_pending(&mut harness),
+            "resizing a column while a press holds must clear deferred DropUndo"
+        );
+        release(&mut harness, title);
+        harness.advance(SETTLE);
+        assert_eq!(frame(harness.world(), 0).width(), 768);
+        assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+    }
+
+    // 3. Native settled resize
+    {
+        let (mut harness, title) = setup_deferred_drop_undo_during_press();
+        let before_0 = frame(harness.world(), 0);
+        let app_resized_0 = IRect::new(
+            before_0.min.x,
+            before_0.min.y,
+            before_0.min.x + 560,
+            before_0.max.y,
+        );
+        harness
+            .mock_state
+            .update_window(0, |w| w.frame = app_resized_0);
+        harness
             .world()
-            .resource::<crate::ecs::drag::DropUndo>()
-            .is_pending(),
-        "swapping columns while a press holds must clear deferred DropUndo"
-    );
-
-    release(&mut harness, title);
-    harness.advance(FRAME);
-    assert_eq!(
-        layout(harness.world()),
-        vec![vec![1], vec![0, 2]],
-        "releasing the title-bar press after a column swap must preserve the swap"
-    );
-}
-
-/// #603 (Sol R8 S11): A width command that leaves column order and stack
-/// membership unchanged while a title-bar press holds must clear a qualified
-/// deferred `DropUndo` so releasing the press cannot restore pre-drop widths.
-#[test]
-fn width_command_during_pressed_title_bar_clears_deferred_drop_undo() {
-    let mut harness = three_columns();
-    let target = middle_of(harness.world(), 0, 600);
-    press_and_drag(&mut harness, 2, target);
-    release(&mut harness, target);
-    harness.advance(ms(800));
-
-    let title = grab(frame(harness.world(), 1));
-    press_at(&mut harness, title);
-    harness.advance(ms(100));
-    macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
-    harness.advance(FRAME);
-    for _ in 0..12 {
-        harness.advance(ms(100));
+            .write_message(Event::WindowResized { window_id: 0 });
+        for _ in 0..3 {
+            harness.advance(ms(100));
+        }
+        harness.settle();
+        assert_eq!(frame(harness.world(), 0).width(), 560);
+        assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
+        assert!(
+            !drop_undo_pending(&mut harness),
+            "adopting a native resize while a press holds must clear deferred DropUndo"
+        );
+        release(&mut harness, title);
+        harness.advance(SETTLE);
+        assert_eq!(frame(harness.world(), 0).width(), 560);
+        assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
     }
-
-    harness.mock_state.focus_window(0);
-    harness.settle();
-    harness.world().write_message(Event::Command {
-        command: crate::commands::Command::Window(crate::commands::Operation::SetWidth(0.75)),
-    });
-    harness.settle();
-    let resized_width = frame(harness.world(), 0).width();
-    assert_eq!(resized_width, 768);
-    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
-    assert!(
-        !harness
-            .world()
-            .resource::<crate::ecs::drag::DropUndo>()
-            .is_pending(),
-        "resizing a column while a press holds must clear deferred DropUndo"
-    );
-
-    release(&mut harness, title);
-    harness.advance(SETTLE);
-    assert_eq!(
-        frame(harness.world(), 0).width(),
-        resized_width,
-        "releasing the title-bar press after a width command must keep the resized width"
-    );
-    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
-}
-
-/// #603 (Sol R9 S13): When an app resizes itself via `NativeFrame::Settled`
-/// in the same strip while a title-bar press holds, a qualified deferred
-/// `DropUndo` must be cleared so releasing the press cannot overwrite the
-/// adopted width.
-#[test]
-fn native_settled_resize_during_pressed_title_bar_clears_deferred_drop_undo() {
-    let mut harness = three_columns();
-    let target = middle_of(harness.world(), 0, 600);
-    press_and_drag(&mut harness, 2, target);
-    release(&mut harness, target);
-    harness.advance(ms(800));
-
-    let title = grab(frame(harness.world(), 1));
-    press_at(&mut harness, title);
-    harness.advance(ms(100));
-    macos_tile(&mut harness, 2, IRect::new(0, 20, 512, 768));
-    harness.advance(FRAME);
-    for _ in 0..12 {
-        harness.advance(ms(100));
-    }
-
-    let before_0 = frame(harness.world(), 0);
-    let app_resized_0 = IRect::new(
-        before_0.min.x,
-        before_0.min.y,
-        before_0.min.x + 560,
-        before_0.max.y,
-    );
-    harness
-        .mock_state
-        .update_window(0, |w| w.frame = app_resized_0);
-    harness
-        .world()
-        .write_message(Event::WindowResized { window_id: 0 });
-    for _ in 0..3 {
-        harness.advance(ms(100));
-    }
-    harness.settle();
-    assert_eq!(frame(harness.world(), 0).width(), 560);
-    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
-    assert!(
-        !harness
-            .world()
-            .resource::<crate::ecs::drag::DropUndo>()
-            .is_pending(),
-        "adopting a native resize while a press holds must clear deferred DropUndo"
-    );
-
-    release(&mut harness, title);
-    harness.advance(SETTLE);
-    assert_eq!(
-        frame(harness.world(), 0).width(),
-        560,
-        "releasing the title-bar press after a native resize must keep the adopted width"
-    );
-    assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
 }
 
 /// #603 (Sol R2 S5): Maximizing another window in the same strip (via a
@@ -6075,16 +5889,10 @@ fn native_settled_resize_during_pressed_title_bar_clears_deferred_drop_undo() {
 #[test]
 fn maximize_in_same_strip_invalidates_drop_undo_so_late_snap_preserves_maximize() {
     let mut harness = three_columns();
-    let target = middle_of(harness.world(), 0, 600);
-    press_and_drag(&mut harness, 2, target);
-    release(&mut harness, target);
-    harness.advance(ms(100));
+    drop_window_2_onto_col_0(&mut harness, ms(100));
     assert_eq!(layout(harness.world()), vec![vec![0, 2], vec![1]]);
     assert!(
-        harness
-            .world()
-            .resource::<crate::ecs::drag::DropUndo>()
-            .is_pending(),
+        drop_undo_pending(&mut harness),
         "dropping window 2 onto column 0 must arm DropUndo"
     );
 
@@ -6097,10 +5905,7 @@ fn maximize_in_same_strip_invalidates_drop_undo_so_late_snap_preserves_maximize(
         "title-bar double-click must maximize window 1"
     );
     assert!(
-        !harness
-            .world()
-            .resource::<crate::ecs::drag::DropUndo>()
-            .is_pending(),
+        !drop_undo_pending(&mut harness),
         "maximizing in the same strip must invalidate pending DropUndo"
     );
 
@@ -6120,19 +5925,7 @@ fn maximize_in_same_strip_invalidates_drop_undo_so_late_snap_preserves_maximize(
 #[test]
 fn thirds_snap_candidate_survives_jitter_past_slot_proximity_with_padding() {
     let mut harness = harness_with("[padding]\ntop = 2\n", TEST_DISPLAY_HEIGHT, 3);
-    for (id, width) in [(0, 300), (1, 600)] {
-        let mut f = frame(harness.world(), id);
-        f.max.x = f.min.x + width;
-        harness.mock_state.update_window(id, |w| w.frame = f);
-        let entity = window_entity(&mut harness, id);
-        harness
-            .world()
-            .get_mut::<crate::ecs::Bounds>(entity)
-            .unwrap()
-            .0
-            .x = width;
-    }
-    harness.advance(SETTLE);
+    set_column_widths(&mut harness, &[(0, 300), (1, 600)]);
 
     let into_col0_top = middle_of(harness.world(), 0, 32);
     press_and_drag(&mut harness, 1, into_col0_top);
@@ -6173,19 +5966,7 @@ fn thirds_snap_candidate_survives_jitter_past_slot_proximity_with_padding() {
 #[test]
 fn non_thirds_frame_after_thirds_candidate_clears_snap_candidate_and_does_not_undo() {
     let mut harness = three_columns();
-    for (id, width) in [(0, 300), (1, 600)] {
-        let mut f = frame(harness.world(), id);
-        f.max.x = f.min.x + width;
-        harness.mock_state.update_window(id, |w| w.frame = f);
-        let entity = window_entity(&mut harness, id);
-        harness
-            .world()
-            .get_mut::<crate::ecs::Bounds>(entity)
-            .unwrap()
-            .0
-            .x = width;
-    }
-    harness.advance(SETTLE);
+    set_column_widths(&mut harness, &[(0, 300), (1, 600)]);
 
     let into_col0_top = middle_of(harness.world(), 0, 30);
     press_and_drag(&mut harness, 1, into_col0_top);
