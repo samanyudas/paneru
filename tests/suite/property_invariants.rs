@@ -536,7 +536,7 @@ fn prop_argv_round_trip_and_unknown_binding_tolerance() {
             Command::Window(Operation::Maximize),
         ),
     ];
-    for i in 0..60 {
+    for i in 0..(60 * mult) {
         let (valid_cmd, valid_chord, valid_code, expected_cmd) =
             &valid_cases[i % valid_cases.len()];
         let unknown_cmd = format!("window_future_action_{}_{}", i, rng.usize(999));
@@ -874,11 +874,15 @@ fn no_anim_config() -> Config {
         .into()
 }
 
-fn settle_slow(harness: &mut TestHarness) {
-    for _ in 0..80 {
+fn settle_cycles(harness: &mut TestHarness, cycles: usize) {
+    for _ in 0..cycles {
         harness.advance(Duration::from_millis(200));
         harness.settle();
     }
+}
+
+fn settle_slow(harness: &mut TestHarness) {
+    settle_cycles(harness, 80);
 }
 
 #[test]
@@ -1036,6 +1040,16 @@ fn prop_ecs_maximize_involution_and_refusal_rollback() {
 // Minimal bug reproducers discovered by the delta-shrinking property fuzzers
 // ============================================================================
 
+fn is_unmanaged(world: &mut World, id: i32, expected: Unmanaged) -> bool {
+    let expected = std::mem::discriminant(&expected);
+    world
+        .query::<(&Window, Option<&Unmanaged>)>()
+        .iter(world)
+        .any(|(w, u)| {
+            w.id() == id && u.is_some_and(|state| std::mem::discriminant(state) == expected)
+        })
+}
+
 /// Regression test for miri#692 (nightly seed 47): minimizing a focused floating
 /// window transitions `Unmanaged::Floating` -> `Unmanaged::Minimized`, which
 /// must trigger focus handoff away from the minimized window and prevent a
@@ -1069,32 +1083,22 @@ fn bug_repro_minimizing_focused_floating_window_hands_off_focus_and_toggle_float
     harness.mock_state.os_minimize_window(1, true);
     harness.settle();
 
-    let focused_id = |world: &mut World| -> Option<i32> {
-        let mut q = world.query_filtered::<&Window, With<FocusedMarker>>();
-        q.iter(world).next().map(|w| w.id())
-    };
-
     // Focus must have moved off minimized floating window 1 to a visible survivor.
     assert_ne!(
-        focused_id(harness.world()),
+        focused_window_id(harness.world()),
         Some(1),
         "minimizing a focused floating window must hand off FocusedMarker"
     );
     assert!(
-        focused_id(harness.world()).is_some(),
+        focused_window_id(harness.world()).is_some(),
         "visible surviving window should receive focus when focused floating window minimizes"
     );
 
     // Deminimizing must restore window 1 as floating (not tiled).
     harness.mock_state.os_minimize_window(1, false);
     harness.settle();
-    let world = harness.world();
-    let mut q = world.query::<(&Window, Option<&Unmanaged>)>();
-    let is_floating = q
-        .iter(world)
-        .any(|(w, u)| w.id() == 1 && matches!(u, Some(Unmanaged::Floating)));
     assert!(
-        is_floating,
+        is_unmanaged(harness.world(), 1, Unmanaged::Floating),
         "deminimizing a previously floating window must restore Unmanaged::Floating"
     );
 }
@@ -1120,13 +1124,9 @@ fn bug_repro_minimizing_only_visible_floating_window_clears_focus() {
     harness.mock_state.os_minimize_window(1, true);
     harness.settle();
 
-    let focused_after: Option<i32> = {
-        let world = harness.world();
-        let mut q = world.query_filtered::<&Window, With<FocusedMarker>>();
-        q.iter(world).next().map(|w| w.id())
-    };
     assert_eq!(
-        focused_after, None,
+        focused_window_id(harness.world()),
+        None,
         "minimizing the sole visible floating window must clear FocusedMarker"
     );
 
@@ -1135,13 +1135,8 @@ fn bug_repro_minimizing_only_visible_floating_window_clears_focus() {
         .write_message(window_command(Operation::Manage));
     harness.settle();
 
-    let world = harness.world();
-    let mut q = world.query::<(&Window, Option<&Unmanaged>)>();
-    let is_minimized = q
-        .iter(world)
-        .any(|(w, u)| w.id() == 1 && matches!(u, Some(Unmanaged::Minimized)));
     assert!(
-        is_minimized,
+        is_unmanaged(harness.world(), 1, Unmanaged::Minimized),
         "ToggleFloat with no visible focus must keep minimized window Minimized"
     );
 }
@@ -1170,16 +1165,15 @@ fn bug_repro_toggle_float_same_frame_as_minimize_preserves_minimized() {
         .write_message(window_command(Operation::Manage));
     harness.settle();
 
-    let world = harness.world();
-    let mut q = world.query::<(Entity, &Window, Option<&Unmanaged>)>();
-    let (e0, is_minimized) = q
-        .iter(world)
-        .find_map(|(e, w, u)| (w.id() == 0).then_some((e, matches!(u, Some(Unmanaged::Minimized)))))
-        .unwrap();
+    let e0 = harness.window_entity(0);
     assert!(
-        is_minimized,
+        matches!(
+            harness.world().get::<Unmanaged>(e0),
+            Some(Unmanaged::Minimized)
+        ),
         "same-frame minimize + ToggleFloat must keep window 0 Minimized"
     );
+    let world = harness.world();
     let mut strips = world.query::<&LayoutStrip>();
     assert!(
         !strips.iter(world).any(|strip| strip.contains(e0)),
@@ -1190,13 +1184,8 @@ fn bug_repro_toggle_float_same_frame_as_minimize_preserves_minimized() {
     // same-frame ToggleFloat on an already-minimized window must be ignored.
     harness.mock_state.os_minimize_window(0, false);
     harness.settle();
-    let world = harness.world();
-    let mut q = world.query::<(&Window, Option<&Unmanaged>)>();
-    let is_floating = q
-        .iter(world)
-        .any(|(w, u)| w.id() == 0 && matches!(u, Some(Unmanaged::Floating)));
     assert!(
-        is_floating,
+        is_unmanaged(harness.world(), 0, Unmanaged::Floating),
         "deminimizing after ignored same-frame ToggleFloat must preserve Unmanaged::Floating"
     );
 }
@@ -1687,20 +1676,14 @@ fn setup_pending_resize_refusal_harness() -> (TestHarness, IRect) {
         .with_window(0, |window| window.title = "target".to_string())
         .with_window(1, |_| {})
         .with_window(2, |_| {});
-    for _ in 0..40 {
-        harness.advance(Duration::from_millis(200));
-        harness.settle();
-    }
+    settle_cycles(&mut harness, 40);
 
     harness.mock_state.focus_window(1);
     harness.settle();
     harness
         .world()
         .write_message(window_command(Operation::Maximize));
-    for _ in 0..40 {
-        harness.advance(Duration::from_millis(200));
-        harness.settle();
-    }
+    settle_cycles(&mut harness, 40);
     let maximized_frame = window_frame(harness.world(), 1);
     assert_eq!(
         maximized_frame,
@@ -1812,10 +1795,7 @@ fn bug_repro_native_refusal_with_pending_resize_marker_compensates_target_width(
         "refusal against ResizeMarker(600) must record max = 400"
     );
     assert_eq!(window_frame(harness.world(), 1), maximized_frame);
-    for _ in 0..40 {
-        harness.advance(Duration::from_millis(200));
-        harness.settle();
-    }
+    settle_cycles(&mut harness, 40);
     assert_eq!(window_frame(harness.world(), 1), maximized_frame);
     assert_eq!(check_world_invariants(&mut harness, None), Ok(()));
 }
@@ -2331,25 +2311,19 @@ fn bug_repro_same_pass_widening_preserves_cross_display_move() {
         .with_config(config)
         .with_windows(2);
     harness.mock_state.set_spaces_follow_frames(true);
-    let settle = |harness: &mut TestHarness| {
-        for _ in 0..80 {
-            harness.advance(Duration::from_millis(200));
-            harness.settle();
-        }
-    };
-    settle(&mut harness);
+    settle_slow(&mut harness);
     harness.mock_state.focus_window(1);
     harness.settle();
     harness
         .world()
         .write_message(window_command(Operation::Stack(Side::West)));
-    settle(&mut harness);
+    settle_slow(&mut harness);
     harness.mock_state.focus_window(0);
     harness.settle();
     harness
         .world()
         .write_message(window_command(Operation::SetWidth(600.0 / 1024.0)));
-    settle(&mut harness);
+    settle_slow(&mut harness);
     assert_eq!(window_frame(harness.world(), 0).width(), 600);
     assert_eq!(window_frame(harness.world(), 1).width(), 600);
 
@@ -2395,7 +2369,7 @@ fn bug_repro_same_pass_widening_preserves_cross_display_move() {
         Some((Some(750), None)),
         "e0 refusal must happen in the same pass as e1's move"
     );
-    settle(&mut harness);
+    settle_slow(&mut harness);
 
     let space_of = |world: &mut World, entity: Entity| {
         world
@@ -3109,9 +3083,9 @@ fn prop_drag_drop_undo_and_pressed_without_drag_invariants() {
             }
             1 => {
                 // Swap command mutates strip layout and must invalidate DropUndo.
-                harness.world().write_message(PaneruEvent::Command {
-                    command: Command::Window(Operation::Swap(Direction::East)),
-                });
+                harness
+                    .world()
+                    .write_message(window_command(Operation::Swap(Direction::East)));
                 harness.advance(Duration::from_millis(50));
                 assert!(
                     !harness.world().resource::<DropUndo>().is_pending(),
@@ -3718,9 +3692,7 @@ fn run_cover_morph_actions(
         .insert_non_send(CoverScreenHandle(Box::new(PropMorphScreen(log.clone()))));
     harness.run(vec![
         PaneruEvent::MenuOpened { window_id: 0 },
-        PaneruEvent::Command {
-            command: Command::Window(Operation::Focus(Direction::First)),
-        },
+        window_command(Operation::Focus(Direction::First)),
     ]);
     harness.advance(Duration::from_secs(2));
     if let Err(err) = prime_cover_photos(&mut harness, &log) {
@@ -3743,27 +3715,27 @@ fn run_cover_morph_actions(
     for (step_idx, action) in actions.iter().enumerate() {
         match action {
             CoverMorphAction::Resize(dir) => {
-                harness.world().write_message(PaneruEvent::Command {
-                    command: Command::Window(Operation::Resize(*dir)),
-                });
+                harness
+                    .world()
+                    .write_message(window_command(Operation::Resize(*dir)));
                 if let Err(err) = advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
                 {
                     return Some(format!("step {step_idx} ({action:?}): {err}"));
                 }
             }
             CoverMorphAction::Maximize => {
-                harness.world().write_message(PaneruEvent::Command {
-                    command: Command::Window(Operation::Maximize),
-                });
+                harness
+                    .world()
+                    .write_message(window_command(Operation::Maximize));
                 if let Err(err) = advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
                 {
                     return Some(format!("step {step_idx} ({action:?}): {err}"));
                 }
             }
             CoverMorphAction::Focus(dir) => {
-                harness.world().write_message(PaneruEvent::Command {
-                    command: Command::Window(Operation::Focus(dir.clone())),
-                });
+                harness
+                    .world()
+                    .write_message(window_command(Operation::Focus(dir.clone())));
                 if let Err(err) = advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
                 {
                     return Some(format!("step {step_idx} ({action:?}): {err}"));
@@ -3967,9 +3939,9 @@ fn run_cover_morph_actions(
                         }),
                         excluded: None,
                     });
-                    harness.world().write_message(PaneruEvent::Command {
-                        command: Command::Window(Operation::Resize(*dir)),
-                    });
+                    harness
+                        .world()
+                        .write_message(window_command(Operation::Resize(*dir)));
                     if let Err(err) =
                         advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
                     {
@@ -4350,9 +4322,7 @@ fn run_refused_maximize_morph(
         .insert_non_send(CoverScreenHandle(Box::new(PropMorphScreen(log.clone()))));
     harness.run(vec![
         PaneruEvent::MenuOpened { window_id: 0 },
-        PaneruEvent::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
+        window_command(Operation::Focus(Direction::East)),
     ]);
     harness.advance(Duration::from_secs(2));
     if let Err(err) = prime_cover_photos(&mut harness, &log) {
@@ -4376,9 +4346,9 @@ fn run_refused_maximize_morph(
     let mut next_token: u64 = 50_000;
 
     // Trigger maximize on capped window 1 (enters Stage::Waiting, then RefusingWidth).
-    harness.world().write_message(PaneruEvent::Command {
-        command: Command::Window(Operation::Maximize),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::Maximize));
     if let Err(err) = advance_morph_frame(&mut harness, &log, Duration::from_millis(20)) {
         return Some(format!("maximize start: {err}"));
     }
@@ -4407,9 +4377,9 @@ fn run_refused_maximize_morph(
                 }
             }
             RefusedMaxDisturbance::ManualRestore => {
-                harness.world().write_message(PaneruEvent::Command {
-                    command: Command::Window(Operation::Maximize),
-                });
+                harness
+                    .world()
+                    .write_message(window_command(Operation::Maximize));
                 if let Err(err) = advance_morph_frame(&mut harness, &log, Duration::from_millis(20))
                 {
                     return Some(format!("disturbance {idx} ({event:?}): {err}"));

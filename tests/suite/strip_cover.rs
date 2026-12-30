@@ -9,7 +9,7 @@ use bevy::prelude::*;
 use objc2_core_graphics::CGDirectDisplayID;
 
 use super::*;
-use crate::commands::{Command, Direction, Operation};
+use crate::commands::{Direction, Operation};
 use crate::config::{Config, MainOptions};
 use crate::ecs::slice_photos::{Digest, Photo};
 use crate::ecs::strip_cover::{
@@ -242,9 +242,7 @@ fn harness_with(config: Config, queued: bool) -> (TestHarness, ScreenLog) {
 }
 
 fn focus(direction: Direction) -> Event {
-    Event::Command {
-        command: Command::Window(Operation::Focus(direction)),
-    }
+    window_command(Operation::Focus(direction))
 }
 
 fn send(harness: &mut TestHarness, event: Event) {
@@ -648,9 +646,7 @@ fn a_key_back_mid_slide_turns_the_slide_home() {
 fn a_key_during_a_covered_swipe_ends_the_cover() {
     let (mut harness, log) = harness(config(true, Some(14.0)));
     take_pictures(&mut harness, &log);
-    send(&mut harness, Event::TouchpadDown);
-    send(&mut harness, swipe(0.01));
-    harness.advance(ONE_FRAME);
+    start_swipe(&mut harness, 0.01);
     assert_eq!(log.borrow().shown.len(), 1, "the swipe is under a cover");
     send(&mut harness, focus(Direction::East));
     harness.advance(ONE_FRAME * 3);
@@ -673,9 +669,7 @@ fn a_key_during_a_covered_swipe_ends_the_cover() {
 fn a_strip_move_during_a_covered_swipe_slides_the_pictures_on() {
     let (mut harness, log) = harness(config(true, Some(14.0)));
     take_pictures(&mut harness, &log);
-    send(&mut harness, Event::TouchpadDown);
-    send(&mut harness, swipe(0.01));
-    harness.advance(ONE_FRAME);
+    start_swipe(&mut harness, 0.01);
     assert_eq!(log.borrow().shown.len(), 1, "the swipe is under a cover");
     let slides = log.borrow().slides.len();
 
@@ -708,9 +702,7 @@ fn swiped_strip(world: &mut World) -> Entity {
 /// trackpad so the strip rests where they put it.
 fn start_covered_swipe(harness: &mut TestHarness, log: &ScreenLog) -> Entity {
     take_pictures(harness, log);
-    send(harness, Event::TouchpadDown);
-    send(harness, swipe(0.05));
-    harness.advance(ONE_FRAME);
+    start_swipe(harness, 0.05);
     send(harness, swipe(0.05));
     harness.advance(ONE_FRAME);
     assert_eq!(log.borrow().shown.len(), 1, "the swipe is under a cover");
@@ -881,6 +873,31 @@ fn sliding_strip(world: &mut World) -> (Entity, CoverSlide) {
         .expect("a strip under the cover")
 }
 
+/// Starts a covered slide on the default 4-window strip with `config` moving
+/// in `direction`, advances one frame, and returns the harness, log, strip,
+/// and slide target.
+fn start_slide(config: Config, direction: Direction) -> (TestHarness, ScreenLog, Entity, IVec2) {
+    let (mut harness, log) = harness(config);
+    take_pictures(&mut harness, &log);
+    send(&mut harness, focus(direction));
+    harness.advance(ONE_FRAME);
+    let (strip, slide) = sliding_strip(harness.world());
+    let target = slide.heading().expect("the pictures slide");
+    (harness, log, strip, target)
+}
+
+/// Starts a covered eastward slide under the standard cover config.
+fn start_east_slide() -> (TestHarness, ScreenLog, Entity, IVec2) {
+    start_slide(config(true, Some(14.0)), Direction::East)
+}
+
+/// Sends `TouchpadDown`, a swipe `delta`, and advances one frame.
+fn start_swipe(harness: &mut TestHarness, delta: f64) {
+    send(harness, Event::TouchpadDown);
+    send(harness, swipe(delta));
+    harness.advance(ONE_FRAME);
+}
+
 fn strip_x(world: &mut World, strip: Entity) -> i32 {
     world
         .get::<crate::ecs::Position>(strip)
@@ -927,9 +944,7 @@ fn a_swipe_during_a_slides_landing_carries_on_under_the_cover() {
     );
     log.borrow_mut().showing = None;
 
-    send(&mut harness, Event::TouchpadDown);
-    send(&mut harness, swipe(0.02));
-    harness.advance(ONE_FRAME);
+    start_swipe(&mut harness, 0.02);
     assert_eq!(log.borrow().hidden, 0, "the cover stays up");
     assert_eq!(log.borrow().shown.len(), 1, "it is the same cover");
     let world = harness.world();
@@ -964,21 +979,15 @@ fn a_swipe_during_a_slides_landing_carries_on_under_the_cover() {
 /// to where the real windows wait, and the cover stays up.
 #[test]
 fn a_swipe_that_catches_a_slide_takes_it_over_where_it_shows() {
-    let (mut harness, log) = harness(config(true, Some(14.0)));
-    take_pictures(&mut harness, &log);
-    send(&mut harness, focus(Direction::East));
-    harness.advance(ONE_FRAME);
-    let (strip, slide) = sliding_strip(harness.world());
+    let (mut harness, log, strip, target) = start_east_slide();
     let showing = -100.0;
     log.borrow_mut().showing = Some(showing);
     harness.advance(ONE_FRAME);
-    assert_eq!(slide.heading().map(|target| target.x), Some(-STEP));
+    assert_eq!(target.x, -STEP);
     let rest = strip_x(harness.world(), strip);
     assert_eq!(rest, 0, "the real strip waits");
 
-    send(&mut harness, Event::TouchpadDown);
-    send(&mut harness, swipe(0.01));
-    harness.advance(ONE_FRAME);
+    start_swipe(&mut harness, 0.01);
     log.borrow_mut().showing = None;
     assert_eq!(log.borrow().hidden, 0, "the cover stays up");
     let world = harness.world();
@@ -1050,20 +1059,13 @@ fn scrolling_of(world: &mut World, strip: Entity) -> crate::ecs::Scrolling {
 /// slide's target.
 #[test]
 fn a_swipe_that_starts_as_the_slides_target_is_set_again_takes_it_over() {
-    let (mut harness, log) = harness(config(true, Some(14.0)));
-    take_pictures(&mut harness, &log);
-    send(&mut harness, focus(Direction::East));
-    harness.advance(ONE_FRAME);
-    let (strip, slide) = sliding_strip(harness.world());
-    let target = slide.heading().expect("the pictures slide");
+    let (mut harness, log, strip, target) = start_east_slide();
 
     harness
         .world()
         .entity_mut(strip)
         .insert(crate::ecs::RepositionMarker(target));
-    send(&mut harness, Event::TouchpadDown);
-    send(&mut harness, swipe(0.01));
-    harness.advance(ONE_FRAME);
+    start_swipe(&mut harness, 0.01);
     assert_eq!(log.borrow().hidden, 0, "the cover stays up");
     let world = harness.world();
     assert!(world.get::<CoverSlide>(strip).is_none(), "the slide ended");
@@ -1084,12 +1086,7 @@ fn a_swipe_that_starts_as_the_slides_target_is_set_again_takes_it_over() {
 /// does. It ended the cover, and the strip jumped to the old target.
 #[test]
 fn a_new_target_as_a_swipe_starts_turns_the_slide_on_its_cover() {
-    let (mut harness, log) = harness(config(true, Some(14.0)));
-    take_pictures(&mut harness, &log);
-    send(&mut harness, focus(Direction::East));
-    harness.advance(ONE_FRAME);
-    let (strip, slide) = sliding_strip(harness.world());
-    let target = slide.heading().expect("the pictures slide");
+    let (mut harness, log, strip, target) = start_east_slide();
     let slides = log.borrow().slides.len();
 
     let next = target.with_x(target.x - 300);
@@ -1097,9 +1094,7 @@ fn a_new_target_as_a_swipe_starts_turns_the_slide_on_its_cover() {
         .world()
         .entity_mut(strip)
         .insert(crate::ecs::RepositionMarker(next));
-    send(&mut harness, Event::TouchpadDown);
-    send(&mut harness, swipe(0.01));
-    harness.advance(ONE_FRAME);
+    start_swipe(&mut harness, 0.01);
     assert_eq!(log.borrow().hidden, 0, "the cover stays up");
     assert_eq!(log.borrow().slides.len(), slides + 1, "the slide turns");
     let (_, turned) = sliding_strip(harness.world());
@@ -1119,12 +1114,7 @@ fn a_new_target_as_a_swipe_starts_turns_the_slide_on_its_cover() {
 /// which the pictures never showed.
 #[test]
 fn a_turn_over_a_swipe_keeps_the_real_windows_until_it_lands() {
-    let (mut harness, log) = harness(config(true, Some(14.0)));
-    take_pictures(&mut harness, &log);
-    send(&mut harness, focus(Direction::East));
-    harness.advance(ONE_FRAME);
-    let (strip, slide) = sliding_strip(harness.world());
-    let target = slide.heading().expect("the pictures slide");
+    let (mut harness, log, strip, target) = start_east_slide();
     log.borrow_mut().showing = Some(-100.0);
     harness.advance(ONE_FRAME);
 
@@ -1133,9 +1123,7 @@ fn a_turn_over_a_swipe_keeps_the_real_windows_until_it_lands() {
         .world()
         .entity_mut(strip)
         .insert(crate::ecs::RepositionMarker(next));
-    send(&mut harness, Event::TouchpadDown);
-    send(&mut harness, swipe(0.05));
-    harness.advance(ONE_FRAME);
+    start_swipe(&mut harness, 0.05);
     log.borrow_mut().showing = None;
     let (_, turned) = sliding_strip(harness.world());
     assert_eq!(turned.heading(), Some(next), "the slide turns");
@@ -1157,20 +1145,13 @@ fn a_turn_over_a_swipe_keeps_the_real_windows_until_it_lands() {
 /// swipe and drop the move.
 #[test]
 fn a_vertical_move_as_a_swipe_starts_ends_the_slide() {
-    let (mut harness, log) = harness(config(true, Some(14.0)));
-    take_pictures(&mut harness, &log);
-    send(&mut harness, focus(Direction::East));
-    harness.advance(ONE_FRAME);
-    let (strip, slide) = sliding_strip(harness.world());
-    let target = slide.heading().expect("the pictures slide");
+    let (mut harness, log, strip, target) = start_east_slide();
 
     harness
         .world()
         .entity_mut(strip)
         .insert(crate::ecs::RepositionMarker(target.with_y(target.y + 50)));
-    send(&mut harness, Event::TouchpadDown);
-    send(&mut harness, swipe(0.01));
-    harness.advance(ONE_FRAME);
+    start_swipe(&mut harness, 0.01);
     let world = harness.world();
     assert!(
         world
@@ -1193,30 +1174,12 @@ fn a_vertical_move_as_a_swipe_starts_ends_the_slide() {
 fn a_swipe_that_catches_a_stretched_slide_shows_it_where_it_was() {
     let (mut harness, log) = harness(config(true, Some(14.0)));
     take_pictures(&mut harness, &log);
-    let strip = harness
-        .world()
-        .query_filtered::<Entity, With<crate::ecs::layout::LayoutStrip>>()
-        .iter(harness.world())
-        .next()
-        .expect("a strip");
-    let position = harness
-        .world()
-        .get::<crate::ecs::Position>(strip)
-        .expect("a strip position")
-        .0;
     // A move past the strip's start, as Center gives a first column that
     // is narrower than the display.
-    harness
-        .world()
-        .entity_mut(strip)
-        .insert(crate::ecs::RepositionMarker(position.with_x(120)));
-    harness.advance(ONE_FRAME);
-    assert!(covered(harness.world()), "the move is under a cover");
+    let strip = cover_move_to(&mut harness, 120);
     log.borrow_mut().showing = Some(100.0);
 
-    send(&mut harness, Event::TouchpadDown);
-    send(&mut harness, swipe(0.0001));
-    harness.advance(ONE_FRAME);
+    start_swipe(&mut harness, 0.0001);
     log.borrow_mut().showing = None;
     let x = strip_x(harness.world(), strip);
     assert!(
@@ -1349,17 +1312,11 @@ fn cover_move_to(harness: &mut TestHarness, x: i32) -> Entity {
 /// there counted as travel, and stepped.
 #[test]
 fn a_swipe_that_catches_past_a_column_does_not_step() {
-    let (mut harness, log) = harness(landing_config());
-    take_pictures(&mut harness, &log);
-    send(&mut harness, focus(Direction::East));
-    harness.advance(ONE_FRAME);
-    let (strip, _) = sliding_strip(harness.world());
+    let (mut harness, log, strip, _) = start_slide(landing_config(), Direction::East);
     // 60 points past the first column's place, which the strip steps back
     // to from the column the slide heads to.
     log.borrow_mut().showing = Some(60.0);
-    send(&mut harness, Event::TouchpadDown);
-    send(&mut harness, swipe(0.0001));
-    harness.advance(ONE_FRAME);
+    start_swipe(&mut harness, 0.0001);
     log.borrow_mut().showing = None;
 
     let scroll = scrolling_of(harness.world(), strip);
@@ -1383,9 +1340,7 @@ fn a_swipe_that_catches_a_centering_narrow_strip_shows_it_where_it_was() {
     take_pictures(&mut harness, &log);
     let strip = cover_move_to(&mut harness, 362);
     log.borrow_mut().showing = Some(2.0);
-    send(&mut harness, Event::TouchpadDown);
-    send(&mut harness, swipe(0.0001));
-    harness.advance(ONE_FRAME);
+    start_swipe(&mut harness, 0.0001);
     log.borrow_mut().showing = None;
     let x = strip_x(harness.world(), strip);
     assert!((x - 2).abs() <= 1, "the strip shows where it was, got {x}");
@@ -1421,9 +1376,7 @@ fn a_swipe_over_a_landing_past_the_start_shows_the_strip_where_it_is() {
     let (_, slide) = sliding_strip(harness.world());
     assert_eq!(slide.heading(), None, "the real windows land");
 
-    send(&mut harness, Event::TouchpadDown);
-    send(&mut harness, swipe(0.0001));
-    harness.advance(ONE_FRAME);
+    start_swipe(&mut harness, 0.0001);
     harness.mock_state.show_now(0);
     let x = strip_x(harness.world(), strip);
     assert!(
@@ -1443,9 +1396,7 @@ fn a_caught_strip_settles_from_where_it_shows() {
     // Center puts the 300-point first column in the middle of the display.
     let strip = cover_move_to(&mut harness, 362);
     log.borrow_mut().showing = Some(362.0);
-    send(&mut harness, Event::TouchpadDown);
-    send(&mut harness, swipe(0.0001));
-    harness.advance(ONE_FRAME);
+    start_swipe(&mut harness, 0.0001);
     log.borrow_mut().showing = None;
     assert_eq!(strip_x(harness.world(), strip), 362, "the catch keeps it");
     assert!(
@@ -1592,18 +1543,11 @@ fn landing_config() -> Config {
 /// the one the real windows waited at.
 #[test]
 fn a_swipe_that_catches_a_slide_resists_and_steps_from_its_first_frame() {
-    let (mut harness, log) = harness(landing_config());
-    take_pictures(&mut harness, &log);
-    send(&mut harness, focus(Direction::Last));
-    harness.advance(ONE_FRAME);
-    let (strip, slide) = sliding_strip(harness.world());
-    let end = slide.heading().expect("the pictures slide").x;
-    let showing = f64::from(end) + 16.0;
+    let (mut harness, log, strip, target) = start_slide(landing_config(), Direction::Last);
+    let showing = f64::from(target.x) + 16.0;
     log.borrow_mut().showing = Some(showing);
 
-    send(&mut harness, Event::TouchpadDown);
-    send(&mut harness, swipe(0.5));
-    harness.advance(ONE_FRAME);
+    start_swipe(&mut harness, 0.5);
     log.borrow_mut().showing = None;
     assert!(
         harness
@@ -1901,9 +1845,7 @@ fn a_chained_swipe_keeps_the_windows_its_cover_hid() {
     let window = harness.window_entity(0);
     assert!(hid.contains(&window), "the slide's cover hid window 0");
 
-    send(&mut harness, Event::TouchpadDown);
-    send(&mut harness, swipe(0.01));
-    harness.advance(ONE_FRAME);
+    start_swipe(&mut harness, 0.01);
     let swiped = harness
         .world()
         .get::<crate::ecs::strip_cover::CoverSwipe>(strip)
@@ -2009,9 +1951,7 @@ fn a_move_into_a_stack_is_covered() {
     let (mut harness, log) = harness(config(true, Some(14.0)));
     harness.run(vec![
         focus(Direction::Last),
-        Event::Command {
-            command: Command::Window(Operation::Stack(crate::commands::Side::West)),
-        },
+        window_command(Operation::Stack(crate::commands::Side::West)),
         focus(Direction::First),
     ]);
     harness.advance(SETTLE);
@@ -2144,9 +2084,7 @@ fn a_stale_size_background_picture_is_dropped_without_touching_cache_or_cover() 
     // the exact cached size.
     send(
         &mut harness,
-        Event::Command {
-            command: Command::Window(Operation::Resize(ResizeDirection::Shrink)),
-        },
+        window_command(Operation::Resize(ResizeDirection::Shrink)),
     );
     harness.advance(SETTLE);
     take_pictures(&mut harness, &log);
@@ -2157,12 +2095,7 @@ fn a_stale_size_background_picture_is_dropped_without_touching_cache_or_cover() 
     // uncovered and let background refresh ask for its larger picture.
     send(&mut harness, focus(Direction::East));
     harness.advance(SETTLE);
-    send(
-        &mut harness,
-        Event::Command {
-            command: Command::Window(Operation::Manage),
-        },
-    );
+    send(&mut harness, window_command(Operation::Manage));
     harness.advance(SETTLE);
     harness.mock_state.set_focused_window(0);
     send(&mut harness, Event::WindowFocused { window_id: 0 });
@@ -2172,9 +2105,7 @@ fn a_stale_size_background_picture_is_dropped_without_touching_cache_or_cover() 
     let since = log.borrow().window_asks.len();
     send(
         &mut harness,
-        Event::Command {
-            command: Command::Window(Operation::Resize(ResizeDirection::Grow)),
-        },
+        window_command(Operation::Resize(ResizeDirection::Grow)),
     );
     harness.advance(brief);
     let large = window_frame(harness.world(), 0).size();
@@ -2191,20 +2122,13 @@ fn a_stale_size_background_picture_is_dropped_without_touching_cache_or_cover() 
     // start a slide cover using the cached `small` photo.
     send(
         &mut harness,
-        Event::Command {
-            command: Command::Window(Operation::Resize(ResizeDirection::Shrink)),
-        },
+        window_command(Operation::Resize(ResizeDirection::Shrink)),
     );
     harness.advance(brief);
     harness.mock_state.set_focused_window(1);
     send(&mut harness, Event::WindowFocused { window_id: 1 });
     harness.advance(ONE_FRAME);
-    send(
-        &mut harness,
-        Event::Command {
-            command: Command::Window(Operation::Manage),
-        },
-    );
+    send(&mut harness, window_command(Operation::Manage));
     harness.advance(brief);
     send(&mut harness, focus(Direction::First));
     harness.advance(brief);
@@ -2263,9 +2187,7 @@ fn stack_with_its_top_in_front(layout: crate::config::StackLayout) -> (TestHarne
     let (mut harness, log) = harness(stack_layout_config(layout));
     harness.run(vec![
         focus(Direction::East),
-        Event::Command {
-            command: Command::Window(Operation::Stack(crate::commands::Side::West)),
-        },
+        window_command(Operation::Stack(crate::commands::Side::West)),
         focus(Direction::North),
     ]);
     harness.advance(SETTLE);
@@ -2328,9 +2250,7 @@ fn a_stack_layout_change_takes_a_little_longer_than_a_resize() {
         harness.advance(SETTLE);
         take_pictures(&mut harness, &log);
     }
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::Resize(ResizeDirection::Grow)),
-    }]);
+    harness.run_cmd(Operation::Resize(ResizeDirection::Grow));
     harness.advance(SETTLE);
 
     let steps = log.borrow().morph_steps.clone();
@@ -2415,9 +2335,7 @@ fn a_focus_move_in_a_full_height_stack_slides_its_windows() {
 fn three_in_one_stack() -> (TestHarness, ScreenLog) {
     use crate::config::StackLayout::FullHeight;
     let (mut harness, log) = harness(stack_layout_config(FullHeight));
-    let stack = || Event::Command {
-        command: Command::Window(Operation::Stack(crate::commands::Side::West)),
-    };
+    let stack = || window_command(Operation::Stack(crate::commands::Side::West));
     harness.run(vec![
         focus(Direction::East),
         stack(),
@@ -2485,9 +2403,7 @@ fn the_cover_over_a_turned_stack_waits_for_the_next_window_in_front() {
 fn two_stacks_side_by_side() -> (TestHarness, ScreenLog) {
     use crate::config::StackLayout::FullHeight;
     let (mut harness, log) = harness_of(stack_layout_config(FullHeight), &[500; 4]);
-    let stack = || Event::Command {
-        command: Command::Window(Operation::Stack(crate::commands::Side::West)),
-    };
+    let stack = || window_command(Operation::Stack(crate::commands::Side::West));
     harness.run(vec![
         focus(Direction::First),
         focus(Direction::East),
@@ -2616,9 +2532,7 @@ fn without_pictures_a_focus_move_in_a_full_height_stack_is_instant() {
     let (mut harness, log) = harness(stack_layout_config(FullHeight));
     harness.run(vec![
         focus(Direction::East),
-        Event::Command {
-            command: Command::Window(Operation::Stack(crate::commands::Side::West)),
-        },
+        window_command(Operation::Stack(crate::commands::Side::West)),
     ]);
     harness.advance(SETTLE);
     let hidden = log.borrow().hidden;
@@ -2711,9 +2625,7 @@ fn a_swap_is_not_covered() {
     take_pictures(&mut harness, &log);
     send(
         &mut harness,
-        Event::Command {
-            command: Command::Window(Operation::Swap(Direction::East)),
-        },
+        window_command(Operation::Swap(Direction::East)),
     );
     harness.advance(ONE_FRAME);
     assert!(log.borrow().shown.is_empty(), "no cover for a swap");
@@ -2735,9 +2647,7 @@ fn resize_config() -> Config {
 }
 
 fn resize(direction: crate::types::commands::ResizeDirection) -> Event {
-    Event::Command {
-        command: Command::Window(Operation::Resize(direction)),
-    }
+    window_command(Operation::Resize(direction))
 }
 
 fn morphed(world: &mut World) -> bool {
@@ -2923,9 +2833,7 @@ fn a_stacked_column_resize_morphs_every_window_of_it() {
     let (mut harness, log) = harness(resize_config());
     harness.run(vec![
         focus(Direction::East),
-        Event::Command {
-            command: Command::Window(Operation::Stack(crate::commands::Side::West)),
-        },
+        window_command(Operation::Stack(crate::commands::Side::West)),
         focus(Direction::First),
     ]);
     harness.advance(SETTLE);
@@ -2948,10 +2856,7 @@ fn a_stacked_column_resize_morphs_every_window_of_it() {
 #[test]
 fn a_turn_starts_where_the_screen_shows_the_morph() {
     use crate::types::commands::ResizeDirection;
-    let (mut harness, log) = harness(resize_config());
-    take_pictures(&mut harness, &log);
-    send(&mut harness, resize(ResizeDirection::Grow));
-    harness.advance(ONE_FRAME);
+    let (mut harness, log, _) = start_covered_resize(ResizeDirection::Grow);
     let (from, to) = morph_of(&log, 0, 0);
     log.borrow_mut().morph_share = Some(0.9);
     send(&mut harness, resize(ResizeDirection::Grow));
@@ -3062,9 +2967,7 @@ fn a_stack_mid_resize_ends_the_cover() {
     assert!(morphed(harness.world()));
     send(
         &mut harness,
-        Event::Command {
-            command: Command::Window(Operation::Stack(crate::commands::Side::East)),
-        },
+        window_command(Operation::Stack(crate::commands::Side::East)),
     );
     harness.advance(ONE_FRAME * 2);
     assert!(!morphed(harness.world()), "the cover ends");
@@ -3112,6 +3015,49 @@ fn answer(harness: &mut TestHarness, id: WinID, generation: u32) {
     );
 }
 
+/// Starts a covered resize in `direction` on the default `resize_config`
+/// strip after taking cached pictures, returning the harness, log, and the
+/// `window_asks` count recorded just before the resize.
+fn start_covered_resize(
+    direction: crate::types::commands::ResizeDirection,
+) -> (TestHarness, ScreenLog, usize) {
+    let (mut harness, log) = harness(resize_config());
+    take_pictures(&mut harness, &log);
+    let since = log.borrow().window_asks.len();
+    send(&mut harness, resize(direction));
+    harness.advance(ONE_FRAME);
+    (harness, log, since)
+}
+
+/// Shrinks window 0 to the 50% preset, takes cached pictures, and starts a
+/// covered grow to 75%, returning the harness, log, and the `window_asks`
+/// count recorded just before the grow.
+fn start_covered_grow_from_half() -> (TestHarness, ScreenLog, usize) {
+    use crate::types::commands::ResizeDirection;
+    let (mut harness, log) = harness(resize_config());
+    send(&mut harness, resize(ResizeDirection::Shrink));
+    frames_of(&mut harness, &[0]);
+    take_pictures(&mut harness, &log);
+    let since = log.borrow().window_asks.len();
+    send(&mut harness, resize(ResizeDirection::Grow));
+    harness.advance(ONE_FRAME);
+    (harness, log, since)
+}
+
+/// Sends a resize in `direction`, advances one frame, and asserts that it
+/// starts a new cover morph.
+fn assert_next_resize_is_covered(
+    harness: &mut TestHarness,
+    log: &ScreenLog,
+    direction: crate::types::commands::ResizeDirection,
+    reason: &str,
+) {
+    let morphs_before = log.borrow().morphs.len();
+    send(harness, resize(direction));
+    harness.advance(ONE_FRAME);
+    assert_eq!(log.borrow().morphs.len(), morphs_before + 1, "{reason}");
+}
+
 /// Once the window server shows a widened window at its new frame, the
 /// cover asks for a fresh picture of it at that size, and puts it in place
 /// of the old one while the frame still moves. A neighbor that only moves
@@ -3119,11 +3065,7 @@ fn answer(harness: &mut TestHarness, id: WinID, generation: u32) {
 #[test]
 fn a_widened_window_gets_a_fresh_picture_mid_resize() {
     use crate::types::commands::ResizeDirection;
-    let (mut harness, log) = harness(resize_config());
-    take_pictures(&mut harness, &log);
-    let since = log.borrow().window_asks.len();
-    send(&mut harness, resize(ResizeDirection::Grow));
-    harness.advance(ONE_FRAME);
+    let (mut harness, log, since) = start_covered_resize(ResizeDirection::Grow);
     assert!(morphed(harness.world()), "the resize is under a cover");
     let (from, to) = morph_of(&log, 0, 0);
     assert!(to.width() > from.width(), "window 0 widens");
@@ -3187,19 +3129,10 @@ fn a_fresh_picture_waits_for_the_window_server() {
 #[test]
 fn a_fresh_picture_after_the_cover_lifts_shows_nowhere() {
     use crate::types::commands::ResizeDirection;
-    let (mut harness, log) = harness(resize_config());
-    take_pictures(&mut harness, &log);
-    let since = log.borrow().window_asks.len();
-    send(&mut harness, resize(ResizeDirection::Grow));
-    harness.advance(ONE_FRAME);
+    let (mut harness, log, since) = start_covered_resize(ResizeDirection::Grow);
     let asks = window_asks_since(&log, since);
     assert_eq!(asks.len(), 1, "a fresh picture is asked for");
-    for _ in 0..40 {
-        if !morphed(harness.world()) {
-            break;
-        }
-        harness.advance(ONE_FRAME);
-    }
+    until_unmorphed(&mut harness);
     assert!(!morphed(harness.world()), "the cover is down");
     answer(&mut harness, 0, asks[0].2);
     harness.advance(ONE_FRAME);
@@ -3214,11 +3147,7 @@ fn a_fresh_picture_after_the_cover_lifts_shows_nowhere() {
 #[test]
 fn a_superseded_fresh_picture_never_overwrites_a_newer_cached_one() {
     use crate::types::commands::ResizeDirection;
-    let (mut harness, log) = harness(resize_config());
-    take_pictures(&mut harness, &log);
-    let since = log.borrow().window_asks.len();
-    send(&mut harness, resize(ResizeDirection::Grow));
-    harness.advance(ONE_FRAME);
+    let (mut harness, log, since) = start_covered_resize(ResizeDirection::Grow);
     let first = window_asks_since(&log, since);
     assert_eq!(first.len(), 1);
     send(&mut harness, resize(ResizeDirection::Grow));
@@ -3242,13 +3171,11 @@ fn a_superseded_fresh_picture_never_overwrites_a_newer_cached_one() {
     until_unmorphed(&mut harness);
     assert!(!morphed(harness.world()));
     harness.advance(ONE_FRAME);
-    let morphs_before = log.borrow().morphs.len();
-    send(&mut harness, resize(ResizeDirection::Shrink));
-    harness.advance(ONE_FRAME);
-    assert_eq!(
-        log.borrow().morphs.len(),
-        morphs_before + 1,
-        "next resize stays under the cover using the newer cached size"
+    assert_next_resize_is_covered(
+        &mut harness,
+        &log,
+        ResizeDirection::Shrink,
+        "next resize stays under the cover using the newer cached size",
     );
 }
 
@@ -3258,12 +3185,8 @@ fn a_superseded_fresh_picture_never_overwrites_a_newer_cached_one() {
 #[test]
 fn a_returning_turn_asks_anew_and_rejects_an_earlier_reply() {
     use crate::types::commands::ResizeDirection;
-    let (mut harness, log) = harness(resize_config());
-    take_pictures(&mut harness, &log);
-    let since = log.borrow().window_asks.len();
     // 50% -> 75%
-    send(&mut harness, resize(ResizeDirection::Grow));
-    harness.advance(ONE_FRAME);
+    let (mut harness, log, since) = start_covered_resize(ResizeDirection::Grow);
     let first = window_asks_since(&log, since);
     assert_eq!(first.len(), 1);
     let (first_id, size_75, gen_first_75) = first[0];
@@ -3299,15 +3222,8 @@ fn a_returning_turn_asks_anew_and_rejects_an_earlier_reply() {
 #[test]
 fn a_same_frame_turn_back_keeps_the_cached_picture() {
     use crate::types::commands::ResizeDirection;
-    let (mut harness, log) = harness(resize_config());
-    // Put window 0 at the 50% preset first, then take fresh cached pictures.
-    send(&mut harness, resize(ResizeDirection::Shrink));
-    frames_of(&mut harness, &[0]);
-    take_pictures(&mut harness, &log);
-    let since = log.borrow().window_asks.len();
-    // 50% -> 75%
-    send(&mut harness, resize(ResizeDirection::Grow));
-    harness.advance(ONE_FRAME);
+    // Put window 0 at the 50% preset, take fresh cached pictures, then 50% -> 75%.
+    let (mut harness, log, since) = start_covered_grow_from_half();
     let asks = window_asks_since(&log, since);
     assert_eq!(asks.len(), 1);
     let (_, _, gen_75) = asks[0];
@@ -3324,13 +3240,11 @@ fn a_same_frame_turn_back_keeps_the_cached_picture() {
     until_unmorphed(&mut harness);
     assert!(!morphed(harness.world()));
     harness.advance(ONE_FRAME);
-    let morphs_before = log.borrow().morphs.len();
-    send(&mut harness, resize(ResizeDirection::Grow));
-    harness.advance(ONE_FRAME);
-    assert_eq!(
-        log.borrow().morphs.len(),
-        morphs_before + 1,
-        "cached 50% picture survived the same-frame turn back"
+    assert_next_resize_is_covered(
+        &mut harness,
+        &log,
+        ResizeDirection::Grow,
+        "cached 50% picture survived the same-frame turn back",
     );
 }
 
@@ -3339,14 +3253,8 @@ fn a_same_frame_turn_back_keeps_the_cached_picture() {
 #[test]
 fn a_late_reply_after_an_uncovered_shrink_keeps_the_cached_picture() {
     use crate::types::commands::ResizeDirection;
-    let (mut harness, log) = harness(resize_config());
-    send(&mut harness, resize(ResizeDirection::Shrink));
-    frames_of(&mut harness, &[0]);
-    take_pictures(&mut harness, &log);
-    let since = log.borrow().window_asks.len();
     // 50% -> 75% under cover, leaving the 75% ask unanswered until after lift.
-    send(&mut harness, resize(ResizeDirection::Grow));
-    harness.advance(ONE_FRAME);
+    let (mut harness, log, since) = start_covered_grow_from_half();
     let asks = window_asks_since(&log, since);
     assert_eq!(asks.len(), 1);
     let gen_75 = asks[0].2;
@@ -3363,13 +3271,11 @@ fn a_late_reply_after_an_uncovered_shrink_keeps_the_cached_picture() {
     for _ in 0..20 {
         harness.advance(ONE_FRAME);
     }
-    let morphs_before = log.borrow().morphs.len();
-    send(&mut harness, resize(ResizeDirection::Grow));
-    harness.advance(ONE_FRAME);
-    assert_eq!(
-        log.borrow().morphs.len(),
-        morphs_before + 1,
-        "cached 50% picture survived the late 75% reply after an uncovered shrink"
+    assert_next_resize_is_covered(
+        &mut harness,
+        &log,
+        ResizeDirection::Grow,
+        "cached 50% picture survived the late 75% reply after an uncovered shrink",
     );
 }
 
@@ -3380,14 +3286,8 @@ fn a_late_reply_after_an_uncovered_shrink_keeps_the_cached_picture() {
 #[test]
 fn a_fresh_picture_waits_until_the_presented_frame_fits() {
     use crate::types::commands::ResizeDirection;
-    let (mut harness, log) = harness(resize_config());
-    send(&mut harness, resize(ResizeDirection::Shrink));
-    frames_of(&mut harness, &[0]);
-    take_pictures(&mut harness, &log);
-    let since = log.borrow().window_asks.len();
     // 50% -> 75% -> 100%, then advance until presented width exceeds 75%.
-    send(&mut harness, resize(ResizeDirection::Grow));
-    harness.advance(ONE_FRAME);
+    let (mut harness, log, since) = start_covered_grow_from_half();
     send(&mut harness, resize(ResizeDirection::Grow));
     for _ in 0..8 {
         harness.advance(ONE_FRAME);
@@ -3431,9 +3331,7 @@ fn a_stacked_resize_with_a_waiting_picture(harness: &mut TestHarness, log: &Scre
     // a fresh picture of each.
     harness.run(vec![
         focus(Direction::East),
-        Event::Command {
-            command: Command::Window(Operation::Stack(crate::commands::Side::West)),
-        },
+        window_command(Operation::Stack(crate::commands::Side::West)),
         focus(Direction::First),
     ]);
     harness.advance(SETTLE);
@@ -3631,11 +3529,7 @@ fn a_waiting_picture_does_not_show_while_access_is_off() {
 #[test]
 fn a_picture_asked_for_before_a_title_change_while_off_never_comes_in() {
     use crate::types::commands::ResizeDirection;
-    let (mut harness, log) = harness(resize_config());
-    take_pictures(&mut harness, &log);
-    let since = log.borrow().window_asks.len();
-    send(&mut harness, resize(ResizeDirection::Grow));
-    harness.advance(ONE_FRAME);
+    let (mut harness, log, since) = start_covered_resize(ResizeDirection::Grow);
     let (_, size, old) = window_asks_since(&log, since)
         .into_iter()
         .find(|&(id, ..)| id == 0)
@@ -3673,11 +3567,7 @@ fn a_picture_asked_for_before_a_title_change_while_off_never_comes_in() {
 #[test]
 fn a_fresh_picture_after_a_turn_to_another_width_shows_nowhere() {
     use crate::types::commands::ResizeDirection;
-    let (mut harness, log) = harness(resize_config());
-    take_pictures(&mut harness, &log);
-    let since = log.borrow().window_asks.len();
-    send(&mut harness, resize(ResizeDirection::Grow));
-    harness.advance(ONE_FRAME);
+    let (mut harness, log, since) = start_covered_resize(ResizeDirection::Grow);
     let first = window_asks_since(&log, since);
     assert_eq!(first.len(), 1, "a fresh picture of the first width");
     send(&mut harness, resize(ResizeDirection::Grow));
@@ -3704,11 +3594,7 @@ fn a_fresh_picture_after_a_turn_to_another_width_shows_nowhere() {
 #[test]
 fn a_narrowed_window_asks_no_fresh_picture() {
     use crate::types::commands::ResizeDirection;
-    let (mut harness, log) = harness(resize_config());
-    take_pictures(&mut harness, &log);
-    let since = log.borrow().window_asks.len();
-    send(&mut harness, resize(ResizeDirection::Shrink));
-    harness.advance(ONE_FRAME);
+    let (mut harness, log, since) = start_covered_resize(ResizeDirection::Shrink);
     assert!(morphed(harness.world()), "the resize is under a cover");
     let (from, to) = morph_of(&log, 0, 0);
     assert!(to.width() < from.width(), "window 0 narrows");
@@ -3741,10 +3627,7 @@ fn eases_a_resize(world: &mut World) -> bool {
 #[test]
 fn a_covered_resize_takes_no_ease_of_its_own() {
     use crate::types::commands::ResizeDirection;
-    let (mut harness, log) = harness(resize_config());
-    take_pictures(&mut harness, &log);
-    send(&mut harness, resize(ResizeDirection::Grow));
-    harness.advance(ONE_FRAME);
+    let (mut harness, _log, _) = start_covered_resize(ResizeDirection::Grow);
     assert!(morphed(harness.world()));
     assert!(!eases_a_resize(harness.world()), "no resize ease");
 }
@@ -3762,9 +3645,7 @@ fn an_uncovered_resize_eases_out() {
 }
 
 fn maximize_cmd() -> Event {
-    Event::Command {
-        command: Command::Window(Operation::Maximize),
-    }
+    window_command(Operation::Maximize)
 }
 
 fn padded_resize_config() -> Config {
@@ -4492,9 +4373,7 @@ fn a_stacked_window_maximize_and_restore_morph_under_the_cover() {
     let (mut harness, log) = harness(padded_resize_config());
     send(
         &mut harness,
-        Event::Command {
-            command: Command::Window(Operation::Stack(crate::commands::Side::East)),
-        },
+        window_command(Operation::Stack(crate::commands::Side::East)),
     );
     for _ in 0..40 {
         harness.advance(ONE_FRAME);

@@ -46,12 +46,8 @@ fn application_termination_keeps_focused_survivor_inside_viewport() {
     harness.existed_at_launch(0..4);
     harness.world().trigger(SpawnWindowTrigger(windows));
     state.focus_window(3);
-    harness.run(vec![
-        Event::MenuOpened { window_id: 3 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::Last));
 
     let viewport = IRect::new(4, TEST_MENUBAR_HEIGHT + 4, TEST_DISPLAY_WIDTH - 4, 764);
     let initial = state.create_window(3).frame();
@@ -60,9 +56,9 @@ fn application_termination_keeps_focused_survivor_inside_viewport() {
     assert_eq!(state.focused_window_id(4), Some(3));
 
     for pid in 1..=3 {
-        harness.run(vec![Event::ApplicationTerminated {
+        harness.run_event(Event::ApplicationTerminated {
             psn: crate::platform::ProcessSerialNumber { high: 0, low: pid },
-        }]);
+        });
         let world = harness.world();
         assert!(
             world
@@ -94,25 +90,19 @@ fn new_window_starts_at_complement_of_focused_width() {
     ));
     let config: Config = (MainOptions::default(), vec![params]).into();
 
-    TestHarness::new()
-        .with_windows(1)
-        .with_focused_window(0)
-        .on_iteration(0, move |world, state| {
-            world.insert_resource(config.clone());
-            let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
-            let window = state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
-            world.trigger(SpawnWindowTrigger(vec![window]));
-        })
-        .on_iteration(1, |world, _state| {
-            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, 748);
-            assert_window_size!(world, 1, TEST_DISPLAY_WIDTH - TEST_WINDOW_WIDTH, 748);
-        })
-        .run(vec![
-            Event::MenuOpened { window_id: 0 },
-            Event::Command {
-                command: Command::PrintState,
-            },
-        ]);
+    let mut harness = TestHarness::new().with_windows(1).with_focused_window(0);
+    harness.settle();
+    harness.world().insert_resource(config);
+    let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let window = harness
+        .mock_state
+        .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.settle();
+
+    let world = harness.world();
+    assert_window_size!(world, 0, TEST_WINDOW_WIDTH, 748);
+    assert_window_size!(world, 1, TEST_DISPLAY_WIDTH - TEST_WINDOW_WIDTH, 748);
 }
 
 #[test]
@@ -127,26 +117,20 @@ fn new_window_starts_full_width_after_full_width_focus() {
     ));
     let dynamic_config: Config = (MainOptions::default(), vec![dynamic]).into();
 
-    TestHarness::new()
+    let mut harness = TestHarness::new()
         .with_config(fixed_config)
         .with_windows(1)
-        .with_focused_window(0)
-        .on_iteration(0, move |world, state| {
-            assert_window_size!(world, 0, TEST_DISPLAY_WIDTH, 748);
-            world.insert_resource(dynamic_config.clone());
-            let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
-            let window = state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
-            world.trigger(SpawnWindowTrigger(vec![window]));
-        })
-        .on_iteration(1, |world, _state| {
-            assert_window_size!(world, 1, TEST_DISPLAY_WIDTH, 748);
-        })
-        .run(vec![
-            Event::MenuOpened { window_id: 0 },
-            Event::Command {
-                command: Command::PrintState,
-            },
-        ]);
+        .with_focused_window(0);
+    harness.settle();
+    assert_window_size!(harness.world(), 0, TEST_DISPLAY_WIDTH, 748);
+    harness.world().insert_resource(dynamic_config);
+    let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let window = harness
+        .mock_state
+        .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.settle();
+    assert_window_size!(harness.world(), 1, TEST_DISPLAY_WIDTH, 748);
 }
 
 /// A rule's width is a share of the tiling area inside the edge padding, as
@@ -162,23 +146,15 @@ fn configured_width_uses_the_tiling_area_inside_edge_padding() {
     params.width = Some(InitialWindowWidth::Ratio(0.5));
     let config: Config = (options, vec![params]).into();
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(1)
-        .on_iteration(0, |world, state| {
-            let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
-            let window = state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
-            world.trigger(SpawnWindowTrigger(vec![window]));
-        })
-        .on_iteration(1, |world, _state| {
-            assert_window_size!(world, 1, (TEST_DISPLAY_WIDTH - 50) / 2, 748);
-        })
-        .run(vec![
-            Event::MenuOpened { window_id: 0 },
-            Event::Command {
-                command: Command::PrintState,
-            },
-        ]);
+    let mut harness = TestHarness::new().with_config(config).with_windows(1);
+    harness.settle();
+    let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let window = harness
+        .mock_state
+        .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.settle();
+    assert_window_size!(harness.world(), 1, (TEST_DISPLAY_WIDTH - 50) / 2, 748);
 }
 
 #[test]
@@ -188,40 +164,6 @@ fn test_window_shuffle() {
     const PADDING_TOP: u16 = 7;
     const PADDING_BOTTOM: u16 = 9;
     const SLIVER_WIDTH: u16 = 5;
-
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 }, // 0
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        }, // 2
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::First)),
-        }, // 3
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        }, // 4
-        Event::Command {
-            command: Command::Window(Operation::Stack(Side::West)),
-        }, // 5
-        Event::Command {
-            command: Command::Window(Operation::Center),
-        }, // 6
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        }, // 7
-        Event::Command {
-            command: Command::Window(Operation::Stack(Side::West)),
-        }, // 8
-        Event::Command {
-            command: Command::Window(Operation::Center),
-        }, // 9
-        Event::Command {
-            command: Command::PrintState,
-        }, // 10
-    ];
 
     // Logical width includes padding expansion on each side.
     let logical_width = TEST_WINDOW_WIDTH;
@@ -248,113 +190,88 @@ fn test_window_shuffle() {
     )
         .into();
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(5)
-        .on_iteration(2, move |world, _state| {
-            assert_window_at!(world, 0, offscreen_left, top_edge);
-            assert_window_at!(world, 1, offscreen_left, top_edge);
-            assert_window_at!(world, 2, right_edge - 3 * logical_width, top_edge);
-            assert_window_at!(world, 3, right_edge - 2 * logical_width, top_edge);
-            assert_window_at!(world, 4, right_edge - logical_width, top_edge);
-        })
-        .on_iteration(3, move |world, _state| {
-            assert_window_at!(world, 0, left_edge, top_edge);
-            assert_window_at!(world, 1, left_edge + logical_width, top_edge);
-            assert_window_at!(world, 2, left_edge + 2 * logical_width, top_edge);
-            assert_window_at!(world, 3, offscreen_right, top_edge);
-            assert_window_at!(world, 4, offscreen_right, top_edge);
-        })
-        .on_iteration(6, move |world, _state| {
-            assert_window_at!(world, 0, centered, top_edge);
-            assert_window_at!(world, 1, centered, 393);
-            assert_window_at!(world, 2, centered + logical_width, top_edge);
-            assert_window_at!(world, 3, offscreen_right, top_edge);
-            assert_window_at!(world, 4, offscreen_right, top_edge);
-        })
-        .on_iteration(10, move |world, _state| {
-            assert_window_at!(world, 0, centered, top_edge);
-            assert_window_at!(world, 1, centered, 271);
-            assert_window_at!(world, 2, centered, 515);
-            assert_window_at!(world, 3, centered + logical_width, top_edge);
-            assert_window_at!(world, 4, offscreen_right, top_edge);
-        })
-        .run(commands);
+    let mut harness = TestHarness::new().with_config(config).with_windows(5);
+    harness.settle();
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::Last));
+    {
+        let world = harness.world();
+        assert_window_at!(world, 0, offscreen_left, top_edge);
+        assert_window_at!(world, 1, offscreen_left, top_edge);
+        assert_window_at!(world, 2, right_edge - 3 * logical_width, top_edge);
+        assert_window_at!(world, 3, right_edge - 2 * logical_width, top_edge);
+        assert_window_at!(world, 4, right_edge - logical_width, top_edge);
+    }
+
+    harness.run_cmd(Operation::Focus(Direction::First));
+    {
+        let world = harness.world();
+        assert_window_at!(world, 0, left_edge, top_edge);
+        assert_window_at!(world, 1, left_edge + logical_width, top_edge);
+        assert_window_at!(world, 2, left_edge + 2 * logical_width, top_edge);
+        assert_window_at!(world, 3, offscreen_right, top_edge);
+        assert_window_at!(world, 4, offscreen_right, top_edge);
+    }
+
+    harness.run_cmd(Operation::Focus(Direction::East));
+    harness.run_cmd(Operation::Stack(Side::West));
+    harness.run_cmd(Operation::Center);
+    {
+        let world = harness.world();
+        assert_window_at!(world, 0, centered, top_edge);
+        assert_window_at!(world, 1, centered, 393);
+        assert_window_at!(world, 2, centered + logical_width, top_edge);
+        assert_window_at!(world, 3, offscreen_right, top_edge);
+        assert_window_at!(world, 4, offscreen_right, top_edge);
+    }
+
+    harness.run_cmd(Operation::Focus(Direction::East));
+    harness.run_cmd(Operation::Stack(Side::West));
+    harness.run_cmd(Operation::Center);
+    harness.settle();
+    {
+        let world = harness.world();
+        assert_window_at!(world, 0, centered, top_edge);
+        assert_window_at!(world, 1, centered, 271);
+        assert_window_at!(world, 2, centered, 515);
+        assert_window_at!(world, 3, centered + logical_width, top_edge);
+        assert_window_at!(world, 4, offscreen_right, top_edge);
+    }
 }
 
 #[test]
 fn test_window_balance() {
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Resize(ResizeDirection::Grow)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Balance),
-        },
-    ];
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.settle();
+    harness.run_cmd(Operation::Resize(ResizeDirection::Grow));
+    // After grow, window 0 should be 512 (50% of 1024).
+    assert_window_size!(harness.world(), 0, 512, 748);
 
-    TestHarness::new()
-        .with_windows(3)
-        .on_iteration(1, |world, _state| {
-            // After grow, window 0 should be 512 (50% of 1024).
-            assert_window_size!(world, 0, 512, 748);
-        })
-        .on_iteration(2, |world, _state| {
-            // After balance, all windows should match window 0's width.
-            assert_window_size!(world, 0, 512, 748);
-            assert_window_size!(world, 1, 512, 748);
-            assert_window_size!(world, 2, 512, 748);
-        })
-        .run(commands);
+    harness.run_cmd(Operation::Balance);
+    // After balance, all windows should match window 0's width.
+    let world = harness.world();
+    assert_window_size!(world, 0, 512, 748);
+    assert_window_size!(world, 1, 512, 748);
+    assert_window_size!(world, 2, 512, 748);
 }
 
 #[test]
 fn test_startup_windows() {
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::First)),
-        },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
+    let mut harness = TestHarness::new().with_windows(5);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::East));
+    harness.run_cmd(Operation::Focus(Direction::East));
+    harness.run_cmd(Operation::Focus(Direction::First));
+    harness.settle();
 
-    TestHarness::new()
-        .with_windows(5)
-        .on_iteration(4, |world, _state| {
-            assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
-            assert_window_at!(world, 1, 400, TEST_MENUBAR_HEIGHT);
-            assert_window_at!(world, 2, 800, TEST_MENUBAR_HEIGHT);
-        })
-        .run(commands);
+    let world = harness.world();
+    assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
+    assert_window_at!(world, 1, 400, TEST_MENUBAR_HEIGHT);
+    assert_window_at!(world, 2, 800, TEST_MENUBAR_HEIGHT);
 }
 
 #[test]
 fn test_window_resize_grow_and_shrink_cycle() {
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Resize(ResizeDirection::Grow)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Resize(ResizeDirection::Grow)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Resize(ResizeDirection::Grow)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Resize(ResizeDirection::Shrink)),
-        },
-    ];
-
     let config: Config = (
         MainOptions {
             preset_column_widths: vec![0.25, 0.5, 0.75],
@@ -365,55 +282,27 @@ fn test_window_resize_grow_and_shrink_cycle() {
     )
         .into();
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(1)
-        .on_iteration(1, |world, _state| {
-            assert_window_size!(world, 0, 512, 748);
-        })
-        .on_iteration(2, |world, _state| {
-            assert_window_size!(world, 0, 768, 748);
-        })
-        .on_iteration(3, |world, _state| {
-            assert_window_size!(world, 0, 256, 748);
-        })
-        .on_iteration(4, |world, _state| {
-            assert_window_size!(world, 0, 768, 748);
-        })
-        .run(commands);
+    let mut harness = TestHarness::new().with_config(config).with_windows(1);
+    harness.settle();
+    harness.run_cmd(Operation::Resize(ResizeDirection::Grow));
+    assert_window_size!(harness.world(), 0, 512, 748);
+    harness.run_cmd(Operation::Resize(ResizeDirection::Grow));
+    assert_window_size!(harness.world(), 0, 768, 748);
+    harness.run_cmd(Operation::Resize(ResizeDirection::Grow));
+    assert_window_size!(harness.world(), 0, 256, 748);
+    harness.run_cmd(Operation::Resize(ResizeDirection::Shrink));
+    assert_window_size!(harness.world(), 0, 768, 748);
 }
 
 /// Stacks two windows, then cycles the focused one's height through the
-/// presets. The window above it — the only neighbour, since the focused one is
-/// last in the stack — absorbs the whole difference, and the column keeps
+/// presets. The window above it - the only neighbour, since the focused one is
+/// last in the stack - absorbs the whole difference, and the column keeps
 /// filling the viewport.
 #[test]
 fn test_window_vertical_resize_grow_and_shrink_cycle() {
     // The viewport is `TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT` tall and the
     // two stacked windows split it evenly to start with.
     const VIEWPORT_HEIGHT: i32 = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
-
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 }, // 0
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::First)),
-        }, // 1
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        }, // 2
-        Event::Command {
-            command: Command::Window(Operation::Stack(Side::West)),
-        }, // 3
-        Event::Command {
-            command: Command::Window(Operation::ResizeVertical(ResizeDirection::Grow)),
-        }, // 4
-        Event::Command {
-            command: Command::Window(Operation::ResizeVertical(ResizeDirection::Grow)),
-        }, // 5
-        Event::Command {
-            command: Command::Window(Operation::ResizeVertical(ResizeDirection::Shrink)),
-        }, // 6
-    ];
 
     let config: Config = (
         MainOptions {
@@ -424,29 +313,40 @@ fn test_window_vertical_resize_grow_and_shrink_cycle() {
     )
         .into();
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(2)
-        .on_iteration(3, |world, _state| {
-            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT / 2);
-            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT / 2);
-        })
-        .on_iteration(4, |world, _state| {
-            // 0.7 of the viewport, with window 0 giving up exactly the delta.
-            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, 524);
-            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT - 524);
-        })
-        .on_iteration(5, |world, _state| {
-            // Past the last preset, so it cycles back to the smallest.
-            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, 224);
-            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT - 224);
-        })
-        .on_iteration(6, |world, _state| {
-            // Below the smallest preset, so shrinking cycles to the largest.
-            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, 524);
-            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT - 524);
-        })
-        .run(commands);
+    let mut harness = TestHarness::new().with_config(config).with_windows(2);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::First));
+    harness.run_cmd(Operation::Focus(Direction::East));
+    harness.run_cmd(Operation::Stack(Side::West));
+    {
+        let world = harness.world();
+        assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT / 2);
+        assert_window_size!(world, 1, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT / 2);
+    }
+
+    harness.run_cmd(Operation::ResizeVertical(ResizeDirection::Grow));
+    {
+        // 0.7 of the viewport, with window 0 giving up exactly the delta.
+        let world = harness.world();
+        assert_window_size!(world, 1, TEST_WINDOW_WIDTH, 524);
+        assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT - 524);
+    }
+
+    harness.run_cmd(Operation::ResizeVertical(ResizeDirection::Grow));
+    {
+        // Past the last preset, so it cycles back to the smallest.
+        let world = harness.world();
+        assert_window_size!(world, 1, TEST_WINDOW_WIDTH, 224);
+        assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT - 224);
+    }
+
+    harness.run_cmd(Operation::ResizeVertical(ResizeDirection::Shrink));
+    {
+        // Below the smallest preset, so shrinking cycles to the largest.
+        let world = harness.world();
+        assert_window_size!(world, 1, TEST_WINDOW_WIDTH, 524);
+        assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT - 524);
+    }
 }
 
 /// A preset that would starve the neighbour is clamped to leave it the minimum
@@ -455,22 +355,6 @@ fn test_window_vertical_resize_grow_and_shrink_cycle() {
 fn test_window_vertical_resize_leaves_the_neighbour_its_minimum() {
     const VIEWPORT_HEIGHT: i32 = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
     const MIN_WINDOW_HEIGHT: i32 = 200;
-
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::First)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Stack(Side::West)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::ResizeVertical(ResizeDirection::Grow)),
-        },
-    ];
 
     let config: Config = (
         MainOptions {
@@ -482,19 +366,21 @@ fn test_window_vertical_resize_leaves_the_neighbour_its_minimum() {
     )
         .into();
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(2)
-        .on_iteration(4, |world, _state| {
-            assert_window_size!(
-                world,
-                1,
-                TEST_WINDOW_WIDTH,
-                VIEWPORT_HEIGHT - MIN_WINDOW_HEIGHT
-            );
-            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
-        })
-        .run(commands);
+    let mut harness = TestHarness::new().with_config(config).with_windows(2);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::First));
+    harness.run_cmd(Operation::Focus(Direction::East));
+    harness.run_cmd(Operation::Stack(Side::West));
+    harness.run_cmd(Operation::ResizeVertical(ResizeDirection::Grow));
+
+    let world = harness.world();
+    assert_window_size!(
+        world,
+        1,
+        TEST_WINDOW_WIDTH,
+        VIEWPORT_HEIGHT - MIN_WINDOW_HEIGHT
+    );
+    assert_window_size!(world, 0, TEST_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
 }
 
 /// Outside a stack the binpacker always stretches a column's lone member to the
@@ -502,13 +388,6 @@ fn test_window_vertical_resize_leaves_the_neighbour_its_minimum() {
 #[test]
 fn test_window_vertical_resize_is_a_noop_outside_a_stack() {
     const VIEWPORT_HEIGHT: i32 = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
-
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::ResizeVertical(ResizeDirection::Shrink)),
-        },
-    ];
 
     let config: Config = (
         MainOptions {
@@ -519,20 +398,17 @@ fn test_window_vertical_resize_is_a_noop_outside_a_stack() {
     )
         .into();
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(2)
-        .on_iteration(1, |world, _state| {
-            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT);
-            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT);
-        })
-        .run(commands);
+    let mut harness = TestHarness::new().with_config(config).with_windows(2);
+    harness.settle();
+    harness.run_cmd(Operation::ResizeVertical(ResizeDirection::Shrink));
+
+    let world = harness.world();
+    assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT);
+    assert_window_size!(world, 1, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT);
 }
 
 fn step(operation: fn(ResizeDirection) -> Operation, direction: ResizeDirection) -> Event {
-    Event::Command {
-        command: Command::Window(operation(direction)),
-    }
+    window_command(operation(direction))
 }
 
 /// The width steps by `window_resize_step` of the display, stops at the full
@@ -540,18 +416,6 @@ fn step(operation: fn(ResizeDirection) -> Operation, direction: ResizeDirection)
 #[test]
 fn test_window_step_resize_changes_width_by_the_step_without_wrapping() {
     use ResizeDirection::{Grow, Shrink};
-
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        step(Operation::ResizeStep, Grow),
-        step(Operation::ResizeStep, Grow),
-        step(Operation::ResizeStep, Grow),
-        step(Operation::ResizeStep, Grow),
-        step(Operation::ResizeStep, Shrink),
-        step(Operation::ResizeStep, Shrink),
-        step(Operation::ResizeStep, Shrink),
-        step(Operation::ResizeStep, Shrink),
-    ];
 
     // A quarter of the 1024px display is 256px.
     let config: Config = (
@@ -563,33 +427,33 @@ fn test_window_step_resize_changes_width_by_the_step_without_wrapping() {
     )
         .into();
 
-    let widths = [656, 912, 1024, 1024, 768, 512, 256, 256];
     let mut harness = TestHarness::new().with_config(config).with_windows(1);
-    for (index, width) in widths.into_iter().enumerate() {
-        harness = harness.on_iteration(index + 1, move |world, _state| {
-            assert_window_size!(world, 0, width, 748);
-        });
+    harness.settle();
+    for (direction, width) in [
+        (Grow, 656),
+        (Grow, 912),
+        (Grow, 1024),
+        (Grow, 1024),
+        (Shrink, 768),
+        (Shrink, 512),
+        (Shrink, 256),
+        (Shrink, 256),
+    ] {
+        harness.run_cmd(Operation::ResizeStep(direction));
+        assert_window_size!(harness.world(), 0, width, 748);
     }
-    harness.run(commands);
 }
 
 /// The default step is five percentage points of the display width.
 #[test]
 fn test_window_step_resize_defaults_to_five_points() {
-    TestHarness::new()
-        .with_windows(1)
-        .on_iteration(1, |world, _state| {
-            // 400px is 39.0625% of 1024px, and 44.0625% is 451.2px.
-            assert_window_size!(world, 0, 451, 748);
-        })
-        .on_iteration(2, |world, _state| {
-            assert_window_size!(world, 0, 400, 748);
-        })
-        .run(vec![
-            Event::MenuOpened { window_id: 0 },
-            step(Operation::ResizeStep, ResizeDirection::Grow),
-            step(Operation::ResizeStep, ResizeDirection::Shrink),
-        ]);
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.settle();
+    harness.run_cmd(Operation::ResizeStep(ResizeDirection::Grow));
+    // 400px is 39.0625% of 1024px, and 44.0625% is 451.2px.
+    assert_window_size!(harness.world(), 0, 451, 748);
+    harness.run_cmd(Operation::ResizeStep(ResizeDirection::Shrink));
+    assert_window_size!(harness.world(), 0, 400, 748);
 }
 
 #[test]
@@ -605,34 +469,30 @@ fn test_step_grow_then_shrink_keeps_a_fitting_strip_at_viewport_edges() {
         params.width = Some(InitialWindowWidth::Ratio(0.5));
         let config: Config = (options, vec![params]).into();
 
-        TestHarness::new()
+        let mut harness = TestHarness::new()
             .with_config(config)
             .with_windows(2)
-            .with_focused_window(focused)
-            .on_iteration(0, |world, _state| {
-                assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
-                assert_window_size!(world, 0, 512, 748);
-            })
-            .on_iteration(2, move |world, _state| {
-                assert_window_size!(world, focused, 563, 748);
-            })
-            .on_iteration(3, |world, _state| {
-                assert_window_size!(world, 0, 512, 748);
-                assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
-                assert_window_at!(world, 1, 512, TEST_MENUBAR_HEIGHT);
-            })
-            .run(vec![
-                Event::MenuOpened { window_id: focused },
-                Event::Command {
-                    command: Command::Window(Operation::Focus(if focused == 0 {
-                        Direction::First
-                    } else {
-                        Direction::Last
-                    })),
-                },
-                step(Operation::ResizeStep, ResizeDirection::Grow),
-                step(Operation::ResizeStep, ResizeDirection::Shrink),
-            ]);
+            .with_focused_window(focused);
+        harness.settle();
+        {
+            let world = harness.world();
+            assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
+            assert_window_size!(world, 0, 512, 748);
+        }
+
+        harness.run_cmd(Operation::Focus(if focused == 0 {
+            Direction::First
+        } else {
+            Direction::Last
+        }));
+        harness.run_cmd(Operation::ResizeStep(ResizeDirection::Grow));
+        assert_window_size!(harness.world(), focused, 563, 748);
+
+        harness.run_cmd(Operation::ResizeStep(ResizeDirection::Shrink));
+        let world = harness.world();
+        assert_window_size!(world, 0, 512, 748);
+        assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
+        assert_window_at!(world, 1, 512, TEST_MENUBAR_HEIGHT);
     }
 }
 
@@ -648,12 +508,8 @@ fn test_rapid_step_resize_keeps_the_right_edge_during_animation() {
     params.width = Some(InitialWindowWidth::Ratio(0.5));
     let config: Config = (options, vec![params]).into();
     let mut harness = TestHarness::new().with_config(config).with_windows(2);
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::Last));
     for direction in [
         ResizeDirection::Grow,
         ResizeDirection::Grow,
@@ -681,25 +537,6 @@ fn test_window_vertical_step_resize_changes_height_by_the_step() {
     use ResizeDirection::{Grow, Shrink};
     const VIEWPORT_HEIGHT: i32 = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
 
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::First)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Stack(Side::West)),
-        },
-        step(Operation::ResizeVerticalStep, Grow),
-        step(Operation::ResizeVerticalStep, Shrink),
-        step(Operation::ResizeVerticalStep, Grow),
-        step(Operation::ResizeVerticalStep, Grow),
-        step(Operation::ResizeVerticalStep, Grow),
-        step(Operation::ResizeVerticalStep, Grow),
-    ];
-
     // A tenth of the 748px viewport is 74.8px.
     let config: Config = (
         MainOptions {
@@ -710,21 +547,27 @@ fn test_window_vertical_step_resize_changes_height_by_the_step() {
     )
         .into();
 
+    let mut harness = TestHarness::new().with_config(config).with_windows(2);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::First));
+    harness.run_cmd(Operation::Focus(Direction::East));
+    harness.run_cmd(Operation::Stack(Side::West));
+    assert_window_size!(harness.world(), 1, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT / 2);
+
     // 548 leaves the neighbour its 200px minimum.
-    let heights = [449, 374, 449, 524, 548, 548];
-    let mut harness = TestHarness::new()
-        .with_config(config)
-        .with_windows(2)
-        .on_iteration(3, |world, _state| {
-            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT / 2);
-        });
-    for (index, height) in heights.into_iter().enumerate() {
-        harness = harness.on_iteration(index + 4, move |world, _state| {
-            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, height);
-            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT - height);
-        });
+    for (direction, height) in [
+        (Grow, 449),
+        (Shrink, 374),
+        (Grow, 449),
+        (Grow, 524),
+        (Grow, 548),
+        (Grow, 548),
+    ] {
+        harness.run_cmd(Operation::ResizeVerticalStep(direction));
+        let world = harness.world();
+        assert_window_size!(world, 1, TEST_WINDOW_WIDTH, height);
+        assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT - height);
     }
-    harness.run(commands);
 }
 
 #[test]
@@ -741,42 +584,31 @@ fn test_lower_stacked_window_grows_to_its_requested_native_height() {
         .into();
 
     for accepted_growth in [0, 20] {
-        TestHarness::new()
+        let mut harness = TestHarness::new()
             .with_config(config.clone())
-            .with_windows(2)
-            .on_iteration(3, move |world, state| {
-                crate::assert_focused!(world, 1);
-                let frame = state.create_window(1).frame();
-                assert_eq!(frame.height(), VIEWPORT_HEIGHT / 2);
-                assert_eq!(frame.max.y, TEST_DISPLAY_HEIGHT);
-                state.update_window(1, |window| {
-                    window.resize_bottom_limit = Some(TEST_DISPLAY_HEIGHT + accepted_growth);
-                });
-            })
-            .on_iteration(4, |_world, state| {
-                let frame = state.create_window(1).frame();
-                assert_eq!(frame.height(), 449);
-                assert_eq!(frame.max.y, TEST_DISPLAY_HEIGHT);
-            })
-            .on_iteration(5, |_world, state| {
-                let frame = state.create_window(1).frame();
-                assert_eq!(frame.height(), VIEWPORT_HEIGHT / 2);
-                assert_eq!(frame.max.y, TEST_DISPLAY_HEIGHT);
-            })
-            .run(vec![
-                Event::MenuOpened { window_id: 0 },
-                Event::Command {
-                    command: Command::Window(Operation::Focus(Direction::First)),
-                },
-                Event::Command {
-                    command: Command::Window(Operation::Focus(Direction::East)),
-                },
-                Event::Command {
-                    command: Command::Window(Operation::Stack(Side::West)),
-                },
-                step(Operation::ResizeVerticalStep, ResizeDirection::Grow),
-                step(Operation::ResizeVerticalStep, ResizeDirection::Shrink),
-            ]);
+            .with_windows(2);
+        harness.settle();
+        harness.run_cmd(Operation::Focus(Direction::First));
+        harness.run_cmd(Operation::Focus(Direction::East));
+        harness.run_cmd(Operation::Stack(Side::West));
+
+        crate::assert_focused!(harness.world(), 1);
+        let frame = harness.mock_state.create_window(1).frame();
+        assert_eq!(frame.height(), VIEWPORT_HEIGHT / 2);
+        assert_eq!(frame.max.y, TEST_DISPLAY_HEIGHT);
+        harness.mock_state.update_window(1, |window| {
+            window.resize_bottom_limit = Some(TEST_DISPLAY_HEIGHT + accepted_growth);
+        });
+
+        harness.run_cmd(Operation::ResizeVerticalStep(ResizeDirection::Grow));
+        let frame = harness.mock_state.create_window(1).frame();
+        assert_eq!(frame.height(), 449);
+        assert_eq!(frame.max.y, TEST_DISPLAY_HEIGHT);
+
+        harness.run_cmd(Operation::ResizeVerticalStep(ResizeDirection::Shrink));
+        let frame = harness.mock_state.create_window(1).frame();
+        assert_eq!(frame.height(), VIEWPORT_HEIGHT / 2);
+        assert_eq!(frame.max.y, TEST_DISPLAY_HEIGHT);
     }
 }
 
@@ -791,18 +623,10 @@ fn native_height_harness(animation_speed: f64) -> TestHarness {
     )
         .into();
     let mut harness = TestHarness::new().with_config(config).with_windows(2);
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::First)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Stack(Side::West)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::First));
+    harness.run_cmd(Operation::Focus(Direction::East));
+    harness.run_cmd(Operation::Stack(Side::West));
     harness.advance(Duration::from_secs(2));
     harness.mock_state.update_window(1, |window| {
         window.resize_bottom_limit = Some(TEST_DISPLAY_HEIGHT);
@@ -845,13 +669,11 @@ fn test_animated_native_height_growth_settles_for_both_stack_members() {
     use crate::ecs::{RepositionMarker, ResizeMarker, VerifyWindowSize};
     for window_id in [0, 1] {
         let mut harness = native_height_harness(30.0);
-        harness.run(vec![Event::Command {
-            command: Command::Window(Operation::Focus(if window_id == 0 {
-                Direction::North
-            } else {
-                Direction::South
-            })),
-        }]);
+        harness.run_cmd(Operation::Focus(if window_id == 0 {
+            Direction::North
+        } else {
+            Direction::South
+        }));
         let entity = find_window_entity(window_id, harness.world());
         harness
             .world()
@@ -875,13 +697,11 @@ fn test_native_height_growth_handles_both_animation_completion_orders() {
     for (window_id, position_finishes_first) in [(1, false), (0, true)] {
         // Slow enough that both motions are still on their way after 40 ms.
         let mut harness = native_height_harness(20.0);
-        harness.run(vec![Event::Command {
-            command: Command::Window(Operation::Focus(if window_id == 0 {
-                Direction::North
-            } else {
-                Direction::South
-            })),
-        }]);
+        harness.run_cmd(Operation::Focus(if window_id == 0 {
+            Direction::North
+        } else {
+            Direction::South
+        }));
         let entity = find_window_entity(window_id, harness.world());
         let start = harness.mock_state.create_window(window_id).frame();
         if position_finishes_first {
@@ -986,22 +806,17 @@ fn test_fixed_native_height_settles_without_continuing_writes() {
     use crate::ecs::{Bounds, VerifyWindowSize};
     for window_id in [0, 1] {
         let mut harness = native_height_harness(30.0);
-        harness.run(vec![Event::Command {
-            command: Command::Window(Operation::Focus(if window_id == 0 {
-                Direction::North
-            } else {
-                Direction::South
-            })),
-        }]);
+        harness.run_cmd(Operation::Focus(if window_id == 0 {
+            Direction::North
+        } else {
+            Direction::South
+        }));
         let entity = find_window_entity(window_id, harness.world());
         let height = harness.mock_state.create_window(window_id).frame().height();
         harness.mock_state.update_window(window_id, |window| {
             window.maximum_size = Some(IVec2::new(TEST_DISPLAY_WIDTH, height));
         });
-        harness.run(vec![step(
-            Operation::ResizeVerticalStep,
-            ResizeDirection::Grow,
-        )]);
+        harness.run_cmd(Operation::ResizeVerticalStep(ResizeDirection::Grow));
         harness.advance(Duration::from_secs(3));
         assert_eq!(
             harness.mock_state.create_window(window_id).frame().height(),
@@ -1027,34 +842,14 @@ fn test_fixed_native_height_settles_without_continuing_writes() {
 fn test_window_vertical_step_resize_is_a_noop_outside_a_stack() {
     const VIEWPORT_HEIGHT: i32 = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
 
-    TestHarness::new()
-        .with_windows(1)
-        .on_iteration(1, |world, _state| {
-            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT);
-        })
-        .run(vec![
-            Event::MenuOpened { window_id: 0 },
-            step(Operation::ResizeVerticalStep, ResizeDirection::Shrink),
-        ]);
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.settle();
+    harness.run_cmd(Operation::ResizeVerticalStep(ResizeDirection::Shrink));
+    assert_window_size!(harness.world(), 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT);
 }
 
 #[test]
 fn test_window_can_resize_to_two_display_widths_and_scroll() {
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::SetWidth(2.0)),
-        },
-        Event::Swipe {
-            delta: 0.3,
-            fingers: 3,
-            distance_cm: 0.0,
-        },
-        Event::Command {
-            command: Command::Window(Operation::Snap),
-        },
-    ];
-
     let config: Config = (
         MainOptions {
             swipe_gesture_fingers: Some(3),
@@ -1065,22 +860,32 @@ fn test_window_can_resize_to_two_display_widths_and_scroll() {
     )
         .into();
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(1)
-        .on_iteration(1, |world, _state| {
-            assert_window_size!(world, 0, 2048, 748);
-            assert_oversized_window_is_pannable(world, 0);
-        })
-        .on_iteration(2, |world, _state| {
-            assert_window_size!(world, 0, 2048, 748);
-            assert_oversized_window_is_pannable(world, 0);
-        })
-        .on_iteration(3, |world, _state| {
-            assert_window_size!(world, 0, 2048, 748);
-            assert_oversized_window_is_pannable(world, 0);
-        })
-        .run(commands);
+    let mut harness = TestHarness::new().with_config(config).with_windows(1);
+    harness.settle();
+    harness.run_cmd(Operation::SetWidth(2.0));
+    {
+        let world = harness.world();
+        assert_window_size!(world, 0, 2048, 748);
+        assert_oversized_window_is_pannable(world, 0);
+    }
+
+    harness.run_event(Event::Swipe {
+        delta: 0.3,
+        fingers: 3,
+        distance_cm: 0.0,
+    });
+    {
+        let world = harness.world();
+        assert_window_size!(world, 0, 2048, 748);
+        assert_oversized_window_is_pannable(world, 0);
+    }
+
+    harness.run_cmd(Operation::Snap);
+    {
+        let world = harness.world();
+        assert_window_size!(world, 0, 2048, 748);
+        assert_oversized_window_is_pannable(world, 0);
+    }
 }
 
 /// A `LayoutOp::SetWidth` handed back by a Lua handler must resize the focused
@@ -1093,25 +898,16 @@ fn test_lua_set_width_layout_op_resizes_the_focused_window() {
 
     const VIEWPORT_HEIGHT: i32 = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
 
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Layout(vec![LayoutOp::SetWidth {
-                window: 0,
-                ratio: 0.5,
-            }]),
-        },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
-
-    TestHarness::new()
-        .with_windows(1)
-        .on_iteration(1, |world, _state| {
-            assert_window_size!(world, 0, TEST_DISPLAY_WIDTH / 2, VIEWPORT_HEIGHT);
-        })
-        .run(commands);
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.settle();
+    harness.run_event(Event::Command {
+        command: Command::Layout(vec![LayoutOp::SetWidth {
+            window: 0,
+            ratio: 0.5,
+        }]),
+    });
+    assert_window_size!(harness.world(), 0, TEST_DISPLAY_WIDTH / 2, VIEWPORT_HEIGHT);
+    harness.settle();
 }
 
 /// A `LayoutOp::SetWidth` names its window, so it must resize that window even
@@ -1122,27 +918,19 @@ fn test_lua_set_width_layout_op_resizes_an_unfocused_window() {
 
     const VIEWPORT_HEIGHT: i32 = TEST_DISPLAY_HEIGHT - TEST_MENUBAR_HEIGHT;
 
-    let commands = vec![
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::Command {
-            command: Command::Layout(vec![LayoutOp::SetWidth {
-                window: 1,
-                ratio: 0.5,
-            }]),
-        },
-    ];
+    let mut harness = TestHarness::new().with_windows(2).with_focused_window(0);
+    harness.settle();
+    harness.run_event(Event::Command {
+        command: Command::Layout(vec![LayoutOp::SetWidth {
+            window: 1,
+            ratio: 0.5,
+        }]),
+    });
 
-    TestHarness::new()
-        .with_windows(2)
-        .with_focused_window(0)
-        .on_iteration(1, |world, _state| {
-            assert_focused!(world, 0);
-            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT);
-            assert_window_size!(world, 1, TEST_DISPLAY_WIDTH / 2, VIEWPORT_HEIGHT);
-        })
-        .run(commands);
+    let world = harness.world();
+    assert_focused!(world, 0);
+    assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT);
+    assert_window_size!(world, 1, TEST_DISPLAY_WIDTH / 2, VIEWPORT_HEIGHT);
 }
 
 fn assert_oversized_window_is_pannable(world: &mut World, id: i32) {
@@ -1163,43 +951,34 @@ fn assert_oversized_window_is_pannable(world: &mut World, id: i32) {
 /// a floating member reserves space no tiled window occupies — a gap.
 #[test]
 fn test_floating_window_does_not_hold_a_slot_in_the_strip() {
-    let commands = vec![
-        Event::Command {
-            command: Command::PrintState,
-        }, // 0
-        Event::Command {
-            command: Command::Window(Operation::Manage),
-        }, // 1 — float the focused window
-        Event::Command {
-            command: Command::PrintState,
-        }, // 2
-    ];
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.settle();
+    {
+        let world = harness.world();
+        // Window 0 holds the focus, so it is the one about to float.
+        assert_eq!(window_x(world, 0), 0);
+        assert_eq!(window_x(world, 1), TEST_WINDOW_WIDTH);
+        assert_eq!(window_x(world, 2), 2 * TEST_WINDOW_WIDTH);
+    }
 
-    TestHarness::new()
-        .with_windows(3)
-        .on_iteration(0, |world, _state| {
-            // Window 0 holds the focus, so it is the one about to float.
-            assert_eq!(window_x(world, 0), 0);
-            assert_eq!(window_x(world, 1), TEST_WINDOW_WIDTH);
-            assert_eq!(window_x(world, 2), 2 * TEST_WINDOW_WIDTH);
-        })
-        .on_iteration(2, |world, _state| {
-            let entity = find_window_entity(0, world);
-            let mut query = world.query::<&LayoutStrip>();
-            assert!(
-                !query.iter(world).any(|strip| strip.contains(entity)),
-                "a floating window must not stay in any layout strip"
-            );
-            // The slot it vacated has to close up: window 1 slides to the left
-            // edge rather than leaving an empty column where window 0 was.
-            assert_eq!(
-                window_x(world, 1),
-                0,
-                "the tiled windows must close the gap the floating one left"
-            );
-            assert_eq!(window_x(world, 2), TEST_WINDOW_WIDTH);
-        })
-        .run(commands);
+    harness.run_cmd(Operation::Manage);
+    harness.settle();
+
+    let world = harness.world();
+    let entity = find_window_entity(0, world);
+    let mut query = world.query::<&LayoutStrip>();
+    assert!(
+        !query.iter(world).any(|strip| strip.contains(entity)),
+        "a floating window must not stay in any layout strip"
+    );
+    // The slot it vacated has to close up: window 1 slides to the left
+    // edge rather than leaving an empty column where window 0 was.
+    assert_eq!(
+        window_x(world, 1),
+        0,
+        "the tiled windows must close the gap the floating one left"
+    );
+    assert_eq!(window_x(world, 2), TEST_WINDOW_WIDTH);
 }
 
 fn strip_order(world: &mut World) -> Vec<Entity> {
@@ -1225,24 +1004,16 @@ fn a_retiled_window_returns_to_its_slot_despite_an_insertion_rule() {
 
 fn retile_middle_window(config: Config) {
     let mut harness = TestHarness::new().with_config(config).with_windows(3);
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::First)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::First));
+    harness.run_cmd(Operation::Focus(Direction::East));
     harness.advance(Duration::from_millis(100));
     let world = harness.app.world_mut();
     let slots: Vec<Entity> = (0..3).map(|id| find_window_entity(id, world)).collect();
     assert_eq!(strip_order(world), slots);
 
     for _ in 0..2 {
-        harness.run(vec![Event::Command {
-            command: Command::Window(Operation::Manage),
-        }]);
+        harness.run_cmd(Operation::Manage);
         harness.advance(Duration::from_millis(100));
     }
 
@@ -1281,37 +1052,27 @@ fn test_unordered_window_releases_its_layout_space() {
 /// races the strip insertion the tiling path is doing at the same time.
 #[test]
 fn test_rule_floated_window_does_not_hold_a_slot_in_the_strip() {
-    let commands = vec![
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
-
     // Only window 1 floats; 0 and 2 tile as usual.
     let mut params = WindowParams::new("^Window 1$", None);
     params.floating = Some(true);
     let config: Config = (MainOptions::default(), vec![params]).into();
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(3)
-        .on_iteration(1, |world, _state| {
-            let entity = find_window_entity(1, world);
-            let mut query = world.query::<&LayoutStrip>();
-            assert!(
-                !query.iter(world).any(|strip| strip.contains(entity)),
-                "a rule-floated window must not stay in any layout strip"
-            );
-            assert_eq!(
-                window_x(world, 2) - window_x(world, 0),
-                TEST_WINDOW_WIDTH,
-                "the tiled windows must close the gap the floating one left"
-            );
-        })
-        .run(commands);
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.settle();
+    harness.settle();
+
+    let world = harness.world();
+    let entity = find_window_entity(1, world);
+    let mut query = world.query::<&LayoutStrip>();
+    assert!(
+        !query.iter(world).any(|strip| strip.contains(entity)),
+        "a rule-floated window must not stay in any layout strip"
+    );
+    assert_eq!(
+        window_x(world, 2) - window_x(world, 0),
+        TEST_WINDOW_WIDTH,
+        "the tiled windows must close the gap the floating one left"
+    );
 }
 
 /// A window that opens wider than its display, as an app that remembers its
@@ -1461,15 +1222,8 @@ fn a_rule_can_tile_a_window_above_ordinary_windows() {
     let mut harness = spawned_above_ordinary_window((MainOptions::default(), vec![params]).into());
 
     let world = harness.world();
-    let entity = find_window_entity(3, world);
-    assert!(
-        world
-            .entity(entity)
-            .get::<crate::ecs::Unmanaged>()
-            .is_none()
-    );
-    let mut query = world.query::<&LayoutStrip>();
-    assert!(query.iter(world).any(|strip| strip.contains(entity)));
+    assert_managed(world, 3);
+    assert!(in_a_strip(world, 3));
     crate::assert_focused!(world, 3);
 }
 
@@ -1676,13 +1430,8 @@ fn a_window_that_stays_ordinary_stays_tiled() {
     harness.advance(Duration::from_secs(2));
 
     let world = harness.world();
+    assert_managed(world, 3);
     let entity = find_window_entity(3, world);
-    assert!(
-        world
-            .entity(entity)
-            .get::<crate::ecs::Unmanaged>()
-            .is_none()
-    );
     assert!(
         world
             .entity(entity)
@@ -1743,13 +1492,7 @@ fn a_window_without_a_full_screen_button_tiles_when_it_stays_ordinary() {
     harness.advance(Duration::from_secs(2));
 
     let world = harness.world();
-    let entity = find_window_entity(3, world);
-    assert!(
-        world
-            .entity(entity)
-            .get::<crate::ecs::Unmanaged>()
-            .is_none()
-    );
+    assert_managed(world, 3);
     assert!(in_a_strip(world, 3));
 }
 
@@ -1763,6 +1506,17 @@ fn spawned_window_without_size(harness: &mut TestHarness) {
         .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 3, empty);
     harness.world().trigger(SpawnWindowTrigger(vec![window]));
     harness.advance(Duration::from_millis(40));
+}
+
+fn assert_managed(world: &mut World, id: i32) {
+    let entity = find_window_entity(id, world);
+    assert!(
+        world
+            .entity(entity)
+            .get::<crate::ecs::Unmanaged>()
+            .is_none(),
+        "window {id} must be managed"
+    );
 }
 
 fn in_a_strip(world: &mut World, id: i32) -> bool {
@@ -1818,13 +1572,7 @@ fn a_window_shown_without_a_size_tiles_when_it_stays_ordinary() {
     harness.advance(Duration::from_secs(2));
 
     let world = harness.world();
-    let entity = find_window_entity(3, world);
-    assert!(
-        world
-            .entity(entity)
-            .get::<crate::ecs::Unmanaged>()
-            .is_none()
-    );
+    assert_managed(world, 3);
     assert!(in_a_strip(world, 3));
 }
 
@@ -1845,15 +1593,8 @@ fn a_rule_keeps_a_window_raised_after_it_opens_tiled() {
     harness.advance(Duration::from_millis(500));
 
     let world = harness.world();
-    let entity = find_window_entity(3, world);
-    assert!(
-        world
-            .entity(entity)
-            .get::<crate::ecs::Unmanaged>()
-            .is_none()
-    );
-    let mut query = world.query::<&LayoutStrip>();
-    assert!(query.iter(world).any(|strip| strip.contains(entity)));
+    assert_managed(world, 3);
+    assert!(in_a_strip(world, 3));
 }
 
 /// Closing a window while its application stays alive must free its slot in
@@ -1863,69 +1604,37 @@ fn a_rule_keeps_a_window_raised_after_it_opens_tiled() {
 /// window had been.
 #[test]
 fn test_closing_window_of_live_app_closes_the_gap() {
-    let commands = vec![
-        Event::Command {
-            command: Command::PrintState,
-        }, // 0
-        Event::Command {
-            command: Command::PrintState,
-        }, // 1
-        Event::Command {
-            command: Command::PrintState,
-        }, // 2
-    ];
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.settle();
+    {
+        let world = harness.world();
+        let left = window_x(world, 0);
+        assert_eq!(
+            window_x(world, 2) - left,
+            2 * TEST_WINDOW_WIDTH,
+            "three windows should tile side by side before the close"
+        );
+    }
+    harness.mock_state.os_close_window(1);
+    harness.settle();
+    harness.settle();
 
-    TestHarness::new()
-        .with_windows(3)
-        .on_iteration(0, |world, state| {
-            let left = window_x(world, 0);
-            assert_eq!(
-                window_x(world, 2) - left,
-                2 * TEST_WINDOW_WIDTH,
-                "three windows should tile side by side before the close"
-            );
-            state.os_close_window(1);
-        })
-        .on_iteration(2, |world, _state| {
-            assert!(
-                !window_exists(world, 1),
-                "closed window must be dropped from the world"
-            );
-            assert_eq!(
-                window_x(world, 2) - window_x(world, 0),
-                TEST_WINDOW_WIDTH,
-                "surviving windows must close the gap left by window 1"
-            );
-        })
-        .run(commands);
+    let world = harness.world();
+    assert!(
+        !window_exists(world, 1),
+        "closed window must be dropped from the world"
+    );
+    assert_eq!(
+        window_x(world, 2) - window_x(world, 0),
+        TEST_WINDOW_WIDTH,
+        "surviving windows must close the gap left by window 1"
+    );
 }
 
 /// Closing the focused window focuses its right neighbour, wherever the strip
 /// is scrolled; at the right edge, its left one.
 #[test]
 fn test_closing_focused_window_focuses_its_right_neighbour() {
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::West)),
-        }, // 2
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::Command {
-            command: Command::PrintState,
-        }, // 4
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::Command {
-            command: Command::PrintState,
-        }, // 6
-    ];
-
     let config: Config = (
         MainOptions {
             focus_on_close: Some(crate::config::FocusOnClose::Right),
@@ -1934,76 +1643,57 @@ fn test_closing_focused_window_focuses_its_right_neighbour() {
         vec![],
     )
         .into();
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(5)
-        .on_iteration(2, |world, state| {
-            assert_focused!(world, 3);
-            state.os_close_window(3);
-        })
-        .on_iteration(4, |world, state| {
-            assert!(!window_exists(world, 3), "closed window must be dropped");
-            assert_focused!(world, 4);
-            state.os_close_window(4);
-        })
-        .on_iteration(6, |world, _state| {
-            assert!(!window_exists(world, 4), "closed window must be dropped");
-            assert_focused!(world, 2);
-        })
-        .run(commands);
+    let mut harness = TestHarness::new().with_config(config).with_windows(5);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::Last));
+    harness.run_cmd(Operation::Focus(Direction::West));
+    assert_focused!(harness.world(), 3);
+    harness.mock_state.os_close_window(3);
+    harness.settle();
+    harness.settle();
+
+    {
+        let world = harness.world();
+        assert!(!window_exists(world, 3), "closed window must be dropped");
+        assert_focused!(world, 4);
+    }
+    harness.mock_state.os_close_window(4);
+    harness.settle();
+    harness.settle();
+
+    let world = harness.world();
+    assert!(!window_exists(world, 4), "closed window must be dropped");
+    assert_focused!(world, 2);
 }
 
 /// Closing the focused window of a stack focuses the one below it, and the
 /// stack's bottom one the one above, so focus stays in the column.
 #[test]
 fn test_closing_focused_window_in_a_stack_stays_in_the_stack() {
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Stack(Side::West)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Stack(Side::West)),
-        }, // 4: 0, 1 and 2 stacked, 2 focused
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::North)),
-        }, // 5
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::Command {
-            command: Command::PrintState,
-        }, // 7
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::Command {
-            command: Command::PrintState,
-        }, // 9
-    ];
+    let mut harness = TestHarness::new().with_windows(4);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::East));
+    harness.run_cmd(Operation::Stack(Side::West));
+    harness.run_cmd(Operation::Focus(Direction::East));
+    harness.run_cmd(Operation::Stack(Side::West));
+    harness.run_cmd(Operation::Focus(Direction::North));
+    assert_focused!(harness.world(), 1);
+    harness.mock_state.os_close_window(1);
+    harness.settle();
+    harness.settle();
 
-    TestHarness::new()
-        .with_windows(4)
-        .on_iteration(5, |world, state| {
-            assert_focused!(world, 1);
-            state.os_close_window(1);
-        })
-        .on_iteration(7, |world, state| {
-            assert!(!window_exists(world, 1), "closed window must be dropped");
-            assert_focused!(world, 2);
-            state.os_close_window(2);
-        })
-        .on_iteration(9, |world, _state| {
-            assert!(!window_exists(world, 2), "closed window must be dropped");
-            assert_focused!(world, 0);
-        })
-        .run(commands);
+    {
+        let world = harness.world();
+        assert!(!window_exists(world, 1), "closed window must be dropped");
+        assert_focused!(world, 2);
+    }
+    harness.mock_state.os_close_window(2);
+    harness.settle();
+    harness.settle();
+
+    let world = harness.world();
+    assert!(!window_exists(world, 2), "closed window must be dropped");
+    assert_focused!(world, 0);
 }
 
 /// A space notification for a window whose AX element is gone is a real close,
@@ -2091,38 +1781,28 @@ fn test_space_notification_rechecks_screen_lock_fresh_before_confirming_departur
 /// That removal must not put the dying window back into the layout strip.
 #[test]
 fn test_closing_floating_window_does_not_reinsert_it_into_the_strip() {
-    let commands = vec![
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
-
     let mut params = WindowParams::new("^Window 1$", None);
     params.floating = Some(true);
     let config: Config = (MainOptions::default(), vec![params]).into();
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(3)
-        .on_iteration(0, |_world, state| state.os_close_window(1))
-        .on_iteration(1, |world, _state| {
-            assert!(!window_exists(world, 1), "closed window must be despawned");
-            let mut strips = world.query::<&LayoutStrip>();
-            let entities = strips
-                .iter(world)
-                .flat_map(LayoutStrip::all_windows)
-                .collect::<Vec<_>>();
-            for entity in entities {
-                assert!(
-                    world.get::<crate::manager::Window>(entity).is_some(),
-                    "strip holds {entity}, which is no longer a window"
-                );
-            }
-        })
-        .run(commands);
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.settle();
+    harness.mock_state.os_close_window(1);
+    harness.settle();
+
+    let world = harness.world();
+    assert!(!window_exists(world, 1), "closed window must be despawned");
+    let mut strips = world.query::<&LayoutStrip>();
+    let entities = strips
+        .iter(world)
+        .flat_map(LayoutStrip::all_windows)
+        .collect::<Vec<_>>();
+    for entity in entities {
+        assert!(
+            world.get::<crate::manager::Window>(entity).is_some(),
+            "strip holds {entity}, which is no longer a window"
+        );
+    }
 }
 
 // 2026-10-26: A captured Emacs popup disappeared just before focus jumped to
@@ -2136,29 +1816,17 @@ fn test_closing_unfocused_popup_preserves_editor_focus() {
     popup.dont_focus = Some(true);
     let config: Config = (MainOptions::default(), vec![tiled, popup]).into();
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(3)
-        .on_iteration(0, |_world, state| state.focus_window(1))
-        .on_iteration(1, |world, state| {
-            assert_focused!(world, 1);
-            state.os_close_window(2);
-        })
-        .on_iteration(2, |world, _state| {
-            assert!(!window_exists(world, 2), "closed popup must be removed");
-            assert_focused!(world, 1);
-        })
-        .run(vec![
-            Event::Command {
-                command: Command::PrintState,
-            },
-            Event::Command {
-                command: Command::PrintState,
-            },
-            Event::Command {
-                command: Command::PrintState,
-            },
-        ]);
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.settle();
+    harness.mock_state.focus_window(1);
+    harness.settle();
+    assert_focused!(harness.world(), 1);
+    harness.mock_state.os_close_window(2);
+    harness.settle();
+
+    let world = harness.world();
+    assert!(!window_exists(world, 2), "closed popup must be removed");
+    assert_focused!(world, 1);
 }
 
 fn window_exists(world: &mut World, id: i32) -> bool {
@@ -2180,18 +1848,15 @@ fn test_preset_cycle_returns_a_clamped_last_column_to_its_center() {
     params.width = Some(InitialWindowWidth::Ratio(0.45));
     let config: Config = (options, vec![params]).into();
     let mut harness = TestHarness::new().with_config(config).with_windows(2);
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::Last));
     harness.advance(Duration::from_secs(1));
     assert_window_at!(harness.world(), 1, 461, TEST_MENUBAR_HEIGHT);
     for _ in 0..2 {
-        harness.app.world_mut().write_message(Event::Command {
-            command: Command::Window(Operation::Resize(ResizeDirection::Grow)),
-        });
+        harness
+            .app
+            .world_mut()
+            .write_message(window_command(Operation::Resize(ResizeDirection::Grow)));
         harness.advance(Duration::from_secs(1));
     }
     assert_window_size!(harness.world(), 1, 256, 748);
@@ -2212,9 +1877,10 @@ fn clamped_last_column_harness(animation_speed: Option<f64>) -> TestHarness {
 }
 
 fn grow_width(harness: &mut TestHarness, wait: Duration) {
-    harness.app.world_mut().write_message(Event::Command {
-        command: Command::Window(Operation::Resize(ResizeDirection::Grow)),
-    });
+    harness
+        .app
+        .world_mut()
+        .write_message(window_command(Operation::Resize(ResizeDirection::Grow)));
     harness.advance(wait);
 }
 
@@ -2223,19 +1889,16 @@ fn grow_width(harness: &mut TestHarness, wait: Duration) {
 #[test]
 fn test_a_focus_change_ends_the_width_run() {
     let mut harness = clamped_last_column_harness(None);
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::Last));
     harness.advance(Duration::from_secs(1));
     grow_width(&mut harness, Duration::from_secs(1));
     assert_window_at!(harness.world(), 1, 256, TEST_MENUBAR_HEIGHT);
     for direction in [Direction::First, Direction::Last] {
-        harness.app.world_mut().write_message(Event::Command {
-            command: Command::Window(Operation::Focus(direction)),
-        });
+        harness
+            .app
+            .world_mut()
+            .write_message(window_command(Operation::Focus(direction)));
         harness.advance(Duration::from_secs(1));
     }
     grow_width(&mut harness, Duration::from_secs(1));
@@ -2248,12 +1911,8 @@ fn test_a_focus_change_ends_the_width_run() {
 #[test]
 fn test_rapid_animated_width_changes_keep_the_run_center() {
     let mut harness = clamped_last_column_harness(Some(30.0));
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::Last));
     harness.advance(Duration::from_secs(2));
     grow_width(&mut harness, Duration::from_millis(20));
     grow_width(&mut harness, Duration::from_secs(3));
@@ -2269,12 +1928,8 @@ fn test_a_refused_width_keeps_the_run_center() {
     harness.mock_state.update_window(1, |window| {
         window.maximum_size = Some(crate::manager::Size::new(750, 1312));
     });
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::Last));
     harness.advance(Duration::from_secs(1));
     grow_width(&mut harness, Duration::from_secs(2));
     grow_width(&mut harness, Duration::from_secs(2));
@@ -2296,12 +1951,8 @@ fn test_a_mouse_resize_gesture_ends_the_width_run() {
     params.width = Some(InitialWindowWidth::Ratio(0.45));
     let config: Config = (options, vec![params]).into();
     let mut harness = TestHarness::new().with_config(config).with_windows(2);
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::Last));
     harness.advance(Duration::from_secs(1));
     grow_width(&mut harness, Duration::from_secs(1));
     assert_window_at!(harness.world(), 1, 256, TEST_MENUBAR_HEIGHT);
@@ -2340,12 +1991,8 @@ fn test_refused_width_settles_left_right_and_center() {
         params.width = Some(InitialWindowWidth::Ratio(initial_width));
         let config: Config = (options, vec![params]).into();
         let mut harness = TestHarness::new().with_config(config).with_windows(2);
-        harness.run(vec![
-            Event::MenuOpened { window_id: 0 },
-            Event::Command {
-                command: Command::Window(Operation::Focus(focus.clone())),
-            },
-        ]);
+        harness.settle();
+        harness.run_cmd(Operation::Focus(focus.clone()));
         harness.advance(Duration::from_secs(1));
         let id = i32::from(focus != Direction::First);
         harness.mock_state.update_window(id, |window| {
@@ -2355,9 +2002,14 @@ fn test_refused_width_settles_left_right_and_center() {
                 window.minimum_size = Some(crate::manager::Size::new(accepted, 0));
             }
         });
-        harness.app.world_mut().write_message(Event::Command {
-            command: Command::Window(Operation::SetWidth(if grow { 0.75 } else { 0.25 })),
-        });
+        harness
+            .app
+            .world_mut()
+            .write_message(window_command(Operation::SetWidth(if grow {
+                0.75
+            } else {
+                0.25
+            })));
         harness.advance(Duration::from_secs(3));
         assert_window_size!(harness.world(), id, accepted, 748);
         assert_window_at!(harness.world(), id, expected_x, TEST_MENUBAR_HEIGHT);
@@ -2366,12 +2018,8 @@ fn test_refused_width_settles_left_right_and_center() {
 
 fn refused_center_harness(animation_speed: Option<f64>) -> TestHarness {
     let mut harness = clamped_last_column_harness(animation_speed);
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::Last));
     harness.advance(Duration::from_secs(3));
     harness.mock_state.update_window(1, |window| {
         window.maximum_size = Some(crate::manager::Size::new(750, 748));
@@ -2380,9 +2028,10 @@ fn refused_center_harness(animation_speed: Option<f64>) -> TestHarness {
 }
 
 fn set_width(harness: &mut TestHarness, ratio: f64) {
-    harness.app.world_mut().write_message(Event::Command {
-        command: Command::Window(Operation::SetWidth(ratio)),
-    });
+    harness
+        .app
+        .world_mut()
+        .write_message(window_command(Operation::SetWidth(ratio)));
 }
 
 fn assert_width_settlement_idle(harness: &mut TestHarness) {
@@ -2459,9 +2108,10 @@ fn test_width_settlement_center_cancels_during_animation_and_grace() {
                 .0
                 .x
                 / 2;
-        harness.app.world_mut().write_message(Event::Command {
-            command: Command::Window(Operation::Center),
-        });
+        harness
+            .app
+            .world_mut()
+            .write_message(window_command(Operation::Center));
         harness.advance(Duration::from_secs(4));
         let after_center = window_x(harness.world(), 1);
         assert_eq!(after_center, center_destination);
@@ -2483,12 +2133,8 @@ fn delayed_middle_resize_harness() -> TestHarness {
     )
         .into();
     let mut harness = TestHarness::new().with_config(config).with_windows(3);
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::East));
     harness.advance(Duration::from_secs(1));
     harness.mock_state.update_window(1, |window| {
         window.minimum_size = Some(crate::manager::Size::new(400, 0));
@@ -2565,9 +2211,10 @@ fn test_width_settlement_reconciles_bounds_after_width_run_cancelled_without_rec
             .0
             .x
             / 2;
-    harness.app.world_mut().write_message(Event::Command {
-        command: Command::Window(Operation::Center),
-    });
+    harness
+        .app
+        .world_mut()
+        .write_message(window_command(Operation::Center));
     harness.advance(Duration::from_millis(100));
     assert!(
         harness.world().get::<crate::ecs::WidthRun>(owner).is_none(),
@@ -2611,12 +2258,8 @@ fn test_width_settlement_keeps_reanchoring_after_refusal_ensure_visible_shift() 
     )
         .into();
     let mut harness = TestHarness::new().with_config(config).with_windows(3);
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::Last));
     harness.advance(Duration::from_secs(1));
     assert_focused!(harness.world(), 2);
 
@@ -2650,9 +2293,7 @@ fn test_width_settlement_keeps_reanchoring_after_refusal_ensure_visible_shift() 
 fn test_width_settlement_mixed_batches_give_interruption_precedence() {
     for width_first in [false, true] {
         let mut harness = refused_center_harness(None);
-        let center = Event::Command {
-            command: Command::Window(Operation::Center),
-        };
+        let center = window_command(Operation::Center);
         if width_first {
             set_width(&mut harness, 0.75);
             harness.app.world_mut().write_message(center);
@@ -2771,27 +2412,22 @@ floating = true
     )
     .expect("config should parse");
 
-    let commands = vec![Event::Command {
-        command: Command::PrintState,
-    }];
-
-    TestHarness::new()
+    let mut harness = TestHarness::new()
         .with_config(config)
         .with_windows(1)
-        .with_window(1, |window| window.subrole = "AXDialog".to_string())
-        // Iterations are 0-indexed: this is the only command's iteration.
-        .on_iteration(0, |world, _state| {
-            let is_floating = |world: &mut World, id| {
-                let entity = find_window_entity(id, world);
-                matches!(
-                    world.entity(entity).get::<crate::ecs::Unmanaged>(),
-                    Some(crate::ecs::Unmanaged::Floating)
-                )
-            };
-            assert!(!is_floating(world, 0), "standard window must stay tiled");
-            assert!(is_floating(world, 1), "dialog must float");
-        })
-        .run(commands);
+        .with_window(1, |window| window.subrole = "AXDialog".to_string());
+    harness.settle();
+
+    let is_floating = |world: &mut World, id| {
+        let entity = find_window_entity(id, world);
+        matches!(
+            world.entity(entity).get::<crate::ecs::Unmanaged>(),
+            Some(crate::ecs::Unmanaged::Floating)
+        )
+    };
+    let world = harness.world();
+    assert!(!is_floating(world, 0), "standard window must stay tiled");
+    assert!(is_floating(world, 1), "dialog must float");
 }
 
 /// Regression test: during startup (`Initializing`), `apply_window_defaults` and
@@ -2808,51 +2444,45 @@ fn test_startup_floating_window_does_not_steal_initial_focus_or_enter_strip() {
     params.floating = Some(true);
     let config: Config = (MainOptions::default(), vec![params]).into();
 
-    let commands = vec![Event::Command {
-        command: Command::PrintState,
-    }];
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.settle();
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(3)
-        .on_iteration(0, |world, _state| {
-            let win0 = find_window_entity(0, world);
-            let win1 = find_window_entity(1, world);
-            let win2 = find_window_entity(2, world);
+    let world = harness.world();
+    let win0 = find_window_entity(0, world);
+    let win1 = find_window_entity(1, world);
+    let win2 = find_window_entity(2, world);
 
-            assert!(
-                matches!(
-                    world.entity(win0).get::<crate::ecs::Unmanaged>(),
-                    Some(crate::ecs::Unmanaged::Floating)
-                ),
-                "window 0 must be marked Unmanaged::Floating during startup"
-            );
-            assert!(
-                world
-                    .entity(win0)
-                    .get::<crate::ecs::FocusedMarker>()
-                    .is_none(),
-                "floating window 0 must not receive initial FocusedMarker"
-            );
-            assert!(
-                world
-                    .entity(win1)
-                    .get::<crate::ecs::FocusedMarker>()
-                    .is_some(),
-                "first tiled window (1) must receive initial FocusedMarker"
-            );
+    assert!(
+        matches!(
+            world.entity(win0).get::<crate::ecs::Unmanaged>(),
+            Some(crate::ecs::Unmanaged::Floating)
+        ),
+        "window 0 must be marked Unmanaged::Floating during startup"
+    );
+    assert!(
+        world
+            .entity(win0)
+            .get::<crate::ecs::FocusedMarker>()
+            .is_none(),
+        "floating window 0 must not receive initial FocusedMarker"
+    );
+    assert!(
+        world
+            .entity(win1)
+            .get::<crate::ecs::FocusedMarker>()
+            .is_some(),
+        "first tiled window (1) must receive initial FocusedMarker"
+    );
 
-            let mut strips = world.query::<&LayoutStrip>();
-            let strip = strips.single(world).expect("single active strip");
-            assert_eq!(
-                strip.all_windows(),
-                vec![win1, win2],
-                "strip must contain only tiled windows in workspace order without holes"
-            );
-            assert_window_at!(world, 1, 0, TEST_MENUBAR_HEIGHT);
-            assert_window_at!(world, 2, TEST_WINDOW_WIDTH, TEST_MENUBAR_HEIGHT);
-        })
-        .run(commands);
+    let mut strips = world.query::<&LayoutStrip>();
+    let strip = strips.single(world).expect("single active strip");
+    assert_eq!(
+        strip.all_windows(),
+        vec![win1, win2],
+        "strip must contain only tiled windows in workspace order without holes"
+    );
+    assert_window_at!(world, 1, 0, TEST_MENUBAR_HEIGHT);
+    assert_window_at!(world, 2, TEST_WINDOW_WIDTH, TEST_MENUBAR_HEIGHT);
 }
 
 /// Regression test: stacking an already-focused window (`Operation::Stack(Side::West)`)
@@ -2863,48 +2493,30 @@ fn test_startup_floating_window_does_not_steal_initial_focus_or_enter_strip() {
 /// `moving_frame` X coordinate (`400`).
 #[test]
 fn test_stacking_focused_window_pins_strip_to_left_edge_when_strip_fits_viewport() {
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Stack(Side::West)),
-        },
-    ];
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::Last));
+    {
+        let world = harness.world();
+        assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
+        assert_window_at!(world, 1, TEST_WINDOW_WIDTH, TEST_MENUBAR_HEIGHT);
+    }
 
-    TestHarness::new()
-        .with_windows(2)
-        .on_iteration(1, |world, _state| {
-            assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
-            assert_window_at!(world, 1, TEST_WINDOW_WIDTH, TEST_MENUBAR_HEIGHT);
-        })
-        .on_iteration(2, |world, _state| {
-            let mut query = world
-                .query_filtered::<&crate::ecs::Position, With<crate::ecs::ActiveWorkspaceMarker>>();
-            let strip_pos = query.single(world).expect("active strip").0;
-            assert_eq!(
-                strip_pos.x, 0,
-                "single-column stacked strip that fits the display must stay pinned at x = 0"
-            );
-            assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
-            assert_window_at!(world, 1, 0, 394);
-        })
-        .run(commands);
+    harness.run_cmd(Operation::Stack(Side::West));
+    let world = harness.world();
+    let mut query =
+        world.query_filtered::<&crate::ecs::Position, With<crate::ecs::ActiveWorkspaceMarker>>();
+    let strip_pos = query.single(world).expect("active strip").0;
+    assert_eq!(
+        strip_pos.x, 0,
+        "single-column stacked strip that fits the display must stay pinned at x = 0"
+    );
+    assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
+    assert_window_at!(world, 1, 0, 394);
 }
 
 #[test]
 fn test_window_resize_moves_subsequent_windows_in_strip() {
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Resize(ResizeDirection::Grow)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Resize(ResizeDirection::Shrink)),
-        },
-    ];
-
     let config: Config = (
         MainOptions {
             preset_column_widths: vec![0.25, 0.5, 0.75],
@@ -2915,43 +2527,38 @@ fn test_window_resize_moves_subsequent_windows_in_strip() {
     )
         .into();
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(3)
-        .on_iteration(0, |world, _state| {
-            assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
-            assert_window_at!(world, 1, 400, TEST_MENUBAR_HEIGHT);
-            assert_window_at!(world, 2, 800, TEST_MENUBAR_HEIGHT);
-        })
-        .on_iteration(1, |world, _state| {
-            // Window 0 grows from 400 -> 512; windows 1 and 2 must shift right.
-            assert_window_size!(world, 0, 512, 748);
-            assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
-            assert_window_at!(world, 1, 512, TEST_MENUBAR_HEIGHT);
-            assert_window_at!(world, 2, 912, TEST_MENUBAR_HEIGHT);
-        })
-        .on_iteration(2, |world, _state| {
-            // Window 0 shrinks from 512 -> 256; windows 1 and 2 must shift left.
-            assert_window_size!(world, 0, 256, 748);
-            assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
-            assert_window_at!(world, 1, 256, TEST_MENUBAR_HEIGHT);
-            assert_window_at!(world, 2, 656, TEST_MENUBAR_HEIGHT);
-        })
-        .run(commands);
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.settle();
+    {
+        let world = harness.world();
+        assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
+        assert_window_at!(world, 1, 400, TEST_MENUBAR_HEIGHT);
+        assert_window_at!(world, 2, 800, TEST_MENUBAR_HEIGHT);
+    }
+
+    harness.run_cmd(Operation::Resize(ResizeDirection::Grow));
+    {
+        // Window 0 grows from 400 -> 512; windows 1 and 2 must shift right.
+        let world = harness.world();
+        assert_window_size!(world, 0, 512, 748);
+        assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
+        assert_window_at!(world, 1, 512, TEST_MENUBAR_HEIGHT);
+        assert_window_at!(world, 2, 912, TEST_MENUBAR_HEIGHT);
+    }
+
+    harness.run_cmd(Operation::Resize(ResizeDirection::Shrink));
+    {
+        // Window 0 shrinks from 512 -> 256; windows 1 and 2 must shift left.
+        let world = harness.world();
+        assert_window_size!(world, 0, 256, 748);
+        assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
+        assert_window_at!(world, 1, 256, TEST_MENUBAR_HEIGHT);
+        assert_window_at!(world, 2, 656, TEST_MENUBAR_HEIGHT);
+    }
 }
 
 #[test]
 fn test_window_resize_middle_column_centers_around_window_and_shifts_strip() {
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Resize(ResizeDirection::Shrink)),
-        },
-    ];
-
     let config: Config = (
         MainOptions {
             preset_column_widths: vec![0.25, 0.5, 0.75],
@@ -2962,24 +2569,25 @@ fn test_window_resize_middle_column_centers_around_window_and_shifts_strip() {
     )
         .into();
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(3)
-        .on_iteration(1, |world, _state| {
-            assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
-            assert_window_at!(world, 1, 400, TEST_MENUBAR_HEIGHT);
-            assert_window_at!(world, 2, 800, TEST_MENUBAR_HEIGHT);
-        })
-        .on_iteration(2, |world, _state| {
-            // Window 1 shrinks from 400 -> 256 around its center (600):
-            // its new screen x is 600 - 128 = 472, so the strip shifts right
-            // by +72: window 0 moves to 72, window 1 to 472, and window 2 to 728.
-            assert_window_size!(world, 1, 256, 748);
-            assert_window_at!(world, 0, 72, TEST_MENUBAR_HEIGHT);
-            assert_window_at!(world, 1, 472, TEST_MENUBAR_HEIGHT);
-            assert_window_at!(world, 2, 728, TEST_MENUBAR_HEIGHT);
-        })
-        .run(commands);
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::East));
+    {
+        let world = harness.world();
+        assert_window_at!(world, 0, 0, TEST_MENUBAR_HEIGHT);
+        assert_window_at!(world, 1, 400, TEST_MENUBAR_HEIGHT);
+        assert_window_at!(world, 2, 800, TEST_MENUBAR_HEIGHT);
+    }
+
+    harness.run_cmd(Operation::Resize(ResizeDirection::Shrink));
+    // Window 1 shrinks from 400 -> 256 around its center (600):
+    // its new screen x is 600 - 128 = 472, so the strip shifts right
+    // by +72: window 0 moves to 72, window 1 to 472, and window 2 to 728.
+    let world = harness.world();
+    assert_window_size!(world, 1, 256, 748);
+    assert_window_at!(world, 0, 72, TEST_MENUBAR_HEIGHT);
+    assert_window_at!(world, 1, 472, TEST_MENUBAR_HEIGHT);
+    assert_window_at!(world, 2, 728, TEST_MENUBAR_HEIGHT);
 }
 
 /// Even when `window_hidden_ratio` lets a window stay partly off screen,
@@ -2995,25 +2603,20 @@ fn test_maximize_fills_the_display_when_window_was_partially_offscreen() {
         vec![],
     )
         .into();
-    let window_command = |operation| Event::Command {
-        command: Command::Window(operation),
-    };
     let settle = Duration::from_secs(2);
     let mut harness = TestHarness::new().with_config(config).with_windows(2);
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        window_command(Operation::Center),
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Center);
     harness.advance(settle);
     // Window 0 (width 400) is centered at x = 312.
     assert_window_at!(harness.world(), 0, 312, TEST_MENUBAR_HEIGHT);
 
-    harness.run(vec![window_command(Operation::Maximize)]);
+    harness.run_cmd(Operation::Maximize);
     harness.advance(settle);
     assert_window_size!(harness.world(), 0, 1024, 748);
     assert_window_at!(harness.world(), 0, 0, TEST_MENUBAR_HEIGHT);
 
-    harness.run(vec![window_command(Operation::Maximize)]);
+    harness.run_cmd(Operation::Maximize);
     harness.advance(settle);
     assert_window_size!(harness.world(), 0, 400, 748);
     assert_window_at!(harness.world(), 0, 312, TEST_MENUBAR_HEIGHT);
@@ -3030,9 +2633,6 @@ fn floating_waits_for_the_window_macos_has_focused() {
     let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
     state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 9, frame);
     state.set_focused_window(9);
-    let manage = Event::Command {
-        command: Command::Window(Operation::Manage),
-    };
     let floating = |harness: &mut TestHarness| {
         let entity = find_window_entity(0, harness.world());
         harness
@@ -3041,11 +2641,11 @@ fn floating_waits_for_the_window_macos_has_focused() {
             .is_some()
     };
 
-    harness.run(vec![manage.clone()]);
+    harness.run_cmd(Operation::Manage);
     assert!(!floating(&mut harness), "the unfocused window stays tiled");
 
     state.set_focused_window(0);
-    harness.run(vec![manage]);
+    harness.run_cmd(Operation::Manage);
     assert!(floating(&mut harness), "the focused window floats");
 }
 
@@ -3270,15 +2870,8 @@ fn a_regular_finder_window_stays_tiled() {
     let mut harness = spawned_finder_window(Config::default(), false, frame);
 
     let world = harness.world();
-    let entity = find_window_entity(2, world);
-    assert!(
-        world
-            .entity(entity)
-            .get::<crate::ecs::Unmanaged>()
-            .is_none()
-    );
-    let mut query = world.query::<&LayoutStrip>();
-    assert!(query.iter(world).any(|strip| strip.contains(entity)));
+    assert_managed(world, 2);
+    assert!(in_a_strip(world, 2));
 }
 
 #[test]
@@ -3296,15 +2889,8 @@ fn a_non_finder_window_is_not_treated_as_mounted_disk_image() {
     harness.advance(Duration::from_millis(500));
 
     let world = harness.world();
-    let entity = find_window_entity(2, world);
-    assert!(
-        world
-            .entity(entity)
-            .get::<crate::ecs::Unmanaged>()
-            .is_none()
-    );
-    let mut query = world.query::<&LayoutStrip>();
-    assert!(query.iter(world).any(|strip| strip.contains(entity)));
+    assert_managed(world, 2);
+    assert!(in_a_strip(world, 2));
 }
 
 #[test]
@@ -3312,89 +2898,70 @@ fn toggling_float_on_a_mounted_disk_image_window_tiles_it() {
     let branded = IRect::new(200, 200, 740, 580);
     let mut harness = spawned_finder_window(Config::default(), true, branded);
     harness.mock_state.focus_window(2);
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::Manage),
-    }]);
+    harness.run_cmd(Operation::Manage);
     harness.advance(Duration::from_millis(500));
 
     let world = harness.world();
-    let entity = find_window_entity(2, world);
-    assert!(
-        world
-            .entity(entity)
-            .get::<crate::ecs::Unmanaged>()
-            .is_none()
-    );
-    let mut query = world.query::<&LayoutStrip>();
-    assert!(query.iter(world).any(|strip| strip.contains(entity)));
+    assert_managed(world, 2);
+    assert!(in_a_strip(world, 2));
 }
 
 #[test]
 fn new_window_on_inactive_space_joins_that_space_strip() {
     const OTHER_WORKSPACE_ID: WorkspaceId = 3;
 
-    TestHarness::new()
+    let mut harness = TestHarness::new()
         .with_display(
             TEST_DISPLAY_ID,
             IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
             vec![TEST_WORKSPACE_ID, OTHER_WORKSPACE_ID],
         )
-        .with_windows(1)
-        .on_iteration(0, |world, state| {
-            let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
-            let window = state.spawn_window(TEST_PROCESS_ID, OTHER_WORKSPACE_ID, 1, frame);
-            world.trigger(SpawnWindowTrigger(vec![window]));
-        })
-        .on_iteration(1, |world, _state| {
-            let mut strips = world.query::<(&LayoutStrip, Has<ActiveWorkspaceMarker>)>();
-            let new_window = find_window_entity(1, world);
-            let mut active_ids = vec![];
-            for (strip, active) in strips.iter(world) {
-                if active {
-                    active_ids.push(strip.id());
-                }
-                assert_eq!(
-                    strip.contains(new_window),
-                    strip.id() == OTHER_WORKSPACE_ID,
-                    "window 1 must only be in the strip of its own Space (strip {})",
-                    strip.id()
-                );
-            }
-            assert_eq!(active_ids, vec![TEST_WORKSPACE_ID]);
-        })
-        .run(vec![
-            Event::MenuOpened { window_id: 0 },
-            Event::Command {
-                command: Command::PrintState,
-            },
-        ]);
+        .with_windows(1);
+    harness.settle();
+    let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let window = harness
+        .mock_state
+        .spawn_window(TEST_PROCESS_ID, OTHER_WORKSPACE_ID, 1, frame);
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.settle();
+
+    let world = harness.world();
+    let new_window = find_window_entity(1, world);
+    let mut strips = world.query::<(&LayoutStrip, Has<ActiveWorkspaceMarker>)>();
+    let mut active_ids = vec![];
+    for (strip, active) in strips.iter(world) {
+        if active {
+            active_ids.push(strip.id());
+        }
+        assert_eq!(
+            strip.contains(new_window),
+            strip.id() == OTHER_WORKSPACE_ID,
+            "window 1 must only be in the strip of its own Space (strip {})",
+            strip.id()
+        );
+    }
+    assert_eq!(active_ids, vec![TEST_WORKSPACE_ID]);
 }
 
 #[test]
 fn new_window_on_active_space_keeps_after_focus_placement() {
-    TestHarness::new()
-        .with_windows(2)
-        .with_focused_window(0)
-        .on_iteration(0, |world, state| {
-            let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
-            let window = state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 2, frame);
-            world.trigger(SpawnWindowTrigger(vec![window]));
-        })
-        .on_iteration(1, |world, _state| {
-            let new_window = find_window_entity(2, world);
-            let mut strips = world.query::<(&LayoutStrip, Has<ActiveWorkspaceMarker>)>();
-            let (strip, _) = strips
-                .iter(world)
-                .find(|(_, active)| *active)
-                .expect("active strip");
-            assert_eq!(strip.index_of(new_window).ok(), Some(1));
-        })
-        .run(vec![
-            Event::MenuOpened { window_id: 0 },
-            Event::Command {
-                command: Command::PrintState,
-            },
-        ]);
+    let mut harness = TestHarness::new().with_windows(2).with_focused_window(0);
+    harness.settle();
+    let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let window = harness
+        .mock_state
+        .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 2, frame);
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.settle();
+
+    let world = harness.world();
+    let new_window = find_window_entity(2, world);
+    let mut strips = world.query::<(&LayoutStrip, Has<ActiveWorkspaceMarker>)>();
+    let (strip, _) = strips
+        .iter(world)
+        .find(|(_, active)| *active)
+        .expect("active strip");
+    assert_eq!(strip.index_of(new_window).ok(), Some(1));
 }
 
 /// A harness with `count` windows and `auto_center` as given, settled.
@@ -3411,7 +2978,7 @@ fn balance_harness(count: i32, auto_center: bool) -> TestHarness {
 fn balance_harness_with(count: i32, options: MainOptions) -> TestHarness {
     let config: Config = (options, vec![]).into();
     let mut h = TestHarness::new().with_config(config).with_windows(count);
-    balance_pump(&mut h, Command::PrintState);
+    balance_settle(&mut h);
     h
 }
 
@@ -3589,9 +3156,7 @@ fn test_config_reload_updates_padding_on_open_tiled_windows() {
     let mut harness = TestHarness::new()
         .with_config(config_with_padding(4, 4))
         .with_windows(4);
-    harness.run(vec![Event::Command {
-        command: Command::PrintState,
-    }]);
+    harness.settle();
 
     // Minimize window 3 so we cover tiled (0, 1), floating (2), and minimized (3).
     harness.mock_state.os_minimize_window(3, true);
@@ -3688,9 +3253,7 @@ fn test_config_reload_updates_fullscreen_padding_without_moving_it() {
             w.horizontal_padding = 4;
             w.vertical_padding = 4;
         });
-    harness.run(vec![Event::Command {
-        command: Command::PrintState,
-    }]);
+    harness.settle();
 
     harness
         .app
@@ -3718,57 +3281,47 @@ fn test_config_reload_updates_fullscreen_padding_without_moving_it() {
 /// the origin clamps at the left edge so no blank gap opens.
 #[test]
 fn test_closing_window_left_of_focus_keeps_focused_window_stationary() {
-    let mut half = WindowParams::new(".*", None);
-    half.width = Some(InitialWindowWidth::Ratio(0.5));
-    let config: Config = (MainOptions::default(), vec![half]).into();
+    let mut harness = TestHarness::new()
+        .with_config(half_width_config(MainOptions::default()))
+        .with_windows(4);
+    harness.settle();
+    // Focus window 2 (1 at 0..512, 2 at 512..1024, 0 off-screen left).
+    harness.run_cmd(Operation::Focus(Direction::Nth(2)));
+    {
+        let world = harness.world();
+        assert_focused!(world, 2);
+        assert_eq!(window_x(world, 1), 0);
+        assert_eq!(window_x(world, 2), TEST_DISPLAY_WIDTH / 2);
+    }
 
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Nth(2))),
-        }, // 1: focus window 2 (1 at 0..512, 2 at 512..1024, 0 off-screen left)
-        Event::Command {
-            command: Command::PrintState,
-        }, // 2: after closing window 1
-        Event::Command {
-            command: Command::PrintState,
-        }, // 3: after closing leftmost window 0
-    ];
+    harness.mock_state.os_close_window(1);
+    harness.settle();
+    {
+        let world = harness.world();
+        assert!(!window_exists(world, 1));
+        assert_focused!(world, 2);
+        assert_eq!(
+            window_x(world, 2),
+            TEST_DISPLAY_WIDTH / 2,
+            "focused window must stay stationary while off-screen left column fills the gap"
+        );
+        assert_eq!(
+            window_x(world, 0),
+            0,
+            "off-screen column left of the closed window must slide in to fill the gap"
+        );
+    }
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(4)
-        .on_iteration(1, |world, state| {
-            assert_focused!(world, 2);
-            assert_eq!(window_x(world, 1), 0);
-            assert_eq!(window_x(world, 2), TEST_DISPLAY_WIDTH / 2);
-            state.os_close_window(1);
-        })
-        .on_iteration(2, |world, state| {
-            assert!(!window_exists(world, 1));
-            assert_focused!(world, 2);
-            assert_eq!(
-                window_x(world, 2),
-                TEST_DISPLAY_WIDTH / 2,
-                "focused window must stay stationary while off-screen left column fills the gap"
-            );
-            assert_eq!(
-                window_x(world, 0),
-                0,
-                "off-screen column left of the closed window must slide in to fill the gap"
-            );
-            state.os_close_window(0);
-        })
-        .on_iteration(3, |world, _state| {
-            assert!(!window_exists(world, 0));
-            assert_focused!(world, 2);
-            assert_eq!(
-                window_x(world, 2),
-                0,
-                "closing the leftmost column in edge-invariant mode must clamp at the left edge"
-            );
-        })
-        .run(commands);
+    harness.mock_state.os_close_window(0);
+    harness.settle();
+    let world = harness.world();
+    assert!(!window_exists(world, 0));
+    assert_focused!(world, 2);
+    assert_eq!(
+        window_x(world, 2),
+        0,
+        "closing the leftmost column in edge-invariant mode must clamp at the left edge"
+    );
 }
 
 fn half_width_config(options: MainOptions) -> Config {
@@ -3777,43 +3330,44 @@ fn half_width_config(options: MainOptions) -> Config {
     (options, vec![half]).into()
 }
 
+fn half_width_harness_focused_last(options: MainOptions, windows: i32) -> TestHarness {
+    let mut harness = TestHarness::new()
+        .with_config(half_width_config(options))
+        .with_windows(windows);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::Last));
+    harness
+}
+
 /// With `auto_center = true`, closing the column to the left of a centered
 /// focused window must not clamp the strip origin to `viewport.min.x` and pull
 /// the focused window off-center.
 #[test]
 fn test_closing_window_left_of_focus_preserves_auto_center() {
-    let config = half_width_config(MainOptions {
-        auto_center: Some(crate::config::AutoCenter::Always),
-        ..MainOptions::default()
-    });
     let centered_x = (TEST_DISPLAY_WIDTH - TEST_DISPLAY_WIDTH / 2) / 2;
-
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        window_command(Operation::Focus(Direction::Last)),
-        Event::Command {
-            command: Command::PrintState,
+    let mut harness = half_width_harness_focused_last(
+        MainOptions {
+            auto_center: Some(crate::config::AutoCenter::Always),
+            ..MainOptions::default()
         },
-    ];
+        2,
+    );
+    {
+        let world = harness.world();
+        assert_focused!(world, 1);
+        assert_eq!(window_x(world, 1), centered_x);
+    }
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(2)
-        .on_iteration(1, move |world, state| {
-            assert_focused!(world, 1);
-            assert_eq!(window_x(world, 1), centered_x);
-            state.os_close_window(0);
-        })
-        .on_iteration(2, move |world, _state| {
-            assert!(!window_exists(world, 0));
-            assert_focused!(world, 1);
-            assert_eq!(
-                window_x(world, 1),
-                centered_x,
-                "auto_center focused window must remain centered when its left neighbour closes"
-            );
-        })
-        .run(commands);
+    harness.mock_state.os_close_window(0);
+    harness.settle();
+    let world = harness.world();
+    assert!(!window_exists(world, 0));
+    assert_focused!(world, 1);
+    assert_eq!(
+        window_x(world, 1),
+        centered_x,
+        "auto_center focused window must remain centered when its left neighbour closes"
+    );
 }
 
 /// When the user explicitly centered the focused window (`ManualStripOffset`),
@@ -3821,78 +3375,60 @@ fn test_closing_window_left_of_focus_preserves_auto_center() {
 /// the left viewport edge.
 #[test]
 fn test_closing_window_left_of_focus_preserves_manual_center() {
-    let config = half_width_config(MainOptions::default());
     let centered_x = (TEST_DISPLAY_WIDTH - TEST_DISPLAY_WIDTH / 2) / 2;
+    let mut harness = half_width_harness_focused_last(MainOptions::default(), 2);
+    harness.run_cmd(Operation::Center);
+    {
+        let world = harness.world();
+        assert_focused!(world, 1);
+        assert_eq!(window_x(world, 1), centered_x);
+    }
 
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        window_command(Operation::Focus(Direction::Last)),
-        window_command(Operation::Center),
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
-
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(2)
-        .on_iteration(2, move |world, state| {
-            assert_focused!(world, 1);
-            assert_eq!(window_x(world, 1), centered_x);
-            state.os_close_window(0);
-        })
-        .on_iteration(3, move |world, _state| {
-            assert!(!window_exists(world, 0));
-            assert_focused!(world, 1);
-            assert_eq!(
-                window_x(world, 1),
-                centered_x,
-                "manually centered window must stay centered when its left neighbour closes"
-            );
-        })
-        .run(commands);
+    harness.mock_state.os_close_window(0);
+    harness.settle();
+    let world = harness.world();
+    assert!(!window_exists(world, 0));
+    assert_focused!(world, 1);
+    assert_eq!(
+        window_x(world, 1),
+        centered_x,
+        "manually centered window must stay centered when its left neighbour closes"
+    );
 }
 
 /// Closing one member of a multi-window stack left of focus leaves the column
 /// intact, so the strip origin must not shift rightward.
 #[test]
 fn test_closing_stack_member_left_of_focus_does_not_shift_strip() {
-    let config = half_width_config(MainOptions::default());
+    let mut harness = TestHarness::new()
+        .with_config(half_width_config(MainOptions::default()))
+        .with_windows(4);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::Nth(2)));
+    harness.run_cmd(Operation::Stack(Side::West));
+    harness.run_cmd(Operation::Focus(Direction::Last));
+    {
+        let world = harness.world();
+        assert_focused!(world, 3);
+        assert_eq!(window_x(world, 1), 0);
+        assert_eq!(window_x(world, 3), TEST_DISPLAY_WIDTH / 2);
+    }
 
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        window_command(Operation::Focus(Direction::Nth(2))),
-        window_command(Operation::Stack(Side::West)),
-        window_command(Operation::Focus(Direction::Last)),
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
-
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(4)
-        .on_iteration(3, |world, state| {
-            assert_focused!(world, 3);
-            assert_eq!(window_x(world, 1), 0);
-            assert_eq!(window_x(world, 3), TEST_DISPLAY_WIDTH / 2);
-            state.os_close_window(2);
-        })
-        .on_iteration(4, |world, _state| {
-            assert!(!window_exists(world, 2));
-            assert_focused!(world, 3);
-            assert_eq!(
-                window_x(world, 1),
-                0,
-                "surviving stack member must stay in place when its sibling closes"
-            );
-            assert_eq!(
-                window_x(world, 3),
-                TEST_DISPLAY_WIDTH / 2,
-                "focused window must not shift when a stack left of it survives"
-            );
-        })
-        .run(commands);
+    harness.mock_state.os_close_window(2);
+    harness.settle();
+    let world = harness.world();
+    assert!(!window_exists(world, 2));
+    assert_focused!(world, 3);
+    assert_eq!(
+        window_x(world, 1),
+        0,
+        "surviving stack member must stay in place when its sibling closes"
+    );
+    assert_eq!(
+        window_x(world, 3),
+        TEST_DISPLAY_WIDTH / 2,
+        "focused window must not shift when a stack left of it survives"
+    );
 }
 
 /// Floating or minimizing an unfocused column left of focus must keep the
@@ -3901,50 +3437,41 @@ fn test_closing_stack_member_left_of_focus_does_not_shift_strip() {
 fn test_float_and_minimize_left_of_focus_keep_focused_stationary() {
     use crate::types::windowset::LayoutOp;
 
-    let config = half_width_config(MainOptions::default());
+    let mut harness = half_width_harness_focused_last(MainOptions::default(), 4);
+    {
+        let world = harness.world();
+        assert_focused!(world, 3);
+        assert_eq!(window_x(world, 2), 0);
+        assert_eq!(window_x(world, 3), TEST_DISPLAY_WIDTH / 2);
+    }
 
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        window_command(Operation::Focus(Direction::Last)),
-        Event::Command {
-            command: Command::Layout(vec![LayoutOp::SetFloating {
-                window: 2,
-                floating: true,
-            }]),
-        },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
+    harness.run_event(Event::Command {
+        command: Command::Layout(vec![LayoutOp::SetFloating {
+            window: 2,
+            floating: true,
+        }]),
+    });
+    {
+        let world = harness.world();
+        assert_focused!(world, 3);
+        assert_eq!(
+            window_x(world, 3),
+            TEST_DISPLAY_WIDTH / 2,
+            "floating an unfocused column left of focus must keep focused window stationary"
+        );
+        assert_eq!(window_x(world, 1), 0);
+    }
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(4)
-        .on_iteration(1, |world, _state| {
-            assert_focused!(world, 3);
-            assert_eq!(window_x(world, 2), 0);
-            assert_eq!(window_x(world, 3), TEST_DISPLAY_WIDTH / 2);
-        })
-        .on_iteration(2, |world, state| {
-            assert_focused!(world, 3);
-            assert_eq!(
-                window_x(world, 3),
-                TEST_DISPLAY_WIDTH / 2,
-                "floating an unfocused column left of focus must keep focused window stationary"
-            );
-            assert_eq!(window_x(world, 1), 0);
-            state.os_minimize_window(1, true);
-        })
-        .on_iteration(3, |world, _state| {
-            assert_focused!(world, 3);
-            assert_eq!(
-                window_x(world, 3),
-                TEST_DISPLAY_WIDTH / 2,
-                "minimizing an unfocused column left of focus must keep focused window stationary"
-            );
-            assert_eq!(window_x(world, 0), 0);
-        })
-        .run(commands);
+    harness.mock_state.os_minimize_window(1, true);
+    harness.settle();
+    let world = harness.world();
+    assert_focused!(world, 3);
+    assert_eq!(
+        window_x(world, 3),
+        TEST_DISPLAY_WIDTH / 2,
+        "minimizing an unfocused column left of focus must keep focused window stationary"
+    );
+    assert_eq!(window_x(world, 0), 0);
 }
 
 /// If the user scrolled away from the focused window so it is currently off-screen,
@@ -3953,46 +3480,34 @@ fn test_float_and_minimize_left_of_focus_keep_focused_stationary() {
 fn test_closing_window_while_scrolled_away_does_not_yank_viewport_to_focused() {
     use crate::ecs::Position;
 
-    let config = half_width_config(MainOptions::default());
+    let mut harness = half_width_harness_focused_last(MainOptions::default(), 4);
+    {
+        let world = harness.world();
+        assert_focused!(world, 3);
+        let mut query = world
+            .query_filtered::<&mut Position, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>();
+        let mut strip_pos = query.single_mut(world).expect("active strip position");
+        strip_pos.0.x = 0;
+    }
 
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        window_command(Operation::Focus(Direction::Last)),
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
+    harness.settle();
+    {
+        let world = harness.world();
+        assert_focused!(world, 3);
+        assert_eq!(window_x(world, 0), 0);
+        assert_eq!(window_x(world, 1), TEST_DISPLAY_WIDTH / 2);
+    }
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(4)
-        .on_iteration(1, |world, _state| {
-            assert_focused!(world, 3);
-            let mut query = world
-                .query_filtered::<&mut Position, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>(
-                );
-            let mut strip_pos = query.single_mut(world).expect("active strip position");
-            strip_pos.0.x = 0;
-        })
-        .on_iteration(2, |world, state| {
-            assert_focused!(world, 3);
-            assert_eq!(window_x(world, 0), 0);
-            assert_eq!(window_x(world, 1), TEST_DISPLAY_WIDTH / 2);
-            state.os_close_window(1);
-        })
-        .on_iteration(3, |world, _state| {
-            assert!(!window_exists(world, 1));
-            assert_focused!(world, 3);
-            assert_eq!(
-                window_x(world, 0),
-                0,
-                "closing a window while scrolled away must not yank the viewport back to focused"
-            );
-        })
-        .run(commands);
+    harness.mock_state.os_close_window(1);
+    harness.settle();
+    let world = harness.world();
+    assert!(!window_exists(world, 1));
+    assert_focused!(world, 3);
+    assert_eq!(
+        window_x(world, 0),
+        0,
+        "closing a window while scrolled away must not yank the viewport back to focused"
+    );
 }
 
 /// On a secondary display whose viewport origin is non-zero, clamping after
@@ -4005,19 +3520,8 @@ fn test_closing_window_left_of_focus_clamps_to_secondary_display_origin() {
     const EXT_WIDTH: i32 = 1024;
 
     let config = half_width_config(MainOptions::default());
-
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::PrintState,
-        }, // 1: after focusing window 201 on secondary display
-        Event::Command {
-            command: Command::PrintState,
-        }, // 2: after closing window 200 on secondary display
-    ];
-
     let ext_bounds = IRect::new(EXT_MIN_X, 0, EXT_MIN_X + EXT_WIDTH, TEST_DISPLAY_HEIGHT);
-    TestHarness::new()
+    let mut harness = TestHarness::new()
         .with_config(config)
         .with_display(EXT_DISPLAY_ID, ext_bounds, vec![EXT_WORKSPACE_ID])
         .with_windows(1)
@@ -4031,26 +3535,27 @@ fn test_closing_window_left_of_focus_clamps_to_secondary_display_origin() {
                 EXT_MIN_X + EXT_WIDTH,
                 TEST_DISPLAY_HEIGHT,
             );
-        })
-        .on_iteration(0, |_world, state| {
-            state.focus_window(201);
-        })
-        .on_iteration(1, |world, state| {
-            assert_focused!(world, 201);
-            assert_eq!(window_x(world, 200), EXT_MIN_X);
-            assert_eq!(window_x(world, 201), EXT_MIN_X + EXT_WIDTH / 2);
-            state.os_close_window(200);
-        })
-        .on_iteration(2, |world, _state| {
-            assert!(!window_exists(world, 200));
-            assert_focused!(world, 201);
-            assert_eq!(
-                window_x(world, 201),
-                EXT_MIN_X,
-                "closing leftmost column on secondary display must clamp to its viewport min.x"
-            );
-        })
-        .run(commands);
+        });
+    harness.settle();
+    harness.mock_state.focus_window(201);
+    harness.settle();
+    {
+        let world = harness.world();
+        assert_focused!(world, 201);
+        assert_eq!(window_x(world, 200), EXT_MIN_X);
+        assert_eq!(window_x(world, 201), EXT_MIN_X + EXT_WIDTH / 2);
+    }
+
+    harness.mock_state.os_close_window(200);
+    harness.settle();
+    let world = harness.world();
+    assert!(!window_exists(world, 200));
+    assert_focused!(world, 201);
+    assert_eq!(
+        window_x(world, 201),
+        EXT_MIN_X,
+        "closing leftmost column on secondary display must clamp to its viewport min.x"
+    );
 }
 
 fn reload_toml_config(world: &mut World, toml: &str) {
@@ -4080,25 +3585,7 @@ fn is_floating(world: &mut World, id: crate::platform::WinID) -> bool {
 /// windows immediately using the remaining rules and normal defaults.
 #[test]
 fn test_config_reload_updates_open_windows_on_rule_add_edit_remove() {
-    let commands = vec![
-        Event::Command {
-            command: Command::PrintState,
-        }, // 0: initial tiled state
-        Event::Command {
-            command: Command::PrintState,
-        }, // 1: after adding floating rule for preview identifier
-        Event::Command {
-            command: Command::PrintState,
-        }, // 2: after editing rule to floating = false
-        Event::Command {
-            command: Command::PrintState,
-        }, // 3: after floating again
-        Event::Command {
-            command: Command::PrintState,
-        }, // 4: after removing rule (returns to normal tiled default)
-    ];
-
-    TestHarness::new()
+    let mut harness = TestHarness::new()
         .with_window(0, |w| {
             w.title = "Preview A".into();
             w.identifier = "editor-preview".into();
@@ -4110,66 +3597,78 @@ fn test_config_reload_updates_open_windows_on_rule_add_edit_remove() {
         .with_window(2, |w| {
             w.title = "Document".into();
             w.identifier = "editor-doc".into();
-        })
-        .on_iteration(0, |world, _state| {
-            assert!(!is_floating(world, 0));
-            assert!(!is_floating(world, 1));
-            assert!(!is_floating(world, 2));
-            reload_toml_config(
-                world,
-                r#"
+        });
+
+    harness.settle();
+    {
+        let world = harness.world();
+        assert!(!is_floating(world, 0));
+        assert!(!is_floating(world, 1));
+        assert!(!is_floating(world, 2));
+        reload_toml_config(
+            world,
+            r#"
 [windows.previews]
 title = ".*"
 identifier = "editor-preview"
 floating = true
 "#,
-            );
-        })
-        .on_iteration(1, |world, _state| {
-            assert!(is_floating(world, 0), "preview 0 should float on rule add");
-            assert!(is_floating(world, 1), "preview 1 should float on rule add");
-            assert!(!is_floating(world, 2), "document should stay tiled");
-            reload_toml_config(
-                world,
-                r#"
+        );
+    }
+
+    harness.settle();
+    {
+        let world = harness.world();
+        assert!(is_floating(world, 0), "preview 0 should float on rule add");
+        assert!(is_floating(world, 1), "preview 1 should float on rule add");
+        assert!(!is_floating(world, 2), "document should stay tiled");
+        reload_toml_config(
+            world,
+            r#"
 [windows.previews]
 title = ".*"
 identifier = "editor-preview"
 floating = false
 "#,
-            );
-        })
-        .on_iteration(2, |world, _state| {
-            assert!(!is_floating(world, 0), "preview 0 should tile on rule edit");
-            assert!(!is_floating(world, 1), "preview 1 should tile on rule edit");
-            assert!(!is_floating(world, 2));
-            reload_toml_config(
-                world,
-                r#"
+        );
+    }
+
+    harness.settle();
+    {
+        let world = harness.world();
+        assert!(!is_floating(world, 0), "preview 0 should tile on rule edit");
+        assert!(!is_floating(world, 1), "preview 1 should tile on rule edit");
+        assert!(!is_floating(world, 2));
+        reload_toml_config(
+            world,
+            r#"
 [windows.previews]
 title = ".*"
 identifier = "editor-preview"
 floating = true
 "#,
-            );
-        })
-        .on_iteration(3, |world, _state| {
-            assert!(is_floating(world, 0));
-            assert!(is_floating(world, 1));
-            reload_toml_config(world, "[options]\n");
-        })
-        .on_iteration(4, |world, _state| {
-            assert!(
-                !is_floating(world, 0),
-                "preview 0 should tile on rule removal"
-            );
-            assert!(
-                !is_floating(world, 1),
-                "preview 1 should tile on rule removal"
-            );
-            assert!(!is_floating(world, 2));
-        })
-        .run(commands);
+        );
+    }
+
+    harness.settle();
+    {
+        let world = harness.world();
+        assert!(is_floating(world, 0));
+        assert!(is_floating(world, 1));
+        reload_toml_config(world, "[options]\n");
+    }
+
+    harness.settle();
+    let world = harness.world();
+    assert!(
+        !is_floating(world, 0),
+        "preview 0 should tile on rule removal"
+    );
+    assert!(
+        !is_floating(world, 1),
+        "preview 1 should tile on rule removal"
+    );
+    assert!(!is_floating(world, 2));
 }
 
 /// Manual Float and manual Tile choices take priority over rule edits and
@@ -4205,18 +3704,14 @@ floating = true
     // Manually tile window 0 against its floating rule.
     harness.mock_state.focus_window(0);
     harness.advance(Duration::from_millis(200));
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::Manage),
-    }]);
+    harness.run_cmd(Operation::Manage);
     harness.advance(Duration::from_millis(200));
     assert!(!is_floating(harness.world(), 0), "window 0 manually tiled");
 
     // Manually float window 1 against tiled default.
     harness.mock_state.focus_window(1);
     harness.advance(Duration::from_millis(200));
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::Manage),
-    }]);
+    harness.run_cmd(Operation::Manage);
     harness.advance(Duration::from_millis(200));
     assert!(is_floating(harness.world(), 1), "window 1 manually floated");
 
@@ -4248,9 +3743,7 @@ floating = false
     // Cancel manual Float on window 1 by tiling it again.
     harness.mock_state.focus_window(1);
     harness.advance(Duration::from_millis(200));
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::Manage),
-    }]);
+    harness.run_cmd(Operation::Manage);
     harness.advance(Duration::from_millis(200));
     assert!(
         !is_floating(harness.world(), 1),
@@ -4312,7 +3805,7 @@ floating = true
     assert!(is_floating(harness.world(), 0));
 
     // Minimize the floating preview window.
-    harness.run(vec![Event::WindowMinimized { window_id: 0 }]);
+    harness.run_event(Event::WindowMinimized { window_id: 0 });
     harness.advance(Duration::from_millis(200));
 
     // Remove the floating rule while window 0 is minimized.
@@ -4320,7 +3813,7 @@ floating = true
     harness.advance(Duration::from_millis(200));
 
     // Deminimize window 0: it should tile instead of restoring as floating.
-    harness.run(vec![Event::WindowDeminimized { window_id: 0 }]);
+    harness.run_event(Event::WindowDeminimized { window_id: 0 });
     harness.advance(Duration::from_millis(200));
     assert!(
         !is_floating(harness.world(), 0),
@@ -4345,9 +3838,7 @@ fn test_float_id_floats_only_target_window_regardless_of_focus() {
     assert!(!is_floating(harness.world(), 1));
 
     // Float window 0 by ID while window 1 holds focus.
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::FloatId(0)),
-    }]);
+    harness.run_cmd(Operation::FloatId(0));
     harness.advance(Duration::from_millis(200));
     assert!(is_floating(harness.world(), 0), "target window 0 floats");
     assert!(
@@ -4356,16 +3847,12 @@ fn test_float_id_floats_only_target_window_regardless_of_focus() {
     );
 
     // Repeating FloatId on an already-floating window is idempotent (does not re-tile).
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::FloatId(0)),
-    }]);
+    harness.run_cmd(Operation::FloatId(0));
     harness.advance(Duration::from_millis(200));
     assert!(is_floating(harness.world(), 0), "second FloatId is a no-op");
 
     // Unknown window ID is a clean no-op.
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::FloatId(9999)),
-    }]);
+    harness.run_cmd(Operation::FloatId(9999));
     harness.advance(Duration::from_millis(200));
     assert!(!is_floating(harness.world(), 1));
 }
@@ -4387,15 +3874,13 @@ fn test_float_id_ignores_window_minimized_in_same_frame() {
     harness.mock_state.update_window(0, |w| w.minimized = true);
     harness.run(vec![
         Event::WindowMinimized { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::FloatId(0)),
-        },
+        window_command(Operation::FloatId(0)),
     ]);
     harness.advance(Duration::from_millis(200));
 
     // Deminimizing window 0 must restore it as tiled, not floating.
     harness.mock_state.update_window(0, |w| w.minimized = false);
-    harness.run(vec![Event::WindowDeminimized { window_id: 0 }]);
+    harness.run_event(Event::WindowDeminimized { window_id: 0 });
     harness.advance(Duration::from_millis(200));
     assert!(
         !is_floating(harness.world(), 0),
@@ -4809,7 +4294,7 @@ fn an_app_widening_a_tiled_window_past_the_display_is_clamped_back() {
     harness.mock_state.update_window(0, |window| {
         window.frame = IRect::new(3, TEST_MENUBAR_HEIGHT, 3 + TEST_DISPLAY_WIDTH + 128, 700);
     });
-    harness.run(vec![Event::WindowResized { window_id: 0 }]);
+    harness.run_event(Event::WindowResized { window_id: 0 });
     harness.advance(Duration::from_secs(2));
 
     assert_eq!(
@@ -4897,10 +4382,8 @@ fn an_app_widening_after_explicit_oversized_width_is_clamped_back() {
         .with_config(padded_3px_config(Some(10000.0), vec![]))
         .with_windows(1)
         .with_focused_window(0);
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        window_command(Operation::SetWidth(1.25)),
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::SetWidth(1.25));
     harness.advance(Duration::from_secs(2));
     let settled = harness.mock_state.ax_frame(0);
     assert!(
@@ -4918,7 +4401,7 @@ fn an_app_widening_after_explicit_oversized_width_is_clamped_back() {
             settled.max.y,
         );
     });
-    harness.run(vec![Event::WindowResized { window_id: 0 }]);
+    harness.run_event(Event::WindowResized { window_id: 0 });
     harness.advance(Duration::from_secs(2));
 
     assert_eq!(
@@ -4975,7 +4458,7 @@ fn dragging_the_left_edge_past_the_viewport_keeps_the_right_edge_anchored() {
     harness.mock_state.update_window(0, |window| {
         window.frame = IRect::new(before.min.x - 128, before.min.y, before.max.x, before.max.y);
     });
-    harness.run(vec![Event::WindowResized { window_id: 0 }]);
+    harness.run_event(Event::WindowResized { window_id: 0 });
     harness.advance(Duration::from_secs(2));
 
     let after = harness.mock_state.ax_frame(0);
@@ -5007,9 +4490,7 @@ fn dragging_the_left_edge_past_the_viewport_keeps_the_right_edge_anchored() {
     stack_harness.settle();
     stack_harness.mock_state.focus_window(1);
     stack_harness.settle();
-    stack_harness.run(vec![Event::Command {
-        command: Command::Window(Operation::Stack(Side::West)),
-    }]);
+    stack_harness.run_cmd(Operation::Stack(Side::West));
     stack_harness.advance(Duration::from_secs(2));
     let before_upper = stack_harness.mock_state.ax_frame(0);
     let before_lower = stack_harness.mock_state.ax_frame(1);
@@ -5027,7 +4508,7 @@ fn dragging_the_left_edge_past_the_viewport_keeps_the_right_edge_anchored() {
             before_lower.max.y,
         );
     });
-    stack_harness.run(vec![Event::WindowResized { window_id: 1 }]);
+    stack_harness.run_event(Event::WindowResized { window_id: 1 });
     stack_harness.advance(Duration::from_secs(2));
 
     let after_lower = stack_harness.mock_state.ax_frame(1);
@@ -5056,45 +4537,33 @@ fn test_new_floating_window_takes_focus() {
         )
     };
 
-    TestHarness::new()
+    let mut harness = TestHarness::new()
         .with_config(config)
         .with_windows(1)
-        .with_focused_window(0)
-        .on_iteration(0, |world, state| {
-            let frame = IRect::new(100, 100, 500, 400);
-            let window = state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
-            state.set_focused_window(1);
-            world.trigger(SpawnWindowTrigger(vec![window]));
-        })
-        .on_iteration(2, move |world, _state| {
-            assert!(floating(world, 1), "the rule floats window 1");
-        })
-        .on_iteration(4, move |world, _state| {
-            assert!(
-                !floating(world, 0),
-                "window_manage must not float the previously focused window"
-            );
-            assert!(
-                !floating(world, 1),
-                "window_manage must tile the new window"
-            );
-            assert_focused!(world, 1);
-        })
-        .run(vec![
-            Event::MenuOpened { window_id: 0 },
-            Event::Command {
-                command: Command::PrintState,
-            },
-            Event::Command {
-                command: Command::PrintState,
-            },
-            Event::Command {
-                command: Command::Window(Operation::Manage),
-            },
-            Event::Command {
-                command: Command::PrintState,
-            },
-        ]);
+        .with_focused_window(0);
+    harness.settle();
+    let frame = IRect::new(100, 100, 500, 400);
+    let window = harness
+        .mock_state
+        .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
+    harness.mock_state.set_focused_window(1);
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.settle();
+    harness.settle();
+    assert!(floating(harness.world(), 1), "the rule floats window 1");
+
+    harness.run_cmd(Operation::Manage);
+    harness.settle();
+    let world = harness.world();
+    assert!(
+        !floating(world, 0),
+        "window_manage must not float the previously focused window"
+    );
+    assert!(
+        !floating(world, 1),
+        "window_manage must tile the new window"
+    );
+    assert_focused!(world, 1);
 }
 
 /// A new floating window with a `dont_focus` rule leaves focus where it was.
@@ -5105,50 +4574,30 @@ fn test_new_floating_window_with_dont_focus_leaves_focus() {
     params.dont_focus = Some(true);
     let config: Config = (MainOptions::default(), vec![params]).into();
 
-    TestHarness::new()
+    let mut harness = TestHarness::new()
         .with_config(config)
         .with_windows(1)
-        .with_focused_window(0)
-        .on_iteration(0, |world, state| {
-            let frame = IRect::new(100, 100, 500, 400);
-            let window = state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
-            state.set_focused_window(1);
-            world.trigger(SpawnWindowTrigger(vec![window]));
-        })
-        .on_iteration(2, |world, _state| {
-            assert_focused!(world, 0);
-        })
-        .run(vec![
-            Event::MenuOpened { window_id: 0 },
-            Event::Command {
-                command: Command::PrintState,
-            },
-            Event::Command {
-                command: Command::PrintState,
-            },
-        ]);
+        .with_focused_window(0);
+    harness.settle();
+    let frame = IRect::new(100, 100, 500, 400);
+    let window = harness
+        .mock_state
+        .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
+    harness.mock_state.set_focused_window(1);
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.settle();
+    harness.settle();
+    assert_focused!(harness.world(), 0);
 }
 
-/// Floats window `id` with the `float` event after a warm-up step, minimizes
+/// Floats window `id` with `float` (if given) after a warm-up step, minimizes
 /// it, restores it, and checks that it floats outside the strip again.
-fn assert_floats_after_minimize_and_restore(harness: TestHarness, float: Event, id: i32) {
-    let print_state = || Event::Command {
-        command: Command::PrintState,
-    };
-    let commands = vec![
-        print_state(),
-        float,
-        print_state(),
-        print_state(),
-        print_state(),
-    ];
-
-    let in_strip = move |world: &mut World| {
-        let entity = find_window_entity(id, world);
-        let mut strips = world.query::<&LayoutStrip>();
-        strips.iter(world).any(|strip| strip.contains(entity))
-    };
-    let floating = move |world: &mut World| {
+fn assert_floats_after_minimize_and_restore(
+    mut harness: TestHarness,
+    float: Option<Operation>,
+    id: i32,
+) {
+    let floating = |world: &mut World| {
         let entity = find_window_entity(id, world);
         matches!(
             world.entity(entity).get::<crate::ecs::Unmanaged>(),
@@ -5156,27 +4605,42 @@ fn assert_floats_after_minimize_and_restore(harness: TestHarness, float: Event, 
         )
     };
 
-    harness
-        .on_iteration(2, move |world, state| {
-            assert!(floating(world) && !in_strip(world), "window {id} floats");
-            state.os_minimize_window(id, true);
-        })
-        .on_iteration(3, move |world, state| {
-            let entity = find_window_entity(id, world);
-            assert!(matches!(
-                world.entity(entity).get::<crate::ecs::Unmanaged>(),
-                Some(crate::ecs::Unmanaged::Minimized)
-            ));
-            state.os_minimize_window(id, false);
-        })
-        .on_iteration(4, move |world, _state| {
-            assert!(
-                !in_strip(world),
-                "the restored window must not take a column"
-            );
-            assert!(floating(world), "the restored window must float");
-        })
-        .run(commands);
+    harness.settle();
+    if let Some(op) = float {
+        harness.run_cmd(op);
+    } else {
+        harness.settle();
+    }
+    harness.settle();
+    {
+        let world = harness.world();
+        assert!(
+            floating(world) && !in_a_strip(world, id),
+            "window {id} floats"
+        );
+    }
+
+    harness.mock_state.os_minimize_window(id, true);
+    harness.settle();
+    {
+        let entity = harness.window_entity(id);
+        assert!(matches!(
+            harness
+                .world()
+                .entity(entity)
+                .get::<crate::ecs::Unmanaged>(),
+            Some(crate::ecs::Unmanaged::Minimized)
+        ));
+    }
+
+    harness.mock_state.os_minimize_window(id, false);
+    harness.settle();
+    let world = harness.world();
+    assert!(
+        !in_a_strip(world, id),
+        "the restored window must not take a column"
+    );
+    assert!(floating(world), "the restored window must float");
 }
 
 /// A window a rule floats stays floating after it is minimized and restored.
@@ -5186,104 +4650,76 @@ fn test_rule_floated_window_stays_floating_after_minimize_and_restore() {
     params.floating = Some(true);
     let config: Config = (MainOptions::default(), vec![params]).into();
     let harness = TestHarness::new().with_config(config).with_windows(2);
-    let print_state = Event::Command {
-        command: Command::PrintState,
-    };
-    assert_floats_after_minimize_and_restore(harness, print_state, 1);
+    assert_floats_after_minimize_and_restore(harness, None, 1);
 }
 
 /// A window the user floated with `window_manage` stays floating after it is
 /// minimized and restored.
 #[test]
 fn test_user_floated_window_stays_floating_after_minimize_and_restore() {
-    let float = Event::Command {
-        command: Command::Window(Operation::Manage),
-    };
-    assert_floats_after_minimize_and_restore(TestHarness::new().with_windows(2), float, 0);
+    assert_floats_after_minimize_and_restore(
+        TestHarness::new().with_windows(2),
+        Some(Operation::Manage),
+        0,
+    );
 }
 
 /// A tiled window that is minimized and restored takes a column again.
 #[test]
 fn test_tiled_window_is_tiled_again_after_minimize_and_restore() {
-    let print_state = || Event::Command {
-        command: Command::PrintState,
-    };
-    let in_strip = |world: &mut World| {
-        let entity = find_window_entity(1, world);
-        let mut strips = world.query::<&LayoutStrip>();
-        strips.iter(world).any(|strip| strip.contains(entity))
-    };
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.settle();
+    harness.settle();
+    assert!(in_a_strip(harness.world(), 1));
 
-    TestHarness::new()
-        .with_windows(2)
-        .on_iteration(1, move |world, state| {
-            assert!(in_strip(world));
-            state.os_minimize_window(1, true);
-        })
-        .on_iteration(2, move |world, state| {
-            assert!(!in_strip(world), "a minimized window leaves the strip");
-            state.os_minimize_window(1, false);
-        })
-        .on_iteration(3, move |world, _state| {
-            assert!(in_strip(world), "the restored window takes a column again");
-            let entity = find_window_entity(1, world);
-            assert!(
-                world
-                    .entity(entity)
-                    .get::<crate::ecs::Unmanaged>()
-                    .is_none()
-            );
-        })
-        .run(vec![
-            print_state(),
-            print_state(),
-            print_state(),
-            print_state(),
-        ]);
+    harness.mock_state.os_minimize_window(1, true);
+    harness.settle();
+    assert!(
+        !in_a_strip(harness.world(), 1),
+        "a minimized window leaves the strip"
+    );
+
+    harness.mock_state.os_minimize_window(1, false);
+    harness.settle();
+    let world = harness.world();
+    assert!(
+        in_a_strip(world, 1),
+        "the restored window takes a column again"
+    );
+    assert_managed(world, 1);
 }
 
 /// A minimized floating window that another path, such as Lua or session
 /// restore, tiles must not keep the marker that floats it on restore.
 #[test]
 fn test_tiling_a_minimized_floating_window_clears_floats_when_restored() {
-    let print_state = || Event::Command {
-        command: Command::PrintState,
-    };
-    let float = Event::Command {
-        command: Command::Window(Operation::Manage),
-    };
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.settle();
+    harness.run_cmd(Operation::Manage);
+    harness.settle();
+    harness.mock_state.os_minimize_window(0, true);
+    harness.settle();
+    {
+        let entity = harness.window_entity(0);
+        let world = harness.world();
+        assert!(
+            world
+                .entity(entity)
+                .contains::<crate::ecs::FloatsWhenRestored>(),
+            "minimizing a floating window marks it to float on restore"
+        );
+        world.entity_mut(entity).remove::<crate::ecs::Unmanaged>();
+    }
 
-    TestHarness::new()
-        .with_windows(2)
-        .on_iteration(2, |_world, state| {
-            state.os_minimize_window(0, true);
-        })
-        .on_iteration(3, |world, _state| {
-            let entity = find_window_entity(0, world);
-            assert!(
-                world
-                    .entity(entity)
-                    .contains::<crate::ecs::FloatsWhenRestored>(),
-                "minimizing a floating window marks it to float on restore"
-            );
-            world.entity_mut(entity).remove::<crate::ecs::Unmanaged>();
-        })
-        .on_iteration(4, |world, _state| {
-            let entity = find_window_entity(0, world);
-            assert!(
-                !world
-                    .entity(entity)
-                    .contains::<crate::ecs::FloatsWhenRestored>(),
-                "a tiled window must not keep FloatsWhenRestored"
-            );
-        })
-        .run(vec![
-            print_state(),
-            float,
-            print_state(),
-            print_state(),
-            print_state(),
-        ]);
+    harness.settle();
+    let entity = harness.window_entity(0);
+    assert!(
+        !harness
+            .world()
+            .entity(entity)
+            .contains::<crate::ecs::FloatsWhenRestored>(),
+        "a tiled window must not keep FloatsWhenRestored"
+    );
 }
 
 /// Even with a large `window_resize_step`, shrinking a stacked window still
@@ -5302,31 +4738,17 @@ fn test_window_vertical_step_shrink_reaches_minimum_height_with_large_step() {
     )
         .into();
 
-    let commands = vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::First)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Stack(Side::West)),
-        },
-        step(Operation::ResizeVerticalStep, ResizeDirection::Shrink),
-    ];
+    let mut harness = TestHarness::new().with_config(config).with_windows(2);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::First));
+    harness.run_cmd(Operation::Focus(Direction::East));
+    harness.run_cmd(Operation::Stack(Side::West));
+    assert_window_size!(harness.world(), 1, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT / 2);
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(2)
-        .on_iteration(3, |world, _state| {
-            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT / 2);
-        })
-        .on_iteration(4, |world, _state| {
-            assert_window_size!(world, 1, TEST_WINDOW_WIDTH, MIN_HEIGHT);
-            assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT - MIN_HEIGHT);
-        })
-        .run(commands);
+    harness.run_cmd(Operation::ResizeVerticalStep(ResizeDirection::Shrink));
+    let world = harness.world();
+    assert_window_size!(world, 1, TEST_WINDOW_WIDTH, MIN_HEIGHT);
+    assert_window_size!(world, 0, TEST_WINDOW_WIDTH, VIEWPORT_HEIGHT - MIN_HEIGHT);
 }
 
 #[test]
@@ -5348,16 +4770,12 @@ fn test_window_step_resize_pressed_again_while_refused_leaves_the_strip_in_place
             window.minimum_size = Some(crate::manager::Size::new(400, 0));
         })
         .with_window(2, |_| {});
-    harness.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::East));
 
-    harness.run(vec![step(Operation::ResizeStep, ResizeDirection::Shrink)]);
+    harness.run_cmd(Operation::ResizeStep(ResizeDirection::Shrink));
     harness.advance(Duration::from_millis(300));
-    harness.run(vec![step(Operation::ResizeStep, ResizeDirection::Shrink)]);
+    harness.run_cmd(Operation::ResizeStep(ResizeDirection::Shrink));
     harness.advance(Duration::from_secs(2));
 
     let world = harness.world();
@@ -5371,38 +4789,30 @@ fn test_window_step_resize_pressed_again_while_refused_leaves_the_strip_in_place
 /// discovering a fullscreen window must not classify it as `Unmanaged::Floating`.
 #[test]
 fn test_native_fullscreen_window_reporting_fixed_size_does_not_float() {
-    TestHarness::new()
-        .with_windows(1)
-        .with_focused_window(0)
-        .on_iteration(0, |world, state| {
-            let window = state.spawn_window(
-                TEST_PROCESS_ID,
-                TEST_WORKSPACE_ID,
-                1,
-                IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
-            );
-            state.update_window(1, |window| {
-                window.traits.fixed_size = true;
-                window.is_full_screen = true;
-            });
-            world.trigger(SpawnWindowTrigger(vec![window]));
-        })
-        .on_iteration(1, |world, _state| {
-            let entity = find_window_entity(1, world);
-            assert!(
-                world
-                    .entity(entity)
-                    .get::<crate::ecs::Unmanaged>()
-                    .is_none(),
-                "a native fullscreen window must not be floated when AXSize is unsettable"
-            );
-        })
-        .run(vec![
-            Event::MenuOpened { window_id: 0 },
-            Event::Command {
-                command: Command::PrintState,
-            },
-        ]);
+    let mut harness = TestHarness::new().with_windows(1).with_focused_window(0);
+    harness.settle();
+    let window = harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        TEST_WORKSPACE_ID,
+        1,
+        IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
+    );
+    harness.mock_state.update_window(1, |window| {
+        window.traits.fixed_size = true;
+        window.is_full_screen = true;
+    });
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.settle();
+
+    let entity = harness.window_entity(1);
+    assert!(
+        harness
+            .world()
+            .entity(entity)
+            .get::<crate::ecs::Unmanaged>()
+            .is_none(),
+        "a native fullscreen window must not be floated when AXSize is unsettable"
+    );
 }
 
 /// Closing a floating window while Accessibility still reports `is_alive() == true`
@@ -5410,41 +4820,31 @@ fn test_native_fullscreen_window_reporting_fixed_size_does_not_float() {
 /// phantom tile into the `LayoutStrip`.
 #[test]
 fn test_closing_floating_window_while_ax_still_reports_alive_leaves_no_phantom_in_strip() {
-    let commands = vec![
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::WindowDestroyed {
-            window_id: 1,
-            source: DestroySource::Accessibility { element: None },
-        },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
-
     let mut params = WindowParams::new("^Window 1$", None);
     params.floating = Some(true);
     let config: Config = (MainOptions::default(), vec![params]).into();
 
-    TestHarness::new()
-        .with_config(config)
-        .with_windows(3)
-        .on_iteration(2, |world, _state| {
-            assert!(!window_exists(world, 1), "closed window must be despawned");
-            let mut strips = world.query::<&LayoutStrip>();
-            let entities = strips
-                .iter(world)
-                .flat_map(LayoutStrip::all_windows)
-                .collect::<Vec<_>>();
-            for entity in entities {
-                assert!(
-                    world.get::<crate::manager::Window>(entity).is_some(),
-                    "strip holds despawned phantom entity {entity}"
-                );
-            }
-        })
-        .run(commands);
+    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    harness.settle();
+    harness.run_event(Event::WindowDestroyed {
+        window_id: 1,
+        source: DestroySource::Accessibility { element: None },
+    });
+    harness.settle();
+
+    let world = harness.world();
+    assert!(!window_exists(world, 1), "closed window must be despawned");
+    let mut strips = world.query::<&LayoutStrip>();
+    let entities = strips
+        .iter(world)
+        .flat_map(LayoutStrip::all_windows)
+        .collect::<Vec<_>>();
+    for entity in entities {
+        assert!(
+            world.get::<crate::manager::Window>(entity).is_some(),
+            "strip holds despawned phantom entity {entity}"
+        );
+    }
 }
 
 /// Terminating an application recursively despawns its child `Window` entities.
@@ -5486,46 +4886,38 @@ fn test_terminating_app_with_floating_window_while_ax_still_reports_alive_leaves
         world.trigger(crate::ecs::SpawnWindowTrigger(vec![float_win]));
     }
 
-    let commands = vec![
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::ApplicationTerminated { psn: float_psn },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
+    harness.settle();
+    {
+        let e99 = harness.window_entity(99);
+        assert!(
+            matches!(
+                harness.world().get::<crate::ecs::Unmanaged>(e99),
+                Some(crate::ecs::Unmanaged::Floating)
+            ),
+            "window 99 must start floating"
+        );
+    }
 
-    harness
-        .on_iteration(0, |world, _state| {
-            let e99 = find_window_entity(99, world);
-            assert!(
-                matches!(
-                    world.get::<crate::ecs::Unmanaged>(e99),
-                    Some(crate::ecs::Unmanaged::Floating)
-                ),
-                "window 99 must start floating"
-            );
-        })
-        .on_iteration(2, |world, _state| {
-            assert!(
-                !window_exists(world, 99),
-                "terminated app's floating window must be despawned"
-            );
-            let mut strips = world.query::<&LayoutStrip>();
-            let entities = strips
-                .iter(world)
-                .flat_map(LayoutStrip::all_windows)
-                .collect::<Vec<_>>();
-            assert_eq!(entities.len(), 2, "only the 2 tiled windows must remain");
-            for entity in entities {
-                assert!(
-                    world.get::<crate::manager::Window>(entity).is_some(),
-                    "strip holds despawned phantom entity {entity}"
-                );
-            }
-        })
-        .run(commands);
+    harness.run_event(Event::ApplicationTerminated { psn: float_psn });
+    harness.settle();
+
+    let world = harness.world();
+    assert!(
+        !window_exists(world, 99),
+        "terminated app's floating window must be despawned"
+    );
+    let mut strips = world.query::<&LayoutStrip>();
+    let entities = strips
+        .iter(world)
+        .flat_map(LayoutStrip::all_windows)
+        .collect::<Vec<_>>();
+    assert_eq!(entities.len(), 2, "only the 2 tiled windows must remain");
+    for entity in entities {
+        assert!(
+            world.get::<crate::manager::Window>(entity).is_some(),
+            "strip holds despawned phantom entity {entity}"
+        );
+    }
 }
 
 /// The float key acts on the window the engine marks focused. When the user
@@ -5535,117 +4927,84 @@ fn test_terminating_app_with_floating_window_while_ax_still_reports_alive_leaves
 #[test]
 fn test_float_ignores_window_macos_no_longer_focuses() {
     const ACCESSORY: i32 = TEST_PROCESS_ID + 1;
-    let manage = || Event::Command {
-        command: Command::Window(Operation::Manage),
-    };
-    let commands = vec![
-        Event::Command {
-            command: Command::PrintState,
-        }, // 0
-        Event::Command {
-            command: Command::PrintState,
-        }, // 1
-        manage(), // 2
-        Event::Command {
-            command: Command::PrintState,
-        }, // 3
-        manage(), // 4
-    ];
     let floating = |world: &mut World, id| {
         let entity = find_window_entity(id, world);
         world.get::<crate::ecs::Unmanaged>(entity).is_some()
     };
 
-    TestHarness::new()
-        .with_windows(2)
-        .with_focused_window(0)
-        .on_iteration(0, |_world, state| {
-            state.spawn_app(ACCESSORY, "com.example.accessory", "Accessory");
-            let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
-            state.spawn_window(ACCESSORY, TEST_WORKSPACE_ID, 9, frame);
-            state.update_app(TEST_PROCESS_ID, |app| app.is_frontmost = false);
-            state.focus_window(9);
-        })
-        .on_iteration(1, |world, _state| {
-            assert_focused!(world, 0);
-        })
-        .on_iteration(2, move |world, state| {
-            assert!(
-                !floating(world, 0),
-                "window 0 must stay tiled while macOS focuses another app"
-            );
-            state.update_app(ACCESSORY, |app| app.is_frontmost = false);
-            state.update_app(TEST_PROCESS_ID, |app| app.is_frontmost = true);
-            state.focus_window(0);
-        })
-        .on_iteration(4, move |world, _state| {
-            assert!(
-                floating(world, 0),
-                "window 0 must float once macOS focuses it again"
-            );
-        })
-        .run(commands);
+    let mut harness = TestHarness::new().with_windows(2).with_focused_window(0);
+    harness.settle();
+    harness
+        .mock_state
+        .spawn_app(ACCESSORY, "com.example.accessory", "Accessory");
+    let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    harness
+        .mock_state
+        .spawn_window(ACCESSORY, TEST_WORKSPACE_ID, 9, frame);
+    harness
+        .mock_state
+        .update_app(TEST_PROCESS_ID, |app| app.is_frontmost = false);
+    harness.mock_state.focus_window(9);
+
+    harness.settle();
+    assert_focused!(harness.world(), 0);
+
+    harness.run_cmd(Operation::Manage);
+    assert!(
+        !floating(harness.world(), 0),
+        "window 0 must stay tiled while macOS focuses another app"
+    );
+    harness
+        .mock_state
+        .update_app(ACCESSORY, |app| app.is_frontmost = false);
+    harness
+        .mock_state
+        .update_app(TEST_PROCESS_ID, |app| app.is_frontmost = true);
+    harness.mock_state.focus_window(0);
+
+    harness.settle();
+    harness.run_cmd(Operation::Manage);
+    assert!(
+        floating(harness.world(), 0),
+        "window 0 must float once macOS focuses it again"
+    );
 }
 
 /// An app too busy to answer the focused-window query must not block the
 /// float key, so only a different answer from macOS skips the toggle.
 #[test]
 fn test_float_proceeds_when_the_app_cannot_report_focus() {
-    let commands = vec![
-        Event::Command {
-            command: Command::PrintState,
-        }, // 0
-        Event::Command {
-            command: Command::Window(Operation::Manage),
-        }, // 1
-    ];
+    let mut harness = TestHarness::new().with_windows(2).with_focused_window(0);
+    harness.settle();
+    harness
+        .mock_state
+        .update_app(TEST_PROCESS_ID, |app| app.focused_window_id = None);
+    harness.run_cmd(Operation::Manage);
 
-    TestHarness::new()
-        .with_windows(2)
-        .with_focused_window(0)
-        .on_iteration(0, |_world, state| {
-            state.update_app(TEST_PROCESS_ID, |app| app.focused_window_id = None);
-        })
-        .on_iteration(1, |world, _state| {
-            let entity = find_window_entity(0, world);
-            assert!(
-                world.get::<crate::ecs::Unmanaged>(entity).is_some(),
-                "window 0 must float when its app cannot report focus"
-            );
-        })
-        .run(commands);
+    let entity = harness.window_entity(0);
+    assert!(
+        harness
+            .world()
+            .get::<crate::ecs::Unmanaged>(entity)
+            .is_some(),
+        "window 0 must float when its app cannot report focus"
+    );
 }
 
 /// macOS can focus another window of the same app before its focus event
 /// reaches the engine. The float key must not float the window the user left.
 #[test]
 fn test_float_ignores_window_before_its_app_reports_new_focus() {
-    let commands = vec![
-        Event::Command {
-            command: Command::PrintState,
-        }, // 0
-        Event::Command {
-            command: Command::Window(Operation::Manage),
-        }, // 1
-    ];
+    let mut harness = TestHarness::new().with_windows(2).with_focused_window(0);
+    harness.settle();
+    harness.mock_state.set_focused_window(1);
+    harness.run_cmd(Operation::Manage);
 
-    TestHarness::new()
-        .with_windows(2)
-        .with_focused_window(0)
-        .on_iteration(0, |_world, state| {
-            state.set_focused_window(1);
-        })
-        .on_iteration(1, |world, _state| {
-            assert_focused!(world, 0);
-            for id in [0, 1] {
-                let entity = find_window_entity(id, world);
-                assert!(
-                    world.get::<crate::ecs::Unmanaged>(entity).is_none(),
-                    "window {id} must stay tiled"
-                );
-            }
-        })
-        .run(commands);
+    let world = harness.world();
+    assert_focused!(world, 0);
+    for id in [0, 1] {
+        assert_managed(world, id);
+    }
 }
 
 /// A resize keeps the window's center. Pressed while Center is still sliding
@@ -5664,19 +5023,15 @@ fn test_resize_during_center_animation_keeps_the_centered_position() {
         )
             .into();
         let mut harness = TestHarness::new().with_config(config).with_windows(3);
-        harness.run(vec![
-            Event::MenuOpened { window_id: 0 },
-            Event::Command {
-                command: Command::Window(Operation::Focus(Direction::First)),
-            },
-        ]);
-        harness.world().write_message(Event::Command {
-            command: Command::Window(Operation::Center),
-        });
+        harness.settle();
+        harness.run_cmd(Operation::Focus(Direction::First));
+        harness
+            .world()
+            .write_message(window_command(Operation::Center));
         harness.advance(center_duration);
-        harness.world().write_message(Event::Command {
-            command: Command::Window(Operation::Resize(ResizeDirection::Grow)),
-        });
+        harness
+            .world()
+            .write_message(window_command(Operation::Resize(ResizeDirection::Grow)));
         harness.advance(Duration::from_secs(3));
 
         let frame = harness.mock_state.create_window(0).frame();
@@ -5706,26 +5061,25 @@ fn complement_focused_uses_in_flight_resize_target() {
     let config: Config = (options, vec![params]).into();
     let target_width = 600;
 
-    TestHarness::new()
-        .with_windows(1)
-        .with_focused_window(0)
-        .on_iteration(0, move |world, state| {
-            world.insert_resource(config.clone());
-            let focused = find_window_entity(0, world);
-            world
-                .entity_mut(focused)
-                .insert(ResizeMarker(crate::manager::Size::new(target_width, 748)));
-            let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
-            let window = state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
-            world.trigger(SpawnWindowTrigger(vec![window]));
-        })
-        .on_iteration(1, move |world, _state| {
-            assert_window_size!(world, 1, TEST_DISPLAY_WIDTH - 50 - target_width, 748);
-        })
-        .run(vec![
-            Event::MenuOpened { window_id: 0 },
-            Event::Command {
-                command: Command::PrintState,
-            },
-        ]);
+    let mut harness = TestHarness::new().with_windows(1).with_focused_window(0);
+    harness.settle();
+    harness.world().insert_resource(config);
+    let focused = harness.window_entity(0);
+    harness
+        .world()
+        .entity_mut(focused)
+        .insert(ResizeMarker(crate::manager::Size::new(target_width, 748)));
+    let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let window = harness
+        .mock_state
+        .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 1, frame);
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.settle();
+
+    assert_window_size!(
+        harness.world(),
+        1,
+        TEST_DISPLAY_WIDTH - 50 - target_width,
+        748
+    );
 }

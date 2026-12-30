@@ -3,7 +3,7 @@ use std::time::Duration;
 use bevy::ecs::query::Has;
 use bevy::prelude::*;
 
-use crate::commands::{Command, Operation};
+use crate::commands::Operation;
 use crate::config::{Config, MainOptions, WindowParams};
 use crate::ecs::layout::{Column, LayoutStrip};
 use crate::ecs::state::{
@@ -19,12 +19,12 @@ use crate::tests::{
     EXT_DISPLAY_HEIGHT, EXT_DISPLAY_ID, EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID, MockState,
     TEST_DISPLAY_HEIGHT, TEST_DISPLAY_ID, TEST_DISPLAY_WIDTH, TEST_MENUBAR_HEIGHT, TEST_PROCESS_ID,
     TEST_WINDOW_HEIGHT, TEST_WINDOW_WIDTH, TEST_WORKSPACE_ID, TestHarness, find_window_entity,
-    test_saved_state, test_saved_window,
+    test_saved_state, test_saved_window, window_command,
 };
 
 #[test]
 fn test_startup_focus_preserves_the_focused_window_when_restoring_a_session() {
-    let harness = TestHarness::new()
+    let mut harness = TestHarness::new()
         .with_windows(2)
         .with_state(state_with_strips(vec![SavedStrip {
             view: None,
@@ -35,18 +35,19 @@ fn test_startup_focus_preserves_the_focused_window_when_restoring_a_session() {
             ],
         }]));
     harness.mock_state.focus_window_unreported(1);
+    harness.settle();
 
-    harness
-        .on_iteration(0, |world, state| {
-            assert_eq!(
-                state.focused_window_id(TEST_PROCESS_ID),
-                Some(1),
-                "restoring a session must keep the app's existing focused window"
-            );
-            crate::assert_focused!(world, 1);
-            assert_eq!(state.raise_count(), 0, "restoring must not raise a window");
-        })
-        .run(vec![Event::MenuOpened { window_id: 1 }]);
+    assert_eq!(
+        harness.mock_state.focused_window_id(TEST_PROCESS_ID),
+        Some(1),
+        "restoring a session must keep the app's existing focused window"
+    );
+    crate::assert_focused!(harness.world(), 1);
+    assert_eq!(
+        harness.mock_state.raise_count(),
+        0,
+        "restoring must not raise a window"
+    );
 }
 
 #[test]
@@ -82,38 +83,35 @@ fn test_startup_focus_preserves_a_frontmost_floating_app_when_restoring_a_sessio
     harness
         .world()
         .trigger(SpawnWindowTrigger(vec![settings_window]));
+    harness.settle();
 
-    harness
-        .on_iteration(0, move |world, state| {
-            assert_eq!(
-                state.raise_count(),
-                0,
-                "restoring behind a floating app must not raise any tiled window"
-            );
-            assert_eq!(
-                state.focused_window_id(settings_pid),
-                Some(settings_window_id)
-            );
-            assert_eq!(state.focused_window_id(TEST_PROCESS_ID), None);
-            crate::assert_focused!(world, settings_window_id);
-            let entity = find_window_entity(settings_window_id, world);
-            assert!(world.entity(entity).contains::<Unmanaged>());
-        })
-        .run(vec![Event::MenuOpened {
-            window_id: settings_window_id,
-        }]);
+    assert_eq!(
+        harness.mock_state.raise_count(),
+        0,
+        "restoring behind a floating app must not raise any tiled window"
+    );
+    assert_eq!(
+        harness.mock_state.focused_window_id(settings_pid),
+        Some(settings_window_id)
+    );
+    assert_eq!(harness.mock_state.focused_window_id(TEST_PROCESS_ID), None);
+    let world = harness.world();
+    crate::assert_focused!(world, settings_window_id);
+    let entity = find_window_entity(settings_window_id, world);
+    assert!(world.entity(entity).contains::<Unmanaged>());
 }
 
 #[test]
 fn test_startup_focus_selects_the_first_window_without_a_saved_session() {
-    TestHarness::new()
-        .with_windows(2)
-        .on_iteration(0, |world, state| {
-            assert_eq!(state.focused_window_id(TEST_PROCESS_ID), Some(0));
-            crate::assert_focused!(world, 0);
-            assert!(state.raise_count() > 0);
-        })
-        .run(vec![Event::MenuOpened { window_id: 0 }]);
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.settle();
+
+    assert_eq!(
+        harness.mock_state.focused_window_id(TEST_PROCESS_ID),
+        Some(0)
+    );
+    crate::assert_focused!(harness.world(), 0);
+    assert!(harness.mock_state.raise_count() > 0);
 }
 
 /// A Space has one strip, so a saved virtual workspace row comes back as that
@@ -378,29 +376,22 @@ fn test_startup_restore_preserves_saved_display_when_present() {
         }],
     });
 
-    let commands = vec![
-        Event::MenuOpened { window_id: 100 },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
+    harness.settle();
+    harness.settle();
 
-    harness
-        .on_iteration(1, |world, _state| {
-            let restored_window = crate::tests::harness::find_window_entity(300, world);
-            let parent = restored_strip_display_parent(world, EXT_WORKSPACE_ID, 0, restored_window);
-            let display = world
-                .entity(parent)
-                .get::<Display>()
-                .expect("parent should be a display");
+    let world = harness.world();
+    let restored_window = crate::tests::harness::find_window_entity(300, world);
+    let parent = restored_strip_display_parent(world, EXT_WORKSPACE_ID, 0, restored_window);
+    let display = world
+        .entity(parent)
+        .get::<Display>()
+        .expect("parent should be a display");
 
-            assert_eq!(
-                display.id(),
-                EXT_DISPLAY_ID,
-                "restore should keep the exact saved display when it is present"
-            );
-        })
-        .run(commands);
+    assert_eq!(
+        display.id(),
+        EXT_DISPLAY_ID,
+        "restore should keep the exact saved display when it is present"
+    );
 }
 
 /// After a restart with focus on another display, the restored visible row on
@@ -444,21 +435,22 @@ fn test_startup_restore_shows_visible_strip_on_an_unfocused_display() {
         }],
     });
 
-    harness
-        .on_iteration(0, |world, state| {
-            let ext_bounds = world
-                .query::<&Display>()
-                .iter(world)
-                .find(|display| display.id() == EXT_DISPLAY_ID)
-                .expect("external display exists")
-                .bounds();
-            let frame = state.create_window(300).frame();
-            assert!(
-                ext_bounds.contains(frame.min) && ext_bounds.contains(frame.max),
-                "window frame {frame:?} must be inside the external display {ext_bounds:?}"
-            );
-        })
-        .run(vec![Event::MenuOpened { window_id: 100 }]);
+    harness.settle();
+
+    let ext_bounds = {
+        let world = harness.world();
+        world
+            .query::<&Display>()
+            .iter(world)
+            .find(|display| display.id() == EXT_DISPLAY_ID)
+            .expect("external display exists")
+            .bounds()
+    };
+    let frame = harness.mock_state.create_window(300).frame();
+    assert!(
+        ext_bounds.contains(frame.min) && ext_bounds.contains(frame.max),
+        "window frame {frame:?} must be inside the external display {ext_bounds:?}"
+    );
 }
 
 /// The restored visible row on an unfocused display sits inside the display's
@@ -501,22 +493,23 @@ fn test_startup_restore_pads_visible_strip_on_an_unfocused_display() {
         }],
     });
 
-    harness
-        .on_iteration(0, |world, state| {
-            let ext_bounds = world
-                .query::<&Display>()
-                .iter(world)
-                .find(|display| display.id() == EXT_DISPLAY_ID)
-                .expect("external display exists")
-                .bounds();
-            let frame = state.create_window(300).frame();
-            assert_eq!(
-                frame.min,
-                ext_bounds.min + PAD,
-                "window frame {frame:?} must start at the padded origin of {ext_bounds:?}"
-            );
-        })
-        .run(vec![Event::MenuOpened { window_id: 100 }]);
+    harness.settle();
+
+    let ext_bounds = {
+        let world = harness.world();
+        world
+            .query::<&Display>()
+            .iter(world)
+            .find(|display| display.id() == EXT_DISPLAY_ID)
+            .expect("external display exists")
+            .bounds()
+    };
+    let frame = harness.mock_state.create_window(300).frame();
+    assert_eq!(
+        frame.min,
+        ext_bounds.min + PAD,
+        "window frame {frame:?} must start at the padded origin of {ext_bounds:?}"
+    );
 }
 
 /// A restored row wider than the display keeps its focused last column in
@@ -524,7 +517,7 @@ fn test_startup_restore_pads_visible_strip_on_an_unfocused_display() {
 /// during the grace period applies the restore again without a focus change.
 #[test]
 fn test_startup_restore_shows_focused_last_column_of_a_wide_strip() {
-    let harness = TestHarness::new()
+    let mut harness = TestHarness::new()
         .with_config(padded_config())
         .with_windows(3)
         .with_state(PaneruState {
@@ -554,15 +547,15 @@ fn test_startup_restore_shows_focused_last_column_of_a_wide_strip() {
         TEST_DISPLAY_WIDTH - PAD,
         TEST_DISPLAY_HEIGHT - PAD,
     );
-    let check = move |world: &mut World, state: MockState| {
-        crate::assert_focused!(world, 0);
-        let focused = state.create_window(0).frame();
+    let check = move |harness: &mut TestHarness| {
+        crate::assert_focused!(harness.world(), 0);
+        let focused = harness.mock_state.create_window(0).frame();
         assert!(
             focused.min.cmpge(viewport.min).all() && focused.max.cmple(viewport.max).all(),
             "focused window frame {focused:?} must lie inside the padded viewport {viewport:?}"
         );
         for id in 1..3 {
-            let frame = state.create_window(id).frame();
+            let frame = harness.mock_state.create_window(id).frame();
             assert_eq!(
                 frame.min.y, viewport.min.y,
                 "window {id} frame {frame:?} must start at the padded top {}",
@@ -570,16 +563,11 @@ fn test_startup_restore_shows_focused_last_column_of_a_wide_strip() {
             );
         }
     };
-    harness
-        .on_iteration(0, move |world, state| {
-            check(world, state);
-            world.trigger(RestoreWindowState);
-        })
-        .on_iteration(1, check)
-        .run(vec![
-            Event::MenuOpened { window_id: 0 },
-            Event::MenuOpened { window_id: 0 },
-        ]);
+    harness.settle();
+    check(&mut harness);
+    harness.world().trigger(RestoreWindowState);
+    harness.settle();
+    check(&mut harness);
 }
 
 #[test]
@@ -639,50 +627,43 @@ fn test_startup_restore_keeps_current_native_workspace_active_across_multiple_wo
         ],
     });
 
-    let commands = vec![
-        Event::MenuOpened { window_id: 100 },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
+    harness.settle();
+    harness.settle();
 
-    harness
-        .on_iteration(1, |world, _state| {
-            let mut query = world.query::<(
-                &LayoutStrip,
-                Has<crate::ecs::ActiveWorkspaceMarker>,
-                Has<crate::ecs::SelectedVirtualMarker>,
-            )>();
-            let restored = query
-                .iter(world)
-                .filter(|(strip, _, _)| {
-                    (strip.id() == TEST_WORKSPACE_ID || strip.id() == EXT_WORKSPACE_ID)
-                        && strip.virtual_index == 0
-                        && !strip.all_windows().is_empty()
-                })
-                .collect::<Vec<_>>();
-
-            assert_eq!(
-                restored.iter().filter(|(_, active, _)| *active).count(),
-                1,
-                "restore should keep one global active native workspace"
-            );
-            assert!(
-                restored
-                    .iter()
-                    .any(|(strip, active, selected)| strip.id() == TEST_WORKSPACE_ID
-                        && *active
-                        && *selected)
-            );
-            assert!(
-                restored
-                    .iter()
-                    .any(|(strip, active, selected)| strip.id() == EXT_WORKSPACE_ID
-                        && !*active
-                        && *selected)
-            );
+    let world = harness.world();
+    let mut query = world.query::<(
+        &LayoutStrip,
+        Has<crate::ecs::ActiveWorkspaceMarker>,
+        Has<crate::ecs::SelectedVirtualMarker>,
+    )>();
+    let restored = query
+        .iter(world)
+        .filter(|(strip, _, _)| {
+            (strip.id() == TEST_WORKSPACE_ID || strip.id() == EXT_WORKSPACE_ID)
+                && strip.virtual_index == 0
+                && !strip.all_windows().is_empty()
         })
-        .run(commands);
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        restored.iter().filter(|(_, active, _)| *active).count(),
+        1,
+        "restore should keep one global active native workspace"
+    );
+    assert!(
+        restored
+            .iter()
+            .any(|(strip, active, selected)| strip.id() == TEST_WORKSPACE_ID
+                && *active
+                && *selected)
+    );
+    assert!(
+        restored
+            .iter()
+            .any(|(strip, active, selected)| strip.id() == EXT_WORKSPACE_ID
+                && !*active
+                && *selected)
+    );
 }
 
 #[test]
@@ -864,54 +845,47 @@ fn test_late_startup_window_restores_during_grace_period() {
             columns: vec![SavedColumn::Single(saved_window(99))],
         }]));
 
-    let commands = vec![
-        Event::MenuOpened { window_id: 100 },
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
+    harness.settle();
+    harness.settle();
+    assert!(
+        harness
+            .world()
+            .contains_resource::<crate::ecs::restore::SessionRestore>()
+    );
 
-    harness
-        .on_iteration(1, move |world, state| {
-            assert!(world.contains_resource::<crate::ecs::restore::SessionRestore>());
+    let origin = Origin::new(0, 0);
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let window = harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        TEST_WORKSPACE_ID,
+        99,
+        IRect::from_corners(origin, origin + size),
+    );
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.settle();
 
-            let origin = Origin::new(0, 0);
-            let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
-            let window = state.spawn_window(
-                TEST_PROCESS_ID,
-                TEST_WORKSPACE_ID,
-                99,
-                IRect::from_corners(origin, origin + size),
-            );
-            world.trigger(SpawnWindowTrigger(vec![window]));
+    let world = harness.world();
+    let restored_window = find_window_entity(99, world);
+    let mut query = world.query::<(&LayoutStrip, Has<crate::ecs::ActiveWorkspaceMarker>)>();
+    let restored = query
+        .iter(world)
+        .find(|(strip, active)| {
+            strip.id() == TEST_WORKSPACE_ID
+                && strip.virtual_index == 0
+                && *active
+                && strip.contains(restored_window)
         })
-        .on_iteration(2, |world, _state| {
-            let restored_window = find_window_entity(99, world);
-            let mut query = world.query::<(&LayoutStrip, Has<crate::ecs::ActiveWorkspaceMarker>)>();
-            let restored = query
-                .iter(world)
-                .find(|(strip, active)| {
-                    strip.id() == TEST_WORKSPACE_ID
-                        && strip.virtual_index == 0
-                        && *active
-                        && strip.contains(restored_window)
-                })
-                .map(|(strip, _)| strip);
+        .map(|(strip, _)| strip);
 
-            assert!(
-                restored.is_some(),
-                "late startup window should restore into saved row"
-            );
-            let mut messages = world.query::<&crate::ecs::FlashMessage>();
-            assert!(
-                messages.iter(world).next().is_none(),
-                "late startup restoration should not show a workspace switch popup"
-            );
-        })
-        .run(commands);
+    assert!(
+        restored.is_some(),
+        "late startup window should restore into saved row"
+    );
+    let mut messages = world.query::<&crate::ecs::FlashMessage>();
+    assert!(
+        messages.iter(world).next().is_none(),
+        "late startup restoration should not show a workspace switch popup"
+    );
 }
 
 /// A window that the restored session places inside the startup grace
@@ -1075,9 +1049,7 @@ fn an_untitled_window_restore_never_matches_gets_the_new_width_after_the_grace_p
 #[test]
 fn a_width_the_user_sets_while_the_window_waits_for_a_title_match_stands() {
     let mut harness = untitled_window_in_grace_period(vec![]);
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::SetWidth(0.75)),
-    }]);
+    harness.run_cmd(Operation::SetWidth(0.75));
     harness.advance(Duration::from_millis(200));
     let set = harness.mock_state.ax_frame(99).width();
     assert_ne!(set, 380, "the command resizes the window");
@@ -1213,52 +1185,45 @@ fn test_late_startup_window_with_floating_rule_is_not_restored() {
             columns: vec![SavedColumn::Single(saved_window(99))],
         }]));
 
-    let commands = vec![
-        Event::MenuOpened { window_id: 100 },
-        Event::Command {
-            command: Command::PrintState,
-        },
-        Event::Command {
-            command: Command::PrintState,
-        },
-    ];
+    harness.settle();
+    harness.settle();
+    assert!(
+        harness
+            .world()
+            .contains_resource::<crate::ecs::restore::SessionRestore>()
+    );
 
-    harness
-        .on_iteration(1, move |world, state| {
-            assert!(world.contains_resource::<crate::ecs::restore::SessionRestore>());
+    let origin = Origin::new(0, 0);
+    let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let window = harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        TEST_WORKSPACE_ID,
+        99,
+        IRect::from_corners(origin, origin + size),
+    );
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.settle();
 
-            let origin = Origin::new(0, 0);
-            let size = Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
-            let window = state.spawn_window(
-                TEST_PROCESS_ID,
-                TEST_WORKSPACE_ID,
-                99,
-                IRect::from_corners(origin, origin + size),
-            );
-            world.trigger(SpawnWindowTrigger(vec![window]));
-        })
-        .on_iteration(2, |world, _state| {
-            let window = find_window_entity(99, world);
-            let mut query = world.query::<&LayoutStrip>();
-            assert!(
-                !query.iter(world).any(|strip| strip.contains(window)),
-                "a late window matching a floating rule must not be restored into a strip"
-            );
-            assert!(
-                !query
-                    .iter(world)
-                    .any(|strip| strip.id() == TEST_WORKSPACE_ID && strip.virtual_index == 1),
-                "restore must not create a saved row that only held a floating window"
-            );
-            assert!(
-                matches!(
-                    world.entity(window).get::<Unmanaged>(),
-                    Some(Unmanaged::Floating)
-                ),
-                "a late window matching a floating rule must float even when saved as tiled"
-            );
-        })
-        .run(commands);
+    let world = harness.world();
+    let window = find_window_entity(99, world);
+    let mut query = world.query::<&LayoutStrip>();
+    assert!(
+        !query.iter(world).any(|strip| strip.contains(window)),
+        "a late window matching a floating rule must not be restored into a strip"
+    );
+    assert!(
+        !query
+            .iter(world)
+            .any(|strip| strip.id() == TEST_WORKSPACE_ID && strip.virtual_index == 1),
+        "restore must not create a saved row that only held a floating window"
+    );
+    assert!(
+        matches!(
+            world.entity(window).get::<Unmanaged>(),
+            Some(Unmanaged::Floating)
+        ),
+        "a late window matching a floating rule must float even when saved as tiled"
+    );
 }
 
 /// A saved session can hold a second strip for a Space, a virtual workspace
@@ -1433,15 +1398,11 @@ fn a_restart_keeps_column_widths() {
     };
 
     let mut harness = TestHarness::new().with_windows(2);
-    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.settle();
     for _ in 0..2 {
-        harness.run(vec![Event::Command {
-            command: Command::Window(Operation::SetWidth(0.25)),
-        }]);
+        harness.run_cmd(Operation::SetWidth(0.25));
         harness.advance(Duration::from_secs(2));
-        harness.run(vec![Event::Command {
-            command: Command::Window(Operation::Focus(crate::commands::Direction::East)),
-        }]);
+        harness.run_cmd(Operation::Focus(crate::commands::Direction::East));
         harness.advance(Duration::from_secs(1));
     }
     let widths = [0, 1].map(|id| os_width(&harness, id));
@@ -1674,9 +1635,7 @@ fn floats(harness: &mut TestHarness, id: crate::platform::WinID) -> bool {
 fn toggle(harness: &mut TestHarness, id: crate::platform::WinID) {
     harness.mock_state.focus_window(id);
     harness.advance(Duration::from_millis(500));
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::Manage),
-    }]);
+    harness.run_cmd(Operation::Manage);
     harness.advance(Duration::from_millis(500));
 }
 
@@ -1816,12 +1775,12 @@ fn quitting_the_app_ends_its_overrides() {
     let mut harness = restarted_with_floating_rule(TileOverrides::default());
     toggle(&mut harness, 1);
     assert!(!floats(&mut harness, 1));
-    harness.run(vec![Event::ApplicationTerminated {
+    harness.run_event(Event::ApplicationTerminated {
         psn: ProcessSerialNumber {
             high: 0,
             low: TEST_PROCESS_ID.cast_unsigned(),
         },
-    }]);
+    });
     let overrides = harness
         .world()
         .remove_resource::<TileOverrides>()
@@ -1898,9 +1857,7 @@ fn a_window_floated_by_the_user_stays_floating_after_a_restart() {
 fn a_window_floated_by_id_stays_floating_after_a_restart() {
     let mut harness = restarted_with_window_one(None, false, TileOverrides::default());
     assert!(!floats(&mut harness, 1));
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::FloatId(1)),
-    }]);
+    harness.run_cmd(Operation::FloatId(1));
     harness.advance(Duration::from_millis(500));
     assert!(floats(&mut harness, 1));
     let overrides = harness
@@ -1961,12 +1918,12 @@ fn closing_or_quitting_ends_a_float_override() {
         !restarted.world().resource::<TileOverrides>().is_empty(),
         "manual float must record an override before app quit"
     );
-    restarted.run(vec![Event::ApplicationTerminated {
+    restarted.run_event(Event::ApplicationTerminated {
         psn: ProcessSerialNumber {
             high: 0,
             low: TEST_PROCESS_ID.cast_unsigned(),
         },
-    }]);
+    });
     let overrides = restarted
         .world()
         .remove_resource::<TileOverrides>()
@@ -2114,7 +2071,7 @@ fn an_exit_before_startup_finishes_keeps_the_saved_session() {
 #[test]
 fn an_exit_after_startup_saves_the_session() {
     let mut harness = TestHarness::new().with_windows(1);
-    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.settle();
 
     let after = session_after_exit(&mut harness, "running", "previous session", |world| {
         world.write_message(AppExit::Success);
@@ -2175,7 +2132,7 @@ fn test_space_switch_on_display_without_focus_shows_restored_strip() {
             saved_workspace(hidden_space, 200),
         ],
     });
-    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.settle();
     harness.advance(Duration::from_secs(1));
     assert_eq!(harness.mock_state.active_display(), TEST_DISPLAY_ID);
 
@@ -2240,7 +2197,7 @@ fn test_startup_restore_follows_windows_to_their_renumbered_space() {
             }],
         }],
     });
-    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.settle();
     harness.advance(Duration::from_secs(1));
     assert_eq!(harness.mock_state.active_display(), TEST_DISPLAY_ID);
 
@@ -2318,7 +2275,7 @@ fn test_startup_restore_remapped_onto_a_restored_space_keeps_one_strip() {
             saved_workspace(TEST_WORKSPACE_ID, TEST_DISPLAY_ID, &[400]),
         ],
     });
-    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.settle();
     harness.advance(Duration::from_secs(1));
 
     let world = harness.world();
@@ -2395,7 +2352,7 @@ fn a_restart_keeps_where_a_row_was_scrolled_when_widths_come_back() {
 /// with the windows `returned_width` wide, and checks the last column.
 fn restart_keeps_where_a_row_was_scrolled(returned_width: i32) {
     let mut before = row_beside_a_focused_display(TEST_WINDOW_WIDTH);
-    before.run(vec![Event::MenuOpened { window_id: 0 }]);
+    before.settle();
     before.advance(Duration::from_secs(1));
     let world = before.world();
     let row = world
@@ -2431,7 +2388,7 @@ fn restart_keeps_where_a_row_was_scrolled(returned_width: i32) {
         .with_state(serde_json::from_str(&saved).expect("the saved session parses"));
     after.mock_state.activate_display(EXT_DISPLAY_ID);
     after.mock_state.focus_window(300);
-    after.run(vec![Event::MenuOpened { window_id: 300 }]);
+    after.settle();
     after.advance(Duration::from_secs(1));
 
     assert_eq!(
@@ -2465,33 +2422,11 @@ fn save_and_restore_five_window_stack(
         );
     }
     before.mock_state.focus_window_unreported(0);
-    before.run(vec![
-        Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(crate::commands::Direction::East)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Stack(crate::types::commands::Side::West)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Focus(crate::commands::Direction::East)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Stack(crate::types::commands::Side::West)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Focus(crate::commands::Direction::East)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Stack(crate::types::commands::Side::West)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Focus(crate::commands::Direction::East)),
-        },
-        Event::Command {
-            command: Command::Window(Operation::Stack(crate::types::commands::Side::West)),
-        },
-    ]);
+    before.settle();
+    for _ in 0..4 {
+        before.run_cmd(Operation::Focus(crate::commands::Direction::East));
+        before.run_cmd(Operation::Stack(crate::types::commands::Side::West));
+    }
     before.advance(Duration::from_secs(2));
     {
         let world = before.world();
@@ -2525,7 +2460,7 @@ fn save_and_restore_five_window_stack(
     }
     configure_after(&after.mock_state);
     after.mock_state.focus_window_unreported(0);
-    after.run(vec![Event::MenuOpened { window_id: 0 }]);
+    after.settle();
     after.advance(Duration::from_secs(5));
     after
 }
@@ -2643,9 +2578,7 @@ fn test_startup_restore_respects_stack_width_limits_for_view_offset() {
             window.frame = IRect::new(912, TEST_MENUBAR_HEIGHT, 1312, TEST_DISPLAY_HEIGHT);
         });
     harness.settle();
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::FocusId(2)),
-    }]);
+    harness.run_cmd(Operation::FocusId(2));
     harness.settle();
 
     let e0 = find_window_entity(0, harness.world());
@@ -2787,9 +2720,11 @@ fn new_window_during_grace_does_not_undo_user_swap_of_restored_windows() {
     // User swaps window 0 east -> order is now [1, 0].
     harness.mock_state.focus_window(0);
     harness.advance(Duration::from_millis(100));
-    harness.world().write_message(Event::Command {
-        command: Command::Window(Operation::Swap(crate::commands::Direction::East)),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::Swap(
+            crate::commands::Direction::East,
+        )));
     harness.advance(Duration::from_millis(200));
 
     // A brand new window 2 opens during the grace period.

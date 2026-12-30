@@ -6,7 +6,7 @@ use bevy::app::AppExit;
 use bevy::ecs::system::RunSystemOnce as _;
 use bevy::math::IRect;
 
-use crate::commands::{Command, Direction, Operation};
+use crate::commands::{Direction, Operation};
 use crate::ecs::conflict::WindowConflictGuard;
 use crate::events::Event;
 use crate::manager::WINDOW_CONFLICT_EXIT_CODE;
@@ -19,9 +19,7 @@ fn external_window_manager_fighting_two_windows_trips_conflict_exit() {
     harness.advance(Duration::from_millis(200));
 
     // Trigger a layout write so both windows have recorded engine writes.
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::Focus(Direction::East)),
-    }]);
+    harness.run_cmd(Operation::Focus(Direction::East));
     harness.advance(Duration::from_millis(100));
 
     let slot_0 = window_frame(harness.world(), 0);
@@ -74,9 +72,7 @@ fn external_window_manager_fighting_two_windows_trips_conflict_exit() {
 fn single_window_snap_does_not_trip_conflict_exit() {
     let mut harness = TestHarness::new().with_windows(2).with_focused_window(0);
     harness.advance(Duration::from_millis(200));
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::Focus(Direction::East)),
-    }]);
+    harness.run_cmd(Operation::Focus(Direction::East));
     harness.advance(Duration::from_millis(100));
 
     // One-off move on a single window (e.g. snapping app shortcut) must not stop Miri.
@@ -105,9 +101,7 @@ fn single_window_snap_does_not_trip_conflict_exit() {
 fn display_change_grace_suppresses_conflict_exit() {
     let mut harness = TestHarness::new().with_windows(3).with_focused_window(0);
     harness.advance(Duration::from_millis(200));
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::Focus(Direction::East)),
-    }]);
+    harness.run_cmd(Operation::Focus(Direction::East));
     harness.advance(Duration::from_millis(100));
 
     // A Space change arms the transition grace window, so simultaneous window
@@ -167,9 +161,7 @@ fn conflict_exit_cleanup_skips_window_repositioning() {
 fn external_move_and_resize_fight_also_trips_conflict_exit() {
     let mut harness = TestHarness::new().with_windows(2).with_focused_window(0);
     harness.advance(Duration::from_millis(200));
-    harness.run(vec![Event::Command {
-        command: Command::Window(Operation::Focus(Direction::East)),
-    }]);
+    harness.run_cmd(Operation::Focus(Direction::East));
     harness.advance(Duration::from_millis(100));
 
     let slot_0 = window_frame(harness.world(), 0);
@@ -383,7 +375,7 @@ fn scrolling_back_and_forth_past_a_shared_edge_does_not_trip_conflict_exit() {
             window.vertical_padding = PADDING;
         });
     }
-    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.settle();
     harness.advance(Duration::from_secs(3));
 
     let mut tucks = 0;
@@ -393,9 +385,7 @@ fn scrolling_back_and_forth_past_a_shared_edge_does_not_trip_conflict_exit() {
         } else {
             Direction::First
         };
-        harness.run(vec![Event::Command {
-            command: Command::Window(Operation::Focus(direction)),
-        }]);
+        harness.run_cmd(Operation::Focus(direction));
         harness.advance(Duration::from_millis(200));
         assert!(harness.mock_state.flush_writes(Duration::from_secs(5)));
         clamp_hanging_windows(&harness, COUNT, PADDING);

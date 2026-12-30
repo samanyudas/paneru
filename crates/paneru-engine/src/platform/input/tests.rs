@@ -1269,23 +1269,29 @@ fn wheel_steps_focus_adjacent_windows_and_stop_at_strip_edges() {
     use crate::tests::TestHarness;
 
     let config = step_config("");
-    let mut events = vec![Event::MenuOpened { window_id: 0 }];
-    events.extend(
-        [120.0, 3.0, 3.0, -120.0, -3.0, -3.0].map(|delta| Event::Command {
-            command: Command::Window(Operation::Focus(scroll_step_direction(&config, delta))),
-        }),
-    );
-    let mut harness = TestHarness::new().with_config(config).with_windows(3);
-    for (iteration, expected) in [0, 1, 2, 2, 1, 0, 0].into_iter().enumerate() {
-        harness = harness.on_iteration(iteration, move |world, _| {
-            crate::assert_focused!(world, expected);
-            assert_eq!(
-                world.query::<&crate::ecs::Scrolling>().iter(world).count(),
-                0
-            );
-        });
+    let mut harness = TestHarness::new()
+        .with_config(config.clone())
+        .with_windows(3);
+    let check = |world: &mut bevy::prelude::World, expected| {
+        crate::assert_focused!(world, expected);
+        assert_eq!(
+            world.query::<&crate::ecs::Scrolling>().iter(world).count(),
+            0
+        );
+    };
+    harness.settle();
+    check(harness.world(), 0);
+    for (delta, expected) in [
+        (120.0, 1),
+        (3.0, 2),
+        (3.0, 2),
+        (-120.0, 1),
+        (-3.0, 0),
+        (-3.0, 0),
+    ] {
+        harness.run_cmd(Operation::Focus(scroll_step_direction(&config, delta)));
+        check(harness.world(), expected);
     }
-    harness.run(events);
 }
 
 const NX_DEVICELALTKEYMASK: u64 = 0x0000_0020;

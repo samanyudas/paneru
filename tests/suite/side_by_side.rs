@@ -5,7 +5,7 @@ use bevy::math::IRect;
 use bevy::prelude::{With, World};
 
 use super::*;
-use crate::commands::{Command, Direction, Operation};
+use crate::commands::{Direction, Operation};
 use crate::ecs::SelectedVirtualMarker;
 use crate::ecs::layout::LayoutStrip;
 use crate::platform::WinID;
@@ -63,9 +63,7 @@ fn beside(ext: IRect, more: &[IRect], focus: Direction) -> TestHarness {
         });
     harness.run(vec![
         Event::MenuOpened { window_id: 0 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(focus)),
-        },
+        window_command(Operation::Focus(focus)),
     ]);
     harness.advance(SETTLE);
     harness
@@ -476,9 +474,7 @@ fn a_column_leaving_the_left_edge_of_a_taller_display_tucks_past_its_free_right_
     harness.mock_state.os_activate_display(EXT_DISPLAY_ID);
     harness.run(vec![
         Event::MenuOpened { window_id: 100 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        },
+        window_command(Operation::Focus(Direction::Last)),
     ]);
     harness.advance(SETTLE);
 
@@ -680,9 +676,7 @@ fn rescaling_left_display_shifts_right_sibling_and_keeps_tucked_column_clear() {
     harness.mock_state.os_activate_display(EXT_DISPLAY_ID);
     harness.run(vec![
         Event::MenuOpened { window_id: 100 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        },
+        window_command(Operation::Focus(Direction::Last)),
     ]);
     harness.advance(SETTLE);
 
@@ -870,7 +864,7 @@ fn a_column_on_a_1x_display_tucks_when_a_2x_neighbor_has_more_backing_pixels() {
             window.frame = IRect::new(-657, -382, -657 + 988, 668);
         });
     harness.mock_state.os_activate_display(EXT_DISPLAY_ID);
-    harness.run(vec![Event::MenuOpened { window_id: 10 }]);
+    harness.settle();
     harness.advance(SETTLE);
 
     let music = frame(harness.world(), 11);
@@ -911,7 +905,7 @@ fn a_column_on_a_1x_display_tucks_when_a_2x_neighbor_has_more_backing_pixels() {
     narrow_overhang
         .mock_state
         .os_activate_display(EXT_DISPLAY_ID);
-    narrow_overhang.run(vec![Event::MenuOpened { window_id: 20 }]);
+    narrow_overhang.settle();
     narrow_overhang.advance(SETTLE);
 
     let beeper = frame(narrow_overhang.world(), 21);
@@ -945,7 +939,7 @@ fn switching_display_from_2x_to_1x_at_same_resolution_tucks_overhanging_column()
             window.frame = IRect::new(-657, -382, -657 + 988, 668);
         });
     harness.mock_state.os_activate_display(EXT_DISPLAY_ID);
-    harness.run(vec![Event::MenuOpened { window_id: 10 }]);
+    harness.settle();
     harness.advance(SETTLE);
 
     // At 2x beside 2x, 657 pt on external beats 331 pt on built-in: stays visible.
@@ -1015,7 +1009,7 @@ fn stale_backing_scale_skips_foreign_move_answers_until_reconcile() {
             window.frame = IRect::new(-657, -382, -657 + 988, 668);
         });
     harness.mock_state.os_activate_display(EXT_DISPLAY_ID);
-    harness.run(vec![Event::MenuOpened { window_id: 10 }]);
+    harness.settle();
     harness.advance(SETTLE);
     assert_eq!(frame(harness.world(), 11).min.x, -657);
 
@@ -1070,7 +1064,7 @@ fn mirrored_displays_with_same_bounds_do_not_tuck_columns() {
         .with_window(1, |window| {
             window.frame = IRect::new(720, TEST_MENUBAR_HEIGHT, 1440, 900);
         });
-    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    harness.settle();
     harness.advance(SETTLE);
 
     let first = frame(harness.world(), 0);
@@ -1112,7 +1106,7 @@ fn tall_column_tucks_before_shorter_side_by_side_neighbor_claims_titlebar() {
             window.frame = IRect::new(1347, TEST_MENUBAR_HEIGHT, 1347 + 1933, 1332);
         });
     harness.mock_state.os_activate_display(TEST_DISPLAY_ID);
-    harness.run(vec![Event::MenuOpened { window_id: 11 }]);
+    harness.settle();
     harness.advance(SETTLE);
 
     // Move strip so column 10 (width 1347, height 1312) sits at x = -800
@@ -1282,14 +1276,14 @@ fn leaving_slide_tucks_tall_column_before_titlebar_dead_zone() {
             window.frame = IRect::new(1347, TEST_MENUBAR_HEIGHT, 1347 + 1933, 1332);
         });
     harness.mock_state.os_activate_display(TEST_DISPLAY_ID);
-    harness.run(vec![Event::MenuOpened { window_id: 10 }]);
+    harness.settle();
     harness.advance(SETTLE);
     assert_eq!(frame(harness.world(), 10).min.x, 0);
 
     // Focus east to window 11 so window 10 slides left off Display 1.
-    harness.world().write_message(Event::Command {
-        command: Command::Window(Operation::Focus(Direction::East)),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::Focus(Direction::East)));
     for _ in 0..80 {
         harness.advance(Duration::from_millis(16));
         let rect = frame(harness.world(), 10);
@@ -1341,9 +1335,7 @@ fn rescaling_unfocused_display_scales_strip_scroll_offset() {
     harness.mock_state.os_activate_display(TEST_DISPLAY_ID);
     harness.run(vec![
         Event::MenuOpened { window_id: 10 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        },
+        window_command(Operation::Focus(Direction::Last)),
     ]);
     harness.advance(SETTLE);
     assert_eq!(frame(harness.world(), 12).max.x, 2048);
@@ -1416,7 +1408,7 @@ fn side_dock_change_during_display_reconcile_does_not_double_shift_strip() {
             window.frame = IRect::new(970, TEST_MENUBAR_HEIGHT, 1920, 1080);
         });
     harness.mock_state.os_set_dock_frame(Some(left_dock));
-    harness.run(vec![Event::MenuOpened { window_id: 10 }]);
+    harness.settle();
     harness.advance(SETTLE);
     assert_eq!(frame(harness.world(), 10).min.x, 70);
 
@@ -1469,9 +1461,7 @@ fn simultaneous_display_shrink_and_side_dock_hide_lands_without_double_shift_or_
     harness.mock_state.os_activate_display(TEST_DISPLAY_ID);
     harness.run(vec![
         Event::MenuOpened { window_id: 10 },
-        Event::Command {
-            command: Command::Window(Operation::Focus(Direction::Last)),
-        },
+        window_command(Operation::Focus(Direction::Last)),
     ]);
     harness.advance(SETTLE);
     assert_eq!(frame(harness.world(), 12).max.x, 2048);

@@ -1100,41 +1100,37 @@ mod tests {
             "paneru-menu-preference-{}-{stamp}.json",
             std::process::id()
         ));
-        let hidden_path = path.clone();
-        let shown_path = path.clone();
         let mut harness = TestHarness::new().with_windows(2);
         harness
             .app
             .insert_resource(MenuBarPreferenceFile(path.clone()));
-        harness
-            .on_iteration(0, move |world, _| {
-                let config = world.resource::<Config>();
-                assert!(!world.resource::<MenuBarVisibility>().enabled(config));
-                assert!(!MenuBarVisibility::load(&hidden_path).enabled(config));
-            })
-            .on_iteration(1, |world, _| {
-                assert!(
-                    !world
-                        .resource::<MenuBarVisibility>()
-                        .enabled(world.resource::<Config>())
-                );
-            })
-            .on_iteration(2, move |world, _| {
-                let config = world.resource::<Config>();
-                assert!(world.resource::<MenuBarVisibility>().enabled(config));
-                assert!(MenuBarVisibility::load(&shown_path).enabled(config));
-            })
-            .run(vec![
-                Event::Command {
-                    command: Command::MenuBar(false),
-                },
-                Event::Command {
-                    command: Command::Window(Operation::Focus(Direction::East)),
-                },
-                Event::Command {
-                    command: Command::MenuBar(true),
-                },
-            ]);
+        harness.run_event(Event::Command {
+            command: Command::MenuBar(false),
+        });
+        {
+            let world = harness.world();
+            let config = world.resource::<Config>();
+            assert!(!world.resource::<MenuBarVisibility>().enabled(config));
+            assert!(!MenuBarVisibility::load(&path).enabled(config));
+        }
+        harness.run_cmd(Operation::Focus(Direction::East));
+        {
+            let world = harness.world();
+            assert!(
+                !world
+                    .resource::<MenuBarVisibility>()
+                    .enabled(world.resource::<Config>())
+            );
+        }
+        harness.run_event(Event::Command {
+            command: Command::MenuBar(true),
+        });
+        {
+            let world = harness.world();
+            let config = world.resource::<Config>();
+            assert!(world.resource::<MenuBarVisibility>().enabled(config));
+            assert!(MenuBarVisibility::load(&path).enabled(config));
+        }
         std::fs::remove_file(path).unwrap();
     }
 

@@ -236,9 +236,9 @@ fn an_edge_resize_in_a_stack_sets_every_windows_share() {
         let mut harness = three_columns();
         harness.mock_state.focus_window(1);
         harness.advance(ms(500));
-        harness.world().write_message(Event::Command {
-            command: Command::Window(Operation::Stack(Side::West)),
-        });
+        harness
+            .world()
+            .write_message(window_command(Operation::Stack(Side::West)));
         harness.advance(ms(500));
         let before = width_share(id, harness.world());
         resize_by_hand(&mut harness, id, false);
@@ -286,9 +286,9 @@ fn a_cross_display_titlebar_drag_uses_the_width_share() {
         .update_window(2, |window| window.minimum_size = Some(IVec2::new(450, 0)));
     harness.mock_state.focus_window(2);
     harness.advance(ms(500));
-    harness.world().write_message(Event::Command {
-        command: Command::Window(Operation::SetWidth(0.3)),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::SetWidth(0.3)));
     harness.advance(ms(1000));
     assert_eq!(harness.mock_state.create_window(2).frame().width(), 450);
     assert_eq!(width_share(2, harness.world()), 0.3);
@@ -325,16 +325,16 @@ fn dropping_into_a_column_on_the_same_display_adopts_its_width_share() {
     let mut harness = three_columns();
     harness.mock_state.focus_window(0);
     harness.advance(ms(500));
-    harness.world().write_message(Event::Command {
-        command: Command::Window(Operation::SetWidth(0.5)),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::SetWidth(0.5)));
     harness.advance(ms(500));
 
     harness.mock_state.focus_window(1);
     harness.advance(ms(500));
-    harness.world().write_message(Event::Command {
-        command: Command::Window(Operation::SetWidth(0.25)),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::SetWidth(0.25)));
     harness.advance(ms(500));
     assert_eq!(width_share(0, harness.world()), 0.5);
     assert_eq!(width_share(1, harness.world()), 0.25);
@@ -355,9 +355,9 @@ fn dropping_into_a_column_on_the_same_display_adopts_its_width_share() {
     harness.mock_state.focus_window(1);
     harness.advance(ms(500));
     for _ in 0..2 {
-        harness.world().write_message(Event::Command {
-            command: Command::Window(Operation::Maximize),
-        });
+        harness
+            .world()
+            .write_message(window_command(Operation::Maximize));
         harness.advance(ms(500));
     }
     assert_eq!(frame(harness.world(), 1).width(), TEST_DISPLAY_WIDTH / 2);
@@ -382,20 +382,20 @@ fn dropping_into_a_maximized_column_adopts_its_restored_width_share() {
     let mut harness = three_columns();
     harness.mock_state.focus_window(0);
     harness.advance(ms(500));
-    harness.world().write_message(Event::Command {
-        command: Command::Window(Operation::SetWidth(0.5)),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::SetWidth(0.5)));
     harness.advance(ms(500));
-    harness.world().write_message(Event::Command {
-        command: Command::Window(Operation::Maximize),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::Maximize));
     harness.advance(ms(500));
 
     harness.mock_state.focus_window(1);
     harness.advance(ms(500));
-    harness.world().write_message(Event::Command {
-        command: Command::Window(Operation::SetWidth(0.25)),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::SetWidth(0.25)));
     harness.advance(ms(500));
 
     let into_col0 = middle_of(harness.world(), 0, 500);
@@ -417,16 +417,16 @@ fn undoing_a_column_drop_restores_the_dropped_windows_width_share() {
     let mut harness = three_columns();
     harness.mock_state.focus_window(0);
     harness.advance(ms(500));
-    harness.world().write_message(Event::Command {
-        command: Command::Window(Operation::SetWidth(0.5)),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::SetWidth(0.5)));
     harness.advance(ms(500));
 
     harness.mock_state.focus_window(1);
     harness.advance(ms(500));
-    harness.world().write_message(Event::Command {
-        command: Command::Window(Operation::SetWidth(0.25)),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::SetWidth(0.25)));
     harness.advance(ms(500));
 
     let into_col0 = middle_of(harness.world(), 0, 500);

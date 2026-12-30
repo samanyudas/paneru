@@ -1,8 +1,5 @@
-use std::sync::{Arc, Mutex};
-
 use bevy::prelude::*;
 
-use crate::commands::Command;
 use crate::config::{Config, MainOptions};
 use crate::events::Event;
 
@@ -70,28 +67,14 @@ fn moves(points: &[(i32, i32)]) -> Vec<Event> {
     moves_with_delta(&with_delta)
 }
 
-fn pointer_events(harness: TestHarness, events: Vec<Event>) -> (IVec2, IVec2) {
-    let seen = Arc::new(Mutex::new((IVec2::ZERO, IVec2::ZERO)));
-    let before = Arc::clone(&seen);
-    let after = Arc::clone(&seen);
-    harness
-        .on_iteration(1, move |world, state| {
-            before.lock().expect("cursor record").0 = state.cursor_position();
-            world.write_message_batch(events.iter().cloned());
-        })
-        .on_iteration(2, move |_world, state| {
-            after.lock().expect("cursor record").1 = state.cursor_position();
-        })
-        .run(vec![
-            Event::MenuOpened { window_id: 0 },
-            Event::Command {
-                command: Command::PrintState,
-            },
-            Event::Command {
-                command: Command::PrintState,
-            },
-        ]);
-    *seen.lock().expect("cursor record")
+fn pointer_events(mut harness: TestHarness, events: Vec<Event>) -> (IVec2, IVec2) {
+    harness.settle();
+    harness.settle();
+    let before = harness.mock_state.cursor_position();
+    harness.world().write_message_batch(events);
+    harness.settle();
+    let after = harness.mock_state.cursor_position();
+    (before, after)
 }
 
 fn pointer_moves(harness: TestHarness, points: &[(i32, i32)]) -> (IVec2, IVec2) {
@@ -294,7 +277,7 @@ fn moving_up_from_the_laptop_after_a_pause_still_reaches_the_upper_monitor() {
     assert_eq!(cursor, IVec2::new(800 - 1920, -EXT_DISPLAY_HEIGHT - 7));
 }
 
-fn pointer_pumped_events(harness: TestHarness, raw: Vec<Event>) -> (IVec2, IVec2) {
+fn pointer_pumped_events(mut harness: TestHarness, raw: Vec<Event>) -> (IVec2, IVec2) {
     let mut pumped = Vec::new();
     let mut motion = Vec::new();
     let mut pending_mouse = None;
@@ -303,31 +286,18 @@ fn pointer_pumped_events(harness: TestHarness, raw: Vec<Event>) -> (IVec2, IVec2
     }
     pumped.extend(pending_mouse.take());
 
-    let seen = Arc::new(Mutex::new((IVec2::ZERO, IVec2::ZERO)));
-    let before = Arc::clone(&seen);
-    let after = Arc::clone(&seen);
-    harness
-        .on_iteration(1, move |world, state| {
-            before.lock().expect("cursor record").0 = state.cursor_position();
-            world.write_message_batch(pumped.iter().cloned());
-            world.write_message_batch(motion.iter().copied());
-            world
-                .resource_mut::<crate::ecs::systems::PumpedPointerMotion>()
-                .0 = true;
-        })
-        .on_iteration(2, move |_world, state| {
-            after.lock().expect("cursor record").1 = state.cursor_position();
-        })
-        .run(vec![
-            Event::MenuOpened { window_id: 0 },
-            Event::Command {
-                command: Command::PrintState,
-            },
-            Event::Command {
-                command: Command::PrintState,
-            },
-        ]);
-    *seen.lock().expect("cursor record")
+    harness.settle();
+    harness.settle();
+    let before = harness.mock_state.cursor_position();
+    let world = harness.world();
+    world.write_message_batch(pumped);
+    world.write_message_batch(motion);
+    world
+        .resource_mut::<crate::ecs::systems::PumpedPointerMotion>()
+        .0 = true;
+    harness.settle();
+    let after = harness.mock_state.cursor_position();
+    (before, after)
 }
 
 #[test]
@@ -557,33 +527,15 @@ fn pre_warp_edge_sample_arriving_in_next_drain_does_not_re_warp() {
         modifiers: crate::platform::Modifiers::empty(),
     }];
 
-    let seen = Arc::new(Mutex::new((IVec2::ZERO, IVec2::ZERO)));
-    let after_1 = Arc::clone(&seen);
-    let after_2 = Arc::clone(&seen);
-    desk(true)
-        .on_iteration(1, move |world, _state| {
-            world.write_message_batch(drain_1.iter().cloned());
-        })
-        .on_iteration(2, move |world, state| {
-            after_1.lock().expect("cursor record").0 = state.cursor_position();
-            world.write_message_batch(drain_2_stale.iter().cloned());
-        })
-        .on_iteration(3, move |_world, state| {
-            after_2.lock().expect("cursor record").1 = state.cursor_position();
-        })
-        .run(vec![
-            Event::MenuOpened { window_id: 0 },
-            Event::Command {
-                command: Command::PrintState,
-            },
-            Event::Command {
-                command: Command::PrintState,
-            },
-            Event::Command {
-                command: Command::PrintState,
-            },
-        ]);
-    let (landing_1, landing_2) = *seen.lock().expect("cursor record");
+    let mut harness = desk(true);
+    harness.settle();
+    harness.settle();
+    harness.world().write_message_batch(drain_1);
+    harness.settle();
+    let landing_1 = harness.mock_state.cursor_position();
+    harness.world().write_message_batch(drain_2_stale);
+    harness.settle();
+    let landing_2 = harness.mock_state.cursor_position();
     assert_eq!(landing_1, IVec2::new(-1402, -1800));
     assert_eq!(
         landing_2, landing_1,

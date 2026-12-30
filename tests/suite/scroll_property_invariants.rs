@@ -22,7 +22,7 @@ use bevy::time::TimeUpdateStrategy;
 use objc2_core_graphics::CGDirectDisplayID;
 
 use crate::assert_focused;
-use crate::commands::{Command, Direction, Operation, Side};
+use crate::commands::{Direction, Operation, Side};
 use crate::config::Config;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::scroll::{PageFocusRequest, PageGestureSnapshot, page_gesture_snapshot};
@@ -59,6 +59,14 @@ fn step_frame(harness: &mut TestHarness, dt: Duration, drop_focus_events: bool) 
             continue;
         }
         harness.world().write_message::<PaneruEvent>(event);
+    }
+}
+
+/// Runs `count` Bevy frames of `ms` milliseconds each via [`step_frame`].
+fn step_frames(harness: &mut TestHarness, count: usize, ms: u64, drop_focus_events: bool) {
+    let dt = Duration::from_millis(ms);
+    for _ in 0..count {
+        step_frame(harness, dt, drop_focus_events);
     }
 }
 
@@ -101,12 +109,8 @@ fn two_space_paging_harness(initial_config: Config) -> TestHarness {
         });
     }
     harness.mock_state.set_cursor_position(IVec2::new(500, 5));
-    harness.run(vec![
-        PaneruEvent::MenuOpened { window_id: 0 },
-        PaneruEvent::Command {
-            command: Command::Window(Operation::Focus(Direction::First)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::First));
     harness.advance(Duration::from_millis(200));
     harness
 }
@@ -230,18 +234,18 @@ fn run_paging_actions(
                 step_frame(&mut harness, Duration::from_millis(16), stall_focus);
             }
             PagingAction::KeyboardFocus(ref dir) => {
-                harness.world().write_message(PaneruEvent::Command {
-                    command: Command::Window(Operation::Focus(dir.clone())),
-                });
+                harness
+                    .world()
+                    .write_message(window_command(Operation::Focus(dir.clone())));
                 step_frame(&mut harness, Duration::from_millis(16), stall_focus);
             }
             PagingAction::SameFrameSwipeAndKeyFocus {
                 distance_cm,
                 ref dir,
             } => {
-                harness.world().write_message(PaneruEvent::Command {
-                    command: Command::Window(Operation::Focus(dir.clone())),
-                });
+                harness
+                    .world()
+                    .write_message(window_command(Operation::Focus(dir.clone())));
                 harness.world().write_message(PaneruEvent::Swipe {
                     delta: distance_cm * 0.05,
                     fingers: 3,
@@ -256,13 +260,13 @@ fn run_paging_actions(
                     fingers: 3,
                     distance_cm,
                 });
-                harness.world().write_message(PaneruEvent::Command {
-                    command: Command::Window(Operation::Focus(Direction::East)),
-                });
+                harness
+                    .world()
+                    .write_message(window_command(Operation::Focus(Direction::East)));
                 step_frame(&mut harness, Duration::from_millis(16), stall_focus);
-                harness.world().write_message(PaneruEvent::Command {
-                    command: Command::Window(Operation::Focus(Direction::West)),
-                });
+                harness
+                    .world()
+                    .write_message(window_command(Operation::Focus(Direction::West)));
                 step_frame(&mut harness, Duration::from_millis(16), stall_focus);
             }
             PagingAction::InjectStalePageRequest {
@@ -896,12 +900,8 @@ fn run_swipe_settle_actions(
         .world()
         .insert_non_send(CoverScreenHandle(Box::new(PropSwipeScreen(log.clone()))));
     harness.mock_state.set_cursor_position(IVec2::new(500, 5));
-    harness.run(vec![
-        PaneruEvent::MenuOpened { window_id: 0 },
-        PaneruEvent::Command {
-            command: Command::Window(Operation::Focus(Direction::First)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::First));
     harness.advance(Duration::from_millis(200));
     prime_swipe_cover_photos(&mut harness, &log);
 
@@ -969,23 +969,23 @@ fn run_swipe_settle_actions(
             }
             SwipeSettleAction::KeyboardFocus(ref dir) => {
                 local_stats.keyboard_interrupts += 1;
-                harness.world().write_message(PaneruEvent::Command {
-                    command: Command::Window(Operation::Focus(dir.clone())),
-                });
+                harness
+                    .world()
+                    .write_message(window_command(Operation::Focus(dir.clone())));
                 step_frame(&mut harness, Duration::from_millis(16), false);
             }
             SwipeSettleAction::KeyboardCenter => {
                 local_stats.keyboard_interrupts += 1;
-                harness.world().write_message(PaneruEvent::Command {
-                    command: Command::Window(Operation::Center),
-                });
+                harness
+                    .world()
+                    .write_message(window_command(Operation::Center));
                 step_frame(&mut harness, Duration::from_millis(16), false);
             }
             SwipeSettleAction::KeyboardSnap => {
                 local_stats.keyboard_interrupts += 1;
-                harness.world().write_message(PaneruEvent::Command {
-                    command: Command::Window(Operation::Snap),
-                });
+                harness
+                    .world()
+                    .write_message(window_command(Operation::Snap));
                 step_frame(&mut harness, Duration::from_millis(16), false);
             }
             SwipeSettleAction::AdvanceIrregularUs(us) => {
@@ -1245,22 +1245,20 @@ fn regression_scroll_property_consecutive_keyboard_focus_does_not_wedge_dispatch
         fingers: 3,
         distance_cm: 4.0,
     });
-    harness.world().write_message(PaneruEvent::Command {
-        command: Command::Window(Operation::Focus(Direction::East)),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::Focus(Direction::East)));
     step_frame(&mut harness, Duration::from_millis(16), false);
 
     // Frame 2: second keyboard Focus preempts again, so Bevy evicts the unread
     // PageFocusRequest on Frame 3.
-    harness.world().write_message(PaneruEvent::Command {
-        command: Command::Window(Operation::Focus(Direction::West)),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::Focus(Direction::West)));
     step_frame(&mut harness, Duration::from_millis(16), false);
 
     // Drain up to 1s: in_flight must NOT remain wedged in Dispatched!
-    for _ in 0..50 {
-        step_frame(&mut harness, Duration::from_millis(20), false);
-    }
+    step_frames(&mut harness, 50, 20, false);
     let snap = page_gesture_snapshot(harness.world());
     assert!(
         !snap.in_flight_dispatched && !snap.in_flight_awaiting && snap.pending_steps == 0,
@@ -1404,12 +1402,8 @@ fn regression_scroll_property_keyboard_center_during_uncovered_swipe_cancels_scr
         });
     }
     harness.mock_state.set_cursor_position(IVec2::new(500, 5));
-    harness.run(vec![
-        PaneruEvent::MenuOpened { window_id: 0 },
-        PaneruEvent::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::East));
     assert_focused!(harness.world(), 1);
 
     // Start an uncovered window-landing swipe with fingers held down.
@@ -1431,9 +1425,9 @@ fn regression_scroll_property_keyboard_center_during_uncovered_swipe_cancels_scr
     );
 
     // Press keyboard Center while fingers are still down (uncovered strip).
-    harness.world().write_message(PaneruEvent::Command {
-        command: Command::Window(Operation::Center),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::Center));
     step_frame(&mut harness, Duration::from_millis(16), false);
 
     // Scrolling must be cancelled and window 1 must remain centered on subsequent frames.
@@ -1471,9 +1465,7 @@ fn regression_scroll_property_touchpad_down_without_swipe_expires_after_timeout(
     );
 
     // Advance past PAGE_GESTURE_TIMEOUT (150 ms) without TouchpadUp or Swipe.
-    for _ in 0..12 {
-        step_frame(&mut harness, Duration::from_millis(20), false);
-    }
+    step_frames(&mut harness, 12, 20, false);
     let snap = page_gesture_snapshot(harness.world());
     assert!(
         !snap.active && !snap.in_flight_dispatched && !snap.in_flight_awaiting,
@@ -1573,9 +1565,7 @@ fn regression_scroll_property_awaiting_focus_waits_for_os_confirmation_or_timeou
     );
 
     // Wait 100 ms (< VERIFY_FOCUS_TIMEOUT) without confirmation: still waiting.
-    for _ in 0..5 {
-        step_frame(&mut harness, Duration::from_millis(20), true);
-    }
+    step_frames(&mut harness, 5, 20, true);
     let still_waiting = page_gesture_snapshot(harness.world());
     assert!(
         still_waiting.in_flight_awaiting && still_waiting.pending_steps == 1,
@@ -1604,9 +1594,7 @@ fn regression_scroll_property_awaiting_focus_waits_for_os_confirmation_or_timeou
     );
 
     // Advance past VERIFY_FOCUS_TIMEOUT without confirmation: clears with no haptic.
-    for _ in 0..25 {
-        step_frame(&mut harness, Duration::from_millis(20), true);
-    }
+    step_frames(&mut harness, 25, 20, true);
     let timed_out = page_gesture_snapshot(harness.world());
     assert!(
         !timed_out.in_flight_awaiting && !timed_out.in_flight_dispatched,
@@ -1634,15 +1622,9 @@ fn regression_scroll_property_same_frame_center_and_swipe_preserves_manual_offse
         });
     }
     harness.mock_state.set_cursor_position(IVec2::new(500, 5));
-    harness.run(vec![
-        PaneruEvent::MenuOpened { window_id: 0 },
-        PaneruEvent::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-        PaneruEvent::Command {
-            command: Command::Window(Operation::Center),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::East));
+    harness.run_cmd(Operation::Center);
     harness.advance(Duration::from_millis(300));
     let expected_center_x = (TEST_DISPLAY_WIDTH - 500) / 2;
     assert_eq!(window_x(harness.world(), 1), expected_center_x);
@@ -1667,9 +1649,9 @@ fn regression_scroll_property_same_frame_center_and_swipe_preserves_manual_offse
     );
 
     // Same frame: explicit Center (target == current position) + subpixel swipe delta.
-    harness.world().write_message(PaneruEvent::Command {
-        command: Command::Window(Operation::Center),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::Center));
     harness.world().write_message(PaneruEvent::Swipe {
         delta: 0.0001,
         fingers: 3,
@@ -1723,9 +1705,7 @@ fn regression_scroll_property_same_frame_center_and_swipe_preserves_manual_offse
 fn regression_scroll_property_stale_request_ahead_of_valid_dispatch_is_ignored() {
     let mut harness = two_space_paging_harness(make_paging_config(true, false, 2.0));
     // Start focused on window 1 so both West (window 0) and East (window 2) exist.
-    harness.run(vec![PaneruEvent::Command {
-        command: Command::Window(Operation::Focus(Direction::East)),
-    }]);
+    harness.run_cmd(Operation::Focus(Direction::East));
     harness.advance(Duration::from_millis(100));
     assert_focused!(harness.world(), 1);
 
@@ -1746,6 +1726,44 @@ fn regression_scroll_property_stale_request_ahead_of_valid_dispatch_is_ignored()
     assert_focused!(harness.world(), 2);
 }
 
+/// Sets up the two-space paging harness and steps East to window 1 so
+/// `VerifyFocus` is armed on `w1`.
+///
+/// When `confirmed` is `true`, OS focus confirmation is delivered on the
+/// following frame so `PageGestureState::in_flight` clears while `VerifyFocus`
+/// stays armed. When `false`, OS confirmation is dropped and the mock app
+/// stays on window 0 to simulate focus rejection.
+fn arm_page_verify_focus_on_w1(confirmed: bool) -> (TestHarness, Entity) {
+    let mut harness = two_space_paging_harness(make_paging_config(true, false, 2.0));
+    let w1 = harness.window_entity(1);
+    harness.world().write_message(PaneruEvent::Swipe {
+        delta: 0.2,
+        fingers: 3,
+        distance_cm: 2.0,
+    });
+    if confirmed {
+        step_frames(&mut harness, 2, 16, false);
+        assert_focused!(harness.world(), 1);
+        let after_confirm = page_gesture_snapshot(harness.world());
+        assert!(
+            !after_confirm.in_flight_awaiting && !after_confirm.in_flight_dispatched,
+            "confirmed page clears in_flight while VerifyFocus is still armed: {after_confirm:?}"
+        );
+    } else {
+        step_frame(&mut harness, Duration::from_millis(16), true);
+        assert_eq!(
+            harness.mock_state.focused_window_id(TEST_PROCESS_ID),
+            Some(1)
+        );
+        harness.mock_state.set_focused_window(0);
+    }
+    assert!(
+        harness.world().get::<VerifyFocus>(w1).is_some(),
+        "page focus step must arm VerifyFocus on target"
+    );
+    (harness, w1)
+}
+
 /// Regression for S2 (boundary invalidates in-flight `VerifyFocus`):
 /// When a `ConfigRefresh` boundary arrives right as a page-origin `VerifyFocus`
 /// retry is due, the boundary reset must clear `VerifyFocus` before
@@ -1753,35 +1771,10 @@ fn regression_scroll_property_stale_request_ahead_of_valid_dispatch_is_ignored()
 /// reaches macOS on or after the boundary frame.
 #[test]
 fn regression_scroll_property_boundary_cancels_pending_page_verify_focus_retry() {
-    let mut harness = two_space_paging_harness(make_paging_config(true, false, 2.0));
-    let w1 = harness
-        .world()
-        .query::<(Entity, &Window)>()
-        .iter(harness.world())
-        .find_map(|(entity, window)| (window.id() == 1).then_some(entity))
-        .expect("window 1 exists");
-
-    // Step East to w1 while dropping OS confirmation, then simulate app staying on w0.
-    harness.world().write_message(PaneruEvent::Swipe {
-        delta: 0.2,
-        fingers: 3,
-        distance_cm: 2.0,
-    });
-    step_frame(&mut harness, Duration::from_millis(16), true);
-    assert_eq!(
-        harness.mock_state.focused_window_id(TEST_PROCESS_ID),
-        Some(1)
-    );
-    harness.mock_state.set_focused_window(0);
-    assert!(
-        harness.world().get::<VerifyFocus>(w1).is_some(),
-        "page focus step must arm VerifyFocus on target"
-    );
+    let (mut harness, w1) = arm_page_verify_focus_on_w1(false);
 
     // Advance 280 ms (just under VERIFY_FOCUS_TIMEOUT = 300 ms).
-    for _ in 0..14 {
-        step_frame(&mut harness, Duration::from_millis(20), true);
-    }
+    step_frames(&mut harness, 14, 20, true);
     assert_eq!(
         harness.mock_state.focused_window_id(TEST_PROCESS_ID),
         Some(0)
@@ -1792,8 +1785,7 @@ fn regression_scroll_property_boundary_cancels_pending_page_verify_focus_retry()
     harness
         .world()
         .write_message(PaneruEvent::test_config_refresh());
-    step_frame(&mut harness, Duration::from_millis(20), true);
-    step_frame(&mut harness, Duration::from_millis(20), true);
+    step_frames(&mut harness, 2, 20, true);
 
     assert_eq!(
         harness.mock_state.focused_window_id(TEST_PROCESS_ID),
@@ -1813,35 +1805,10 @@ fn regression_scroll_property_boundary_cancels_pending_page_verify_focus_retry()
 /// the old Space's window and yank the user back.
 #[test]
 fn regression_scroll_property_space_switch_after_confirmed_page_cancels_verify_focus() {
-    let mut harness = two_space_paging_harness(make_paging_config(true, false, 2.0));
-    let w1 = harness
-        .world()
-        .query::<(Entity, &Window)>()
-        .iter(harness.world())
-        .find_map(|(entity, window)| (window.id() == 1).then_some(entity))
-        .expect("window 1 exists");
-
-    // Step East to w1 with immediate OS confirmation (processed on the following
-    // frame) so `in_flight` clears to None while `VerifyFocus` stays armed.
-    harness.world().write_message(PaneruEvent::Swipe {
-        delta: 0.2,
-        fingers: 3,
-        distance_cm: 2.0,
-    });
-    step_frame(&mut harness, Duration::from_millis(16), false);
-    step_frame(&mut harness, Duration::from_millis(16), false);
-    assert_focused!(harness.world(), 1);
-    let after_confirm = page_gesture_snapshot(harness.world());
-    assert!(
-        !after_confirm.in_flight_awaiting && !after_confirm.in_flight_dispatched,
-        "confirmed page clears in_flight while VerifyFocus is still armed: {after_confirm:?}"
-    );
-    assert!(harness.world().get::<VerifyFocus>(w1).is_some());
+    let (mut harness, w1) = arm_page_verify_focus_on_w1(true);
 
     // Advance 200 ms, then switch to SECOND_SPACE_ID where window 10 takes focus.
-    for _ in 0..10 {
-        step_frame(&mut harness, Duration::from_millis(20), false);
-    }
+    step_frames(&mut harness, 10, 20, false);
     harness
         .mock_state
         .activate_workspace(TEST_DISPLAY_ID, SECOND_SPACE_ID, false);
@@ -1857,9 +1824,7 @@ fn regression_scroll_property_space_switch_after_confirmed_page_cancels_verify_f
     );
 
     // Advance well past the 300 ms retry window; focus and Space must stay on window 10.
-    for _ in 0..15 {
-        step_frame(&mut harness, Duration::from_millis(20), false);
-    }
+    step_frames(&mut harness, 15, 20, false);
     assert_eq!(
         harness.mock_state.focused_window_id(TEST_PROCESS_ID),
         Some(10),
@@ -1874,28 +1839,10 @@ fn regression_scroll_property_space_switch_after_confirmed_page_cancels_verify_f
 /// so the window is neither retried at 300 ms nor floated at 1,320 ms.
 #[test]
 fn regression_scroll_property_boundary_after_touchdown_cancels_verify_focus_and_prevents_float() {
-    let mut harness = two_space_paging_harness(make_paging_config(true, false, 2.0));
-    let w1 = harness
-        .world()
-        .query::<(Entity, &Window)>()
-        .iter(harness.world())
-        .find_map(|(entity, window)| (window.id() == 1).then_some(entity))
-        .expect("window 1 exists");
-
-    // Step East to w1 while app refuses focus (mock stays on w0).
-    harness.world().write_message(PaneruEvent::Swipe {
-        delta: 0.2,
-        fingers: 3,
-        distance_cm: 2.0,
-    });
-    step_frame(&mut harness, Duration::from_millis(16), true);
-    harness.mock_state.set_focused_window(0);
-    assert!(harness.world().get::<VerifyFocus>(w1).is_some());
+    let (mut harness, w1) = arm_page_verify_focus_on_w1(false);
 
     // At 200 ms, TouchpadDown resets paging in_flight to None.
-    for _ in 0..10 {
-        step_frame(&mut harness, Duration::from_millis(20), true);
-    }
+    step_frames(&mut harness, 10, 20, true);
     harness.world().write_message(PaneruEvent::TouchpadDown);
     step_frame(&mut harness, Duration::from_millis(20), true);
     let after_td = page_gesture_snapshot(harness.world());
@@ -1906,9 +1853,7 @@ fn regression_scroll_property_boundary_after_touchdown_cancels_verify_focus_and_
     assert!(harness.world().get::<VerifyFocus>(w1).is_some());
 
     // At 280 ms, ConfigRefresh boundary arrives and must cancel VerifyFocus.
-    for _ in 0..3 {
-        step_frame(&mut harness, Duration::from_millis(20), true);
-    }
+    step_frames(&mut harness, 3, 20, true);
     harness
         .world()
         .write_message(PaneruEvent::test_config_refresh());
@@ -1916,9 +1861,7 @@ fn regression_scroll_property_boundary_after_touchdown_cancels_verify_focus_and_
     assert!(harness.world().get::<VerifyFocus>(w1).is_none());
 
     // Advance past both retry (300 ms) and rejection float (1,320 ms) deadlines.
-    for _ in 0..60 {
-        step_frame(&mut harness, Duration::from_millis(20), true);
-    }
+    step_frames(&mut harness, 60, 20, true);
     assert_eq!(
         harness.mock_state.focused_window_id(TEST_PROCESS_ID),
         Some(0),
@@ -1959,18 +1902,10 @@ fn regression_scroll_property_stacked_sibling_does_not_confirm_page_focus() {
 
     // Focus window 2 and stack it vertically onto window 1 (same column, distinct frames).
     harness.run(vec![
-        PaneruEvent::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-        PaneruEvent::Command {
-            command: Command::Window(Operation::Focus(Direction::East)),
-        },
-        PaneruEvent::Command {
-            command: Command::Window(Operation::Stack(Side::West)),
-        },
-        PaneruEvent::Command {
-            command: Command::Window(Operation::Focus(Direction::West)),
-        },
+        window_command(Operation::Focus(Direction::East)),
+        window_command(Operation::Focus(Direction::East)),
+        window_command(Operation::Stack(Side::West)),
+        window_command(Operation::Focus(Direction::West)),
     ]);
     harness.advance(Duration::from_millis(300));
     assert_focused!(harness.world(), 0);
@@ -2083,9 +2018,9 @@ fn regression_scroll_property_cross_space_shortcut_retry_survives_space_changed(
     assert_focused!(harness.world(), 0);
     // Window 11 sits at x = 500..1000 (distinct from window 0's 0..500 so
     // `shares_a_tab_group` does not mistake them for native tabs).
-    harness.world().write_message(PaneruEvent::Command {
-        command: Command::Window(Operation::FocusId(11)),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::FocusId(11)));
     step_frame(&mut harness, Duration::from_millis(16), true);
 
     // Busy app still reports window 0 after the first request, while macOS
@@ -2099,9 +2034,7 @@ fn regression_scroll_property_cross_space_shortcut_retry_survives_space_changed(
 
     // Advance past VERIFY_FOCUS_TIMEOUT (300 ms); retry must still fire and
     // focus window 11 in macOS as well as the engine.
-    for _ in 0..20 {
-        step_frame(&mut harness, Duration::from_millis(20), true);
-    }
+    step_frames(&mut harness, 20, 20, true);
     assert_eq!(
         harness.mock_state.focused_window_id(TEST_PROCESS_ID),
         Some(11),
@@ -2146,18 +2079,14 @@ fn regression_scroll_property_cross_display_shortcut_retry_survives_display_chan
         );
     });
     harness.mock_state.set_cursor_position(IVec2::new(250, 5));
-    harness.run(vec![
-        PaneruEvent::MenuOpened { window_id: 0 },
-        PaneruEvent::Command {
-            command: Command::Window(Operation::Focus(Direction::First)),
-        },
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::First));
     harness.advance(Duration::from_millis(200));
     assert_focused!(harness.world(), 0);
 
-    harness.world().write_message(PaneruEvent::Command {
-        command: Command::Window(Operation::FocusId(11)),
-    });
+    harness
+        .world()
+        .write_message(window_command(Operation::FocusId(11)));
     step_frame(&mut harness, Duration::from_millis(16), true);
 
     // Busy app still reports window 0 after the first request, while macOS
@@ -2167,9 +2096,7 @@ fn regression_scroll_property_cross_display_shortcut_retry_survives_display_chan
     harness.world().write_message(PaneruEvent::DisplayChanged);
     step_frame(&mut harness, Duration::from_millis(20), true);
 
-    for _ in 0..20 {
-        step_frame(&mut harness, Duration::from_millis(20), true);
-    }
+    step_frames(&mut harness, 20, 20, true);
     assert_eq!(
         harness.mock_state.focused_window_id(TEST_PROCESS_ID),
         Some(11),

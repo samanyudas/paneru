@@ -10,7 +10,9 @@ use bevy::math::{IRect, IVec2};
 use bevy::prelude::*;
 use objc2_core_foundation::CGPoint;
 
-use crate::commands::{Command, Direction, Operation, Side};
+#[cfg(feature = "lua")]
+use crate::commands::Command;
+use crate::commands::{Direction, Operation, Side};
 use crate::ecs::drag::{
     Band, ColumnKind, ColumnSnap, DisplaySnap, Drag, DragEffect, DragFeedback, DragInput,
     DragOverlayApi, DragOverlayHandle, DragState, DropTarget, LayoutSnapshot, OverlayShape,
