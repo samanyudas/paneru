@@ -3159,13 +3159,24 @@ fn slow_app_recording_harness(setup: SlowAppSetup<'_>) -> (TestHarness, ScreenLo
     (harness, log)
 }
 
-/// `beside` with queued writes on `TEST_PROCESS_ID` and 4 default-width windows.
+/// `beside` with queued writes on `TEST_PROCESS_ID` and 4 default-width windows
+/// spawned in one batch (preserving `with_windows(4)`'s ECS spawn order).
 fn late_beside() -> (TestHarness, ScreenLog) {
-    slow_app_recording_harness(SlowAppSetup {
-        beside: RIGHT,
-        windows: &[(TEST_PROCESS_ID, TEST_WINDOW_WIDTH); 4],
-        ..SlowAppSetup::default()
-    })
+    let log = Rc::new(RefCell::new(Screen::default()));
+    let harness = TestHarness::new().with_config(animated()).with_display(
+        EXT_DISPLAY_ID,
+        RIGHT,
+        vec![EXT_WORKSPACE_ID],
+    );
+    harness.mock_state.queue_writes(TEST_PROCESS_ID);
+    let mut harness = harness.with_windows(4);
+    harness
+        .world()
+        .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::First));
+    flush_settle(&mut harness);
+    (harness, log)
 }
 
 /// Sam's recording: East presses push two columns past the shared edge, the

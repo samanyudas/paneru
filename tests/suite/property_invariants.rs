@@ -874,11 +874,15 @@ fn no_anim_config() -> Config {
         .into()
 }
 
-fn settle_slow(harness: &mut TestHarness) {
-    for _ in 0..80 {
+fn settle_cycles(harness: &mut TestHarness, cycles: usize) {
+    for _ in 0..cycles {
         harness.advance(Duration::from_millis(200));
         harness.settle();
     }
+}
+
+fn settle_slow(harness: &mut TestHarness) {
+    settle_cycles(harness, 80);
 }
 
 #[test]
@@ -1163,7 +1167,10 @@ fn bug_repro_toggle_float_same_frame_as_minimize_preserves_minimized() {
 
     let e0 = harness.window_entity(0);
     assert!(
-        is_unmanaged(harness.world(), 0, Unmanaged::Minimized),
+        matches!(
+            harness.world().get::<Unmanaged>(e0),
+            Some(Unmanaged::Minimized)
+        ),
         "same-frame minimize + ToggleFloat must keep window 0 Minimized"
     );
     let world = harness.world();
@@ -1669,14 +1676,14 @@ fn setup_pending_resize_refusal_harness() -> (TestHarness, IRect) {
         .with_window(0, |window| window.title = "target".to_string())
         .with_window(1, |_| {})
         .with_window(2, |_| {});
-    settle_slow(&mut harness);
+    settle_cycles(&mut harness, 40);
 
     harness.mock_state.focus_window(1);
     harness.settle();
     harness
         .world()
         .write_message(window_command(Operation::Maximize));
-    settle_slow(&mut harness);
+    settle_cycles(&mut harness, 40);
     let maximized_frame = window_frame(harness.world(), 1);
     assert_eq!(
         maximized_frame,
@@ -1788,7 +1795,7 @@ fn bug_repro_native_refusal_with_pending_resize_marker_compensates_target_width(
         "refusal against ResizeMarker(600) must record max = 400"
     );
     assert_eq!(window_frame(harness.world(), 1), maximized_frame);
-    settle_slow(&mut harness);
+    settle_cycles(&mut harness, 40);
     assert_eq!(window_frame(harness.world(), 1), maximized_frame);
     assert_eq!(check_world_invariants(&mut harness, None), Ok(()));
 }

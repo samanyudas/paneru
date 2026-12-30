@@ -109,10 +109,8 @@ fn two_space_paging_harness(initial_config: Config) -> TestHarness {
         });
     }
     harness.mock_state.set_cursor_position(IVec2::new(500, 5));
-    harness.run(vec![
-        PaneruEvent::MenuOpened { window_id: 0 },
-        window_command(Operation::Focus(Direction::First)),
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::First));
     harness.advance(Duration::from_millis(200));
     harness
 }
@@ -902,10 +900,8 @@ fn run_swipe_settle_actions(
         .world()
         .insert_non_send(CoverScreenHandle(Box::new(PropSwipeScreen(log.clone()))));
     harness.mock_state.set_cursor_position(IVec2::new(500, 5));
-    harness.run(vec![
-        PaneruEvent::MenuOpened { window_id: 0 },
-        window_command(Operation::Focus(Direction::First)),
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::First));
     harness.advance(Duration::from_millis(200));
     prime_swipe_cover_photos(&mut harness, &log);
 
@@ -1406,10 +1402,8 @@ fn regression_scroll_property_keyboard_center_during_uncovered_swipe_cancels_scr
         });
     }
     harness.mock_state.set_cursor_position(IVec2::new(500, 5));
-    harness.run(vec![
-        PaneruEvent::MenuOpened { window_id: 0 },
-        window_command(Operation::Focus(Direction::East)),
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::East));
     assert_focused!(harness.world(), 1);
 
     // Start an uncovered window-landing swipe with fingers held down.
@@ -1628,11 +1622,9 @@ fn regression_scroll_property_same_frame_center_and_swipe_preserves_manual_offse
         });
     }
     harness.mock_state.set_cursor_position(IVec2::new(500, 5));
-    harness.run(vec![
-        PaneruEvent::MenuOpened { window_id: 0 },
-        window_command(Operation::Focus(Direction::East)),
-        window_command(Operation::Center),
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::East));
+    harness.run_cmd(Operation::Center);
     harness.advance(Duration::from_millis(300));
     let expected_center_x = (TEST_DISPLAY_WIDTH - 500) / 2;
     assert_eq!(window_x(harness.world(), 1), expected_center_x);
@@ -2087,10 +2079,8 @@ fn regression_scroll_property_cross_display_shortcut_retry_survives_display_chan
         );
     });
     harness.mock_state.set_cursor_position(IVec2::new(250, 5));
-    harness.run(vec![
-        PaneruEvent::MenuOpened { window_id: 0 },
-        window_command(Operation::Focus(Direction::First)),
-    ]);
+    harness.settle();
+    harness.run_cmd(Operation::Focus(Direction::First));
     harness.advance(Duration::from_millis(200));
     assert_focused!(harness.world(), 0);
 
