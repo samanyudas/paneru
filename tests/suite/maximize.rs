@@ -158,16 +158,6 @@ fn a_window_that_refuses_the_maximized_width_goes_back_to_its_column() {
     assert_eq!(frames(&harness, &[0, 1, 2]), before);
 }
 
-fn entity_of(harness: &mut TestHarness, id: WinID) -> Entity {
-    let world = harness.world();
-    world
-        .query::<(Entity, &Window)>()
-        .iter(world)
-        .find(|(_, window)| window.id() == id)
-        .map(|(entity, _)| entity)
-        .expect("window not found")
-}
-
 /// A window's mark as refusing the maximized width ends with the frame hold
 /// it answered. Left behind, it kept a later maximize's cover resting on
 /// for its longer wait.
@@ -175,7 +165,7 @@ fn entity_of(harness: &mut TestHarness, id: WinID) -> Entity {
 fn a_refused_width_ends_with_its_frame_hold() {
     use crate::ecs::maximize::{FrameHold, RefusingWidth};
     let mut harness = three_windows();
-    let entity = entity_of(&mut harness, 0);
+    let entity = harness.window_entity(0);
     let now = harness.world().resource::<bevy::time::Time>().elapsed();
     harness.world().entity_mut(entity).insert((
         FrameHold::until(now + Duration::from_millis(100)),
@@ -200,7 +190,7 @@ fn a_restore_never_counts_as_refusing_the_maximized_width() {
     harness.run(vec![command(Operation::Maximize)]);
     harness.advance(SETTLE);
     assert!(is_maximized(&mut harness, 0), "window 0 maximizes");
-    let entity = entity_of(&mut harness, 0);
+    let entity = harness.window_entity(0);
     let limit = Size::new(before[0].width() - 40, 4000);
     harness
         .mock_state
@@ -280,7 +270,7 @@ fn a_new_maximize_counts_its_own_refusals() {
     harness
         .mock_state
         .update_window(0, |window| window.maximum_size = Some(limit));
-    let entity = entity_of(&mut harness, 0);
+    let entity = harness.window_entity(0);
 
     frame(&mut harness, vec![command(Operation::Maximize)]);
     for _ in 0..10 {
@@ -2177,7 +2167,7 @@ fn double_click_restores_maximized_window_at_previously_refused_viewport_but_ski
 
     double_click_title_bar(&mut harness, 0);
     assert!(!is_maximized(&mut harness, 0));
-    let entity = entity_of(&mut harness, 0);
+    let entity = harness.window_entity(0);
     assert!(
         harness.world().get::<MaximizeRefused>(entity).is_some(),
         "refused width recorded for this viewport"
@@ -2240,7 +2230,7 @@ fn a_slow_resizing_window_stays_maximized_within_the_refusal_grace() {
 
     let mut harness = three_windows();
     let before = frames(&harness, &[0, 1, 2]);
-    let entity = entity_of(&mut harness, 0);
+    let entity = harness.window_entity(0);
     // Cap the window to its current width for 150 ms after maximize starts.
     harness.mock_state.update_window(0, |window| {
         window.maximum_size = Some(Size::new(before[0].width(), 4000));
@@ -2278,7 +2268,7 @@ fn maximize_refused_clears_when_the_window_later_accepts_a_wider_width() {
 
     let mut harness = three_windows();
     let before = frames(&harness, &[0, 1, 2]);
-    let entity = entity_of(&mut harness, 0);
+    let entity = harness.window_entity(0);
     let cap = before[0].width() + 40;
     harness.mock_state.update_window(0, |window| {
         window.maximum_size = Some(Size::new(cap, 4000));
@@ -2322,7 +2312,7 @@ fn maximize_refused_clears_when_late_width_arrives_during_restore_hold() {
     let mut harness = three_windows();
     let area = usable_area(&mut harness);
     let before = frames(&harness, &[0, 1, 2]);
-    let entity = entity_of(&mut harness, 0);
+    let entity = harness.window_entity(0);
     harness.mock_state.update_window(0, |window| {
         window.maximum_size = Some(Size::new(before[0].width(), 4000));
     });

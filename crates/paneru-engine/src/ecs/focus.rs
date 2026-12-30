@@ -2798,14 +2798,8 @@ mod tests {
     fn prop_visit_history_multi_step_forget_and_click_invariants() {
         let multiplier = prop_multiplier();
         let pool = visit_entities(10);
-        let mut state: u64 = 0x5649_5349_5401 ^ prop_seed();
-        let mut next_u64 = || {
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
-        };
+        let mut rng = crate::test_support::SplitMix64::new(0x5649_5349_5401 ^ prop_seed());
+        let mut next_u64 = || rng.next_u64();
 
         for seed in 0..(120 * multiplier) {
             let mut history = VisitHistory::default();

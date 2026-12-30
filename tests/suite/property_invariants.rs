@@ -28,67 +28,6 @@ use crate::types::argv::parse_command;
 
 use super::*;
 
-#[derive(Clone)]
-pub(super) struct SplitMix64(u64);
-
-impl SplitMix64 {
-    pub(super) fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    pub(super) fn bool(&mut self) -> bool {
-        self.next_u64() & 1 == 1
-    }
-
-    pub(super) fn usize(&mut self, bound: usize) -> usize {
-        if bound == 0 {
-            return 0;
-        }
-        usize::try_from(self.next_u64() % u64::try_from(bound).unwrap()).unwrap()
-    }
-
-    pub(super) fn range_i32(&mut self, lo: i32, hi: i32) -> i32 {
-        let span = u64::try_from(i64::from(hi) - i64::from(lo) + 1).unwrap();
-        lo + i32::try_from(self.next_u64() % span).unwrap()
-    }
-
-    pub(super) fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
-        &items[self.usize(items.len())]
-    }
-}
-
-/// Delta-shrinks a failing sequence of actions to a smaller failing subsequence.
-pub(super) fn shrink_sequence<A: Clone>(
-    initial: &[A],
-    mut fails: impl FnMut(&[A]) -> Option<String>,
-) -> (Vec<A>, String) {
-    let mut best = initial.to_vec();
-    let mut reason = fails(&best).unwrap_or_default();
-    let mut changed = true;
-    while changed && best.len() > 1 {
-        changed = false;
-        for remove_idx in 0..best.len() {
-            let mut candidate = best.clone();
-            candidate.remove(remove_idx);
-            if let Some(msg) = fails(&candidate) {
-                best = candidate;
-                reason = msg;
-                changed = true;
-                break;
-            }
-        }
-    }
-    (best, reason)
-}
-
 // ============================================================================
 // Tier 1: Pure state-machine & data-structure property tests (microseconds)
 // ============================================================================
@@ -655,37 +594,23 @@ struct Shadow {
     next_id: i32,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential state-machine or test logic kept cohesive in one function"
-)]
 fn check_world_invariants(
     harness: &mut TestHarness,
     shadow: Option<&Shadow>,
 ) -> Result<(), String> {
     let world = harness.world();
+    let _seen_across_strips = check_world_strip_structure(world)?;
 
-    let mut live_windows: HashMap<Entity, (i32, IRect, bool, bool, bool, bool)> = HashMap::new();
-    let mut focused_entities: Vec<Entity> = Vec::new();
+    let mut live_windows: HashMap<Entity, (i32, IRect, bool, bool)> = HashMap::new();
+    let mut focused_entity: Option<Entity> = None;
     {
         let mut q = world.query::<(Entity, &Window, Has<FocusedMarker>, Option<&Unmanaged>)>();
         for (entity, win, focused, unmanaged) in q.iter(world) {
-            let is_unmanaged = unmanaged.is_some();
             let is_minimized = matches!(unmanaged, Some(Unmanaged::Minimized));
             let is_hidden = matches!(unmanaged, Some(Unmanaged::Hidden));
-            live_windows.insert(
-                entity,
-                (
-                    win.id(),
-                    win.frame(),
-                    focused,
-                    is_unmanaged,
-                    is_minimized,
-                    is_hidden,
-                ),
-            );
+            live_windows.insert(entity, (win.id(), win.frame(), is_minimized, is_hidden));
             if focused {
-                focused_entities.push(entity);
+                focused_entity = Some(entity);
             }
         }
     }
@@ -700,7 +625,7 @@ fn check_world_invariants(
         }
         let actual_min: HashSet<i32> = live_windows
             .values()
-            .filter_map(|(id, _, _, _, is_min, _)| is_min.then_some(*id))
+            .filter_map(|(id, _, is_min, _)| is_min.then_some(*id))
             .collect();
         if actual_min != shadow.minimized {
             return Err(format!(
@@ -710,64 +635,13 @@ fn check_world_invariants(
         }
     }
 
-    if focused_entities.len() > 1 {
-        return Err(format!(
-            "multiple FocusedMarker entities: {focused_entities:?}"
-        ));
-    }
-    if let Some(&focused) = focused_entities.first()
-        && let Some((id, _, _, _, is_min, is_hidden)) = live_windows.get(&focused)
+    if let Some(focused) = focused_entity
+        && let Some((id, _, is_min, is_hidden)) = live_windows.get(&focused)
         && (*is_min || *is_hidden)
     {
         return Err(format!(
             "FocusedMarker left on minimized or hidden window {id} ({focused:?})"
         ));
-    }
-
-    // Check strip structural invariants across all strips.
-    let mut seen_across_strips: HashSet<Entity> = HashSet::new();
-    let mut active_strip_columns: Vec<Vec<Entity>> = Vec::new();
-    let mut active_fullscreen = false;
-    {
-        let mut strips = world.query::<(&LayoutStrip, Has<ActiveWorkspaceMarker>)>();
-        for (strip, active) in strips.iter(world) {
-            let mut seen_in_strip: HashSet<Entity> = HashSet::new();
-            for (col_idx, col) in strip.columns().enumerate() {
-                let members: Vec<Entity> = col.window_iter().collect();
-                if members.is_empty() {
-                    return Err(format!("empty column {col_idx} in strip {}", strip.id()));
-                }
-                if active && matches!(col, Column::Fullscreen(_)) {
-                    active_fullscreen = true;
-                }
-                for entity in &members {
-                    if !seen_in_strip.insert(*entity) {
-                        return Err(format!(
-                            "duplicate entity {entity:?} in strip {}",
-                            strip.id()
-                        ));
-                    }
-                    if !seen_across_strips.insert(*entity) {
-                        return Err(format!("entity {entity:?} present in multiple strips"));
-                    }
-                    let Some((_, _, _, is_unmanaged, _, _)) = live_windows.get(entity) else {
-                        return Err(format!(
-                            "dead entity {entity:?} left in strip {}",
-                            strip.id()
-                        ));
-                    };
-                    if *is_unmanaged {
-                        return Err(format!(
-                            "Unmanaged entity {entity:?} still inside strip {}",
-                            strip.id()
-                        ));
-                    }
-                }
-                if active {
-                    active_strip_columns.push(members);
-                }
-            }
-        }
     }
 
     // No stuck scroll or reposition markers at rest.
@@ -783,11 +657,20 @@ fn check_world_invariants(
     }
 
     // On active non-fullscreen strip: focused managed window must stay inside usable display bounds.
-    if !active_fullscreen && let Some(&focused) = focused_entities.first() {
-        let in_active_strip = active_strip_columns
-            .iter()
-            .any(|col| col.contains(&focused));
-        if in_active_strip {
+    if let Some(focused) = focused_entity {
+        let (active_fullscreen, in_active_strip) = {
+            let mut strips = world.query_filtered::<&LayoutStrip, With<ActiveWorkspaceMarker>>();
+            let mut fullscreen = false;
+            let mut present = false;
+            for strip in strips.iter(world) {
+                fullscreen |= strip
+                    .columns()
+                    .any(|col| matches!(col, Column::Fullscreen(_)));
+                present |= strip.contains(focused);
+            }
+            (fullscreen, present)
+        };
+        if !active_fullscreen && in_active_strip {
             let usable = {
                 let mut dq = world.query::<&Display>();
                 dq.iter(world).next().map(|d| d.visible_bounds(None))
@@ -979,24 +862,34 @@ fn prop_ecs_random_action_sequences_preserve_world_invariants() {
     }
 }
 
+fn no_anim_config() -> Config {
+    (
+        MainOptions {
+            animation_speed: None,
+            focus_follows_mouse: Some(false),
+            ..MainOptions::default()
+        },
+        vec![],
+    )
+        .into()
+}
+
+fn settle_slow(harness: &mut TestHarness) {
+    for _ in 0..80 {
+        harness.advance(Duration::from_millis(200));
+        harness.settle();
+    }
+}
+
 #[test]
 fn prop_ecs_unfocused_close_never_steals_focus() {
     // Regression property for miri#565: closing any unfocused window (tiled or floating)
     // must never change which window holds FocusedMarker.
-    let mut rng = SplitMix64::new(0x0565_0001);
-    for _case in 0..12 {
+    for seed in prop_seeds(12) {
+        let mut rng = SplitMix64::new(0x0565_0001 ^ seed);
         let count = 3 + rng.usize(3);
-        let config: Config = (
-            MainOptions {
-                animation_speed: None,
-                focus_follows_mouse: Some(false),
-                ..MainOptions::default()
-            },
-            vec![],
-        )
-            .into();
         let mut harness = TestHarness::new()
-            .with_config(config)
+            .with_config(no_anim_config())
             .with_windows(i32::try_from(count).unwrap());
 
         let focused_id = i32::try_from(rng.usize(count)).unwrap();
@@ -1012,18 +905,12 @@ fn prop_ecs_unfocused_close_never_steals_focus() {
         if float_victim {
             harness.mock_state.focus_window(victim_id);
             harness.settle();
-            harness
-                .world()
-                .write_message(window_command(Operation::Manage));
-            harness.settle();
+            harness.run_cmd(Operation::Manage);
         }
         harness.mock_state.focus_window(focused_id);
         harness.settle();
         if float_focused {
-            harness
-                .world()
-                .write_message(window_command(Operation::Manage));
-            harness.settle();
+            harness.run_cmd(Operation::Manage);
         }
         assert_focused!(harness.world(), focused_id);
 
@@ -1035,8 +922,8 @@ fn prop_ecs_unfocused_close_never_steals_focus() {
 }
 
 #[test]
-fn prop_ecs_focus_on_close_directional_law() {
-    // Regression property for miri#562 / paneru#214: closing the focused column i in a strip
+fn ecs_focus_on_close_directional_law() {
+    // Regression check for miri#562 / paneru#214: closing the focused column i in a strip
     // of n >= 2 columns focuses i-1 (Left, fallback 0) or old i+1 (Right, fallback n-2).
     for direction in [FocusOnClose::Left, FocusOnClose::Right] {
         for count in 2..=5_i32 {
@@ -1086,23 +973,14 @@ fn prop_ecs_focus_on_close_directional_law() {
 fn prop_ecs_maximize_involution_and_refusal_rollback() {
     // Regression property for miri#554: compliant maximize->maximize restores prior frames;
     // fixed-width maximum_size refuses maximize and rolls back cleanly.
-    let mut rng = SplitMix64::new(0x0554_0001);
-    for case in 0..8 {
+    for (case, seed) in prop_seeds(8).enumerate() {
+        let mut rng = SplitMix64::new(0x0554_0001 ^ seed);
         let count = 2 + rng.usize(3);
         let target = i32::try_from(rng.usize(count)).unwrap();
         let refuses = case % 2 == 1;
 
-        let config: Config = (
-            MainOptions {
-                animation_speed: None,
-                focus_follows_mouse: Some(false),
-                ..MainOptions::default()
-            },
-            vec![],
-        )
-            .into();
         let mut harness = TestHarness::new()
-            .with_config(config)
+            .with_config(no_anim_config())
             .with_windows(i32::try_from(count).unwrap());
         if refuses {
             harness.mock_state.update_window(target, |w| {
@@ -1119,7 +997,7 @@ fn prop_ecs_maximize_involution_and_refusal_rollback() {
             .write_message(window_command(Operation::Maximize));
         harness.advance(Duration::from_secs(2));
 
-        let entity = find_window_entity(target, harness.world());
+        let entity = harness.window_entity(target);
         let is_maximized = {
             let world = harness.world();
             let mut q = world.query::<&LayoutStrip>();
@@ -1129,17 +1007,17 @@ fn prop_ecs_maximize_involution_and_refusal_rollback() {
         if refuses {
             assert!(
                 !is_maximized,
-                "case {case}: fixed-width window {target} stayed maximized"
+                "case {case} (seed {seed}): fixed-width window {target} stayed maximized"
             );
             assert_eq!(
                 window_frame(harness.world(), target).width(),
                 before.width(),
-                "case {case}: refused maximize did not restore width"
+                "case {case} (seed {seed}): refused maximize did not restore width"
             );
         } else {
             assert!(
                 is_maximized,
-                "case {case}: compliant window {target} failed to maximize"
+                "case {case} (seed {seed}): compliant window {target} failed to maximize"
             );
             harness
                 .world()
@@ -1148,7 +1026,7 @@ fn prop_ecs_maximize_involution_and_refusal_rollback() {
             assert_eq!(
                 window_frame(harness.world(), target).width(),
                 before.width(),
-                "case {case}: maximize toggle did not restore original width"
+                "case {case} (seed {seed}): maximize toggle did not restore original width"
             );
         }
     }
@@ -1401,66 +1279,146 @@ fn bug_repro_binpack_heights_drops_remainder_pixels() {
     assert_eq!(total_height, 800);
 }
 
-#[test]
-fn bug_repro_deminimize_pushes_focused_maximized_window_offscreen() {
-    let config: Config = (
-        MainOptions {
-            animation_speed: None,
-            focus_follows_mouse: Some(false),
-            ..MainOptions::default()
-        },
-        vec![],
-    )
-        .into();
-    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+fn assert_deminimize_keeps_focused_maximized(
+    label: &str,
+    config: Config,
+    configure_window_0: impl FnOnce(&mut MockWindowData),
+    minimized_id: i32,
+    explicit_focus_before_maximize: Option<i32>,
+    expected_maximized_id: Option<i32>,
+    animated: bool,
+) {
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_window(0, configure_window_0)
+        .with_window(1, |_| {})
+        .with_window(2, |_| {});
     harness.settle();
+    if animated {
+        harness.advance(Duration::from_secs(1));
+    }
+
     harness.mock_state.focus_window(0);
     harness.settle();
-
-    // Minimized reproducer from seed 15: [Minimize(0), Maximize, Deminimize(0)]
-    harness.mock_state.os_minimize_window(0, true);
+    harness.mock_state.os_minimize_window(minimized_id, true);
     harness.settle();
+    if let Some(focus_id) = explicit_focus_before_maximize {
+        harness.mock_state.focus_window(focus_id);
+        harness.settle();
+    }
     harness
         .world()
         .write_message(window_command(Operation::Maximize));
     harness.settle();
-    harness.mock_state.os_minimize_window(0, false);
-    harness.settle();
+    let maximized_frame = expected_maximized_id.map(|id| window_frame(harness.world(), id));
 
+    harness.mock_state.os_minimize_window(minimized_id, false);
+    if animated {
+        harness.advance(Duration::from_millis(50));
+        if let (Some(max_id), Some(max_frame)) = (expected_maximized_id, maximized_frame) {
+            assert_focused!(harness.world(), max_id);
+            assert_eq!(
+                window_frame(harness.world(), max_id),
+                max_frame,
+                "{label}: focused maximized window jumped on frame 1"
+            );
+        }
+        assert_eq!(
+            check_world_invariants(&mut harness, None),
+            Ok(()),
+            "{label}: frame 1 of deminimize pushed focused maximized window out of viewport"
+        );
+    }
+
+    harness.settle();
+    if animated {
+        harness.advance(Duration::from_secs(1));
+    }
     assert_eq!(
         check_world_invariants(&mut harness, None),
         Ok(()),
-        "deminimize pushed focused maximized window out of viewport"
+        "{label}: deminimize pushed focused maximized window out of viewport"
+    );
+    if let (Some(max_id), Some(max_frame)) = (expected_maximized_id, maximized_frame) {
+        assert_focused!(harness.world(), max_id);
+        assert_eq!(
+            window_frame(harness.world(), max_id),
+            max_frame,
+            "{label}: focused maximized window must remain filling the viewport"
+        );
+    }
+}
+
+#[test]
+fn bug_repro_deminimize_keeps_focused_maximized_window_in_viewport_matrix() {
+    // Minimized reproducer from seed 15: [Minimize(0), Maximize, Deminimize(0)]
+    assert_deminimize_keeps_focused_maximized(
+        "deminimize left of focused maximized (seed 15)",
+        no_anim_config(),
+        |_| {},
+        0,
+        None,
+        None,
+        false,
+    );
+    assert_deminimize_keeps_focused_maximized(
+        "deminimize right of focused maximized",
+        no_anim_config(),
+        |_| {},
+        1,
+        None,
+        Some(0),
+        false,
+    );
+    // #597 (Sol R2 S3): fixed width rule larger than recorded WidthLimits.max
+    let max_capped_config = Config::try_from(
+        "[options]\nfocus_follows_mouse = false\n[bindings]\n[windows.capped]\ntitle = \"MaxCapped\"\nwidth = 0.75\n",
+    )
+    .expect("config parses");
+    assert_deminimize_keeps_focused_maximized(
+        "deminimize with recorded WidthLimits.max cap",
+        max_capped_config,
+        |window| {
+            window.title = "MaxCapped".to_string();
+            window.maximum_size = Some(Size::new(400, TEST_DISPLAY_HEIGHT));
+        },
+        0,
+        Some(1),
+        Some(1),
+        true,
+    );
+    // #597 (Sol R3 S5): width rule that rounds to zero falls back to retained frame width
+    let tiny_width_config = Config::try_from(
+        "[options]\nfocus_follows_mouse = false\n[bindings]\n[windows.tiny]\ntitle = \"TinyWidth\"\nwidth = 0.0001\n",
+    )
+    .expect("config parses");
+    assert_deminimize_keeps_focused_maximized(
+        "deminimize with zero-rounding width rule",
+        tiny_width_config,
+        |window| {
+            window.title = "TinyWidth".to_string();
+        },
+        0,
+        Some(1),
+        Some(1),
+        true,
     );
 }
 
 #[test]
 fn bug_repro_deminimize_preserves_centered_focused_window_in_viewport() {
-    let config: Config = (
-        MainOptions {
-            animation_speed: None,
-            focus_follows_mouse: Some(false),
-            ..MainOptions::default()
-        },
-        vec![],
-    )
-        .into();
-    let mut harness = TestHarness::new().with_config(config).with_windows(3);
+    let mut harness = TestHarness::new()
+        .with_config(no_anim_config())
+        .with_windows(3);
     harness.settle();
     harness.mock_state.focus_window(0);
     harness.settle();
 
     // Reproducer: [Consume, Minimize(1), Center, Deminimize(1)]
-    harness
-        .world()
-        .write_message(window_command(Operation::Consume));
-    harness.settle();
+    harness.run_cmd(Operation::Consume);
     harness.mock_state.os_minimize_window(1, true);
     harness.settle();
-    harness
-        .world()
-        .write_message(window_command(Operation::Center));
-    harness.settle();
+    harness.run_cmd(Operation::Center);
     let centered_frame = window_frame(harness.world(), 0);
 
     harness.mock_state.os_minimize_window(1, false);
@@ -1476,46 +1434,6 @@ fn bug_repro_deminimize_preserves_centered_focused_window_in_viewport() {
         window_frame(harness.world(), 0),
         centered_frame,
         "centered focused window must remain in place after deminimizing left of it"
-    );
-}
-
-#[test]
-fn bug_repro_deminimize_right_of_focused_maximized_window_keeps_it_in_viewport() {
-    let config: Config = (
-        MainOptions {
-            animation_speed: None,
-            focus_follows_mouse: Some(false),
-            ..MainOptions::default()
-        },
-        vec![],
-    )
-        .into();
-    let mut harness = TestHarness::new().with_config(config).with_windows(3);
-    harness.settle();
-    harness.mock_state.focus_window(0);
-    harness.settle();
-
-    harness.mock_state.os_minimize_window(1, true);
-    harness.settle();
-    harness
-        .world()
-        .write_message(window_command(Operation::Maximize));
-    harness.settle();
-    let maximized_frame = window_frame(harness.world(), 0);
-
-    harness.mock_state.os_minimize_window(1, false);
-    harness.settle();
-
-    assert_eq!(
-        check_world_invariants(&mut harness, None),
-        Ok(()),
-        "deminimize right of focused maximized window pushed it out of viewport"
-    );
-    assert_focused!(harness.world(), 0);
-    assert_eq!(
-        window_frame(harness.world(), 0),
-        maximized_frame,
-        "focused maximized window must remain filling the viewport"
     );
 }
 
@@ -1698,87 +1616,14 @@ focus_follows_mouse = false
     );
 }
 
-/// #597 (Sol R2 S3): Restoring a minimized window with a fixed width rule larger
-/// than its recorded `WidthLimits.max` must apply the maximum cap when shifting
-/// the strip on frame 1 so the focused maximized window stays in the viewport.
-#[test]
-fn bug_repro_deminimize_max_width_cap_keeps_focused_maximized_window_in_viewport() {
-    let config = Config::try_from(
-        r#"
-[options]
-focus_follows_mouse = false
-
-[bindings]
-
-[windows.capped]
-title = "MaxCapped"
-width = 0.75
-"#,
-    )
-    .expect("config parses");
-    let mut harness = TestHarness::new()
-        .with_config(config)
-        .with_window(0, |window| {
-            window.title = "MaxCapped".to_string();
-            window.maximum_size = Some(Size::new(400, TEST_DISPLAY_HEIGHT));
-        })
-        .with_window(1, |_| {})
-        .with_window(2, |_| {});
-    harness.settle();
-    harness.advance(Duration::from_secs(1));
-
-    harness.mock_state.os_minimize_window(0, true);
-    harness.settle();
-    harness.mock_state.focus_window(1);
-    harness.settle();
-    harness
-        .world()
-        .write_message(window_command(Operation::Maximize));
-    harness.settle();
-    let maximized_frame = window_frame(harness.world(), 1);
-
-    harness.mock_state.os_minimize_window(0, false);
-    harness.advance(Duration::from_millis(50));
-
-    assert_focused!(harness.world(), 1);
-    assert_eq!(
-        check_world_invariants(&mut harness, None),
-        Ok(()),
-        "frame 1 of deminimize with recorded max width cap must keep focused maximized window in viewport"
-    );
-    assert_eq!(
-        window_frame(harness.world(), 1),
-        maximized_frame,
-        "focused maximized window must not jump left when restored window is capped at WidthLimits.max"
-    );
-
-    harness.settle();
-    harness.advance(Duration::from_secs(1));
-    assert_focused!(harness.world(), 1);
-    assert_eq!(
-        window_frame(harness.world(), 1),
-        maximized_frame,
-        "focused maximized window must remain filling the viewport after verification settles"
-    );
-}
-
 /// #597 (Sol R2 S4): In a stack whose lower row is already capped below the
 /// shared column width, the top row refusing a wider resize must shift the
 /// strip by the full `Column::effective_width` drop rather than stopping at
 /// the lower row's cap.
 #[test]
 fn bug_repro_refused_top_stack_member_compensates_effective_width_delta() {
-    let config: Config = (
-        MainOptions {
-            animation_speed: None,
-            focus_follows_mouse: Some(false),
-            ..MainOptions::default()
-        },
-        vec![],
-    )
-        .into();
     let mut harness = TestHarness::new()
-        .with_config(config)
+        .with_config(no_anim_config())
         .with_window(0, |_| {})
         .with_window(1, |window| {
             window.maximum_size = Some(Size::new(500, TEST_DISPLAY_HEIGHT));
@@ -1790,10 +1635,7 @@ fn bug_repro_refused_top_stack_member_compensates_effective_width_delta() {
     // Stack window 1 (max 500 pt) under window 0 (512 pt).
     harness.mock_state.focus_window(1);
     harness.settle();
-    harness
-        .world()
-        .write_message(window_command(Operation::Stack(Side::West)));
-    harness.settle();
+    harness.run_cmd(Operation::Stack(Side::West));
     harness.advance(Duration::from_secs(1));
 
     // Ask the stack for 600 pt (`0.5859375 * 1024`) while top row refuses to 400 pt,
@@ -1826,68 +1668,6 @@ fn bug_repro_refused_top_stack_member_compensates_effective_width_delta() {
         "focused right column must stay anchored by compensating the full 600 -> 400 effective width delta"
     );
     assert_eq!(check_world_invariants(&mut harness, None), Ok(()));
-}
-
-/// #597 (Sol R3 S5): A width rule that rounds to zero on the viewport must not
-/// shadow the retained frame width fallback on deminimize.
-#[test]
-fn bug_repro_deminimize_zero_rounding_width_rule_keeps_focused_maximized_window_in_viewport() {
-    let config = Config::try_from(
-        r#"
-[options]
-focus_follows_mouse = false
-
-[bindings]
-
-[windows.tiny]
-title = "TinyWidth"
-width = 0.0001
-"#,
-    )
-    .expect("config parses");
-    let mut harness = TestHarness::new()
-        .with_config(config)
-        .with_window(0, |window| {
-            window.title = "TinyWidth".to_string();
-        })
-        .with_window(1, |_| {})
-        .with_window(2, |_| {});
-    harness.settle();
-    harness.advance(Duration::from_secs(1));
-
-    harness.mock_state.os_minimize_window(0, true);
-    harness.settle();
-    harness.mock_state.focus_window(1);
-    harness.settle();
-    harness
-        .world()
-        .write_message(window_command(Operation::Maximize));
-    harness.settle();
-    let maximized_frame = window_frame(harness.world(), 1);
-
-    harness.mock_state.os_minimize_window(0, false);
-    harness.advance(Duration::from_millis(50));
-
-    assert_focused!(harness.world(), 1);
-    assert_eq!(
-        check_world_invariants(&mut harness, None),
-        Ok(()),
-        "frame 1 of deminimize with sub-pixel width rule must keep focused maximized window in viewport"
-    );
-    assert_eq!(
-        window_frame(harness.world(), 1),
-        maximized_frame,
-        "focused maximized window must stay at maximized_frame when zero-rounding rule falls back to retained width"
-    );
-
-    harness.settle();
-    harness.advance(Duration::from_secs(1));
-    assert_focused!(harness.world(), 1);
-    assert_eq!(
-        window_frame(harness.world(), 1),
-        maximized_frame,
-        "focused maximized window must remain filling the viewport after settle"
-    );
 }
 
 fn setup_pending_resize_refusal_harness() -> (TestHarness, IRect) {
@@ -2040,7 +1820,7 @@ fn bug_repro_native_refusal_with_pending_resize_marker_compensates_target_width(
     assert_eq!(check_world_invariants(&mut harness, None), Ok(()));
 }
 
-fn setup_stacked_left_of_maximized_harness() -> (TestHarness, IRect) {
+fn setup_stack_left_of_maximized(stack_count: i32) -> (TestHarness, IRect) {
     let config: Config = (
         MainOptions {
             animation_speed: Some(0.2),
@@ -2053,64 +1833,46 @@ fn setup_stacked_left_of_maximized_harness() -> (TestHarness, IRect) {
         .into();
     let mut harness = TestHarness::new()
         .with_config(config)
-        .with_window(0, |_| {})
-        .with_window(1, |_| {})
-        .with_window(2, |_| {});
-    for _ in 0..80 {
-        harness.advance(Duration::from_millis(200));
-        harness.settle();
-    }
+        .with_windows(stack_count + 1);
+    settle_slow(&mut harness);
 
-    harness.mock_state.focus_window(1);
-    harness.settle();
-    harness
-        .world()
-        .write_message(window_command(Operation::Stack(Side::West)));
-    for _ in 0..80 {
-        harness.advance(Duration::from_millis(200));
+    for id in 1..stack_count {
+        harness.mock_state.focus_window(id);
         harness.settle();
+        harness.run_cmd(Operation::Stack(Side::West));
+        settle_slow(&mut harness);
     }
 
     harness.mock_state.focus_window(0);
     harness.settle();
-    harness
-        .world()
-        .write_message(window_command(Operation::SetWidth(500.0 / 1024.0)));
-    for _ in 0..80 {
-        harness.advance(Duration::from_millis(200));
-        harness.settle();
-    }
+    harness.run_cmd(Operation::SetWidth(500.0 / 1024.0));
+    settle_slow(&mut harness);
 
-    harness.mock_state.focus_window(2);
+    harness.mock_state.focus_window(stack_count);
     harness.settle();
-    harness
-        .world()
-        .write_message(window_command(Operation::Maximize));
-    for _ in 0..80 {
-        harness.advance(Duration::from_millis(200));
-        harness.settle();
-    }
+    harness.run_cmd(Operation::Maximize);
+    settle_slow(&mut harness);
 
     let maximized_frame = IRect::new(0, TEST_MENUBAR_HEIGHT, 1024, 768);
-    assert_eq!(window_frame(harness.world(), 2), maximized_frame);
-    assert_eq!(window_frame(harness.world(), 0).width(), 500);
-    assert_eq!(window_frame(harness.world(), 1).width(), 500);
+    assert_eq!(window_frame(harness.world(), stack_count), maximized_frame);
+    for id in 0..stack_count {
+        assert_eq!(window_frame(harness.world(), id).width(), 500);
+    }
     (harness, maximized_frame)
 }
 
 fn settle_and_assert_stack_width(
     harness: &mut TestHarness,
+    stack_count: i32,
     expected_width: i32,
     maximized_frame: IRect,
 ) {
-    for _ in 0..80 {
-        harness.advance(Duration::from_millis(200));
-        harness.settle();
+    settle_slow(harness);
+    assert_focused!(harness.world(), stack_count);
+    for id in 0..stack_count {
+        assert_eq!(window_frame(harness.world(), id).width(), expected_width);
     }
-    assert_focused!(harness.world(), 2);
-    assert_eq!(window_frame(harness.world(), 0).width(), expected_width);
-    assert_eq!(window_frame(harness.world(), 1).width(), expected_width);
-    assert_eq!(window_frame(harness.world(), 2), maximized_frame);
+    assert_eq!(window_frame(harness.world(), stack_count), maximized_frame);
     assert_eq!(check_world_invariants(harness, None), Ok(()));
 }
 
@@ -2120,10 +1882,10 @@ fn settle_and_assert_stack_width(
 /// larger target rather than overwriting it and shifting the neighboring column.
 #[test]
 fn bug_repro_widening_column_siblings_preserves_pending_resize_target() {
-    let (mut harness, maximized_frame) = setup_stacked_left_of_maximized_harness();
+    let (mut harness, maximized_frame) = setup_stack_left_of_maximized(2);
 
-    let e0 = find_window_entity(0, harness.world());
-    let e1 = find_window_entity(1, harness.world());
+    let e0 = harness.window_entity(0);
+    let e1 = harness.window_entity(1);
     let h0 = harness
         .world()
         .get::<crate::ecs::Bounds>(e0)
@@ -2172,15 +1934,7 @@ fn bug_repro_widening_column_siblings_preserves_pending_resize_target() {
 
     // Trigger a native half-screen tile event on e1 so restore holding -> catching_up
     // hits `NativeFrame::Refused` at 650 while e0 is still animating below 650.
-    harness.mock_state.update_window(1, |window| {
-        window.frame = IRect::new(0, TEST_MENUBAR_HEIGHT, 512, 768);
-    });
-    harness
-        .world()
-        .write_message(crate::events::Event::WindowMoved { window_id: 1 });
-    harness
-        .world()
-        .write_message(crate::events::Event::WindowResized { window_id: 1 });
+    trigger_native_tile_events(&mut harness, &[1]);
     harness.advance(Duration::from_millis(50));
     for _ in 0..15 {
         harness.advance(Duration::from_millis(100));
@@ -2213,7 +1967,7 @@ fn bug_repro_widening_column_siblings_preserves_pending_resize_target() {
         "widen_column_siblings must preserve top row's 700 pt ResizeMarker target"
     );
 
-    settle_and_assert_stack_width(&mut harness, 700, maximized_frame);
+    settle_and_assert_stack_width(&mut harness, 2, 700, maximized_frame);
 
     // Phase 2: Settled `VerifyWindowSize` widening + strip compensation from 700 to 750.
     harness.mock_state.update_window(1, |window| {
@@ -2225,7 +1979,7 @@ fn bug_repro_widening_column_siblings_preserves_pending_resize_target() {
         .entity_mut(e1)
         .insert(crate::ecs::VerifyWindowSize::default());
 
-    settle_and_assert_stack_width(&mut harness, 750, maximized_frame);
+    settle_and_assert_stack_width(&mut harness, 2, 750, maximized_frame);
 }
 
 /// #597 (Sol R4 S6): An ordinary `VerifyWindowSize` readback within tolerance
@@ -2234,7 +1988,7 @@ fn bug_repro_widening_column_siblings_preserves_pending_resize_target() {
 #[test]
 fn bug_repro_ordinary_tolerance_readback_preserves_bounds_and_maximized_viewport() {
     let (mut harness, maximized_frame) = setup_pending_resize_refusal_harness();
-    let e0 = find_window_entity(0, harness.world());
+    let e0 = harness.window_entity(0);
     assert_eq!(window_frame(harness.world(), 0).width(), 600);
 
     harness.mock_state.update_window(0, |window| {
@@ -2274,117 +2028,20 @@ fn trigger_native_tile_events(harness: &mut TestHarness, ids: &[crate::platform:
     }
 }
 
-fn setup_three_stacked_left_of_maximized_harness() -> (TestHarness, IRect) {
-    let config: Config = (
-        MainOptions {
-            animation_speed: Some(0.2),
-            auto_center: Some(crate::config::AutoCenter::Off),
-            focus_follows_mouse: Some(false),
-            ..MainOptions::default()
-        },
-        vec![],
-    )
-        .into();
-    let mut harness = TestHarness::new().with_config(config).with_windows(4);
-    for _ in 0..80 {
-        harness.advance(Duration::from_millis(200));
-        harness.settle();
-    }
-    for id in [1, 2] {
-        harness.mock_state.focus_window(id);
-        harness.settle();
-        harness
-            .world()
-            .write_message(window_command(Operation::Stack(Side::West)));
-        for _ in 0..80 {
-            harness.advance(Duration::from_millis(200));
-            harness.settle();
-        }
-    }
-    harness.mock_state.focus_window(0);
-    harness.settle();
-    harness
-        .world()
-        .write_message(window_command(Operation::SetWidth(500.0 / 1024.0)));
-    for _ in 0..80 {
-        harness.advance(Duration::from_millis(200));
-        harness.settle();
-    }
-    harness.mock_state.focus_window(3);
-    harness.settle();
-    harness
-        .world()
-        .write_message(window_command(Operation::Maximize));
-    for _ in 0..80 {
-        harness.advance(Duration::from_millis(200));
-        harness.settle();
-    }
-    let maximized_frame = IRect::new(0, TEST_MENUBAR_HEIGHT, 1024, 768);
-    assert_eq!(window_frame(harness.world(), 3), maximized_frame);
-    (harness, maximized_frame)
-}
-
 /// #597 (Sol R5 S4): When sibling B already received a queued widening from A's
 /// same-pass refusal and B then refuses its own earlier 600 pt restore at 650 pt,
 /// B must classify refusal against 600 pt (recording `min = 650`, no false `max`)
 /// and preserve the queued widening to 750 pt.
 #[test]
 fn bug_repro_same_pass_refusal_classifies_against_restore_target_and_keeps_widening() {
-    let (mut harness, maximized_frame) = setup_stacked_left_of_maximized_harness();
-    let e0 = find_window_entity(0, harness.world());
-    let e1 = find_window_entity(1, harness.world());
-    let h0 = harness
-        .world()
-        .get::<crate::ecs::Bounds>(e0)
-        .expect("e0 Bounds")
-        .0
-        .y;
-    let h1 = harness
-        .world()
-        .get::<crate::ecs::Bounds>(e1)
-        .expect("e1 Bounds")
-        .0
-        .y;
-
+    let (mut harness, maximized_frame) = setup_stack_left_of_maximized(2);
     harness
         .mock_state
         .update_window(0, |w| w.minimum_size = Some(Size::new(750, 0)));
     harness
         .mock_state
         .update_window(1, |w| w.minimum_size = Some(Size::new(650, 0)));
-    harness
-        .world()
-        .entity_mut(e0)
-        .insert(crate::ecs::ResizeMarker(Size::new(600, h0)));
-    harness
-        .world()
-        .entity_mut(e1)
-        .insert(crate::ecs::ResizeMarker(Size::new(600, h1)));
-    harness
-        .world()
-        .get_mut::<Position>(e0)
-        .expect("e0 Position")
-        .0
-        .x = -595;
-    harness
-        .world()
-        .get_mut::<Position>(e1)
-        .expect("e1 Position")
-        .0
-        .x = -595;
-    let strip = harness
-        .world()
-        .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
-        .iter(harness.world())
-        .next()
-        .expect("active strip exists");
-    harness
-        .world()
-        .get_mut::<Position>(strip)
-        .expect("strip Position")
-        .0
-        .x -= 100;
-    harness.advance(Duration::from_millis(50));
+    let (e0, e1) = prepare_600_restore_pair(&mut harness);
 
     trigger_native_tile_events(&mut harness, &[0, 1]);
     harness.advance(Duration::from_millis(50));
@@ -2422,7 +2079,7 @@ fn bug_repro_same_pass_refusal_classifies_against_restore_target_and_keeps_widen
             .is_none()
     );
 
-    settle_and_assert_stack_width(&mut harness, 750, maximized_frame);
+    settle_and_assert_stack_width(&mut harness, 2, 750, maximized_frame);
 }
 
 /// #597 (Sol R5 S7): A second same-pass widening (from C after B) on row A
@@ -2430,10 +2087,10 @@ fn bug_repro_same_pass_refusal_classifies_against_restore_target_and_keeps_widen
 /// reading A's cancelled pre-flush `ResizeMarker` height.
 #[test]
 fn bug_repro_second_same_pass_widening_preserves_adopted_height() {
-    let (mut harness, maximized_frame) = setup_three_stacked_left_of_maximized_harness();
-    let e0 = find_window_entity(0, harness.world());
-    let e1 = find_window_entity(1, harness.world());
-    let e2 = find_window_entity(2, harness.world());
+    let (mut harness, maximized_frame) = setup_stack_left_of_maximized(3);
+    let e0 = harness.window_entity(0);
+    let e1 = harness.window_entity(1);
+    let e2 = harness.window_entity(2);
     let h1 = harness
         .world()
         .get::<crate::ecs::Bounds>(e1)
@@ -2501,22 +2158,13 @@ fn bug_repro_second_same_pass_widening_preserves_adopted_height() {
         Some((Some(750), None))
     );
 
-    for _ in 0..80 {
-        harness.advance(Duration::from_millis(200));
-        harness.settle();
-    }
-    assert_focused!(harness.world(), 3);
-    for id in [0, 1, 2] {
-        assert_eq!(window_frame(harness.world(), id).width(), 750);
-    }
+    settle_and_assert_stack_width(&mut harness, 3, 750, maximized_frame);
     assert!(window_frame(harness.world(), 0).height() >= 290);
-    assert_eq!(window_frame(harness.world(), 3), maximized_frame);
-    assert_eq!(check_world_invariants(&mut harness, None), Ok(()));
 }
 
 fn prepare_600_restore_pair(harness: &mut TestHarness) -> (Entity, Entity) {
-    let e0 = find_window_entity(0, harness.world());
-    let e1 = find_window_entity(1, harness.world());
+    let e0 = harness.window_entity(0);
+    let e1 = harness.window_entity(1);
     let h0 = harness
         .world()
         .get::<crate::ecs::Bounds>(e0)
@@ -2565,20 +2213,18 @@ fn prepare_600_restore_pair(harness: &mut TestHarness) -> (Entity, Entity) {
     (e0, e1)
 }
 
-/// #597 (Sol R6 S4): When widening commits for a sibling whose 600 pt tile
-/// restore is waiting in `Phase::Settling` to retry a failed AX frame read,
-/// the superseded `NativeResizeStart` must be retired so accepting 750 pt does
-/// not later record a false `WidthLimits.min = 750`.
+/// #597 (Sol R6 S4): Widening a sibling must retire any pending `NativeResizeStart`
+/// retry (both in `Phase::Settling` and in the same update pass after a failed AX
+/// frame read) so accepting 750 pt never records a false `WidthLimits`.
 #[test]
-fn bug_repro_widening_retires_pending_native_resize_retry() {
-    let (mut harness, maximized_frame) = setup_stacked_left_of_maximized_harness();
+fn bug_repro_widening_retires_pending_and_same_pass_native_resize_retries() {
+    // Case 1: e1 is in Phase::Settling retry before widening commits.
+    let (mut harness, maximized_frame) = setup_stack_left_of_maximized(2);
     harness
         .mock_state
         .update_window(0, |w| w.minimum_size = Some(Size::new(750, 0)));
     let (e0, e1) = prepare_600_restore_pair(&mut harness);
 
-    // Trigger e0 at t=0 (refuses at ~1220 ms) and e1 at t=140 ms (hold expires at ~1160 ms,
-    // before widening; failed read arms Settling retry at ~1360 ms, after widening).
     trigger_native_tile_events(&mut harness, &[0]);
     harness.advance(Duration::from_millis(140));
     trigger_native_tile_events(&mut harness, &[1]);
@@ -2598,7 +2244,7 @@ fn bug_repro_widening_retires_pending_native_resize_retry() {
     for _ in 0..10 {
         harness.advance(Duration::from_millis(100));
     }
-    settle_and_assert_stack_width(&mut harness, 750, maximized_frame);
+    settle_and_assert_stack_width(&mut harness, 2, 750, maximized_frame);
     assert!(
         harness
             .world()
@@ -2620,23 +2266,13 @@ fn bug_repro_widening_retires_pending_native_resize_retry() {
     harness.world().entity_mut(e0).remove::<WidthLimits>();
     harness.mock_state.focus_window(1);
     harness.settle();
-    harness
-        .world()
-        .write_message(window_command(Operation::SetWidth(500.0 / 1024.0)));
-    for _ in 0..80 {
-        harness.advance(Duration::from_millis(200));
-        harness.settle();
-    }
+    harness.run_cmd(Operation::SetWidth(500.0 / 1024.0));
+    settle_slow(&mut harness);
     assert_eq!(window_frame(harness.world(), 0).width(), 500);
     assert_eq!(window_frame(harness.world(), 1).width(), 500);
-}
 
-/// #597 (Sol R6 S4): If sibling B's AX read fails in the same update pass
-/// after A widened B, `window_frame_update` must not re-arm B's superseded
-/// `NativeResizeStart` via `tiling.retry`.
-#[test]
-fn bug_repro_widening_retires_same_pass_native_resize_retry() {
-    let (mut harness, maximized_frame) = setup_stacked_left_of_maximized_harness();
+    // Case 2: e1's AX read fails in the same update pass after e0 widened e1.
+    let (mut harness, maximized_frame) = setup_stack_left_of_maximized(2);
     harness
         .mock_state
         .update_window(0, |w| w.minimum_size = Some(Size::new(750, 0)));
@@ -2654,7 +2290,7 @@ fn bug_repro_widening_retires_same_pass_native_resize_retry() {
         harness.advance(Duration::from_millis(100));
     }
 
-    settle_and_assert_stack_width(&mut harness, 750, maximized_frame);
+    settle_and_assert_stack_width(&mut harness, 2, 750, maximized_frame);
     assert!(
         harness
             .world()
@@ -2782,335 +2418,9 @@ fn bug_repro_same_pass_widening_preserves_cross_display_move() {
     );
 }
 
-#[test]
-fn prop_toml_config_parser_totality_and_no_panics() {
-    let mut rng = SplitMix64::new(0x544F_4D4C_F001 ^ prop_seed());
-    let fragments = [
-        "[options]\n",
-        "[bindings]\n",
-        "[windows.a]\n",
-        "[swipe]\n",
-        "[swipe.gesture]\n",
-        "title = \".*\"\n",
-        "title = \"[unclosed\"\n",
-        "bundle_id = \"com.example.App\"\n",
-        "width = \"complement_focused\"\n",
-        "width = -1.0\n",
-        "width = 999999999999\n",
-        "floating = true\n",
-        "manage = false\n",
-        "display = \"built-in\"\n",
-        "display_layout_policy = \"restore\"\n",
-        "window_focus_west = \"ctrl+alt-h\"\n",
-        "window_focus_0 = \"ctrl+alt-0\"\n",
-        "unknown_action = [\"ctrl+alt-z\", \"bad-key\"]\n",
-        "preset_column_widths = [0.25, 0.5, 0.75]\n",
-        "preset_column_widths = []\n",
-        "default_workspaces = 0\n",
-        "stack_limit = \"fit\"\n",
-        "padding_top = -5\n",
-        "dim_inactive_opacity = 99.0\n",
-        "focus_on_close = \"left\"\n",
-        "[[broken]]\n",
-        "= \"orphan\"\n",
-        "\"日本語\" = \"é\u{0301}\"\n",
-        "\0\r\n# comment\n",
-    ];
-    let cases = 300 * usize::try_from(prop_multiplier()).unwrap_or(1);
-    for _ in 0..cases {
-        let lines = 1 + rng.usize(10);
-        let mut doc = String::new();
-        for _ in 0..lines {
-            doc.push_str(rng.pick(&fragments));
-        }
-        // Totality: must never panic regardless of malformed TOML, regexes, or numeric ranges.
-        let _ = Config::try_from(doc.as_str());
-    }
-}
-
-#[test]
-fn prop_argv_parser_totality_and_canonical_round_trip() {
-    let mut rng = SplitMix64::new(0x4152_4756_F002 ^ prop_seed());
-    let tokens = [
-        "",
-        "window",
-        "mouse",
-        "quit",
-        "restart",
-        "printstate",
-        "showmenu",
-        "hidemenu",
-        "overview",
-        "focus",
-        "swap",
-        "center",
-        "resize",
-        "grow",
-        "shrink",
-        "maximize",
-        "fullwidth",
-        "stack",
-        "unstack",
-        "consume",
-        "expel",
-        "float",
-        "id",
-        "west",
-        "east",
-        "north",
-        "south",
-        "first",
-        "last",
-        "back",
-        "forward",
-        "previous",
-        "managed",
-        "raise",
-        "floating",
-        "displaymove",
-        "displaysend",
-        "display",
-        "virtual",
-        "virtualnum",
-        "0",
-        "1",
-        "42",
-        "+7",
-        "-1",
-        "999999999999999999999",
-        "0.5",
-        "NaN",
-        "inf",
-        "日本語",
-        "a\u{0301}",
-        "unknown_token",
-    ];
-    let cases = 600 * usize::try_from(prop_multiplier()).unwrap_or(1);
-    for case in 0..cases {
-        let len = rng.usize(6);
-        let argv: Vec<&str> = (0..len).map(|_| *rng.pick(&tokens)).collect();
-        if let Ok(cmd) = parse_command(&argv)
-            && let Some(encoded) = cmd.to_argv()
-        {
-            let refs: Vec<&str> = encoded.iter().map(String::as_str).collect();
-            let reparsed = parse_command(&refs).unwrap_or_else(|err| {
-                panic!("case {case}: canonical argv {encoded:?} for {cmd:?} (from {argv:?}) failed to reparse: {err}")
-            });
-            assert_eq!(
-                reparsed, cmd,
-                "case {case}: canonical round-trip diverged for {argv:?} -> {encoded:?}"
-            );
-        }
-    }
-}
-
 // ============================================================================
 // Tier 3: Multi-display reconcile, refusal, and session state round-trip
 // ============================================================================
-
-fn random_saved_window(
-    rng: &mut SplitMix64,
-    id: i32,
-    with_max: bool,
-) -> crate::ecs::state::SavedWindow {
-    use crate::ecs::layout::{ViewportAnchor, ViewportShare};
-    use crate::ecs::state::{SavedMaximize, SavedStackHome, SavedWindow};
-    use crate::platform::ProcessSerialNumber;
-
-    let maximized = with_max.then(|| SavedMaximize {
-        width: ViewportShare::of(rng.range_i32(200, 1024), 1024),
-        height: ViewportShare::of(rng.range_i32(200, 1024), 1024),
-        anchor: match rng.usize(3) {
-            0 => ViewportAnchor::Left,
-            1 => ViewportAnchor::Right,
-            _ => ViewportAnchor::Center(ViewportShare::of(rng.range_i32(100, 924), 1024)),
-        },
-        stack: rng.bool().then(|| SavedStackHome {
-            mates: vec![id + 100, id + 101],
-            slot: rng.usize(3),
-        }),
-    });
-    SavedWindow {
-        window_id: id,
-        pid: 10 + (id % 5),
-        psn: ProcessSerialNumber {
-            high: 0,
-            low: 1 + (id.unsigned_abs() % 50),
-        },
-        bundle_id: format!("com.example.app{}", id % 4),
-        title: format!("Window {id}"),
-        identifier: format!("win-{id}"),
-        role: "AXWindow".to_owned(),
-        subrole: "AXStandardWindow".to_owned(),
-        maximized,
-        width: (!with_max && rng.bool()).then(|| ViewportShare::of(rng.range_i32(240, 1024), 1024)),
-    }
-}
-
-fn random_paneru_state(rng: &mut SplitMix64, case: usize) -> crate::ecs::state::PaneruState {
-    use crate::ecs::state::{
-        PaneruState, SavedColumn, SavedDisplay, SavedRect, SavedStackItem, SavedStrip, SavedView,
-        SavedWorkspace,
-    };
-
-    let mut next_id = 1i32;
-    let display_count = 1 + rng.usize(3);
-    let mut displays = Vec::with_capacity(display_count);
-    let mut workspaces = Vec::with_capacity(display_count);
-
-    for d in 0..display_count {
-        let display_id = u32::try_from(d + 1).unwrap();
-        let ws_id = u64::try_from((d + 1) * 10).unwrap();
-        displays.push(SavedDisplay {
-            display_id,
-            bounds: SavedRect {
-                min_x: i32::try_from(d).unwrap() * 1440,
-                min_y: 0,
-                max_x: i32::try_from(d + 1).unwrap() * 1440,
-                max_y: 900,
-            },
-            active: d == 0,
-            workspace_ids: vec![ws_id],
-            display_uuid: rng.bool().then(|| format!("UUID-DISPLAY-{display_id}")),
-        });
-
-        let col_count = rng.usize(5);
-        let mut columns = Vec::with_capacity(col_count);
-        for _ in 0..col_count {
-            let col = match rng.usize(4) {
-                0 => {
-                    let id = next_id;
-                    next_id += 1;
-                    let with_max = rng.bool();
-                    SavedColumn::Single(random_saved_window(rng, id, with_max))
-                }
-                1 => {
-                    let items = (0..=rng.usize(3))
-                        .map(|_| {
-                            if rng.bool() {
-                                let id = next_id;
-                                next_id += 1;
-                                SavedStackItem::Single(random_saved_window(rng, id, false))
-                            } else {
-                                let tabs = (0..2)
-                                    .map(|_| {
-                                        let id = next_id;
-                                        next_id += 1;
-                                        random_saved_window(rng, id, false)
-                                    })
-                                    .collect();
-                                SavedStackItem::Tabs(tabs)
-                            }
-                        })
-                        .collect();
-                    SavedColumn::Stack(items)
-                }
-                2 => {
-                    let tabs = (0..=rng.usize(3))
-                        .map(|_| {
-                            let id = next_id;
-                            next_id += 1;
-                            random_saved_window(rng, id, false)
-                        })
-                        .collect();
-                    SavedColumn::Tabs(tabs)
-                }
-                _ => {
-                    let id = next_id;
-                    next_id += 1;
-                    SavedColumn::Fullscreen(random_saved_window(rng, id, false))
-                }
-            };
-            columns.push(col);
-        }
-
-        let view = rng.bool().then(|| SavedView {
-            window_id: 1.max(next_id - 1),
-            x: rng.range_i32(-400, 800),
-        });
-        workspaces.push(SavedWorkspace {
-            workspace_id: ws_id,
-            display_id: Some(display_id),
-            active_virtual_index: Some(0),
-            strips: vec![SavedStrip {
-                virtual_index: 0,
-                columns,
-                view,
-            }],
-        });
-    }
-
-    PaneruState {
-        version: 2,
-        timestamp: 1_700_000_000 + u64::try_from(case).unwrap(),
-        active_display_id: Some(1),
-        displays,
-        workspaces,
-    }
-}
-
-#[test]
-fn prop_state_json_deserializer_totality_and_round_trip() {
-    use crate::ecs::state::PaneruState;
-
-    let mut rng = SplitMix64::new(0x5354_4154_E001 ^ prop_seed());
-    let fragments = [
-        "{",
-        "}",
-        "[",
-        "]",
-        ",",
-        ":",
-        "null",
-        "true",
-        "false",
-        "0",
-        "-1",
-        "2",
-        "99999999999999999999",
-        "1e309",
-        "\"version\"",
-        "\"timestamp\"",
-        "\"active_display_id\"",
-        "\"displays\"",
-        "\"workspaces\"",
-        "\"strips\"",
-        "\"columns\"",
-        "\"Single\"",
-        "\"Stack\"",
-        "\"Tabs\"",
-        "\"Fullscreen\"",
-        "\"view\"",
-        "\"maximized\"",
-        "\"width\"",
-        "\"display_uuid\"",
-        "\"日本語\"",
-        "\"\\u0000\"",
-    ];
-
-    let fuzz_cases = 400 * usize::try_from(prop_multiplier()).unwrap_or(1);
-    for _ in 0..fuzz_cases {
-        let count = 1 + rng.usize(16);
-        let mut payload = String::new();
-        for _ in 0..count {
-            payload.push_str(rng.pick(&fragments));
-        }
-        // Totality: arbitrary malformed or extreme JSON must never panic.
-        let _ = serde_json::from_str::<PaneruState>(&payload);
-    }
-
-    let roundtrip_cases = 100 * usize::try_from(prop_multiplier()).unwrap_or(1);
-    for case in 0..roundtrip_cases {
-        let state = random_paneru_state(&mut rng, case);
-        let encoded = serde_json::to_string(&state).expect("PaneruState serializes to JSON");
-        let decoded: PaneruState =
-            serde_json::from_str(&encoded).expect("PaneruState round-trips through JSON");
-        assert_eq!(
-            decoded, state,
-            "case {case}: PaneruState JSON round-trip diverged"
-        );
-    }
-}
 
 #[derive(Clone, Debug)]
 enum MultiDisplayAction {
@@ -3153,14 +2463,12 @@ fn check_multi_display_invariants(
     expected_displays: usize,
 ) -> Result<(), String> {
     let world = harness.world();
+    let seen_in_strips = check_world_strip_structure(world)?;
 
-    let mut display_entities: HashSet<Entity> = HashSet::new();
-    {
-        let mut dq = world.query_filtered::<Entity, With<Display>>();
-        for entity in dq.iter(world) {
-            display_entities.insert(entity);
-        }
-    }
+    let display_entities: HashSet<Entity> = world
+        .query_filtered::<Entity, With<Display>>()
+        .iter(world)
+        .collect();
     if display_entities.len() != expected_displays {
         return Err(format!(
             "display count {} != expected {expected_displays}",
@@ -3168,20 +2476,11 @@ fn check_multi_display_invariants(
         ));
     }
 
-    let mut live_windows: HashMap<Entity, (i32, IRect, bool)> = HashMap::new();
-    let mut focused_count = 0usize;
-    {
-        let mut wq = world.query::<(Entity, &Window, Has<FocusedMarker>, Has<Unmanaged>)>();
-        for (entity, win, focused, unmanaged) in wq.iter(world) {
-            live_windows.insert(entity, (win.id(), win.frame(), unmanaged));
-            if focused {
-                focused_count += 1;
-            }
-        }
-    }
-    if focused_count > 1 {
-        return Err(format!("multiple FocusedMarker entities ({focused_count})"));
-    }
+    let live_windows: HashMap<Entity, (i32, IRect, bool)> = world
+        .query::<(Entity, &Window, Has<Unmanaged>)>()
+        .iter(world)
+        .map(|(entity, win, unmanaged)| (entity, (win.id(), win.frame(), unmanaged)))
+        .collect();
 
     let actual_ids: HashSet<i32> = live_windows.values().map(|(id, ..)| *id).collect();
     let expected_ids: HashSet<i32> = expected_window_ids.iter().copied().collect();
@@ -3191,48 +2490,25 @@ fn check_multi_display_invariants(
         ));
     }
 
-    let mut seen_in_strips: HashSet<Entity> = HashSet::new();
+    for (strip, parent) in world
+        .query::<(&LayoutStrip, Option<&ChildOf>)>()
+        .iter(world)
     {
-        let mut sq = world.query::<(&LayoutStrip, Option<&ChildOf>)>();
-        for (strip, parent) in sq.iter(world) {
-            if let Some(child_of) = parent
-                && !display_entities.contains(&child_of.parent())
-            {
-                return Err(format!(
-                    "strip {} parent {:?} is not a live Display",
-                    strip.id(),
-                    child_of.parent()
-                ));
-            }
-            for (col_idx, col) in strip.columns().enumerate() {
-                let members: Vec<Entity> = col.window_iter().collect();
-                if members.is_empty() {
-                    return Err(format!("empty column {col_idx} in strip {}", strip.id()));
-                }
-                for entity in members {
-                    if !seen_in_strips.insert(entity) {
-                        return Err(format!(
-                            "window entity {entity:?} appears in multiple columns/strips"
-                        ));
-                    }
-                    let Some((win_id, frame, unmanaged)) = live_windows.get(&entity) else {
-                        return Err(format!("dead entity {entity:?} in strip {}", strip.id()));
-                    };
-                    if *unmanaged {
-                        return Err(format!(
-                            "Unmanaged window {win_id} still inside strip {}",
-                            strip.id()
-                        ));
-                    }
-                    if frame.width() <= 0 || frame.height() <= 0 {
-                        return Err(format!("window {win_id} has non-positive frame {frame:?}"));
-                    }
-                }
-            }
+        if let Some(child_of) = parent
+            && !display_entities.contains(&child_of.parent())
+        {
+            return Err(format!(
+                "strip {} parent {:?} is not a live Display",
+                strip.id(),
+                child_of.parent()
+            ));
         }
     }
 
-    for (entity, (win_id, _, unmanaged)) in &live_windows {
+    for (entity, (win_id, frame, unmanaged)) in &live_windows {
+        if seen_in_strips.contains(entity) && (frame.width() <= 0 || frame.height() <= 0) {
+            return Err(format!("window {win_id} has non-positive frame {frame:?}"));
+        }
         if !*unmanaged && !seen_in_strips.contains(entity) {
             return Err(format!(
                 "managed window {win_id} ({entity:?}) orphaned outside every LayoutStrip"
@@ -3743,90 +3019,6 @@ fn prop_config_numeric_sanitization_and_preset_order() {
             }
         }
     }
-}
-
-#[test]
-fn prop_focus_back_batch_supersession_and_stepping_invariants() {
-    use crate::events::Event as PaneruEvent;
-
-    // Regression + randomized check:
-    // 1) Same-batch [FocusBack, FocusId(focused)] must restore cursor to focused
-    //    and leave stepping empty so later clicks on the stepped-to window are recorded.
-    // 2) Cross-frame FocusBack -> FocusId(focused) must clear stepping so a later
-    //    genuine click on the intermediate window is not swallowed.
-    let mut harness = TestHarness::new().with_windows(3);
-    harness.advance(Duration::from_millis(500));
-
-    // Build history: w0 -> w1 -> w2 (focused = w2).
-    for id in [0, 1, 2] {
-        harness
-            .world()
-            .write_message::<PaneruEvent>(PaneruEvent::Command {
-                command: Command::Window(Operation::FocusId(id)),
-            });
-        harness.advance(Duration::from_millis(100));
-    }
-    let e1 = find_window_entity(1, harness.world());
-    let e2 = find_window_entity(2, harness.world());
-    assert_focused!(harness.world(), 2);
-
-    // Same-batch [FocusBack, FocusId(2)] must keep cursor on e2.
-    harness
-        .world()
-        .write_message::<PaneruEvent>(PaneruEvent::Command {
-            command: Command::Window(Operation::FocusBack),
-        });
-    harness
-        .world()
-        .write_message::<PaneruEvent>(PaneruEvent::Command {
-            command: Command::Window(Operation::FocusId(2)),
-        });
-    harness.app.update();
-    let current_visit = {
-        let mut history = harness
-            .world()
-            .resource_mut::<crate::ecs::focus::FocusHistory>();
-        let (entries, cursor) = history.visits_mut().entries();
-        entries.get(cursor).copied()
-    };
-    assert_eq!(
-        current_visit,
-        Some(e2),
-        "same-batch FocusId(focused) superseding FocusBack must keep cursor on e2"
-    );
-
-    // Cross-frame FocusBack (targets e1) superseded by FocusId(2) before e1
-    // confirms must clear stepping so a later genuine click on e1 is recorded.
-    harness
-        .world()
-        .write_message::<PaneruEvent>(PaneruEvent::Command {
-            command: Command::Window(Operation::FocusBack),
-        });
-    harness.app.update();
-    harness
-        .world()
-        .write_message::<PaneruEvent>(PaneruEvent::Command {
-            command: Command::Window(Operation::FocusId(2)),
-        });
-    harness.app.update();
-
-    harness.mock_state.focus_window(1);
-    harness
-        .world()
-        .write_message::<PaneruEvent>(PaneruEvent::WindowFocused { window_id: 1 });
-    harness.advance(Duration::from_millis(50));
-    let current_visit = {
-        let mut history = harness
-            .world()
-            .resource_mut::<crate::ecs::focus::FocusHistory>();
-        let (entries, cursor) = history.visits_mut().entries();
-        entries.get(cursor).copied()
-    };
-    assert_eq!(
-        current_visit,
-        Some(e1),
-        "genuine click on e1 after FocusId superseded FocusBack must not be swallowed"
-    );
 }
 
 #[expect(
@@ -4351,29 +3543,6 @@ impl crate::ecs::strip_cover::CoverScreen for PropMorphScreen {
     fn forget(&mut self, _window: Option<crate::platform::WinID>) {}
 }
 
-fn prop_morph_pixel() -> crate::ecs::slice_photos::Picture {
-    use objc2_core_graphics::{
-        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
-    };
-    let space = CGColorSpace::new_device_rgb();
-    // SAFETY: passing null asks Core Graphics to allocate a 1x1 RGBA bitmap buffer.
-    let context = unsafe {
-        CGBitmapContextCreate(
-            std::ptr::null_mut(),
-            1,
-            1,
-            8,
-            4,
-            space.as_deref(),
-            CGImageAlphaInfo::PremultipliedLast.0,
-        )
-    }
-    .expect("1x1 CGContext for cover photo test");
-    CGBitmapContextCreateImage(Some(&context))
-        .expect("1x1 CGImage for cover photo test")
-        .into()
-}
-
 fn prop_cover_morph_config() -> Config {
     (
         MainOptions {
@@ -4470,7 +3639,7 @@ fn prime_cover_photos(harness: &mut TestHarness, log: &MorphScreenLog) -> Result
                 generation,
                 result: Ok(Photo {
                     digest: Digest(token),
-                    image: prop_morph_pixel(),
+                    image: test_picture(),
                     edge_color: None,
                 }),
                 excluded: None,
@@ -4674,7 +3843,7 @@ fn run_cover_morph_actions(
                             log.borrow_mut().photo_meta.insert(next_token, ask);
                             Ok(Photo {
                                 digest: Digest(next_token),
-                                image: prop_morph_pixel(),
+                                image: test_picture(),
                                 edge_color: None,
                             })
                         }
@@ -4793,7 +3962,7 @@ fn run_cover_morph_actions(
                         generation: ask.generation,
                         result: Ok(Photo {
                             digest: Digest(next_token),
-                            image: prop_morph_pixel(),
+                            image: test_picture(),
                             edge_color: None,
                         }),
                         excluded: None,
@@ -4832,7 +4001,7 @@ fn run_cover_morph_actions(
                         generation: ask.generation,
                         result: Ok(Photo {
                             digest: Digest(next_token),
-                            image: prop_morph_pixel(),
+                            image: test_picture(),
                             edge_color: None,
                         }),
                         excluded: None,
@@ -5269,7 +4438,7 @@ fn run_refused_maximize_morph(
                         generation: ask.generation,
                         result: Ok(Photo {
                             digest: Digest(next_token),
-                            image: prop_morph_pixel(),
+                            image: test_picture(),
                             edge_color: None,
                         }),
                         excluded: None,

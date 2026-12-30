@@ -879,24 +879,18 @@ fn an_existing_app_that_answers_probes_but_stays_busy_backs_off() {
 #[test]
 fn an_existing_app_busy_at_startup_restores_into_saved_session_without_stealing_focus() {
     use crate::ecs::state::{
-        PaneruState, SavedColumn, SavedDisplay, SavedRect, SavedStrip, SavedWindow, SavedWorkspace,
+        PaneruState, SavedColumn, SavedDisplay, SavedRect, SavedStrip, SavedWorkspace,
     };
     use crate::platform::ProcessSerialNumber;
 
-    let saved = |window_id: WinID, pid: Pid, bundle_id: &str| SavedWindow {
-        window_id,
-        pid,
-        psn: ProcessSerialNumber {
+    let saved = |window_id: WinID, pid: Pid, bundle_id: &str| {
+        let mut window =
+            test_saved_window_for(window_id, pid, bundle_id, &format!("Window {window_id}"));
+        window.psn = ProcessSerialNumber {
             high: 0,
             low: pid.cast_unsigned(),
-        },
-        bundle_id: bundle_id.to_string(),
-        title: format!("Window {window_id}"),
-        identifier: "main".to_string(),
-        role: "AXWindow".to_string(),
-        subrole: "AXStandardWindow".to_string(),
-        maximized: None,
-        width: None,
+        };
+        window
     };
     let state_file = PaneruState {
         version: 1,

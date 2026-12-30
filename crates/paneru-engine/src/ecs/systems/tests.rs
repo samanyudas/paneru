@@ -553,4 +553,28 @@ mod pump_timeout_tests {
             "ExistingMarker must be removed even when new_application fails"
         );
     }
+
+    #[test]
+    fn slow_frame_reporter_clears_start_and_respects_threshold() {
+        use std::time::{Duration, Instant};
+
+        use bevy::app::{App, Update};
+
+        use crate::ecs::systems::{FrameWorkStart, SLOW_FRAME_THRESHOLD, report_slow_frame};
+
+        let mut app = App::new();
+        app.init_resource::<FrameWorkStart>();
+        app.add_systems(Update, report_slow_frame);
+
+        app.world_mut().resource_mut::<FrameWorkStart>().0 = Some(Instant::now());
+        app.update();
+        assert!(app.world().resource::<FrameWorkStart>().0.is_none());
+
+        let slow_start = Instant::now()
+            .checked_sub(SLOW_FRAME_THRESHOLD + Duration::from_millis(25))
+            .expect("subtract threshold");
+        app.world_mut().resource_mut::<FrameWorkStart>().0 = Some(slow_start);
+        app.update();
+        assert!(app.world().resource::<FrameWorkStart>().0.is_none());
+    }
 }

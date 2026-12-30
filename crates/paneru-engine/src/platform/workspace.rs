@@ -348,7 +348,7 @@ impl Drop for WorkspaceObserver {
 mod delayed_readiness_tests {
     use super::*;
     use crate::ecs::BProcess;
-    use crate::manager::{Application, WindowManager};
+    use crate::manager::Application;
     use crate::tests::{TEST_WORKSPACE_ID, TestHarness};
     use std::time::Duration;
 
@@ -362,11 +362,6 @@ mod delayed_readiness_tests {
         let psn = crate::manager::ProcessApi::psn(&process);
         // Initial readiness polling has expired, leaving its KVO observer alive.
         harness.world().spawn(BProcess(Box::new(process)));
-        let mut wm = harness.mock_state.create_window_manager();
-        let state = harness.mock_state.clone();
-        wm.expect_new_application()
-            .returning(move |process| Ok(state.create_application(process.pid())));
-        harness.world().insert_resource(WindowManager(Box::new(wm)));
         harness.mock_state.spawn_window(
             pid,
             TEST_WORKSPACE_ID,
@@ -432,11 +427,6 @@ mod delayed_readiness_tests {
             );
             world.flush();
         }
-        let mut wm = harness.mock_state.create_window_manager();
-        let state = harness.mock_state.clone();
-        wm.expect_new_application()
-            .returning(move |process| Ok(state.create_application(process.pid())));
-        harness.world().insert_resource(WindowManager(Box::new(wm)));
         harness.mock_state.spawn_window(
             pid,
             TEST_WORKSPACE_ID,
@@ -526,11 +516,6 @@ mod delayed_readiness_tests {
         harness
             .mock_state
             .spawn_app(pid, "com.example.Late", "Late");
-        let mut wm = harness.mock_state.create_window_manager();
-        let state = harness.mock_state.clone();
-        wm.expect_new_application()
-            .returning(move |process| Ok(state.create_application(process.pid())));
-        harness.world().insert_resource(WindowManager(Box::new(wm)));
 
         // First readiness check simulates NSRunningApplication still missing the pid;
         // the next poll resolves it and reports the process ready.
@@ -585,11 +570,6 @@ mod delayed_readiness_tests {
         harness
             .mock_state
             .spawn_app(pid, "com.example.LateAccessory", "LateAccessory");
-        let mut wm = harness.mock_state.create_window_manager();
-        let state = harness.mock_state.clone();
-        wm.expect_new_application()
-            .returning(move |process| Ok(state.create_application(process.pid())));
-        harness.world().insert_resource(WindowManager(Box::new(wm)));
 
         // Simulate an unobservable (LSUIElement/Accessory) app whose NSRunningApplication
         // is initially missing at launch, so `bundle_id()` returns `None` until the first

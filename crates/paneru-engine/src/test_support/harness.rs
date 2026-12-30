@@ -310,6 +310,16 @@ impl TestHarness {
         self.advance(COMMAND_WINDOW);
     }
 
+    /// Runs a single window [`Operation`] command and lets it settle.
+    pub fn run_cmd(&mut self, operation: crate::commands::Operation) {
+        self.run(vec![window_command(operation)]);
+    }
+
+    /// Returns the ECS entity for window `id`, panicking if absent.
+    pub fn window_entity(&mut self, id: WinID) -> Entity {
+        find_window_entity(id, self.world())
+    }
+
     pub fn run(&mut self, commands: Vec<Event>) {
         if let Some(step) = self
             .verifiers
@@ -409,12 +419,175 @@ pub fn window_x(world: &mut World, id: WinID) -> i32 {
     window_frame(world, id).min.x
 }
 
-pub fn find_window_entity(window_id: WinID, world: &mut World) -> Entity {
+pub fn try_find_window_entity(window_id: WinID, world: &mut World) -> Option<Entity> {
     let mut query = world.query::<(&Window, Entity)>();
     query
         .iter(world)
-        .find(|(w, _)| w.id() == window_id)
-        .map_or_else(|| panic!("window {window_id} not found"), |(_, e)| e)
+        .find_map(|(w, e)| (w.id() == window_id).then_some(e))
+}
+
+pub fn find_window_entity(window_id: WinID, world: &mut World) -> Entity {
+    try_find_window_entity(window_id, world)
+        .unwrap_or_else(|| panic!("window {window_id} not found"))
+}
+
+pub fn focused_window_id(world: &mut World) -> Option<WinID> {
+    world
+        .query_filtered::<&Window, With<crate::ecs::FocusedMarker>>()
+        .iter(world)
+        .next()
+        .map(|w| w.id())
+}
+
+/// A 1x1 RGBA test image standing in for a captured window photo.
+pub fn test_picture() -> crate::ecs::slice_photos::Picture {
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
+    };
+    let space = CGColorSpace::new_device_rgb();
+    // SAFETY: a null buffer asks Core Graphics to allocate its own.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            1,
+            1,
+            8,
+            4,
+            space.as_deref(),
+            CGImageAlphaInfo::PremultipliedLast.0,
+        )
+    }
+    .expect("1x1 bitmap context");
+    CGBitmapContextCreateImage(Some(&context))
+        .expect("1x1 test CGImage")
+        .into()
+}
+
+/// A 1x1 test [`Photo`](crate::ecs::slice_photos::Photo) with the given digest.
+pub fn test_photo(digest: u64) -> crate::ecs::slice_photos::Photo {
+    crate::ecs::slice_photos::Photo {
+        digest: crate::ecs::slice_photos::Digest(digest),
+        image: test_picture(),
+        edge_color: None,
+    }
+}
+
+/// Verifies core world/strip structural invariants shared across property tests:
+/// at most one `FocusedMarker`, no empty columns, no dead or `Unmanaged`
+/// entities inside strips, and no entity appearing in more than one column/strip.
+///
+/// Returns the set of entities present in strips for caller-specific checks.
+pub fn check_world_strip_structure(
+    world: &mut World,
+) -> Result<std::collections::HashSet<Entity>, String> {
+    use std::collections::{HashMap, HashSet};
+
+    let live_windows: HashMap<Entity, (WinID, bool)> = world
+        .query::<(
+            Entity,
+            &Window,
+            bevy::ecs::query::Has<crate::ecs::Unmanaged>,
+        )>()
+        .iter(world)
+        .map(|(entity, window, unmanaged)| (entity, (window.id(), unmanaged)))
+        .collect();
+    let focused_count = world
+        .query_filtered::<Entity, With<crate::ecs::FocusedMarker>>()
+        .iter(world)
+        .count();
+    if focused_count > 1 {
+        return Err(format!("multiple FocusedMarker entities ({focused_count})"));
+    }
+
+    let mut seen_across_strips = HashSet::new();
+    for strip in world
+        .query::<&crate::ecs::layout::LayoutStrip>()
+        .iter(world)
+    {
+        let mut seen_in_strip = HashSet::new();
+        for (col_idx, col) in strip.columns().enumerate() {
+            let mut empty = true;
+            for entity in col.window_iter() {
+                empty = false;
+                if !seen_in_strip.insert(entity) {
+                    return Err(format!(
+                        "duplicate entity {entity:?} in strip {}",
+                        strip.id()
+                    ));
+                }
+                if !seen_across_strips.insert(entity) {
+                    return Err(format!("entity {entity:?} present in multiple strips"));
+                }
+                let Some((win_id, unmanaged)) = live_windows.get(&entity) else {
+                    return Err(format!(
+                        "dead entity {entity:?} left in strip {}",
+                        strip.id()
+                    ));
+                };
+                if *unmanaged {
+                    return Err(format!(
+                        "Unmanaged window {win_id} ({entity:?}) still inside strip {}",
+                        strip.id()
+                    ));
+                }
+            }
+            if empty {
+                return Err(format!("empty column {col_idx} in strip {}", strip.id()));
+            }
+        }
+    }
+    Ok(seen_across_strips)
+}
+
+/// Builds a default `SavedWindow` fixture belonging to `TEST_PROCESS_ID`.
+pub fn test_saved_window(window_id: WinID) -> crate::ecs::state::SavedWindow {
+    crate::ecs::state::SavedWindow {
+        window_id,
+        pid: TEST_PROCESS_ID,
+        psn: crate::platform::ProcessSerialNumber { high: 1, low: 2 },
+        bundle_id: "test".to_string(),
+        title: String::new(),
+        identifier: String::new(),
+        role: "AXWindow".to_string(),
+        subrole: "AXStandardWindow".to_string(),
+        maximized: None,
+        width: None,
+    }
+}
+
+/// Builds a `SavedWindow` fixture with explicit app identity and title.
+pub fn test_saved_window_for(
+    window_id: WinID,
+    pid: Pid,
+    bundle_id: &str,
+    title: &str,
+) -> crate::ecs::state::SavedWindow {
+    crate::ecs::state::SavedWindow {
+        window_id,
+        pid,
+        psn: crate::platform::ProcessSerialNumber { high: 0, low: 1 },
+        bundle_id: bundle_id.to_string(),
+        title: title.to_string(),
+        identifier: "main".to_string(),
+        role: "AXWindow".to_string(),
+        subrole: "AXStandardWindow".to_string(),
+        maximized: None,
+        width: None,
+    }
+}
+
+/// Builds a v2 `PaneruState` fixture with the given displays and workspaces.
+pub fn test_saved_state(
+    displays: Vec<crate::ecs::state::SavedDisplay>,
+    workspaces: Vec<crate::ecs::state::SavedWorkspace>,
+) -> PaneruState {
+    PaneruState {
+        version: 2,
+        timestamp: 123_456_789,
+        active_display_id: Some(TEST_DISPLAY_ID),
+        displays,
+        workspaces,
+    }
 }
 
 /// Runs the exit cleanup directly. Sending `AppExit` through the full

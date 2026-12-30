@@ -6,10 +6,7 @@ use std::time::Duration;
 
 use bevy::math::{IRect, IVec2};
 use bevy::prelude::*;
-use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGDirectDisplayID,
-    CGImageAlphaInfo,
-};
+use objc2_core_graphics::CGDirectDisplayID;
 
 use super::*;
 use crate::commands::{Command, Direction, Operation};
@@ -201,26 +198,6 @@ impl CoverScreen for RecordingScreen {
     }
 }
 
-fn pixel() -> crate::ecs::slice_photos::Picture {
-    let space = CGColorSpace::new_device_rgb();
-    // SAFETY: a null buffer asks Core Graphics to allocate its own.
-    let context = unsafe {
-        CGBitmapContextCreate(
-            std::ptr::null_mut(),
-            1,
-            1,
-            8,
-            4,
-            space.as_deref(),
-            CGImageAlphaInfo::PremultipliedLast.0,
-        )
-    }
-    .expect("a bitmap context");
-    CGBitmapContextCreateImage(Some(&context))
-        .expect("an image")
-        .into()
-}
-
 fn config(on: bool, animation_speed: Option<f64>) -> Config {
     (
         MainOptions {
@@ -294,7 +271,7 @@ fn take_pictures(harness: &mut TestHarness, log: &ScreenLog) {
                     generation: *generation,
                     result: Ok(Photo {
                         digest: Digest(u64::from(*generation)),
-                        image: pixel(),
+                        image: test_picture(),
                         edge_color: None,
                     }),
                     excluded: None,
@@ -1391,7 +1368,7 @@ fn a_swipe_that_catches_past_a_column_does_not_step() {
         "the travel is the fingers' own: {}",
         scroll.position - scroll.origin
     );
-    let headed = entity_of(harness.world(), 1);
+    let headed = harness.window_entity(1);
     assert_eq!(scroll.detent, Some(headed), "no step back, and no pulse");
     let x = strip_x(harness.world(), strip);
     assert!((x - 60).abs() <= 1, "the strip shows where it was, got {x}");
@@ -1648,7 +1625,7 @@ fn a_swipe_that_catches_a_slide_resists_and_steps_from_its_first_frame() {
         Some(f64::from(x)),
         "the pictures show it there"
     );
-    let last = entity_of(harness.world(), 3);
+    let last = harness.window_entity(3);
     assert_eq!(
         scrolling_of(harness.world(), strip).detent,
         Some(last),
@@ -1921,7 +1898,7 @@ fn a_chained_swipe_keeps_the_windows_its_cover_hid() {
     let (_, slide) = sliding_strip(harness.world());
     assert_eq!(slide.heading(), None, "the real windows land");
     let hid = slide.hid().to_vec();
-    let window = entity_of(harness.world(), 0);
+    let window = harness.window_entity(0);
     assert!(hid.contains(&window), "the slide's cover hid window 0");
 
     send(&mut harness, Event::TouchpadDown);
@@ -3052,15 +3029,6 @@ fn the_cover_waits_for_a_neighbor_pushed_off_it() {
     );
 }
 
-fn entity_of(world: &mut World, id: WinID) -> Entity {
-    let mut query = world.query::<(Entity, &Window)>();
-    query
-        .iter(world)
-        .find(|(_, window)| window.id() == id)
-        .map(|(entity, _)| entity)
-        .expect("window not found")
-}
-
 /// A resize to a width the window refused before moves the real windows as
 /// before: the layout clamps the width a pass later, which would turn the
 /// pictures twice.
@@ -3069,7 +3037,7 @@ fn a_resize_past_a_refused_width_is_not_covered() {
     use crate::types::commands::ResizeDirection;
     let (mut harness, log) = harness(resize_config());
     take_pictures(&mut harness, &log);
-    let entity = entity_of(harness.world(), 0);
+    let entity = harness.window_entity(0);
     harness
         .world()
         .entity_mut(entity)
@@ -3136,7 +3104,7 @@ fn answer(harness: &mut TestHarness, id: WinID, generation: u32) {
             generation,
             result: Ok(Photo {
                 digest: Digest(u64::from(generation)),
-                image: pixel(),
+                image: test_picture(),
                 edge_color: Some([0.2, 0.4, 0.6, 1.0]),
             }),
             excluded: None,
@@ -3271,12 +3239,7 @@ fn a_superseded_fresh_picture_never_overwrites_a_newer_cached_one() {
     );
     // Let the morph finish and rest, then start another resize: the cache
     // must still hold `second_size`, not `first[0].1`.
-    for _ in 0..40 {
-        if !morphed(harness.world()) {
-            break;
-        }
-        harness.advance(ONE_FRAME);
-    }
+    until_unmorphed(&mut harness);
     assert!(!morphed(harness.world()));
     harness.advance(ONE_FRAME);
     let morphs_before = log.borrow().morphs.len();
@@ -3358,12 +3321,7 @@ fn a_same_frame_turn_back_keeps_the_cached_picture() {
     );
     // Let the morph finish and rest at 50%; the next resize must still be
     // covered (meaning the 50% cached photo was not overwritten by 75%).
-    for _ in 0..40 {
-        if !morphed(harness.world()) {
-            break;
-        }
-        harness.advance(ONE_FRAME);
-    }
+    until_unmorphed(&mut harness);
     assert!(!morphed(harness.world()));
     harness.advance(ONE_FRAME);
     let morphs_before = log.borrow().morphs.len();
@@ -3392,12 +3350,7 @@ fn a_late_reply_after_an_uncovered_shrink_keeps_the_cached_picture() {
     let asks = window_asks_since(&log, since);
     assert_eq!(asks.len(), 1);
     let gen_75 = asks[0].2;
-    for _ in 0..40 {
-        if !morphed(harness.world()) {
-            break;
-        }
-        harness.advance(ONE_FRAME);
-    }
+    until_unmorphed(&mut harness);
     assert!(!morphed(harness.world()), "cover lifted with 75% pending");
     // Shrink back to 50% immediately (uncovered, because no 75% picture is
     // cached yet), then deliver the late 75% reply while window 0 targets 50%.
@@ -3460,12 +3413,7 @@ fn a_fresh_picture_waits_until_the_presented_frame_fits() {
         "replacement defers while presented frame is wider than 75%"
     );
     // Advance until the morph finishes; replacement fires once width fits.
-    for _ in 0..40 {
-        if !morphed(harness.world()) {
-            break;
-        }
-        harness.advance(ONE_FRAME);
-    }
+    until_unmorphed(&mut harness);
     assert_eq!(
         log.borrow().replaced,
         vec![(0, size_75)],
@@ -3867,10 +3815,9 @@ fn shown_frames_of(harness: &mut TestHarness, ids: &[WinID]) -> Vec<Vec<IRect>> 
     panic!("the morph ends");
 }
 
-/// Maximize, restore and maximize again before the cover comes down: the
-/// cover waits for the window the second time too, and opens onto it.
-#[test]
-fn a_maximize_under_a_restores_cover_opens_onto_the_window() {
+/// Two side-by-side windows under `padded_resize_config`, with window 1 focused
+/// and fresh cached pictures already taken.
+fn side_by_side_padded_harness() -> (TestHarness, ScreenLog) {
     let (mut harness, log) = harness(padded_resize_config());
     send(
         &mut harness,
@@ -3882,6 +3829,14 @@ fn a_maximize_under_a_restores_cover_opens_onto_the_window() {
         harness.advance(ONE_FRAME);
     }
     take_pictures(&mut harness, &log);
+    (harness, log)
+}
+
+/// Maximize, restore and maximize again before the cover comes down: the
+/// cover waits for the window the second time too, and opens onto it.
+#[test]
+fn a_maximize_under_a_restores_cover_opens_onto_the_window() {
+    let (mut harness, log) = side_by_side_padded_harness();
 
     // The window server shows the window late, so the first maximize still
     // waits as the restore turns it.
@@ -3904,18 +3859,7 @@ fn a_maximize_under_a_restores_cover_opens_onto_the_window() {
 /// windows move in one step without `FrameHold` writing an intermediate frame.
 #[test]
 fn a_maximize_and_restore_morph_under_the_cover() {
-    let (mut harness, log) = harness(padded_resize_config());
-    // Put window 0 at 50% so window 1 sits beside it, then focus window 1.
-    send(
-        &mut harness,
-        resize(crate::types::commands::ResizeDirection::Shrink),
-    );
-    frames_of(&mut harness, &[0, 1]);
-    send(&mut harness, focus(Direction::East));
-    for _ in 0..40 {
-        harness.advance(ONE_FRAME);
-    }
-    take_pictures(&mut harness, &log);
+    let (mut harness, log) = side_by_side_padded_harness();
     let rest_0 = shown_window_frame(harness.world(), 0);
     let rest_1 = shown_window_frame(harness.world(), 1);
 
@@ -4007,17 +3951,7 @@ fn maximized_with_its_picture(harness: &mut TestHarness, log: &ScreenLog) -> IRe
 /// onto its old picture and a fill, rather than waiting on the app.
 #[test]
 fn a_maximize_of_a_slow_window_starts_at_the_wait_limit() {
-    let (mut harness, log) = harness(padded_resize_config());
-    send(
-        &mut harness,
-        resize(crate::types::commands::ResizeDirection::Shrink),
-    );
-    frames_of(&mut harness, &[0, 1]);
-    send(&mut harness, focus(Direction::East));
-    for _ in 0..40 {
-        harness.advance(ONE_FRAME);
-    }
-    take_pictures(&mut harness, &log);
+    let (mut harness, log) = side_by_side_padded_harness();
     // The window server shows window 1's new frame late, as a slow app's.
     harness.mock_state.show_late(1);
 
@@ -4042,17 +3976,7 @@ fn a_maximize_of_a_slow_window_starts_at_the_wait_limit() {
 /// back to the old one, as if the window had been maximized on screen.
 #[test]
 fn a_restore_while_a_maximize_waits_never_shows_the_maximized_frame() {
-    let (mut harness, log) = harness(padded_resize_config());
-    send(
-        &mut harness,
-        resize(crate::types::commands::ResizeDirection::Shrink),
-    );
-    frames_of(&mut harness, &[0, 1]);
-    send(&mut harness, focus(Direction::East));
-    for _ in 0..40 {
-        harness.advance(ONE_FRAME);
-    }
-    take_pictures(&mut harness, &log);
+    let (mut harness, log) = side_by_side_padded_harness();
     let rest = shown_window_frame(harness.world(), 1);
     // The window server shows window 1's new frame late, so the pictures
     // wait for it.
@@ -4508,7 +4432,7 @@ fn a_refusal_keeps_no_picture_that_arrives_after_it() {
             generation: background,
             result: Ok(Photo {
                 digest: Digest(u64::from(background)),
-                image: pixel(),
+                image: test_picture(),
                 edge_color: None,
             }),
             excluded: None,
@@ -5015,7 +4939,7 @@ fn failed_and_timed_out_captures_back_off_to_let_desktop_capture() {
             }
             let ok = Ok(Photo {
                 digest: Digest(u64::from(generation)),
-                image: pixel(),
+                image: test_picture(),
                 edge_color: None,
             });
             send_cover_reply(&mut harness, subject, generation, ok);
@@ -5179,7 +5103,7 @@ fn closing_a_blank_only_window_forgets_its_cover_state() {
                         generation: *generation,
                         result: Ok(Photo {
                             digest: Digest(u64::from(*generation)),
-                            image: pixel(),
+                            image: test_picture(),
                             edge_color: None,
                         }),
                         excluded: None,
@@ -5245,7 +5169,7 @@ fn desktop_display_size_change_invalidates_cached_desktop_photo() {
                     generation: *generation,
                     result: Ok(Photo {
                         digest: Digest(u64::from(*generation)),
-                        image: pixel(),
+                        image: test_picture(),
                         edge_color: None,
                     }),
                     excluded: None,
@@ -5289,7 +5213,7 @@ fn desktop_reply_records_actual_excluded_windows() {
                         generation: *generation,
                         result: Ok(Photo {
                             digest: Digest(u64::from(*generation)),
-                            image: pixel(),
+                            image: test_picture(),
                             edge_color: None,
                         }),
                         excluded,
@@ -5515,7 +5439,7 @@ fn window_gone_on_live_window_backs_off_to_let_desktop_capture() {
                     generation,
                     result: Ok(Photo {
                         digest: Digest(u64::from(generation)),
-                        image: pixel(),
+                        image: test_picture(),
                         edge_color: None,
                     }),
                     excluded: None,
@@ -5781,6 +5705,44 @@ fn a_refused_cover_photo_does_not_reopen_when_preflight_flaps_false_then_true() 
     );
 }
 
+fn cover_photos_allows(harness: &mut TestHarness) -> bool {
+    harness
+        .world()
+        .resource::<crate::ecs::strip_cover::CoverPhotos>()
+        .allows()
+}
+
+fn send_cover_refusal(harness: &mut TestHarness, subject: CoverSubject, generation: u32) {
+    send(
+        harness,
+        Event::CoverPhoto {
+            subject,
+            generation,
+            result: Err(crate::ecs::slice_photos::PhotoError::Refused),
+            excluded: None,
+        },
+    );
+    harness.app.update();
+}
+
+fn assert_reload_reopens_and_ignores_stale_refusal(
+    harness: &mut TestHarness,
+    subject: CoverSubject,
+    stale_generation: u32,
+) {
+    harness.world().resource_mut::<Config>().set_changed();
+    harness.advance(Duration::from_millis(200));
+    assert!(
+        cover_photos_allows(harness),
+        "config reload reopens cover captures"
+    );
+    send_cover_refusal(harness, subject, stale_generation);
+    assert!(
+        cover_photos_allows(harness),
+        "pre-reload stale refusal must not poison freshly reloaded cover epoch"
+    );
+}
+
 #[test]
 fn a_delayed_refused_cover_photo_past_ask_timeout_still_latches_refusal() {
     let (mut harness, log) = harness(config(true, Some(14.0)));
@@ -5802,21 +5764,10 @@ fn a_delayed_refused_cover_photo_past_ask_timeout_still_latches_refusal() {
     // Now the timed-out first ask finally answers with `PhotoError::Refused`.
     // Because `first_gen` belongs to the current Allowed epoch, it must latch
     // `Refused` instead of being dropped as stale.
-    send(
-        &mut harness,
-        Event::CoverPhoto {
-            subject: CoverSubject::Window(window),
-            generation: first_gen,
-            result: Err(crate::ecs::slice_photos::PhotoError::Refused),
-            excluded: None,
-        },
-    );
-    harness.app.update();
+    let subject = CoverSubject::Window(window);
+    send_cover_refusal(&mut harness, subject, first_gen);
     assert!(
-        !harness
-            .world()
-            .resource::<crate::ecs::strip_cover::CoverPhotos>()
-            .allows(),
+        !cover_photos_allows(&mut harness),
         "delayed refusal after ASK_TIMEOUT must latch Access::Refused"
     );
     harness.advance(Duration::from_secs(6));
@@ -5826,34 +5777,7 @@ fn a_delayed_refused_cover_photo_past_ask_timeout_still_latches_refusal() {
         "no new cover captures may start after delayed refusal"
     );
 
-    // Reloading config starts a fresh Allowed epoch; a stale pre-reload
-    // `Refused` for `first_gen` must not re-latch refusal.
-    harness.world().resource_mut::<Config>().set_changed();
-    harness.advance(Duration::from_millis(200));
-    assert!(
-        harness
-            .world()
-            .resource::<crate::ecs::strip_cover::CoverPhotos>()
-            .allows(),
-        "config reload reopens cover captures"
-    );
-    send(
-        &mut harness,
-        Event::CoverPhoto {
-            subject: CoverSubject::Window(window),
-            generation: first_gen,
-            result: Err(crate::ecs::slice_photos::PhotoError::Refused),
-            excluded: None,
-        },
-    );
-    harness.app.update();
-    assert!(
-        harness
-            .world()
-            .resource::<crate::ecs::strip_cover::CoverPhotos>()
-            .allows(),
-        "pre-reload stale refusal must not kill the freshly reloaded epoch"
-    );
+    assert_reload_reopens_and_ignores_stale_refusal(&mut harness, subject, first_gen);
 }
 
 #[test]
@@ -5866,34 +5790,19 @@ fn a_refused_cover_photo_still_latches_when_false_preflight_turns_access_off_fir
     log.borrow_mut().denied = true;
     harness.advance(Duration::from_millis(2200));
     assert!(
-        !harness
-            .world()
-            .resource::<crate::ecs::strip_cover::CoverPhotos>()
-            .allows(),
+        !cover_photos_allows(&mut harness),
         "false preflight flipped cover access to Off"
     );
     let asks_before = log.borrow().asked.len();
 
     // Refusal from the current-config ask arrives while access is Off: must latch Refused.
-    send(
-        &mut harness,
-        Event::CoverPhoto {
-            subject,
-            generation,
-            result: Err(crate::ecs::slice_photos::PhotoError::Refused),
-            excluded: None,
-        },
-    );
-    harness.app.update();
+    send_cover_refusal(&mut harness, subject, generation);
 
     // Preflight flips back to true without any config change: cover captures stay latched off.
     log.borrow_mut().denied = false;
     harness.advance(Duration::from_secs(6));
     assert!(
-        !harness
-            .world()
-            .resource::<crate::ecs::strip_cover::CoverPhotos>()
-            .allows(),
+        !cover_photos_allows(&mut harness),
         "false preflight before refusal must not allow next true preflight to reopen covers"
     );
     assert_eq!(
@@ -5902,33 +5811,7 @@ fn a_refused_cover_photo_still_latches_when_false_preflight_turns_access_off_fir
         "no new cover asks may start until config reloads"
     );
 
-    // Config reload opens a fresh epoch and ignores stale refusals from before the reload.
-    harness.world().resource_mut::<Config>().set_changed();
-    harness.advance(Duration::from_millis(200));
-    assert!(
-        harness
-            .world()
-            .resource::<crate::ecs::strip_cover::CoverPhotos>()
-            .allows(),
-        "config reload reopens covers"
-    );
-    send(
-        &mut harness,
-        Event::CoverPhoto {
-            subject,
-            generation,
-            result: Err(crate::ecs::slice_photos::PhotoError::Refused),
-            excluded: None,
-        },
-    );
-    harness.app.update();
-    assert!(
-        harness
-            .world()
-            .resource::<crate::ecs::strip_cover::CoverPhotos>()
-            .allows(),
-        "pre-reload stale refusal must not poison freshly reloaded cover epoch"
-    );
+    assert_reload_reopens_and_ignores_stale_refusal(&mut harness, subject, generation);
 }
 
 #[test]
@@ -5942,20 +5825,9 @@ fn cover_reload_while_allowed_retires_prior_refusal_and_keeps_post_reload_morph_
 
         h.world().resource_mut::<Config>().set_changed();
         h.app.update();
-        send(
-            &mut h,
-            Event::CoverPhoto {
-                subject: pre_subject,
-                generation: pre_gen,
-                result: Err(crate::ecs::slice_photos::PhotoError::Refused),
-                excluded: None,
-            },
-        );
-        h.app.update();
+        send_cover_refusal(&mut h, pre_subject, pre_gen);
         assert!(
-            h.world()
-                .resource::<crate::ecs::strip_cover::CoverPhotos>()
-                .allows(),
+            cover_photos_allows(&mut h),
             "pre-reload refusal must not poison an Allowed->Allowed reloaded cover session"
         );
     }
@@ -5977,30 +5849,17 @@ fn cover_reload_while_allowed_retires_prior_refusal_and_keeps_post_reload_morph_
 
     h.advance(Duration::from_millis(200));
     assert!(
-        !h.world()
-            .resource::<crate::ecs::strip_cover::CoverPhotos>()
-            .allows(),
+        !cover_photos_allows(&mut h),
         "transient false preflight flipped cover access to Off"
     );
 
-    send(
-        &mut h,
-        Event::CoverPhoto {
-            subject: CoverSubject::Window(morph_win),
-            generation: morph_gen,
-            result: Err(crate::ecs::slice_photos::PhotoError::Refused),
-            excluded: None,
-        },
-    );
-    h.app.update();
+    send_cover_refusal(&mut h, CoverSubject::Window(morph_win), morph_gen);
 
     let asks_after_refusal = log.borrow().asked.len();
     log.borrow_mut().denied = false;
     h.advance(Duration::from_millis(2500));
     assert!(
-        !h.world()
-            .resource::<crate::ecs::strip_cover::CoverPhotos>()
-            .allows(),
+        !cover_photos_allows(&mut h),
         "post-reload morph refusal must stay latched after preflight recovers"
     );
     assert_eq!(
@@ -6017,14 +5876,8 @@ fn cover_reload_while_allowed_retires_prior_refusal_and_keeps_post_reload_morph_
 #[test]
 fn prop_capture_access_cover_refusal_latching_across_timeouts_retitles_and_reloads() {
     let multiplier = prop_multiplier();
-    let mut rng: u64 = 0x4341_5054_0001 ^ prop_seed();
-    let mut next_u64 = || {
-        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    };
+    let mut rng = SplitMix64::new(0x4341_5054_0001 ^ prop_seed());
+    let mut next_u64 = || rng.next_u64();
 
     for seed in 0..(12 * multiplier) {
         let (mut harness, log) = harness(config(true, Some(14.0)));

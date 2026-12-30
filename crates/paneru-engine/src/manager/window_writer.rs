@@ -2977,14 +2977,8 @@ mod writer_tests {
     #[test]
     fn prop_frame_writes_unanswered_retry_and_convergence() {
         let multiplier = prop_multiplier();
-        let mut rng: u64 = 0x5752_4954_E001 ^ prop_seed();
-        let mut next_u64 = || {
-            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = rng;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
-        };
+        let mut rng = crate::test_support::SplitMix64::new(0x5752_4954_E001 ^ prop_seed());
+        let mut next_u64 = || rng.next_u64();
 
         for seed in 0..(20 * multiplier) {
             let initial = IRect::new(0, 40, 400, 640);

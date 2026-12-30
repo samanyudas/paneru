@@ -10,9 +10,6 @@ use bevy::ecs::system::RunSystemOnce as _;
 use bevy::math::{IRect, IVec2};
 use bevy::prelude::{IntoScheduleConfigs as _, PostUpdate, ResMut, Resource, World};
 use bevy::time::{Time, TimeUpdateStrategy, Virtual};
-use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
-};
 
 use super::*;
 use crate::commands::{Direction, Operation, Side};
@@ -268,33 +265,8 @@ fn close_four(harness: &mut TestHarness) {
     assert_ne!(after[0], before[0], "window 3's slice grew");
 }
 
-/// A one-pixel image, standing in for a photo's pixels.
-fn pixel() -> crate::ecs::slice_photos::Picture {
-    let space = CGColorSpace::new_device_rgb();
-    // SAFETY: a null buffer asks Core Graphics to allocate its own.
-    let context = unsafe {
-        CGBitmapContextCreate(
-            std::ptr::null_mut(),
-            1,
-            1,
-            8,
-            4,
-            space.as_deref(),
-            CGImageAlphaInfo::PremultipliedLast.0,
-        )
-    }
-    .expect("a bitmap context");
-    CGBitmapContextCreateImage(Some(&context))
-        .expect("an image")
-        .into()
-}
-
 fn photo(digest: u64) -> Photo {
-    Photo {
-        digest: Digest(digest),
-        image: pixel(),
-        edge_color: None,
-    }
+    test_photo(digest)
 }
 
 /// Delivers the answer to the ask `generation` for `window`, as the
@@ -3390,7 +3362,6 @@ fn frames_stay_active_until_a_revealed_photo_hands_over() {
 /// hands over where the window is.
 #[test]
 fn a_press_while_a_revealed_photo_waits_never_shows_its_window_beside_it() {
-    const WRITE: Duration = Duration::from_millis(10);
     let (mut harness, log) = painted_late_beside();
     let rested = reveal_late(&mut harness, &log, |_| {});
 
@@ -3409,21 +3380,21 @@ fn a_press_while_a_revealed_photo_waits_never_shows_its_window_beside_it() {
         seen[0].photo.is_some(),
         "the photo of window 3 shows while its app is held"
     );
-    harness.mock_state.set_write_delay(TEST_PROCESS_ID, WRITE);
-    harness.mock_state.release_writes(TEST_PROCESS_ID);
-    for _ in 0..50 {
-        // Real time keeps pace with engine time, so the app answers before
-        // the landing times out.
-        std::thread::sleep(Duration::from_millis(20));
+    // Deterministically step one landed write per frame (between frames) so a
+    // late move can land while a later one still waits without wall-clock sleep.
+    for step in 0..50 {
+        if step % 2 == 0 {
+            harness.mock_state.release_writes(TEST_PROCESS_ID);
+            assert!(harness.mock_state.flush_writes(Duration::from_secs(5)));
+            harness.mock_state.hold_writes(TEST_PROCESS_ID);
+        }
         queued_frame(&mut harness, false);
         seen.push(Seen {
             window: harness.mock_state.ax_frame(3),
             photo: photo_of_three(&log),
         });
     }
-    harness
-        .mock_state
-        .set_write_delay(TEST_PROCESS_ID, Duration::ZERO);
+    harness.mock_state.release_writes(TEST_PROCESS_ID);
     for _ in 0..40 {
         queued_frame(&mut harness, true);
     }
@@ -3474,9 +3445,6 @@ fn a_window_leaving_past_the_edge_waits_for_a_slow_window_behind_it() {
         .with_display(EXT_DISPLAY_ID, LEFT, vec![EXT_WORKSPACE_ID])
         .with_app(FAST_APP, "fast", "FastApp", |_| {});
     harness.mock_state.queue_writes(TEST_PROCESS_ID);
-    harness
-        .mock_state
-        .set_write_delay(TEST_PROCESS_ID, Duration::from_millis(40));
     for (id, width) in (0..).zip([600, 900, 400]) {
         let pid = if id == 1 { TEST_PROCESS_ID } else { FAST_APP };
         let frame = IRect::new(0, 0, width, TEST_WINDOW_HEIGHT);
@@ -3491,10 +3459,14 @@ fn a_window_leaving_past_the_edge_waits_for_a_slow_window_behind_it() {
     harness
         .world()
         .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
+    // Keep the slow app held during initial placement so pacing never marks it
+    // as a prompt app before the test's focus move begins.
+    harness.mock_state.hold_writes(TEST_PROCESS_ID);
     harness.run(vec![
         Event::MenuOpened { window_id: 0 },
         command(Operation::Focus(Direction::First)),
     ]);
+    harness.mock_state.release_writes(TEST_PROCESS_ID);
     for _ in 0..100 {
         harness.advance(Duration::from_millis(20));
         harness.mock_state.flush_writes(Duration::from_secs(1));
@@ -3559,9 +3531,6 @@ fn the_column_ahead_waits_for_a_slow_window_leaving_past_the_edge() {
         .with_display(EXT_DISPLAY_ID, LEFT, vec![EXT_WORKSPACE_ID])
         .with_app(FAST_APP, "fast", "FastApp", |_| {});
     harness.mock_state.queue_writes(TEST_PROCESS_ID);
-    harness
-        .mock_state
-        .set_write_delay(TEST_PROCESS_ID, Duration::from_millis(40));
     for (id, width) in (0..).zip([300, 300, 900]) {
         let pid = if id == 1 { TEST_PROCESS_ID } else { FAST_APP };
         let frame = IRect::new(0, 0, width, TEST_WINDOW_HEIGHT);
@@ -3576,10 +3545,14 @@ fn the_column_ahead_waits_for_a_slow_window_leaving_past_the_edge() {
     harness
         .world()
         .insert_non_send(SliceScreenHandle(Box::new(RecordingScreen(log.clone()))));
+    // Keep the slow app held during initial placement so pacing never marks it
+    // as a prompt app before the test's focus move begins.
+    harness.mock_state.hold_writes(TEST_PROCESS_ID);
     harness.run(vec![
         Event::MenuOpened { window_id: 0 },
         command(Operation::Focus(Direction::First)),
     ]);
+    harness.mock_state.release_writes(TEST_PROCESS_ID);
     for _ in 0..100 {
         harness.advance(Duration::from_millis(20));
         harness.mock_state.flush_writes(Duration::from_secs(1));
@@ -3591,12 +3564,17 @@ fn the_column_ahead_waits_for_a_slow_window_leaving_past_the_edge() {
 
     harness.mock_state.hold_writes(TEST_PROCESS_ID);
     let mut seen = watch(&mut harness, &log, &ids, &[(0, Direction::Last)], 10);
-    harness.mock_state.release_writes(TEST_PROCESS_ID);
-    for _ in 0..60 {
+    // Let the slow app land one frame of queued writes every second frame.
+    for step in 0..60 {
+        if step % 2 == 0 {
+            harness.mock_state.release_writes(TEST_PROCESS_ID);
+            assert!(harness.mock_state.flush_writes(Duration::from_secs(5)));
+            harness.mock_state.hold_writes(TEST_PROCESS_ID);
+        }
         harness.advance(Duration::from_millis(20));
-        std::thread::sleep(Duration::from_millis(20));
         seen.push(scanline(&harness, &log, &ids));
     }
+    harness.mock_state.release_writes(TEST_PROCESS_ID);
     assert!(harness.mock_state.flush_writes(Duration::from_secs(5)));
 
     for (frame, runs) in seen.iter().enumerate() {
