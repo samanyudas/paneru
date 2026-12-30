@@ -1674,7 +1674,7 @@ fn test_convert_to_tabs() {
     assert_eq!(strip.len(), 2);
     match strip.get(0).unwrap() {
         Column::Tabs(tabs) => {
-            assert_eq!(tabs, vec![e2, e1]);
+            assert_eq!(*tabs, vec![e2, e1]);
         }
         _ => panic!("Expected Tabs column"),
     }
@@ -1685,7 +1685,7 @@ fn test_convert_to_tabs() {
     assert_eq!(strip.len(), 2);
     match strip.get(0).unwrap() {
         Column::Tabs(tabs) => {
-            assert_eq!(tabs, vec![e4, e2, e1]);
+            assert_eq!(*tabs, vec![e4, e2, e1]);
         }
         _ => panic!("Expected Tabs column"),
     }
@@ -1709,7 +1709,7 @@ fn test_remove_from_tabs() {
     strip.remove(e2);
     assert_eq!(strip.len(), 1);
     match strip.get(0).unwrap() {
-        Column::Tabs(tabs) => assert_eq!(tabs, vec![e3, e1]),
+        Column::Tabs(tabs) => assert_eq!(*tabs, vec![e3, e1]),
         _ => panic!(),
     }
 
@@ -1718,7 +1718,7 @@ fn test_remove_from_tabs() {
     assert_eq!(strip.len(), 1);
     // Should convert back to Single since only e3 remains
     match strip.get(0).unwrap() {
-        Column::Single(id) => assert_eq!(id, e3),
+        Column::Single(id) => assert_eq!(*id, e3),
         _ => panic!("Expected Single column after removing all but one tab"),
     }
 }
@@ -1755,7 +1755,7 @@ fn test_append_tab_group_merges_existing_members_without_duplicate_columns() {
 
     assert_eq!(strip.len(), 2);
     match strip.get(0).unwrap() {
-        Column::Tabs(tabs) => assert_eq!(tabs, vec![e1, e2]),
+        Column::Tabs(tabs) => assert_eq!(*tabs, vec![e1, e2]),
         _ => panic!("Expected merged Tabs column"),
     }
     assert_eq!(strip.index_of(e1).unwrap(), 0);
@@ -1817,7 +1817,7 @@ fn test_overlapping_frame_strategy_simulation() {
 
     assert_eq!(strip.len(), 1);
     match strip.get(0).unwrap() {
-        Column::Tabs(tabs) => assert_eq!(tabs, vec![e2, e1]),
+        Column::Tabs(tabs) => assert_eq!(*tabs, vec![e2, e1]),
         _ => panic!(),
     }
 }
@@ -1847,7 +1847,7 @@ fn test_convert_to_tabs_removes_pre_existing_follower_column() {
         "follower must not remain in its own column after being tabbed onto leader",
     );
     match strip.get(0).unwrap() {
-        Column::Tabs(tabs) => assert_eq!(tabs, vec![follower, leader]),
+        Column::Tabs(tabs) => assert_eq!(*tabs, vec![follower, leader]),
         other => panic!("expected Tabs column, got {other:?}"),
     }
 }
@@ -1892,7 +1892,7 @@ fn test_convert_to_tabs_handles_follower_left_of_leader() {
 
     assert_eq!(strip.len(), 2);
     match strip.get(0).unwrap() {
-        Column::Tabs(tabs) => assert_eq!(tabs, vec![follower, leader]),
+        Column::Tabs(tabs) => assert_eq!(*tabs, vec![follower, leader]),
         other => panic!("expected Tabs column, got {other:?}"),
     }
     assert_eq!(strip.right_neighbour(leader), Some(b));

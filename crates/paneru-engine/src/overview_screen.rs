@@ -31,7 +31,7 @@ use crate::events::{Event, EventSender};
 use crate::platform::WinID;
 use crate::platform::cocoa_ui::{OverlayLevel, cocoa_frame, make_layer_panel, scale_at};
 use crate::platform::input::set_overview_open;
-use crate::slice_screen::{
+use crate::screen_capture::{
     CaptureOptions, CaptureTarget, WindowFilterCache, preflight_screen_capture_access, share,
 };
 

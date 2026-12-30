@@ -282,65 +282,22 @@ pub(crate) fn compensate_left_removal(
     scrolling: Option<&mut Scrolling>,
     config: &Config,
 ) {
-    let clamp_left = !config.auto_center_for(shift.display_bounds) && !shift.has_manual_offset;
-    position.0.x = shift_origin_after_left_removal(
-        position.0.x,
-        shift.removed_width,
-        shift.viewport_min_x,
-        clamp_left,
+    let clamp_rightward = (!config.auto_center_for(shift.display_bounds)
+        && !shift.has_manual_offset)
+        .then_some(shift.viewport_min_x);
+    crate::ecs::scroll::shift_strip_and_scroll(
+        crate::ecs::scroll::StripShift {
+            delta_width: -shift.removed_width,
+            shift_current: true,
+            shift_settle: shift.shift_settle,
+            clamp_rightward,
+            clear_ease_without_settle: true,
+        },
+        position,
+        reposition,
+        scrolling,
+        config,
     );
-    if let Some(reposition) = reposition {
-        reposition.0.x = shift_origin_after_left_removal(
-            reposition.0.x,
-            shift.removed_width,
-            shift.viewport_min_x,
-            clamp_left,
-        );
-    }
-    if let Some(scrolling) = scrolling {
-        let shift_f64 = |x: f64| {
-            let shifted = x + f64::from(shift.removed_width);
-            if clamp_left {
-                shifted.min(f64::from(shift.viewport_min_x).max(x))
-            } else {
-                shifted
-            }
-        };
-        let old_pos = scrolling.position;
-        let old_settle = scrolling.settle;
-        scrolling.position = shift_f64(old_pos);
-        scrolling.anchor = shift_f64(scrolling.anchor);
-        scrolling.origin = shift_f64(scrolling.origin);
-        if shift.shift_settle
-            && let Some(settle) = &mut scrolling.settle
-        {
-            *settle = shift_f64(*settle);
-        }
-        if let (Some(old_target), Some(new_target)) = (old_settle, scrolling.settle) {
-            if let Some(ease) = &mut scrolling.ease {
-                crate::ecs::scroll::retarget_settle_ease(
-                    ease,
-                    old_pos,
-                    old_target,
-                    scrolling.position,
-                    new_target,
-                    config,
-                );
-            } else if (new_target - scrolling.position).abs() < 0.5
-                && ((scrolling.position - old_pos) - (new_target - old_target)).abs() >= 1e-6
-            {
-                scrolling.ease = Some(crate::ecs::SettleEase {
-                    from: new_target,
-                    start: 1.0,
-                    elapsed: 0.0,
-                    animation_speed: config.animation_speed(),
-                    flick: None,
-                });
-            }
-        } else {
-            scrolling.ease = None;
-        }
-    }
 }
 
 impl RemovableStripItem<'_, '_> {

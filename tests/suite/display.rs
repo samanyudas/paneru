@@ -2134,7 +2134,7 @@ fn test_arrival_keeps_a_later_reorder() {
     let world = harness.world();
     let entity = find_window_entity(0, world);
     assert!(world.query::<&LayoutStrip>().iter(world).any(|strip| {
-        strip.contains(entity) && !matches!(strip.last(), Ok(crate::ecs::layout::Column::Single(last)) if last == entity)
+        strip.contains(entity) && !matches!(strip.last(), Ok(crate::ecs::layout::Column::Single(last)) if *last == entity)
     }));
 }
 
@@ -3657,7 +3657,7 @@ fn test_move_to_display_appends_when_join_column_fails() {
         2,
         "window 0 should be appended as its own new column after join_column fails"
     );
-    assert_eq!(strip.get(1).ok(), Some(Column::Single(entity)));
+    assert_eq!(strip.get(1).ok(), Some(&Column::Single(entity)));
 }
 
 /// A window's width is kept as a share of its own display, not of the one

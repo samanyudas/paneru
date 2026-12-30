@@ -1088,7 +1088,7 @@ impl RefusalAccess for NativeFrameRefusal<'_, '_, '_, '_, '_> {
             strip
                 .index_of(entity)
                 .ok()
-                .and_then(|index| strip.get(index).ok())
+                .and_then(|index| strip.get(index).ok().cloned())
         })
     }
 

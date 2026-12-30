@@ -848,7 +848,7 @@ pub(super) fn window_focused_trigger(
 }
 
 /// Handles Mission Control events, updating the `MissionControlActive` resource.
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all)]
 pub(super) fn mission_control_trigger(
     mut messages: MessageReader<Event>,
     mut workspaces: RemovableStrips,
@@ -1257,7 +1257,7 @@ fn offset_frame_within_bounds(frame: IRect, bounds: IRect, offset: i32) -> IRect
     frame
 }
 
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all, fields(entity = ?trigger.event().entity))]
 pub(super) fn window_unmanaged_trigger(
     trigger: On<Add<Unmanaged>>,
     apps: Query<(Entity, &Application)>,
@@ -1393,7 +1393,7 @@ pub(super) struct WindowMinimizedEnv<'w, 's> {
     global_state: GlobalState<'w>,
 }
 
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all, fields(entity = ?trigger.event().entity))]
 pub(super) fn window_minimized_trigger(
     trigger: On<Insert<Unmanaged>>,
     mut env: WindowMinimizedEnv,
@@ -1788,7 +1788,7 @@ fn previous_strip(entity: Entity, env: &ManagedTriggerEnv) -> Option<PreviousMan
         .then_some(previous)
 }
 
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all, fields(entity = ?trigger.event().entity))]
 pub(super) fn window_managed_trigger(
     trigger: On<Remove<Unmanaged>>,
     mut env: ManagedTriggerEnv,
@@ -2390,7 +2390,7 @@ fn pick_tiled_survivor(
         active_strip
             .get(index)
             .ok()
-            .and_then(|column| pick_in_column(&column))
+            .and_then(pick_in_column)
             .or_else(|| {
                 let left = (0..index).rev();
                 let right = (index + 1)..active_strip.len();
@@ -2405,12 +2405,9 @@ fn pick_tiled_survivor(
                         search_order.extend(left);
                     }
                 }
-                search_order.into_iter().find_map(|col_idx| {
-                    active_strip
-                        .get(col_idx)
-                        .ok()
-                        .and_then(|column| pick_in_column(&column))
-                })
+                search_order
+                    .into_iter()
+                    .find_map(|col_idx| active_strip.get(col_idx).ok().and_then(pick_in_column))
             })
     } else {
         focus_history
@@ -2596,7 +2593,7 @@ pub(super) fn send_message_trigger(
     messages.write(event.clone());
 }
 
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all, fields(entity = ?trigger.entity))]
 pub(super) fn cleanup_timeout_trigger(
     trigger: On<Remove<Timeout>>,
     all_timeouts: Query<&Timeout>,

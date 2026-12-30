@@ -700,7 +700,7 @@ struct FocusSingletonEnv<'w> {
     history: ResMut<'w, FocusHistory>,
 }
 
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all, fields(entity = ?trigger.event().entity))]
 fn maintain_focus_singleton(
     trigger: On<Add<FocusedMarker>>,
     windows: Query<(Entity, &Window, Option<&ChildOf>, Has<FocusedMarker>)>,
@@ -803,7 +803,7 @@ fn shares_a_tab_group(
     )
 }
 
-#[instrument(level = Level::DEBUG, skip_all, fields(focused))]
+#[instrument(level = Level::DEBUG, skip_all, fields(entity = ?focused.0))]
 pub(super) fn fix_window_size_on_focus(
     focused: Single<(Entity, Has<RefreshWindowSizeOnFocus>), Added<FocusedMarker>>,
     mut windows: Query<(&mut Window, &mut Bounds, Has<ResizeMarker>), Without<FloatingMaximized>>,
@@ -852,7 +852,7 @@ fn cancel_other_verify_focus(
 
 /// Ensures at most one window entity carries [`VerifyFocus`] at any time, so
 /// rapid focus switching cancels verification on intermediate windows.
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all, fields(entity = ?trigger.event().entity))]
 fn maintain_verify_focus_singleton(
     trigger: On<Add<VerifyFocus>>,
     verifying: Query<Entity, With<VerifyFocus>>,
@@ -1090,7 +1090,7 @@ type AutocenterStrips<'w, 's> = Query<
     ),
 >;
 
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all, fields(entity = ?focused.0))]
 fn autocenter_window_on_focus(
     focused: Single<(Entity, Has<PointerFollowsFocus>), Added<FocusedMarker>>,
     guards: AutocenterGuards,
@@ -1198,7 +1198,7 @@ fn autocenter_window_on_focus(
     }
 }
 
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all, fields(entity = ?focused.0))]
 fn mouse_follows_focus(
     focused: Single<(Entity, Has<PointerFollowsFocus>), Added<FocusedMarker>>,
     windows: Windows,
@@ -1814,7 +1814,7 @@ fn reconcile_extra_floating_dimming(
     }
 }
 
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all, fields(entity = ?trigger.entity))]
 fn virtual_strip_activated(
     trigger: On<Add<FocusedMarker>>,
     workspaces: Query<(Entity, &LayoutStrip, Has<ActiveWorkspaceMarker>)>,
@@ -2420,7 +2420,7 @@ fn recover_lost_focus(
     if let Ok(strip) = active_workspace
         .single()
         .inspect_err(|err| error!("Unable to get current workspace: {err}"))
-        && let Some(entity) = strip.first().ok().and_then(|col| col.top())
+        && let Some(entity) = strip.first().ok().and_then(crate::ecs::layout::Column::top)
     {
         error!("Lost focus marker, recovering!");
         commands.focus_entity(entity, false);

@@ -710,7 +710,7 @@ struct Undo {
     qualified: bool,
     strip: Entity,
     layout: LayoutStrip,
-    after_layout: LayoutStrip,
+    after_layout: Option<LayoutStrip>,
     /// Post-layout effective sizes `(entity, size, oversized)` captured once the
     /// drop's layout pass finishes, so any later resize, width/height command,
     /// or native size adoption invalidates the undo centrally.
@@ -1035,17 +1035,11 @@ const HOLD_ZONE: i32 = 200;
 const EDGE_DELAY: Duration = Duration::from_millis(500);
 const EDGE_REPEAT: Duration = Duration::from_millis(350);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EdgeSide {
-    Left,
-    Right,
-}
-
 /// Where a held pointer scrolls a display's strip toward `side`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HoldZone {
     display: DisplayId,
-    side: EdgeSide,
+    side: GlowSide,
     /// Screen points, end exclusive.
     x: Range<i32>,
 }
@@ -1077,19 +1071,19 @@ fn hold_zone(
     snapshot: &LayoutSnapshot,
     dragged: Entity,
     physical_displays: &[(DisplayId, IRect)],
-    has_warp_neighbor: impl Fn(DisplayId, EdgeSide) -> bool,
+    has_warp_neighbor: impl Fn(DisplayId, GlowSide) -> bool,
     pointer: IVec2,
 ) -> Option<HoldZone> {
     let display = snapshot.display_under(pointer)?;
     let (bounds, viewport) = (display.bounds, display.viewport);
-    let band = |side: EdgeSide| {
+    let band = |side: GlowSide| {
         let touches = |other: &IRect| {
             let adjacent = match side {
-                EdgeSide::Left => {
+                GlowSide::Left => {
                     other.min.x < bounds.min.x
                         && other.max.x.abs_diff(bounds.min.x) <= NEIGHBOR_TOLERANCE
                 }
-                EdgeSide::Right => {
+                GlowSide::Right => {
                     other.max.x > bounds.max.x
                         && other.min.x.abs_diff(bounds.max.x) <= NEIGHBOR_TOLERANCE
                 }
@@ -1102,10 +1096,10 @@ fn hold_zone(
             || has_warp_neighbor(display.id, side);
         if neighbor { 0 } else { EDGE_BAND }
     };
-    let cut_visible = |side: EdgeSide| {
+    let cut_visible = |side: GlowSide| {
         let edge = match side {
-            EdgeSide::Left => viewport.min.x,
-            EdgeSide::Right => viewport.max.x,
+            GlowSide::Left => viewport.min.x,
+            GlowSide::Right => viewport.max.x,
         };
         let column = display
             .columns
@@ -1113,23 +1107,23 @@ fn hold_zone(
             .find(|column| column.x.start < edge && edge < column.x.end)
             .filter(|column| !column.holds(dragged))?;
         let visible = match side {
-            EdgeSide::Left => column.x.end - edge,
-            EdgeSide::Right => edge - column.x.start,
+            GlowSide::Left => column.x.end - edge,
+            GlowSide::Right => edge - column.x.start,
         };
         Some(visible.min(HOLD_ZONE))
     };
     let left_reach =
-        cut_visible(EdgeSide::Left).map_or(bounds.min.x, |visible| viewport.min.x + visible);
+        cut_visible(GlowSide::Left).map_or(bounds.min.x, |visible| viewport.min.x + visible);
     let right_reach =
-        cut_visible(EdgeSide::Right).map_or(bounds.max.x, |visible| viewport.max.x - visible);
+        cut_visible(GlowSide::Right).map_or(bounds.max.x, |visible| viewport.max.x - visible);
     [
         (
-            EdgeSide::Left,
-            bounds.min.x..left_reach.max(bounds.min.x + band(EdgeSide::Left)),
+            GlowSide::Left,
+            bounds.min.x..left_reach.max(bounds.min.x + band(GlowSide::Left)),
         ),
         (
-            EdgeSide::Right,
-            right_reach.min(bounds.max.x - band(EdgeSide::Right))..bounds.max.x,
+            GlowSide::Right,
+            right_reach.min(bounds.max.x - band(GlowSide::Right))..bounds.max.x,
         ),
     ]
     .into_iter()
@@ -1168,7 +1162,7 @@ fn start_edge_hold(
         .iter()
         .map(|display| (display.id(), display.physical_bounds()))
         .collect();
-    let has_warp_neighbor = |display_id: DisplayId, side: EdgeSide| {
+    let has_warp_neighbor = |display_id: DisplayId, side: GlowSide| {
         all_displays
             .iter()
             .copied()
@@ -1177,7 +1171,7 @@ fn start_edge_hold(
                 crate::ecs::mouse::has_horizontal_warp_neighbor(
                     current,
                     drag.pointer.y,
-                    side == EdgeSide::Left,
+                    side == GlowSide::Left,
                     all_displays.iter().copied(),
                     config,
                 )
@@ -1260,13 +1254,13 @@ fn drag_edge_scroll(
         return;
     };
     let shift = match side {
-        EdgeSide::Left => view
+        GlowSide::Left => view
             .columns
             .iter()
             .rev()
             .find(|column| column.x.start < view.viewport.min.x)
             .map(|column| view.viewport.min.x - column.x.start),
-        EdgeSide::Right => view
+        GlowSide::Right => view
             .columns
             .iter()
             .find(|column| column.x.end > view.viewport.max.x)
@@ -1552,7 +1546,7 @@ pub(super) fn drag_events(
             if let Some(pending) = env.undo.pending.as_mut()
                 && let Ok((_, strip, ..)) = env.moves.strips.get(pending.strip)
             {
-                pending.after_layout = strip.clone();
+                pending.after_layout = Some(strip.clone());
             }
         }
     }
@@ -2105,14 +2099,13 @@ fn undo_for(
             ))
         })
         .collect();
-    let after_layout = layout.clone();
     Some(Undo {
         window,
         until: now + TILED_DROP_WINDOW,
         qualified: false,
         strip,
         layout: layout.clone(),
-        after_layout,
+        after_layout: None,
         after_sizes: None,
         sizes,
         layout_position,
@@ -2155,7 +2148,8 @@ impl Undo {
         placements: &Placements,
         window_state: &UndoWindowState,
     ) -> bool {
-        if !current.same_arrangement(&self.after_layout) {
+        let expected_layout = self.after_layout.as_ref().unwrap_or(&self.layout);
+        if !current.same_arrangement(expected_layout) {
             return false;
         }
         let Some(expected) = self.after_sizes.as_ref() else {
@@ -2178,10 +2172,11 @@ fn snapshot_drop_undo(
     let Some(pending) = undo.pending.as_mut() else {
         return;
     };
+    let expected_layout = pending.after_layout.as_ref().unwrap_or(&pending.layout);
     let snapshot = strips
         .get(pending.strip)
         .ok()
-        .filter(|current| current.same_arrangement(&pending.after_layout))
+        .filter(|current| current.same_arrangement(expected_layout))
         .and_then(|current| {
             strip_sizes(current, |entity| {
                 let (bounds, resize, oversized) = windows.get(entity).ok()?;
@@ -2518,7 +2513,7 @@ fn apply_drop(
                     strip
                         .get(column)
                         .ok()
-                        .and_then(|column| column.top())
+                        .and_then(crate::ecs::layout::Column::top)
                         .and_then(|top| moves.width_ratios.get(top).ok())
                         .map(|share| share.0)
                 });
@@ -2582,7 +2577,7 @@ fn restore_joined_column(
     let top = strip
         .get(column)
         .ok()
-        .and_then(|column| column.top())
+        .and_then(crate::ecs::layout::Column::top)
         .filter(|top| *top != window && strip.maximized(*top).is_some())?;
     let restored = restore_tiled(top, &mut strip, RestoreTo::Here, viewport, commands)?;
     // The join reads the column's width before the restore's commands apply.

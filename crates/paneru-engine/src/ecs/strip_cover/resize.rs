@@ -37,9 +37,9 @@ use objc2_core_graphics::CGDirectDisplayID;
 use tracing::debug;
 
 use super::{
-    ASK_TIMEOUT, Access, Asked, CoverPhotos, CoverScreen, CoverScreenHandle, CoverSlide,
-    CoverSubject, CoverSwipe, CoverWindows, LANDED_FRAMES, LANDING_TIMEOUT, LONGEST_SLIDE,
-    PATH_STEP, SHOWN_GRACE, SLIVER_TOLERANCE, Shares, ShownStrips, StartedCovers, StripWindow,
+    ASK_TIMEOUT, Asked, CoverClock, CoverGuardState, CoverPhotos, CoverScreen, CoverScreenHandle,
+    CoverSlide, CoverSubject, CoverSwipe, CoverWindows, LANDED_FRAMES, LANDING_TIMEOUT,
+    LONGEST_SLIDE, PATH_STEP, SLIVER_TOLERANCE, Shares, ShownStrips, StartedCovers, StripWindow,
     apply_cover_reply, close, column_fronts, cover_enabled, end_guard, has_access,
     is_horizontal_sliver, scene_of, shows, strip_windows,
 };
@@ -189,14 +189,8 @@ pub struct CoverMorph {
     /// Windows whose installed picture became stale after a title change, so
     /// even a same-size target requests and unveils a fresh picture.
     stale_title: Vec<Entity>,
-    /// Where the morph entered the curve, as a share of its time, how long it
-    /// has run in animation time, and how long the whole curve lasts.
-    entry: f64,
-    elapsed: f64,
-    duration: f64,
-    /// How long the morph has run by the engine's count, for when Core
-    /// Animation cannot tell how far it shows.
-    counted: f64,
+    /// Shared curve clock tracking morph entry, elapsed time, and engine count.
+    clock: CoverClock,
     stage: Stage,
     /// The windows whose frames open onto the windows themselves, not onto
     /// pictures: while [`Stage::Waiting`], the ones waited for.
@@ -320,51 +314,9 @@ impl CoverMorph {
         }
     }
 
-    /// How long the morph lasts.
-    fn length(&self) -> f64 {
-        self.duration * (1.0 - self.entry)
-    }
-
-    /// The share of the way the pictures have gone `at` seconds in.
-    fn share_at(&self, at: f64) -> f64 {
-        if self.duration <= 0.0 {
-            return 1.0;
-        }
-        ease::share(self.entry, self.entry + (at / self.duration).max(0.0))
-    }
-
-    /// How far into the morph the pictures show `share` of the way along,
-    /// in seconds: the share only grows, so each has one time.
-    fn phase_of(&self, share: f64) -> f64 {
-        let (mut low, mut high) = (0.0, self.length());
-        for _ in 0..40 {
-            let mid = f64::midpoint(low, high);
-            if self.share_at(mid) < share {
-                low = mid;
-            } else {
-                high = mid;
-            }
-        }
-        high
-    }
-
     /// The share at each [`PATH_STEP`] of the morph, ending on 1.
     fn shares(&self) -> Vec<f64> {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "bounded non-negative pixel cast"
-        )]
-        let steps = (self.length() / PATH_STEP).ceil().max(1.0) as usize;
-        let mut shares = (0..steps)
-            .map(|step| {
-                #[expect(clippy::cast_precision_loss, reason = "screen coordinates and counts fit well within floating-point precision")]
-                let at = step as f64 * PATH_STEP;
-                self.share_at(at)
-            })
-            .collect::<Vec<_>>();
-        shares.push(1.0);
-        shares
+        self.clock.shares()
     }
 
     /// The share of the way the pictures show now, and how fast it grows,
@@ -373,10 +325,10 @@ impl CoverMorph {
         match self.stage {
             Stage::Waiting { .. } => (0.0, 0.0),
             Stage::Landing { .. } => (1.0, 0.0),
-            Stage::Moving if self.elapsed >= self.length() => (1.0, 0.0),
+            Stage::Moving if self.clock.is_done() => (1.0, 0.0),
             Stage::Moving => (
-                self.share_at(self.elapsed),
-                ease::Curve::Spring.share_rate(self.entry, self.elapsed, self.duration),
+                self.clock.share_at(self.clock.elapsed),
+                self.clock.share_rate(self.clock.elapsed),
             ),
         }
     }
@@ -658,6 +610,15 @@ impl CoverResizeEnv<'_, '_> {
             .is_some_and(|drag| drag.held_window().is_some())
     }
 
+    fn guards(&self) -> CoverGuardState<'_> {
+        CoverGuardState {
+            config: &self.config,
+            photos: &self.photos,
+            dragging: self.is_dragging(),
+            mission_control: self.mission_control.0,
+        }
+    }
+
     /// Heads each window of `row` that a stack layout change resizes to its
     /// whole new size. Returns whether there is any.
     fn head_stack_layout(&self, row: &mut [StripWindow]) -> bool {
@@ -725,7 +686,7 @@ fn turn_active_morph(
     // or focus move: the pictures turn there from where they show,
     // at the speed they have, and the real windows go at once.
     let (share, rate) = morph.progress();
-    let at_rest = morph.stage != Stage::Moving || morph.elapsed >= morph.length();
+    let at_rest = morph.stage != Stage::Moving || morph.clock.is_done();
     // A stack that turns for the first time under this cover starts from its
     // rows, as it does under a cover of its own.
     let starts = !ctx
@@ -800,10 +761,7 @@ fn turn_active_morph(
         Vec::new()
     };
     morph.turned_to.clone_from(&ctx.turned_to);
-    morph.entry = entry;
-    morph.elapsed = 0.0;
-    morph.counted = 0.0;
-    morph.duration = duration;
+    morph.clock.restart(entry, duration);
     morph.stage = if morph.frames.iter().all(|frame| frame.from == frame.to) {
         Stage::Landing {
             deadline: now + LANDING_TIMEOUT,
@@ -846,23 +804,13 @@ fn active_morph_end_reason(
                 .zip(&morph.frames)
                 .all(|(window, frame)| window.entity == frame.entity)
         };
-    if !cover_enabled(&env.config) {
-        Some("switched off")
-    } else if !has_access(&env.photos) {
-        Some("capture access lost")
-    } else if !ctx.shown_here {
-        Some("strip not shown")
-    } else if ctx.display.id() != morph.display
-        || ctx.display.bounds() != morph.bounds
-        || ctx.viewport != morph.viewport
-    {
-        Some("display or viewport changed")
+    let same_place = ctx.display.id() == morph.display
+        && ctx.display.bounds() == morph.bounds
+        && ctx.viewport == morph.viewport;
+    if let Some(reason) = env.guards().block_reason(ctx.shown_here, same_place) {
+        Some(reason)
     } else if ctx.scrolling {
         Some("scroll")
-    } else if env.is_dragging() {
-        Some("drag")
-    } else if env.mission_control.0 {
-        Some("Mission Control")
     } else if !same_windows || prev_frames.len() != heading.len() {
         Some("windows changed")
     } else if ctx.row.iter().any(StripWindow::is_tab) {
@@ -892,19 +840,11 @@ fn update_active_morph(
     commands: &mut Commands,
 ) {
     if morph.stage == Stage::Moving {
-        morph.counted += env.step.secs();
         // Core Animation runs on while the engine stalls, so the
         // morph's clock is where the screen shows it.
-        morph.elapsed = match screen.morph_share(morph.display) {
-            Some(share) if morph.counted < morph.length() + SHOWN_GRACE => {
-                if share >= 1.0 {
-                    morph.length()
-                } else {
-                    morph.phase_of(share)
-                }
-            }
-            _ => morph.counted,
-        };
+        morph
+            .clock
+            .advance_by_share(env.step.secs(), screen.morph_share(morph.display));
     }
     let heading = headings(ctx);
     let prev_frames = heading
@@ -955,7 +895,7 @@ fn update_active_morph(
         );
         return;
     }
-    if morph.stage == Stage::Moving && morph.elapsed >= morph.length() {
+    if morph.stage == Stage::Moving && morph.clock.is_done() {
         debug!("cover over resized strip {} landed", ctx.entity);
         morph.stage = Stage::Landing {
             deadline: env.time.elapsed() + LANDING_TIMEOUT,
@@ -975,23 +915,11 @@ fn prepare_new_morph_frames(
     env: &CoverResizeEnv,
 ) -> Result<PreparedMorph, Option<&'static str>> {
     let maximize_morph = ctx.maximize_target.is_some();
-    if !cover_enabled(&env.config) {
-        return Err(Some("switched off"));
-    }
-    if !has_access(&env.photos) {
-        return Err(Some("capture access lost"));
-    }
-    if !ctx.shown_here {
-        return Err(Some("strip not shown"));
+    if let Some(reason) = env.guards().block_reason(ctx.shown_here, true) {
+        return Err(Some(reason));
     }
     if let Some(reason) = ctx.blocked_start {
         return Err(Some(reason));
-    }
-    if env.is_dragging() {
-        return Err(Some("drag"));
-    }
-    if env.mission_control.0 {
-        return Err(Some("Mission Control"));
     }
     if !ctx.turns_rows && ctx.row.iter().any(StripWindow::turns_height) {
         return Err(Some("height changes"));
@@ -1136,10 +1064,7 @@ fn start_new_morph(
         refresh_ask: Vec::new(),
         pending_unveil: Vec::new(),
         stale_title: Vec::new(),
-        entry: 0.0,
-        elapsed: 0.0,
-        duration,
-        counted: 0.0,
+        clock: CoverClock::new(0.0, duration),
         stage: Stage::Moving,
         open: Vec::new(),
         turned_to: ctx.turned_to.clone(),
@@ -1438,8 +1363,7 @@ pub(super) fn start_waiting_morphs(
         }
         let open = morph.open.clone();
         launch(&mut morph, &mut *screen.0, &env.photos, now, &open);
-        morph.counted = 0.0;
-        morph.elapsed = 0.0;
+        morph.clock.reset_elapsed();
         morph.stage = Stage::Moving;
     }
 }
@@ -1542,35 +1466,17 @@ fn matches_committed(target: &CommittedTarget, frame: IRect, area: IRect, sliver
     false
 }
 
-/// Whether the window server shows each window of `row` that a cover over
-/// `area` hides, at the frame the layout committed it to: one whose
-/// committed frame meets `area`, or one of `hid`, which met it before. A
-/// write call can return before its app shows the new frame, and an app
+/// Returns numeric `(window_id, shown_frame, want_frame)` for any committed
+/// window of `row` that a cover over `area` hides whose window-server frame
+/// does not currently match its committed layout frame. An empty vector means
+/// every hidden window is shown at its committed frame.
+///
+/// A write call can return before its app shows the new frame, and an app
 /// that is late can have its old frame read back as the window's own, so
 /// the check goes by the layout's frame, and a window the window server
 /// does not list is not there yet. Windows the cover never hides cannot
 /// show an overlap as it comes down, and are left out to keep the read
 /// short.
-pub(super) fn shows_committed(
-    row: &[StripWindow],
-    frames: &Query<(&Window, &Position, &Bounds, Has<EdgeSlice>)>,
-    area: IRect,
-    hid: &[Entity],
-    shown: &ShownFrames,
-    sliver: i32,
-) -> bool {
-    let committed = committed_targets(row, frames, area, hid, sliver);
-    let ids = committed.iter().map(|target| target.id).collect::<Vec<_>>();
-    let read = shown.watch_morph(&ids);
-    committed.iter().all(|target| {
-        read.iter()
-            .find(|(shown, _)| *shown == target.id)
-            .is_some_and(|(_, frame)| matches_committed(target, *frame, area, sliver))
-    })
-}
-
-/// Returns numeric `(window_id, shown_frame, want_frame)` for any committed
-/// window that does not currently match [`shows_committed`], for diagnostics.
 pub(super) fn uncommitted_frames(
     row: &[StripWindow],
     frames: &Query<(&Window, &Position, &Bounds, Has<EdgeSlice>)>,
@@ -1636,10 +1542,10 @@ pub(super) fn check_landing(check: LandingCheck<'_>, env: &LiftCoverEnv) -> Opti
     let now = env.time.elapsed();
     let shown_frames = env.shown_frames.as_deref();
     let row = strip_windows(check.strip, &env.windows, &env.config);
+    let mismatches = shown_frames
+        .map(|shown| uncommitted_frames(&row, &env.frames, check.area, check.hid, shown, sliver));
     let in_place = row.iter().all(|window| window.at_rest)
-        && shown_frames.is_none_or(|shown| {
-            shows_committed(&row, &env.frames, check.area, check.hid, shown, sliver)
-        })
+        && mismatches.as_ref().is_none_or(Vec::is_empty)
         // The windows of a full-height stack share one frame, so the cover
         // waits for the one it shows, or that has focus, to be in front.
         && row
@@ -1661,15 +1567,11 @@ pub(super) fn check_landing(check: LandingCheck<'_>, env: &LiftCoverEnv) -> Opti
     let late = if settled >= LANDED_FRAMES {
         ""
     } else {
-        if let Some(shown) = shown_frames {
-            let mismatches =
-                uncommitted_frames(&row, &env.frames, check.area, check.hid, shown, sliver);
-            if !mismatches.is_empty() {
-                debug!(
-                    "{} {} landing mismatch: {mismatches:?}",
-                    check.label, check.entity
-                );
-            }
+        if let Some(mismatches) = mismatches.filter(|mismatches| !mismatches.is_empty()) {
+            debug!(
+                "{} {} landing mismatch: {mismatches:?}",
+                check.label, check.entity
+            );
         }
         " at its time limit"
     };
@@ -1762,7 +1664,7 @@ pub(super) fn refresh_morph_pictures(
     if morphs.is_empty() {
         return;
     }
-    if !cover_enabled(&env.config) || env.photos.access != Access::Allowed {
+    if !cover_enabled(&env.config) || !has_access(&env.photos) {
         return;
     }
     for mut morph in &mut morphs {
@@ -1799,8 +1701,7 @@ pub(super) fn refresh_morph_pictures(
             if !shows {
                 continue;
             }
-            env.photos.generation = env.photos.generation.wrapping_add(1);
-            let generation = env.photos.generation;
+            let generation = env.photos.epoch.next_generation();
             let subject = CoverSubject::Window(id);
             let title_epoch = env.photos.title_epoch(id);
             env.photos.supersede(subject);
@@ -1923,7 +1824,7 @@ pub(super) fn apply_morph_replies(
     queue_background_cover_updates(&mut morphs, &mut photos, confirmed);
 
     // No picture first shows while pictures are not allowed.
-    if photos.access == Access::Allowed
+    if has_access(&photos)
         && let Some(mut screen) = screen
     {
         unveil_ready_pictures(&mut morphs, screen.0.as_mut(), confirmed);
@@ -1940,7 +1841,7 @@ fn queue_background_cover_updates(
 ) {
     let cover_updates = std::mem::take(&mut photos.cover_updates);
     for update in cover_updates {
-        if photos.access != Access::Allowed || update.title_epoch < photos.title_epoch(update.id) {
+        if !has_access(photos) || update.title_epoch < photos.title_epoch(update.id) {
             continue;
         }
         for mut morph in morphs.iter_mut() {

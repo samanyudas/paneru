@@ -2769,7 +2769,7 @@ fn test_restore_preserves_saved_native_tab_group_order() {
     );
     assert_eq!(
         strip.get(0).expect("first column"),
-        Column::Tabs(expected.to_vec()),
+        &Column::Tabs(expected.to_vec()),
         "restored native tab group must preserve saved order [0, 1, 2]"
     );
 }

@@ -27,19 +27,6 @@ pub enum Direction {
 }
 
 impl Direction {
-    #[must_use]
-    pub fn reverse(&self) -> Self {
-        match self {
-            Direction::North => Direction::South,
-            Direction::South => Direction::North,
-            Direction::West => Direction::East,
-            Direction::East => Direction::West,
-            Direction::First => Direction::Last,
-            Direction::Last => Direction::First,
-            Direction::Nth(index) => Direction::Nth(*index),
-        }
-    }
-
     /// Parses a direction name. Positions are not accepted; see
     /// [`Direction::parse_positional`].
     ///

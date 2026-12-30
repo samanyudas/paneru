@@ -374,7 +374,7 @@ fn reconcile_secondary_displays(
     }
 }
 
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all)]
 fn workspace_change_handler(
     mut messages: MessageReader<Event>,
     windows: Windows,
@@ -553,7 +553,7 @@ struct FullscreenReturn {
     marker: NativeFullscreenMarker,
 }
 
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all)]
 pub(crate) fn workspace_destroyed_handler(
     mut messages: MessageReader<Event>,
     mut workspaces: DestroyableStrips,
@@ -575,7 +575,7 @@ pub(crate) fn workspace_destroyed_handler(
                 if fullscreen.is_none() {
                     env.native.space_destroyed(strip, env.time.elapsed());
                 }
-                let window = strip.first().ok().and_then(|col| col.top());
+                let window = strip.first().ok().and_then(crate::ecs::layout::Column::top);
                 (
                     entity,
                     parent.map(ChildOf::parent),
@@ -821,7 +821,7 @@ fn find_fullscreen_return_strip(
         .map(|(_, (entity, on_shown))| (entity, false, on_shown))
 }
 
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all)]
 fn workspace_created_handler(
     mut messages: MessageReader<Event>,
     displays: Query<(
@@ -1093,7 +1093,7 @@ pub(crate) fn cleanup_unordered_windows(
 }
 
 /// Removes previous `ActiveWorkspaceMarker`s when a new one is inserted.
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all, fields(entity = ?trigger.entity))]
 fn cleanup_active_workspace_marker(
     trigger: On<Add<ActiveWorkspaceMarker>>,
     workspaces: Query<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>,
@@ -1171,7 +1171,7 @@ fn flash_workspace_on_activation(
 
 /// Removes previous `SelectedVirtualMarker`s on the same workspace when a new
 /// one is inserted.
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all, fields(entity = ?trigger.entity))]
 fn cleanup_selected_space_marker(
     trigger: On<Add<SelectedVirtualMarker>>,
     workspaces: Query<(Entity, &LayoutStrip), With<SelectedVirtualMarker>>,

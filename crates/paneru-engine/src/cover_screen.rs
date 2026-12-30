@@ -28,9 +28,9 @@ use crate::events::{Event, EventSender};
 use crate::platform::WinID;
 use crate::platform::cocoa_ui::{OverlayLevel, cocoa_frame, make_layer_panel, scale_at};
 use crate::platform::slice_tap::{SlicePanel, set_cover_panel_ids};
-use crate::slice_screen::{
+use crate::screen_capture::{
     CaptureOptions, CaptureTarget, WindowFilterCache, capture, fetch_shareable_content,
-    preflight_screen_capture_access, share,
+    preflight_screen_capture_access, share, shareable_windows,
 };
 use crate::types::commands::Side;
 
@@ -902,8 +902,7 @@ impl CoverScreen for CoverScreenOS {
             };
             // The strip's windows and the engine's own panels stay out.
             let mut matched = Vec::new();
-            // SAFETY: `content` is a valid `SCShareableContent` snapshot.
-            let left_out = unsafe { content.windows() }
+            let left_out = shareable_windows(content)
                 .iter()
                 .filter(|window| {
                     // SAFETY: `window` is a valid `SCWindow` from `content.windows()`.
@@ -991,41 +990,41 @@ impl CoverScreen for CoverScreenOS {
         let Some(root) = cover.window.contentView().and_then(|view| view.layer()) else {
             return;
         };
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        root.setMasksToBounds(true);
-        // SAFETY: no layer of the cover is in use elsewhere.
-        unsafe { root.setSublayers(None) };
-        Self::close_over(&cover.window, &root);
-        cover.open.clear();
-        cover.headings.clear();
-        let desktop = scene.desktop.image.contents();
-        root.addSublayer(&Self::picture(
-            desktop,
-            Self::turned(scene.display_bounds, viewport),
-            scale,
-        ));
-        // The strip layer spans the viewport, and moves by the strip's
-        // offset. Its pictures sit at their frames from the strip's origin.
-        let strip = CALayer::new();
-        strip.setAnchorPoint(CGPoint::new(0.0, 0.0));
-        strip.setBounds(CGRect::new(
-            CGPoint::new(0.0, 0.0),
-            CGSize::new(f64::from(viewport.width()), f64::from(viewport.height())),
-        ));
-        strip.setPosition(CGPoint::new(f64::from(scene.strip.x - viewport.min.x), 0.0));
-        let mut layers = Vec::with_capacity(scene.pictures.len());
-        for (id, rel, photo) in &scene.pictures {
-            let on_screen = IRect::from_corners(
-                IVec2::new(rel.min.x + viewport.min.x, rel.min.y + scene.strip.y),
-                IVec2::new(rel.max.x + viewport.min.x, rel.max.y + scene.strip.y),
-            );
-            let framed = Self::framed(*id, photo, Self::turned(on_screen, viewport), scale);
-            strip.addSublayer(&framed.container);
-            layers.push(framed);
-        }
-        root.addSublayer(&strip);
-        CATransaction::commit();
+        let (strip, layers) = without_actions(|| {
+            root.setMasksToBounds(true);
+            // SAFETY: no layer of the cover is in use elsewhere.
+            unsafe { root.setSublayers(None) };
+            Self::close_over(&cover.window, &root);
+            cover.open.clear();
+            cover.headings.clear();
+            let desktop = scene.desktop.image.contents();
+            root.addSublayer(&Self::picture(
+                desktop,
+                Self::turned(scene.display_bounds, viewport),
+                scale,
+            ));
+            // The strip layer spans the viewport, and moves by the strip's
+            // offset. Its pictures sit at their frames from the strip's origin.
+            let strip = CALayer::new();
+            strip.setAnchorPoint(CGPoint::new(0.0, 0.0));
+            strip.setBounds(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(f64::from(viewport.width()), f64::from(viewport.height())),
+            ));
+            strip.setPosition(CGPoint::new(f64::from(scene.strip.x - viewport.min.x), 0.0));
+            let mut layers = Vec::with_capacity(scene.pictures.len());
+            for (id, rel, photo) in &scene.pictures {
+                let on_screen = IRect::from_corners(
+                    IVec2::new(rel.min.x + viewport.min.x, rel.min.y + scene.strip.y),
+                    IVec2::new(rel.max.x + viewport.min.x, rel.max.y + scene.strip.y),
+                );
+                let framed = Self::framed(*id, photo, Self::turned(on_screen, viewport), scale);
+                strip.addSublayer(&framed.container);
+                layers.push(framed);
+            }
+            root.addSublayer(&strip);
+            (strip, layers)
+        });
         cover.strip = strip;
         cover.layers = layers;
         cover.laid = scene.strip;
@@ -1061,17 +1060,15 @@ impl CoverScreen for CoverScreenOS {
             &values,
             step * (path.len().saturating_sub(1)) as f64,
         );
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        let position = cover.strip.position();
-        cover
-            .strip
-            .setPosition(CGPoint::new(last - origin, position.y));
-        cover
-            .strip
-            .addAnimation_forKey(&animation, Some(&NSString::from_str(SLIDE_KEY)));
-        CATransaction::commit();
-        CATransaction::flush();
+        without_actions_flushed(|| {
+            let position = cover.strip.position();
+            cover
+                .strip
+                .setPosition(CGPoint::new(last - origin, position.y));
+            cover
+                .strip
+                .addAnimation_forKey(&animation, Some(&NSString::from_str(SLIDE_KEY)));
+        });
     }
 
     fn morph(
@@ -1110,74 +1107,75 @@ impl CoverScreen for CoverScreenOS {
                 viewport,
             )
         };
-        let mut lead = None;
         let open = std::mem::take(&mut cover.open);
         let headings = std::mem::take(&mut cover.headings);
         let root = cover.window.contentView().and_then(|view| view.layer());
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        // The frame of the first open window is a hole in the cover that
-        // moves as the frame does. Any hole of a morph before goes.
-        let hole = frames
-            .iter()
-            .find(|(id, ..)| open.contains(id))
-            .map(|(_, from, to)| (local(*from), local(*to)));
-        if let Some(root) = &root {
-            match hole {
-                Some((from, to)) => {
-                    let (from, to) = (
-                        root.convertRect_fromLayer(from, Some(&cover.strip)),
-                        root.convertRect_fromLayer(to, Some(&cover.strip)),
-                    );
-                    Self::open_over(&cover.window, root, from, to, shares, duration);
+        let lead = without_actions_flushed(|| {
+            let mut lead = None;
+            // The frame of the first open window is a hole in the cover that
+            // moves as the frame does. Any hole of a morph before goes.
+            let hole = frames
+                .iter()
+                .find(|(id, ..)| open.contains(id))
+                .map(|(_, from, to)| (local(*from), local(*to)));
+            if let Some(root) = &root {
+                match hole {
+                    Some((from, to)) => {
+                        let (from, to) = (
+                            root.convertRect_fromLayer(from, Some(&cover.strip)),
+                            root.convertRect_fromLayer(to, Some(&cover.strip)),
+                        );
+                        Self::open_over(&cover.window, root, from, to, shares, duration);
+                    }
+                    None => Self::close_over(&cover.window, root),
                 }
-                None => Self::close_over(&cover.window, root),
             }
-        }
-        for (id, from, to) in frames {
-            let Some(window) = cover.layers.iter_mut().find(|window| window.id == *id) else {
-                continue;
-            };
-            let (from, to) = (local(*from), local(*to));
-            // The frame moves and sizes, and the picture in it stays put at
-            // its own size: it crops, or opens onto the fill, never stretches.
-            window.dress_heading(from, to, shares, duration, &headings, scale);
-            let layer = &window.container;
-            layer.removeAllAnimations();
-            layer.setFrame(to);
-            let tracks = [
-                (from.origin.x, to.origin.x),
-                (from.origin.y, to.origin.y),
-                (from.size.width, to.size.width),
-                (from.size.height, to.size.height),
-            ];
-            for (track, (path, (start, end))) in MORPH_TRACKS.into_iter().zip(tracks).enumerate() {
-                if (end - start).abs() < f64::EPSILON {
+            for (id, from, to) in frames {
+                let Some(window) = cover.layers.iter_mut().find(|window| window.id == *id) else {
                     continue;
-                }
-                if lead
-                    .as_ref()
-                    .is_none_or(|lead: &Lead| (end - start).abs() > (lead.to - lead.from).abs())
+                };
+                let (from, to) = (local(*from), local(*to));
+                // The frame moves and sizes, and the picture in it stays put at
+                // its own size: it crops, or opens onto the fill, never stretches.
+                window.dress_heading(from, to, shares, duration, &headings, scale);
+                let layer = &window.container;
+                layer.removeAllAnimations();
+                layer.setFrame(to);
+                let tracks = [
+                    (from.origin.x, to.origin.x),
+                    (from.origin.y, to.origin.y),
+                    (from.size.width, to.size.width),
+                    (from.size.height, to.size.height),
+                ];
+                for (track, (path, (start, end))) in
+                    MORPH_TRACKS.into_iter().zip(tracks).enumerate()
                 {
-                    lead = Some(Lead {
-                        layer: layer.clone(),
-                        track,
-                        from: start,
-                        to: end,
-                    });
+                    if (end - start).abs() < f64::EPSILON {
+                        continue;
+                    }
+                    if lead
+                        .as_ref()
+                        .is_none_or(|lead: &Lead| (end - start).abs() > (lead.to - lead.from).abs())
+                    {
+                        lead = Some(Lead {
+                            layer: layer.clone(),
+                            track,
+                            from: start,
+                            to: end,
+                        });
+                    }
+                    let values = shares
+                        .iter()
+                        .map(|share| start + (end - start) * share)
+                        .collect::<Vec<_>>();
+                    layer.addAnimation_forKey(
+                        &keyframes(path, &values, duration),
+                        Some(&NSString::from_str(path)),
+                    );
                 }
-                let values = shares
-                    .iter()
-                    .map(|share| start + (end - start) * share)
-                    .collect::<Vec<_>>();
-                layer.addAnimation_forKey(
-                    &keyframes(path, &values, duration),
-                    Some(&NSString::from_str(path)),
-                );
             }
-        }
-        CATransaction::commit();
-        CATransaction::flush();
+            lead
+        });
         cover.lead = lead;
     }
 
@@ -1209,16 +1207,14 @@ impl CoverScreen for CoverScreenOS {
         {
             return false;
         }
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        // The new picture fits the live presented frame, so no fill is
-        // needed now. A later morph that widens past it uses this photo's
-        // edge colour.
-        framed.swap_picture(photo, picture_size);
-        // The frame keeps its rounded corners: while it still grows, it
-        // crops the new picture's right edge.
-        CATransaction::commit();
-        CATransaction::flush();
+        without_actions_flushed(|| {
+            // The new picture fits the live presented frame, so no fill is
+            // needed now. A later morph that widens past it uses this photo's
+            // edge colour.
+            framed.swap_picture(photo, picture_size);
+            // The frame keeps its rounded corners: while it still grows, it
+            // crops the new picture's right edge.
+        });
         debug!(
             "cover picture of window {window} replaced at {}x{}",
             size.x, size.y
@@ -1271,15 +1267,13 @@ impl CoverScreen for CoverScreenOS {
             return;
         };
         let origin = f64::from(cover.viewport.min.x);
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        cover.strip.removeAllAnimations();
-        let position = cover.strip.position();
-        cover
-            .strip
-            .setPosition(CGPoint::new(x - origin, position.y));
-        CATransaction::commit();
-        CATransaction::flush();
+        without_actions_flushed(|| {
+            cover.strip.removeAllAnimations();
+            let position = cover.strip.position();
+            cover
+                .strip
+                .setPosition(CGPoint::new(x - origin, position.y));
+        });
     }
 
     fn forget(&mut self, window: Option<WinID>) {
@@ -1314,18 +1308,31 @@ impl CoverScreen for CoverScreenOS {
         cover.open.clear();
         cover.headings.clear();
         if let Some(root) = cover.window.contentView().and_then(|view| view.layer()) {
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            // SAFETY: no layer of the cover is in use elsewhere.
-            unsafe { root.setSublayers(None) };
-            Self::close_over(&cover.window, &root);
-            CATransaction::commit();
+            without_actions(|| {
+                // SAFETY: no layer of the cover is in use elsewhere.
+                unsafe { root.setSublayers(None) };
+                Self::close_over(&cover.window, &root);
+            });
         }
         CATransaction::flush();
         self.publish_panels();
         let id = display;
         debug!("cover hidden on display {id}");
     }
+}
+
+fn without_actions<T>(f: impl FnOnce() -> T) -> T {
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    let out = f();
+    CATransaction::commit();
+    out
+}
+
+fn without_actions_flushed<T>(f: impl FnOnce() -> T) -> T {
+    let out = without_actions(f);
+    CATransaction::flush();
+    out
 }
 
 /// A discrete step animation on `path`: holds `values[i]` for
@@ -1699,7 +1706,6 @@ mod tests {
             "got {}",
             times_h[1]
         );
-        let _ = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1.0, 1.0));
     }
 
     #[test]

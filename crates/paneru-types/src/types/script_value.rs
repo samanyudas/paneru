@@ -49,15 +49,6 @@ impl PartialEq for ScriptValue {
 impl Eq for ScriptValue {}
 
 impl ScriptValue {
-    /// The value as a string, when it is one.
-    #[must_use]
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(value) => Some(value),
-            _ => None,
-        }
-    }
-
     /// Whether this is [`Null`](ScriptValue::Null).
     #[must_use]
     pub fn is_null(&self) -> bool {

@@ -1,5 +1,6 @@
 use std::{
     env,
+    ffi::OsString,
     fs::{OpenOptions, create_dir_all, read_to_string},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -26,45 +27,116 @@ use crate::errors::Result;
     reason = "fatal startup failure when configuration file cannot be created"
 )]
 pub static CONFIGURATION_FILE: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
-    #[cfg(feature = "lua")]
-    if let Some(script) = discover_lua_file() {
-        info!(
-            "{}: {} is in charge; the TOML configuration is ignored",
-            function_name!(),
-            script.display()
-        );
-        return None;
-    }
-    if let Some(path) = explicit_configuration_file() {
-        if create_configuration_file_at(&path).unwrap_or_else(|error| {
-            panic!(
-                "{}: Unable to create {}: {error}",
-                function_name!(),
-                path.display()
-            )
-        }) {
-            info!("Created default configuration at {}", path.display());
-        }
-        return Some(path);
-    }
-    if let Some(path) = discover_configuration_file() {
-        return Some(path);
-    }
-    Some(create_default_configuration_file().unwrap_or_else(|error| {
-        panic!(
-            "{}: Unable to create default configuration: {error}",
-            function_name!()
-        )
-    }))
+    resolve_startup_configuration(&process_env, Path::new("")).unwrap_or_else(|error| {
+        panic!("{}: {error}", function_name!());
+    })
 });
+
+fn process_env(key: &str) -> Option<OsString> {
+    env::var_os(key)
+}
+
+fn resolve_path(path: &Path, cwd: &Path) -> PathBuf {
+    if path.is_absolute() || cwd.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StartupConfiguration {
+    #[cfg(feature = "lua")]
+    LuaScript(PathBuf),
+    Existing(PathBuf),
+    CreateExplicit {
+        reported: PathBuf,
+        target: PathBuf,
+    },
+    CreateDefault {
+        reported: PathBuf,
+        target: PathBuf,
+    },
+}
+
+/// Purely selects which startup configuration applies for `env_lookup` and `cwd`
+/// without creating any files on disk.
+pub(super) fn select_startup_configuration(
+    env_lookup: &dyn Fn(&str) -> Option<OsString>,
+    cwd: &Path,
+) -> std::io::Result<StartupConfiguration> {
+    #[cfg(feature = "lua")]
+    if let Some(script) = discover_lua_file_with(env_lookup, cwd) {
+        return Ok(StartupConfiguration::LuaScript(script));
+    }
+    if let Some(path) = explicit_configuration_path(env_lookup("PANERU_CONFIG")) {
+        let target = resolve_path(&path, cwd);
+        return Ok(StartupConfiguration::CreateExplicit {
+            reported: path,
+            target,
+        });
+    }
+    if let Some(path) = discover_configuration_file_with(env_lookup, cwd) {
+        return Ok(StartupConfiguration::Existing(path));
+    }
+    let path = default_config_path_with(env_lookup, "paneru.toml")?;
+    let target = resolve_path(&path, cwd);
+    Ok(StartupConfiguration::CreateDefault {
+        reported: path,
+        target,
+    })
+}
+
+pub(super) fn resolve_startup_configuration(
+    env_lookup: &dyn Fn(&str) -> Option<OsString>,
+    cwd: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    match select_startup_configuration(env_lookup, cwd)? {
+        #[cfg(feature = "lua")]
+        StartupConfiguration::LuaScript(script) => {
+            info!(
+                "{}: {} is in charge; the TOML configuration is ignored",
+                function_name!(),
+                script.display()
+            );
+            Ok(None)
+        }
+        StartupConfiguration::Existing(path) => Ok(Some(path)),
+        StartupConfiguration::CreateExplicit { reported, target } => {
+            if create_configuration_file_at(&target).map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!("Unable to create {}: {error}", reported.display()),
+                )
+            })? {
+                info!("Created default configuration at {}", reported.display());
+            }
+            Ok(Some(reported))
+        }
+        StartupConfiguration::CreateDefault { reported, target } => {
+            if create_configuration_file_at(&target).map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!("Unable to create default configuration: {error}"),
+                )
+            })? {
+                info!("Created default configuration at {}", reported.display());
+            }
+            Ok(Some(reported))
+        }
+    }
+}
 
 pub(super) const DEFAULT_CONFIGURATION: &str =
     "# Paneru configuration\n\n[options]\n\n[bindings]\n";
 
-fn default_config_path(filename: &str) -> std::io::Result<PathBuf> {
-    let config_home = env::var_os("XDG_CONFIG_HOME")
+fn default_config_path_with(
+    env_lookup: &dyn Fn(&str) -> Option<OsString>,
+    filename: &str,
+) -> std::io::Result<PathBuf> {
+    let config_home = env_lookup("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .or_else(|| env_lookup("HOME").map(|home| PathBuf::from(home).join(".config")))
         .ok_or_else(|| {
             std::io::Error::new(
                 ErrorKind::NotFound,
@@ -73,6 +145,39 @@ fn default_config_path(filename: &str) -> std::io::Result<PathBuf> {
         })?;
 
     Ok(config_home.join("paneru").join(filename))
+}
+
+fn xdg_config_files_with(
+    env_lookup: &dyn Fn(&str) -> Option<OsString>,
+    filename: &str,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let xdg_home = env_lookup("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            env_lookup("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+        });
+    if let Some(home_dir) = xdg_home {
+        paths.push(home_dir.join("paneru").join(filename));
+    }
+    let dirs = env_lookup("XDG_CONFIG_DIRS")
+        .filter(|value| !value.is_empty())
+        .map_or_else(
+            || vec![PathBuf::from("/etc/xdg")],
+            |value| {
+                env::split_paths(&value)
+                    .filter(|path| path.is_absolute())
+                    .collect()
+            },
+        );
+    for dir in dirs {
+        paths.push(dir.join("paneru").join(filename));
+    }
+    paths
 }
 
 pub(super) fn create_default_file_at(
@@ -100,28 +205,11 @@ pub(super) fn create_default_file_at(
     }
 }
 
-fn default_configuration_file() -> std::io::Result<PathBuf> {
-    default_config_path("paneru.toml")
-}
-
-fn create_default_configuration_file() -> std::io::Result<PathBuf> {
-    let path = default_configuration_file()?;
-    if create_configuration_file_at(&path)? {
-        info!("Created default configuration at {}", path.display());
-    }
-    Ok(path)
-}
-
 pub(super) fn create_configuration_file_at(path: &Path) -> std::io::Result<bool> {
     create_default_file_at(path, DEFAULT_CONFIGURATION, "configuration")
 }
 
-/// The path in `PANERU_CONFIG`, when it is set and not empty.
-fn explicit_configuration_file() -> Option<PathBuf> {
-    explicit_configuration_path(env::var_os("PANERU_CONFIG"))
-}
-
-pub(super) fn explicit_configuration_path(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+pub(super) fn explicit_configuration_path(value: Option<OsString>) -> Option<PathBuf> {
     value.filter(|path| !path.is_empty()).map(PathBuf::from)
 }
 
@@ -130,8 +218,15 @@ pub(super) fn explicit_configuration_path(value: Option<std::ffi::OsString>) -> 
 /// A path in `PANERU_CONFIG` is final: when that file is missing, this returns
 /// `None` rather than a file from another location.
 pub fn discover_configuration_file() -> Option<PathBuf> {
-    if let Some(path) = explicit_configuration_file() {
-        if path.exists() {
+    discover_configuration_file_with(&process_env, Path::new(""))
+}
+
+fn discover_configuration_file_with(
+    env_lookup: &dyn Fn(&str) -> Option<OsString>,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit_configuration_path(env_lookup("PANERU_CONFIG")) {
+        if resolve_path(&path, cwd).exists() {
             return Some(path);
         }
         warn!(
@@ -142,22 +237,18 @@ pub fn discover_configuration_file() -> Option<PathBuf> {
         return None;
     }
 
+    let home = env_lookup("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
     let standard_paths = [
-        env::var("HOME")
-            .ok()
-            .map(|h| PathBuf::from(h).join(".paneru")),
-        env::var("HOME")
-            .ok()
-            .map(|h| PathBuf::from(h).join(".paneru.toml")),
+        home.as_ref().map(|h| h.join(".paneru")),
+        home.map(|h| h.join(".paneru.toml")),
     ];
-
-    let xdg_dirs = xdg::BaseDirectories::with_prefix("paneru");
-    let xdg_config_paths = xdg_dirs.find_config_files("paneru.toml");
 
     standard_paths
         .into_iter()
         .flatten()
-        .chain(xdg_config_paths)
+        .chain(xdg_config_files_with(env_lookup, "paneru.toml"))
         .find(|path| path.exists())
 }
 
@@ -181,19 +272,21 @@ const DEFAULT_LUA_SCRIPT: &str = "\
 --   end)
 ";
 
-#[cfg(feature = "lua")]
-fn default_lua_file() -> std::io::Result<PathBuf> {
-    default_config_path("init.lua")
-}
-
 /// Finds the first existing Lua init script from supported locations.
 /// Honors `$PANERU_LUA` first, falling back to `$HOME/.paneru.lua` and XDG
 /// locations if it does not exist.
 #[cfg(feature = "lua")]
 pub fn discover_lua_file() -> Option<PathBuf> {
-    if let Ok(path_str) = env::var("PANERU_LUA") {
-        let path = PathBuf::from(path_str);
-        if path.exists() {
+    discover_lua_file_with(&process_env, Path::new(""))
+}
+
+#[cfg(feature = "lua")]
+fn discover_lua_file_with(
+    env_lookup: &dyn Fn(&str) -> Option<OsString>,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    if let Some(path) = env_lookup("PANERU_LUA").map(PathBuf::from) {
+        if resolve_path(&path, cwd).exists() {
             return Some(path);
         }
         warn!(
@@ -203,17 +296,14 @@ pub fn discover_lua_file() -> Option<PathBuf> {
         );
     }
 
-    let standard_paths = [env::var("HOME")
-        .ok()
+    let standard_paths = [env_lookup("HOME")
+        .filter(|value| !value.is_empty())
         .map(|h| PathBuf::from(h).join(".paneru.lua"))];
-
-    let xdg_dirs = xdg::BaseDirectories::with_prefix("paneru");
-    let xdg_paths = xdg_dirs.find_config_files("init.lua");
 
     standard_paths
         .into_iter()
         .flatten()
-        .chain(xdg_paths)
+        .chain(xdg_config_files_with(env_lookup, "init.lua"))
         .find(|path| path.exists())
 }
 
@@ -225,10 +315,20 @@ pub fn discover_lua_file() -> Option<PathBuf> {
 /// override it (see [`CONFIGURATION_FILE`]).
 #[cfg(feature = "lua")]
 pub fn ensure_lua_file() -> std::io::Result<Option<PathBuf>> {
-    if let Some(path) = discover_lua_file() {
+    ensure_lua_file_with(&process_env, Path::new(""))
+}
+
+#[cfg(feature = "lua")]
+pub(super) fn ensure_lua_file_with(
+    env_lookup: &dyn Fn(&str) -> Option<OsString>,
+    cwd: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    if let Some(path) = discover_lua_file_with(env_lookup, cwd) {
         return Ok(Some(path));
     }
-    if let Some(toml) = discover_configuration_file().or_else(explicit_configuration_file) {
+    if let Some(toml) = discover_configuration_file_with(env_lookup, cwd)
+        .or_else(|| explicit_configuration_path(env_lookup("PANERU_CONFIG")))
+    {
         info!(
             "{}: {} is the active configuration; not creating a default init.lua",
             function_name!(),
@@ -236,8 +336,9 @@ pub fn ensure_lua_file() -> std::io::Result<Option<PathBuf>> {
         );
         return Ok(None);
     }
-    let path = default_lua_file()?;
-    if create_lua_file_at(&path)? {
+    let path = default_config_path_with(env_lookup, "init.lua")?;
+    let target = resolve_path(&path, cwd);
+    if create_lua_file_at(&target)? {
         info!("Created default Lua script at {}", path.display());
     }
     Ok(Some(path))

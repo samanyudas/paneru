@@ -242,13 +242,12 @@ impl RefusalBatch {
 
         access.on_height_refused(ctx.entity, refused_height, self, commands);
 
-        if let Some((_, _, new_limits)) = refused.width_change {
+        if let Some(new_limits) = refused.new_limits {
             self.updated_limits.insert(ctx.entity, new_limits);
         }
-        let effective_limits = refused.width_change.map_or_else(
-            || old_limits.unwrap_or_default(),
-            |(_, _, new_limits)| new_limits,
-        );
+        let effective_limits = refused
+            .new_limits
+            .unwrap_or_else(|| old_limits.unwrap_or_default());
         let asked_height =
             (ctx.expected_size.is_none() && !refused.height_refused).then_some(asked);
         self.reconcile_queued_widening(
@@ -328,7 +327,7 @@ impl RefusalBatch {
 struct RefusedSize {
     wider: bool,
     height_refused: bool,
-    width_change: Option<(i32, i32, WidthLimits)>,
+    new_limits: Option<WidthLimits>,
 }
 
 fn adopt_refused_size(
@@ -346,7 +345,7 @@ fn adopt_refused_size(
         return RefusedSize {
             wider: false,
             height_refused: false,
-            width_change: None,
+            new_limits: None,
         };
     }
     debug!(
@@ -357,7 +356,7 @@ fn adopt_refused_size(
         actual_size
     );
     bounds.0 = actual_size;
-    let mut width_change = None;
+    let mut new_limits = None;
     if let Ok(mut entity_commands) = commands.get_entity(entity) {
         // A non-resizable window has one height, whichever way it refused; a
         // resizable one can come back shorter transiently at the bottom edge.
@@ -382,13 +381,13 @@ fn adopt_refused_size(
                 limits.max = Some(actual_size.x);
             }
             entity_commands.try_insert(limits);
-            width_change = Some((expected_size.x, actual_size.x, limits));
+            new_limits = Some(limits);
         }
     }
     RefusedSize {
         wider: width_ord == Ordering::Less,
         height_refused: height_ord != Ordering::Equal,
-        width_change,
+        new_limits,
     }
 }
 

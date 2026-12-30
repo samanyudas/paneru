@@ -1100,7 +1100,7 @@ fn restore_planned_strip(
     true
 }
 
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all)]
 pub(super) fn restore_window_state(
     _: On<RestoreWindowState>,
     mut workspaces: RestoreWorkspaces,

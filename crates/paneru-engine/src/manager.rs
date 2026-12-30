@@ -556,7 +556,7 @@ impl WindowManagerApi for WindowManagerOS {
         })
     }
 
-    #[instrument(level = Level::DEBUG, skip_all, fields(window))]
+    #[instrument(level = Level::DEBUG, skip_all, fields(?origin))]
     fn warp_mouse(&self, origin: Origin) {
         // Drop the local-event suppression interval to zero so HID mouse
         // events resume immediately after the warp. The default 250ms

@@ -891,7 +891,7 @@ fn plan_place_column(
         target_display_bounds: target_viewport.bounds(),
         cross_display,
         from,
-        column,
+        column: column.clone(),
         moved_focus,
         neighbour,
         column_width,

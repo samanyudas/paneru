@@ -223,9 +223,17 @@ fn is_client_subcmd(subcmd: &SubCmd) -> bool {
     )
 }
 
+#[derive(Parser)]
+#[command(name = "miri-ax-probe")]
+struct AxProbe {
+    #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
+    target_pid: i32,
+}
+
 fn run_main() -> Result<std::process::ExitCode> {
     if std::env::args().nth(1).as_deref() == Some("miri-ax-probe") {
-        miri_ax_probe::run()?;
+        let probe = AxProbe::parse_from(std::env::args().skip(1));
+        miri_ax_probe::run(probe.target_pid)?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
 

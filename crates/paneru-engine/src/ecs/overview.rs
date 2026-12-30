@@ -321,7 +321,7 @@ impl Desk<'_, '_> {
     }
 
     fn app_of(&self, window: Entity) -> Option<&Application> {
-        self.apps.get(self.windows.parent(window)?).ok()
+        self.apps.get(self.windows.parent_of(window)?).ok()
     }
 
     fn focused(&self) -> Option<WinID> {

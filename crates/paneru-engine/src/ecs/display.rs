@@ -779,7 +779,7 @@ impl Plugin for DisplayEventsPlugin {
     }
 }
 
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all, fields(entity = ?trigger.entity))]
 fn cleanup_active_display_marker(
     trigger: On<Add<ActiveDisplayMarker>>,
     displays: Query<(Entity, Has<ActiveDisplayMarker>), With<Display>>,
@@ -797,7 +797,7 @@ fn cleanup_active_display_marker(
 }
 
 /// Handles display change events.
-#[instrument(level = Level::DEBUG, skip_all, fields(trigger))]
+#[instrument(level = Level::DEBUG, skip_all)]
 fn display_change_handler(
     mut messages: MessageReader<Event>,
     displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
@@ -1511,22 +1511,22 @@ struct DisplayContext<'a, 'w, 's, 'd> {
     previous_widths: &'a ViewportWidths,
 }
 
-#[instrument(level = Level::DEBUG, skip_all, fields(display_id))]
+#[instrument(level = Level::DEBUG, skip_all, fields(display_id = added_display.id()))]
 fn add_display(
-    display: Display,
+    added_display: Display,
     workspace_ids: &[WorkspaceId],
     existing_strips: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
     config: &Config,
     commands: &mut Commands,
 ) {
-    let display_id = display.id();
+    let display_id = added_display.id();
     debug!("Display Added: {display_id}");
 
     // Dock/notch properties arrive via `ReadDisplayProperties` immediately
     // afterwards, and `refresh_display_layout` + `ViewportMoved` place newly
     // spawned strips onto the final viewport origin.
-    let initial_viewport = display.actual_display_bounds(None, config);
-    let display_entity = commands.spawn(display).id();
+    let initial_viewport = added_display.actual_display_bounds(None, config);
+    let display_entity = commands.spawn(added_display).id();
     commands.trigger(ReadDisplayProperties(display_entity, false));
 
     reparent_existing_workspaces(
@@ -1567,14 +1567,14 @@ pub(crate) fn orphan_strip(
     }
 }
 
-#[instrument(level = Level::DEBUG, skip_all, fields(display_id))]
+#[instrument(level = Level::DEBUG, skip_all, fields(display_id = removed_display.id()))]
 fn remove_display(
-    display: &Display,
+    removed_display: &Display,
     workspaces: &Query<(&LayoutStrip, Entity, Option<&ChildOf>)>,
     displays: &Query<(&mut Display, Entity)>,
     commands: &mut Commands,
 ) {
-    let display_id = display.id();
+    let display_id = removed_display.id();
     debug!("Display Removed: {display_id:?}");
     let Some((display, display_entity)) = displays
         .into_iter()
@@ -1601,7 +1601,7 @@ fn remove_display(
     }
 }
 
-#[instrument(level = Level::DEBUG, skip_all, fields(display_id))]
+#[instrument(level = Level::DEBUG, skip_all, fields(display_id = moved_display.id()))]
 fn move_display(
     moved_display: Display,
     workspace_ids: &[WorkspaceId],

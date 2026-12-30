@@ -358,77 +358,54 @@ fn collect_state_broadcast_events_for_intent(
         title_changes.insert(*window_id, title_for_window(*window_id).unwrap_or_default());
     }
 
-    let Some(state) = state else {
-        let mut outgoing = Vec::new();
-        for (window_id, title) in title_changes {
-            if cache.titles.get(&window_id) == Some(&title) {
-                continue;
-            }
-            outgoing.push(StateEvent::WindowTitleChanged {
-                window_id,
-                title: title.clone(),
-            });
-            cache.titles.insert(window_id, title);
-        }
-        for display_id in display_changes {
-            outgoing.push(StateEvent::DisplayChanged { display_id });
-        }
-        for hold in &intent.cheat_sheet_holds {
-            outgoing.push(StateEvent::CheatSheetHold {
-                visible: hold.visible,
-                shift: hold.shift,
-                command: hold.command,
-            });
-        }
-        return outgoing;
-    };
-
     let mut outgoing = Vec::new();
 
-    if intent.signals.virtual_workspace_changed {
-        let workspace = WorkspaceBroadcastSnapshot::from(&state.active);
-        if cache.workspace.as_ref() != Some(&workspace)
-            && (workspace.native_workspace_id.is_some()
-                || workspace.virtual_workspace_number.is_some())
+    if let Some(state) = state {
+        if intent.signals.virtual_workspace_changed {
+            let workspace = WorkspaceBroadcastSnapshot::from(&state.active);
+            if cache.workspace.as_ref() != Some(&workspace)
+                && (workspace.native_workspace_id.is_some()
+                    || workspace.virtual_workspace_number.is_some())
+            {
+                outgoing.push(StateEvent::VirtualWorkspaceChanged {
+                    active: state.active.clone(),
+                });
+                cache.workspace = Some(workspace);
+            }
+        }
+
+        if intent.signals.windows_changed
+            && cache.virtual_workspaces.as_ref() != Some(&state.virtual_workspaces)
         {
-            outgoing.push(StateEvent::VirtualWorkspaceChanged {
+            outgoing.push(StateEvent::WindowsChanged {
+                virtual_workspace_number: state.active.virtual_workspace_number,
                 active: state.active.clone(),
             });
-            cache.workspace = Some(workspace);
+            cache.virtual_workspaces = Some(state.virtual_workspaces.clone());
         }
-    }
 
-    if intent.signals.windows_changed
-        && cache.virtual_workspaces.as_ref() != Some(&state.virtual_workspaces)
-    {
-        outgoing.push(StateEvent::WindowsChanged {
-            virtual_workspace_number: state.active.virtual_workspace_number,
-            active: state.active.clone(),
-        });
-        cache.virtual_workspaces = Some(state.virtual_workspaces.clone());
-    }
-
-    if intent.on_screen_changed {
-        let on_screen = state.on_screen().into_iter().cloned().collect::<Vec<_>>();
-        if cache.on_screen.as_ref() != Some(&on_screen) {
-            outgoing.push(StateEvent::OnScreenChanged {
-                windows: on_screen.clone(),
-                active: state.active.clone(),
-            });
-            cache.on_screen = Some(on_screen);
+        if intent.on_screen_changed {
+            let on_screen = state.on_screen().into_iter().cloned().collect::<Vec<_>>();
+            if cache.on_screen.as_ref() != Some(&on_screen) {
+                outgoing.push(StateEvent::OnScreenChanged {
+                    windows: on_screen.clone(),
+                    active: state.active.clone(),
+                });
+                cache.on_screen = Some(on_screen);
+            }
         }
-    }
 
-    if intent.signals.window_focused {
-        let focus = FocusBroadcastSnapshot::from(&state.active);
-        if focus.window_id.is_some() && cache.focus.as_ref() != Some(&focus) {
-            outgoing.push(StateEvent::WindowFocused {
-                window_id: focus.window_id,
-                bundle_id: focus.bundle_id.clone(),
-                title: focus.title.clone(),
-                virtual_workspace_number: focus.virtual_workspace_number,
-            });
-            cache.focus = Some(focus);
+        if intent.signals.window_focused {
+            let focus = FocusBroadcastSnapshot::from(&state.active);
+            if focus.window_id.is_some() && cache.focus.as_ref() != Some(&focus) {
+                outgoing.push(StateEvent::WindowFocused {
+                    window_id: focus.window_id,
+                    bundle_id: focus.bundle_id.clone(),
+                    title: focus.title.clone(),
+                    virtual_workspace_number: focus.virtual_workspace_number,
+                });
+                cache.focus = Some(focus);
+            }
         }
     }
 
