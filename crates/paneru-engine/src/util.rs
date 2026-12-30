@@ -344,3 +344,40 @@ pub(crate) fn write_json_atomic<T: serde::Serialize>(
     std::fs::write(&tmp_path, json)?;
     std::fs::rename(tmp_path, path)
 }
+
+/// Runs a cleanup closure with a mutable reference to `value` before `value` is dropped.
+pub(crate) struct ScopeGuard<T, F: FnOnce(&mut T)> {
+    value: T,
+    drop_fn: Option<F>,
+}
+
+impl<T, F: FnOnce(&mut T)> ScopeGuard<T, F> {
+    pub(crate) fn new(value: T, drop_fn: F) -> Self {
+        Self {
+            value,
+            drop_fn: Some(drop_fn),
+        }
+    }
+}
+
+impl<T, F: FnOnce(&mut T)> std::ops::Deref for ScopeGuard<T, F> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl<T, F: FnOnce(&mut T)> std::ops::DerefMut for ScopeGuard<T, F> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
+
+impl<T, F: FnOnce(&mut T)> Drop for ScopeGuard<T, F> {
+    fn drop(&mut self) {
+        if let Some(drop_fn) = self.drop_fn.take() {
+            drop_fn(&mut self.value);
+        }
+    }
+}

@@ -67,27 +67,6 @@ pub enum LayoutOp {
     Unstack(WinID),
 }
 
-impl LayoutOp {
-    /// The window this op acts on, if it names one. `None` for ops that act on
-    /// a workspace as a whole.
-    #[must_use]
-    pub fn target(&self) -> Option<WinID> {
-        match self {
-            LayoutOp::Focus(window)
-            | LayoutOp::Swap(window, _)
-            | LayoutOp::Unstack(window)
-            | LayoutOp::MoveToWorkspace { window, .. }
-            | LayoutOp::Place { window, .. }
-            | LayoutOp::SetFloating { window, .. }
-            | LayoutOp::SetManaged { window, .. }
-            | LayoutOp::SetWidth { window, .. }
-            | LayoutOp::SetFrame { window, .. }
-            | LayoutOp::Stack { window, .. } => Some(*window),
-            LayoutOp::View { .. } => None,
-        }
-    }
-}
-
 /// A rectangle as fractions of a display, in the style of xmonad's
 /// `RationalRect`. Proportional rather than absolute, so a scratchpad
 /// placement means the same thing on a laptop panel and an external display.
@@ -412,12 +391,6 @@ impl WindowSet {
         ops.reverse();
         ops
     }
-
-    /// Whether anything has been asked of this value.
-    #[must_use]
-    pub fn is_transformed(&self) -> bool {
-        self.ops.is_some()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -451,9 +424,13 @@ impl WindowSet {
     #[must_use]
     pub fn focus(&self, window: WinID) -> Self {
         let mut next = self.with(LayoutOp::Focus(window), |displays| {
-            for_each_window(displays, |record| {
-                record.presence.focused = record.id == window;
-            });
+            update_matching_windows(
+                displays,
+                |record| record.presence.focused != (record.id == window),
+                |record| {
+                    record.presence.focused = record.id == window;
+                },
+            );
         });
         next.focused = Some(window);
         next
@@ -471,17 +448,21 @@ impl WindowSet {
             ) else {
                 return;
             };
-            for_each_window(displays, |record| {
-                if record.id == first {
-                    let focused = record.presence.focused;
-                    *record = right.clone();
-                    record.presence.focused = focused;
-                } else if record.id == second {
-                    let focused = record.presence.focused;
-                    *record = left.clone();
-                    record.presence.focused = focused;
-                }
-            });
+            update_matching_windows(
+                displays,
+                |record| record.id == first || record.id == second,
+                |record| {
+                    if record.id == first {
+                        let focused = record.presence.focused;
+                        *record = right.clone();
+                        record.presence.focused = focused;
+                    } else if record.id == second {
+                        let focused = record.presence.focused;
+                        *record = left.clone();
+                        record.presence.focused = focused;
+                    }
+                },
+            );
         })
     }
 
@@ -570,11 +551,13 @@ impl WindowSet {
     #[must_use]
     pub fn set_frame(&self, window: WinID, frame: Frame) -> Self {
         self.with(LayoutOp::SetFrame { window, frame }, |displays| {
-            for_each_window(displays, |record| {
-                if record.id == window {
+            update_matching_windows(
+                displays,
+                |record| record.id == window,
+                |record| {
                     record.frame = Some(frame);
-                }
-            });
+                },
+            );
         })
     }
 
@@ -600,12 +583,7 @@ impl WindowSet {
             record.floating = floating;
             // The window stays where it was; only which side of the workspace
             // it sits on changes.
-            let target = displays.iter_mut().find_map(|display| {
-                Arc::make_mut(&mut display.workspaces)
-                    .iter_mut()
-                    .find(|workspace| workspace.active)
-            });
-            let Some(target) = target else {
+            let Some(target) = find_active_workspace_mut(displays) else {
                 return;
             };
             if floating {
@@ -630,11 +608,13 @@ impl WindowSet {
 
     fn set_managed(&self, window: WinID, managed: bool) -> Self {
         self.with(LayoutOp::SetManaged { window, managed }, |displays| {
-            for_each_window(displays, |record| {
-                if record.id == window {
+            update_matching_windows(
+                displays,
+                |record| record.id == window,
+                |record| {
                     record.managed = managed;
-                }
-            });
+                },
+            );
         })
     }
 
@@ -642,11 +622,13 @@ impl WindowSet {
     #[must_use]
     pub fn width(&self, window: WinID, ratio: f64) -> Self {
         self.with(LayoutOp::SetWidth { window, ratio }, |displays| {
-            for_each_column(displays, |column| {
-                if column.windows.iter().any(|record| record.id == window) {
+            update_matching_columns(
+                displays,
+                |column| column.windows.iter().any(|record| record.id == window),
+                |column| {
                     column.width_ratio = ratio;
-                }
-            });
+                },
+            );
         })
     }
 
@@ -682,19 +664,20 @@ impl WindowSet {
             };
             record.floating = false;
             let mut record = Some(record);
-            for_each_column(displays, |column| {
-                if record.is_none() || !column.windows.iter().any(|held| held.id == onto) {
-                    return;
-                }
-                column.kind = if tabs {
-                    ColumnKind::Tabs
-                } else {
-                    ColumnKind::Stack
-                };
-                if let Some(window) = record.take() {
-                    Arc::make_mut(&mut column.windows).push(window);
-                }
-            });
+            update_matching_columns(
+                displays,
+                |column| column.windows.iter().any(|held| held.id == onto),
+                |column| {
+                    if let Some(window) = record.take() {
+                        column.kind = if tabs {
+                            ColumnKind::Tabs
+                        } else {
+                            ColumnKind::Stack
+                        };
+                        Arc::make_mut(&mut column.windows).push(window);
+                    }
+                },
+            );
         })
     }
 
@@ -712,12 +695,7 @@ impl WindowSet {
                 return;
             };
             record.floating = false;
-            let target = displays.iter_mut().find_map(|display| {
-                Arc::make_mut(&mut display.workspaces)
-                    .iter_mut()
-                    .find(|workspace| workspace.active)
-            });
-            if let Some(target) = target {
+            if let Some(target) = find_active_workspace_mut(displays) {
                 Arc::make_mut(&mut target.columns).push(ColumnSet::single(record, 0.5));
             }
         })
@@ -728,28 +706,72 @@ impl WindowSet {
 // Tree helpers
 // ---------------------------------------------------------------------------
 
-/// Visits every window record in the tree, copying only what it reaches.
-fn for_each_window(displays: &mut [DisplaySet], mut visit: impl FnMut(&mut WindowRec)) {
+/// Visits only window records matching `matches`, copying only the `Arc` spine
+/// that reaches a matching window so untouched subtrees stay shared.
+fn update_matching_windows(
+    displays: &mut [DisplaySet],
+    matches: impl Fn(&WindowRec) -> bool,
+    mut visit: impl FnMut(&mut WindowRec),
+) {
     for display in displays.iter_mut() {
+        if !display
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.windows().any(&matches))
+        {
+            continue;
+        }
         for workspace in Arc::make_mut(&mut display.workspaces) {
-            for column in Arc::make_mut(&mut workspace.columns) {
-                for window in Arc::make_mut(&mut column.windows) {
-                    visit(window);
+            if workspace
+                .columns
+                .iter()
+                .any(|column| column.windows.iter().any(&matches))
+            {
+                for column in Arc::make_mut(&mut workspace.columns) {
+                    if !column.windows.iter().any(&matches) {
+                        continue;
+                    }
+                    for window in Arc::make_mut(&mut column.windows) {
+                        if matches(window) {
+                            visit(window);
+                        }
+                    }
                 }
             }
-            for window in Arc::make_mut(&mut workspace.floating) {
-                visit(window);
+            if workspace.floating.iter().any(&matches) {
+                for window in Arc::make_mut(&mut workspace.floating) {
+                    if matches(window) {
+                        visit(window);
+                    }
+                }
             }
         }
     }
 }
 
-/// Visits every column in the tree.
-fn for_each_column(displays: &mut [DisplaySet], mut visit: impl FnMut(&mut ColumnSet)) {
+/// Visits only columns matching `matches`, copying only the `Arc` spine that
+/// reaches a matching column so untouched subtrees stay shared.
+fn update_matching_columns(
+    displays: &mut [DisplaySet],
+    matches: impl Fn(&ColumnSet) -> bool,
+    mut visit: impl FnMut(&mut ColumnSet),
+) {
     for display in displays.iter_mut() {
+        if !display
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.columns.iter().any(&matches))
+        {
+            continue;
+        }
         for workspace in Arc::make_mut(&mut display.workspaces) {
+            if !workspace.columns.iter().any(&matches) {
+                continue;
+            }
             for column in Arc::make_mut(&mut workspace.columns) {
-                visit(column);
+                if matches(column) {
+                    visit(column);
+                }
             }
         }
     }
@@ -764,41 +786,76 @@ fn find_window(displays: &[DisplaySet], id: WinID) -> Option<&WindowRec> {
         .find(|window| window.id == id)
 }
 
-/// Finds a workspace by number, ready to be changed.
+/// Finds a workspace by number, copying only the display that owns it.
 fn find_workspace_mut(displays: &mut [DisplaySet], number: u32) -> Option<&mut WorkspaceSet> {
     displays.iter_mut().find_map(|display| {
+        if !display
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.number == number)
+        {
+            return None;
+        }
         Arc::make_mut(&mut display.workspaces)
             .iter_mut()
             .find(|workspace| workspace.number == number)
     })
 }
 
-/// Removes a window from wherever it is, leaving no empty column behind, and
-/// hands it back for the caller to place somewhere else.
+/// Finds the first active workspace, copying only the display that owns it.
+fn find_active_workspace_mut(displays: &mut [DisplaySet]) -> Option<&mut WorkspaceSet> {
+    displays.iter_mut().find_map(|display| {
+        if !display.workspaces.iter().any(|workspace| workspace.active) {
+            return None;
+        }
+        Arc::make_mut(&mut display.workspaces)
+            .iter_mut()
+            .find(|workspace| workspace.active)
+    })
+}
+
+/// Removes a window from wherever it is, leaving no empty column behind and
+/// copying only the `Arc` spine that owns `id`, then hands it back for the
+/// caller to place somewhere else.
 fn take_window(displays: &mut [DisplaySet], id: WinID) -> Option<WindowRec> {
     for display in displays.iter_mut() {
-        for workspace in Arc::make_mut(&mut display.workspaces) {
+        let Some(ws_index) = display
+            .workspaces
+            .iter()
+            .position(|workspace| workspace.windows().any(|window| window.id == id))
+        else {
+            continue;
+        };
+        let workspace = &mut Arc::make_mut(&mut display.workspaces)[ws_index];
+        if let Some((col_index, win_index)) =
+            workspace
+                .columns
+                .iter()
+                .enumerate()
+                .find_map(|(col_index, column)| {
+                    column
+                        .windows
+                        .iter()
+                        .position(|window| window.id == id)
+                        .map(|win_index| (col_index, win_index))
+                })
+        {
             let columns = Arc::make_mut(&mut workspace.columns);
-            for index in 0..columns.len() {
-                let windows = Arc::make_mut(&mut columns[index].windows);
-                if let Some(at) = windows.iter().position(|window| window.id == id) {
-                    let taken = windows.remove(at);
-                    if windows.is_empty() {
-                        columns.remove(index);
-                    } else {
-                        let column = &mut columns[index];
-                        column.selected = column.selected.min(column.windows.len() - 1);
-                        if column.windows.len() == 1 {
-                            column.kind = ColumnKind::Single;
-                        }
-                    }
-                    return Some(taken);
+            let windows = Arc::make_mut(&mut columns[col_index].windows);
+            let taken = windows.remove(win_index);
+            if windows.is_empty() {
+                columns.remove(col_index);
+            } else {
+                let column = &mut columns[col_index];
+                column.selected = column.selected.min(column.windows.len() - 1);
+                if column.windows.len() == 1 {
+                    column.kind = ColumnKind::Single;
                 }
             }
-            let floating = Arc::make_mut(&mut workspace.floating);
-            if let Some(at) = floating.iter().position(|window| window.id == id) {
-                return Some(floating.remove(at));
-            }
+            return Some(taken);
+        }
+        if let Some(at) = workspace.floating.iter().position(|window| window.id == id) {
+            return Some(Arc::make_mut(&mut workspace.floating).remove(at));
         }
     }
     None
@@ -873,7 +930,6 @@ mod tests {
     fn a_fresh_window_set_has_asked_for_nothing() {
         let set = fixture();
         assert!(set.ops().is_empty(), "{:?}", set.ops());
-        assert!(!set.is_transformed());
     }
 
     #[test]
@@ -942,6 +998,45 @@ mod tests {
         let before = &base.displays()[0].workspaces[1];
         let after = &edited.displays()[0].workspaces[1];
         assert_eq!(before, after, "the untouched workspace keeps its contents");
+        assert!(
+            Arc::ptr_eq(&before.columns, &after.columns),
+            "untouched workspace columns must remain Arc-shared"
+        );
+        assert!(
+            Arc::ptr_eq(&before.floating, &after.floating),
+            "untouched workspace floating list must remain Arc-shared"
+        );
+
+        let focused = base.focus(2);
+        let before_ws2 = &base.displays()[0].workspaces[1];
+        let after_ws2 = &focused.displays()[0].workspaces[1];
+        assert!(
+            Arc::ptr_eq(&before_ws2.columns, &after_ws2.columns),
+            "focus must not copy workspaces that have no focus transition"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &base.displays()[0].workspaces[0].columns[2].windows,
+                &focused.displays()[0].workspaces[0].columns[2].windows
+            ),
+            "focus must not copy untouched columns in the same workspace"
+        );
+
+        let floated = base.float(3);
+        assert!(
+            Arc::ptr_eq(
+                &base.displays()[0].workspaces[0].columns[0].windows,
+                &floated.displays()[0].workspaces[0].columns[0].windows
+            ),
+            "take_window must not copy earlier columns while searching"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &base.displays()[0].workspaces[1].columns,
+                &floated.displays()[0].workspaces[1].columns
+            ),
+            "take_window must not copy untouched workspaces"
+        );
     }
 
     #[test]
@@ -1133,31 +1228,6 @@ mod tests {
         assert_eq!(set.current().map(|w| w.number), Some(1));
         assert_eq!(set.window(2).map(|w| w.app_name.as_str()), Some("beta"));
         assert_eq!(set.window(99), None);
-    }
-
-    #[test]
-    fn ops_naming_a_window_expose_it_for_resolution() {
-        assert_eq!(LayoutOp::Focus(4).target(), Some(4));
-        assert_eq!(
-            LayoutOp::Stack {
-                window: 4,
-                onto: 5,
-                tabs: true
-            }
-            .target(),
-            Some(4)
-        );
-        assert_eq!(
-            LayoutOp::Place {
-                window: 4,
-                space: 7,
-                workspace: 2,
-                index: 0
-            }
-            .target(),
-            Some(4)
-        );
-        assert_eq!(LayoutOp::View { workspace: 2 }.target(), None);
     }
 
     #[test]

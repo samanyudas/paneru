@@ -205,7 +205,7 @@ fn window_spawned_event(
         window_id,
         pid,
         app_name: app.name().to_string(),
-        bundle_id: app.bundle_id().unwrap_or_default().clone(),
+        bundle_id: app.bundle_id().unwrap_or_default(),
         title: window.title().unwrap_or_default(),
         role: window.role().ok(),
         subrole: window.subrole().ok(),

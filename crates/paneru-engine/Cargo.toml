@@ -139,7 +139,6 @@ objc2-screen-capture-kit = { version = "0.3", default-features = false, features
 ] }
 paneru-types = { path = "../paneru-types" }
 regex = "1.13"
-scopeguard = "1.2"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 stdext = "0.3"

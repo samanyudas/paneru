@@ -3,7 +3,6 @@ use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayChangeSummaryFlags, CGDisplayRegisterReconfigurationCallback,
     CGDisplayRemoveReconfigurationCallback, CGError,
 };
-use scopeguard::ScopeGuard;
 use std::ffi::c_void;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
@@ -11,14 +10,15 @@ use tracing::{debug, error, info, warn};
 
 use crate::errors::{Error, Result};
 use crate::events::{Event, EventSender};
+use crate::util::ScopeGuard;
 
 pub(super) struct DisplayHandler {
     events: EventSender,
     _pin: PhantomPinned,
 }
 
-pub type PinnedDisplayHandler =
-    ScopeGuard<Pin<Box<DisplayHandler>>, Box<dyn FnOnce(Pin<Box<DisplayHandler>>)>>;
+pub(super) type PinnedDisplayHandler =
+    ScopeGuard<Pin<Box<DisplayHandler>>, Box<dyn FnOnce(&mut Pin<Box<DisplayHandler>>)>>;
 
 impl DisplayHandler {
     pub(super) fn new(events: EventSender) -> Self {
@@ -43,9 +43,9 @@ impl DisplayHandler {
                 "registering display handler callback: {result:?}",
             )));
         }
-        Ok(scopeguard::guard(
+        Ok(ScopeGuard::new(
             pinned,
-            Box::new(|mut pin: Pin<Box<Self>>| {
+            Box::new(|pin: &mut Pin<Box<Self>>| {
                 info!("Unregistering display handler");
                 // SAFETY: `get_unchecked_mut` returns a non-null reference, and we only take
                 // its address without moving `self`.

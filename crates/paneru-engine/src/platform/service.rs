@@ -306,7 +306,7 @@ mod tests {
             unique.as_nanos()
         ));
         fs::create_dir(&dir).unwrap();
-        let _cleanup = scopeguard::guard((), |()| {
+        let _cleanup = crate::util::ScopeGuard::new((), |()| {
             let _ = fs::remove_dir_all(&dir);
         });
         let child = Command::new(env::current_exe().unwrap())
@@ -319,7 +319,7 @@ mod tests {
             .spawn()
             .unwrap();
         let daemon_pid = child.id().to_string();
-        let mut child = scopeguard::guard(child, |mut child| {
+        let mut child = crate::util::ScopeGuard::new(child, |child| {
             let _ = child.kill();
             let _ = child.wait();
         });

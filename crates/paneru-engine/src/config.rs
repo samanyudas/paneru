@@ -437,8 +437,7 @@ impl Config {
             .as_ref()
             .and_then(|swipe| swipe.gesture.as_ref())
             .and_then(|gesture| gesture.vertical)
-            // Enabled by default
-            .is_none_or(|vertical| vertical)
+            .unwrap_or(cfg!(feature = "lua"))
     }
 
     pub fn has_dim_inactive_color(&self) -> bool {

@@ -344,7 +344,7 @@ impl SavedWindow {
             window_id: window.id(),
             pid: window.pid().ok()?,
             psn: app.psn(),
-            bundle_id: app.bundle_id().unwrap_or_default().clone(),
+            bundle_id: app.bundle_id().unwrap_or_default(),
             title: window.title().unwrap_or_default(),
             identifier: window.identifier().unwrap_or_default(),
             role: window.role().unwrap_or_default(),
@@ -750,7 +750,7 @@ impl QueryStateParams<'_, '_> {
         Some(crate::types::windowset::WindowRec {
             id: window.id(),
             app_name: app.name().to_string(),
-            bundle_id: app.bundle_id().unwrap_or_default().clone(),
+            bundle_id: app.bundle_id().unwrap_or_default(),
             title: window.title().unwrap_or_default(),
             role: window.role().ok(),
             subrole: window.subrole().ok(),
@@ -818,7 +818,7 @@ fn build_query_window_state(
     let (window, _, unmanaged) = params.windows.get_managed(entity)?;
     let app_entity = params.windows.parent_of(entity)?;
     let app = params.apps.get(app_entity).ok()?;
-    let bundle_id = app.bundle_id().unwrap_or_default().clone();
+    let bundle_id = app.bundle_id().unwrap_or_default();
     let app_name = app.name().to_string();
     let title = window.title().unwrap_or_default();
     let frame = params.windows.frame(entity);

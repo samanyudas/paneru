@@ -1849,3 +1849,15 @@ fn select_startup_configuration_is_pure_and_preserves_xdg_default_path() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn swipe_vertical_defaults_to_lua_feature_and_honors_explicit_override() {
+    let default_cfg = Config::try_from("").expect("parses");
+    assert_eq!(default_cfg.swipe_vertical(), cfg!(feature = "lua"));
+
+    let enabled = Config::try_from("[swipe.gesture]\nvertical = true\n").expect("parses");
+    assert!(enabled.swipe_vertical());
+
+    let disabled = Config::try_from("[swipe.gesture]\nvertical = false\n").expect("parses");
+    assert!(!disabled.swipe_vertical());
+}

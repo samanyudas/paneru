@@ -1,6 +1,5 @@
 use core::ptr::NonNull;
 use objc2::rc::Retained;
-use scopeguard::ScopeGuard;
 use std::ffi::c_void;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
@@ -11,7 +10,7 @@ use super::workspace::WorkspaceObserver;
 use crate::errors::{Error, Result};
 use crate::events::{Event, EventSender};
 use crate::platform::{OSStatus, Pid};
-use crate::util::MacResult;
+use crate::util::{MacResult, ScopeGuard};
 use objc2_app_kit::NSRunningApplication;
 use objc2_foundation::NSString;
 use serde::{Deserialize, Serialize};
@@ -238,8 +237,8 @@ pub(super) struct ProcessHandler {
     _pin: PhantomPinned,
 }
 
-pub type PinnedProcessHandler =
-    ScopeGuard<Pin<Box<ProcessHandler>>, Box<dyn FnOnce(Pin<Box<ProcessHandler>>)>>;
+pub(super) type PinnedProcessHandler =
+    ScopeGuard<Pin<Box<ProcessHandler>>, Box<dyn FnOnce(&mut Pin<Box<ProcessHandler>>)>>;
 
 /// Carbon `kEventClassApplication` event kinds registered by [`ProcessHandler`].
 const EVENT_APP_LAUNCHED: u32 = 5;
@@ -332,9 +331,9 @@ impl ProcessHandler {
         }
         debug!("Registered process_handler (result = {result}): {handler:x?}");
 
-        Ok(scopeguard::guard(
+        Ok(ScopeGuard::new(
             pinned,
-            Box::new(move |_: Pin<Box<Self>>| {
+            Box::new(move |_: &mut Pin<Box<Self>>| {
                 info!("Unregistering process_handler: {handler:?}");
                 // SAFETY: `handler` is the non-null `EventHandlerRef` from `InstallEventHandler`,
                 // removed once here before the pinned `ProcessHandler` is dropped.

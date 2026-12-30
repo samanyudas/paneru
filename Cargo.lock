@@ -1599,7 +1599,6 @@ dependencies = [
  "paneru-bevy",
  "paneru-types",
  "regex",
- "scopeguard",
  "serde",
  "serde_json",
  "stdext",

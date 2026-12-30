@@ -12,7 +12,6 @@ use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventSource, CGEventSourceStateID,
     CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
-use scopeguard::ScopeGuard;
 use std::ffi::c_void;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
@@ -31,6 +30,7 @@ use crate::errors::{Error, Result};
 use crate::events::{Event, EventSender, MouseButton};
 use crate::platform::slice_tap::{self, Mouse, Pointer, SliceTap, Verdict};
 use crate::platform::{Modifiers, WinID, double_click_tap};
+use crate::util::ScopeGuard;
 
 const NX_DEVICEFNKEYMASK: u64 = 0x0080_0100;
 
@@ -314,7 +314,7 @@ pub(super) struct InputHandler {
 }
 
 pub(super) type PinnedInputHandler =
-    ScopeGuard<Pin<Box<InputHandler>>, Box<dyn FnOnce(Pin<Box<InputHandler>>)>>;
+    ScopeGuard<Pin<Box<InputHandler>>, Box<dyn FnOnce(&mut Pin<Box<InputHandler>>)>>;
 
 impl InputHandler {
     /// Creates a new `InputHandler` instance.
@@ -364,9 +364,9 @@ impl InputHandler {
         // daemon, so the pointer handed to the tap callback stays valid.
         unsafe { pinned.as_mut().get_unchecked_mut() }.install_tap()?;
 
-        Ok(scopeguard::guard(
+        Ok(ScopeGuard::new(
             pinned,
-            Box::new(|mut handler: Pin<Box<Self>>| {
+            Box::new(|handler: &mut Pin<Box<Self>>| {
                 info!("Unregistering event_handler");
                 // Safety: as above. Tearing the tap down does not move it.
                 unsafe { handler.as_mut().get_unchecked_mut() }.uninstall_tap();
