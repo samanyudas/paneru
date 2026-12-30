@@ -2359,6 +2359,18 @@ impl WindowApi for FakeWindow {
         }
     }
 
+    fn adopt_origin(&mut self) {
+        if let FakeWindowWrites::Engine { writes, .. } = &self.writes {
+            lock(writes).adopt_origin();
+        }
+    }
+
+    fn adopt_size(&mut self) {
+        if let FakeWindowWrites::Engine { writes, .. } = &self.writes {
+            lock(writes).adopt_size();
+        }
+    }
+
     fn deactivate_window(&self, _psn: ProcessSerialNumber) {
         self.state
             .inner
@@ -2467,11 +2479,12 @@ impl WindowApi for FakeWindow {
                 }
             }
             FakeWindowWrites::Engine { writes, .. } => {
-                let shown = fill_margins(&self.state.inner, self.id).shown(lock(writes).frame());
+                let old = fill_margins(&self.state.inner, self.id);
                 if let Some(window) = self.state.inner.force_write().windows.get_mut(&self.id) {
                     window.fill = fill;
                 }
-                lock(writes).track(fill_margins(&self.state.inner, self.id).tracked(shown));
+                let new = fill_margins(&self.state.inner, self.id);
+                lock(writes).rebase(old.min - new.min, (new.min + new.max) - (old.min + old.max));
             }
         }
     }

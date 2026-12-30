@@ -860,6 +860,12 @@ pub trait WindowApi: Send + Sync {
     /// window. Until it does, the OS reports the frame the window is
     /// leaving, and [`Self::frame`] is the frame the engine asked for.
     fn write_pending(&self) -> bool;
+    /// Records that ECS adopted the last OS-reported origin, clearing any
+    /// unseen origin write so `commit_window_frame` does not echo it back.
+    fn adopt_origin(&mut self) {}
+    /// Records that ECS adopted the last OS-reported size, clearing any unseen
+    /// size write so `commit_window_frame` does not echo it back.
+    fn adopt_size(&mut self) {}
     /// Tells the owning application that this window lost focus, as the first
     /// half of a same-app non-raising focus switch.
     fn deactivate_window(&self, psn: ProcessSerialNumber);
@@ -1976,6 +1982,14 @@ impl WindowApi for WindowOS {
         self.writes.write_pending(self.pid().ok())
     }
 
+    fn adopt_origin(&mut self) {
+        self.writes.adopt_origin();
+    }
+
+    fn adopt_size(&mut self) {
+        self.writes.adopt_size();
+    }
+
     /// Tells the owning application that this window lost focus, as the first
     /// half of a same-app non-raising focus switch. The ECS schedules the
     /// matching [`Self::focus_without_raise`] after a short gap so the main
@@ -2027,12 +2041,14 @@ impl WindowApi for WindowOS {
     }
 
     fn set_padding(&mut self, padding: WindowPadding) {
-        let shown = self.margins().shown(self.writes.frame());
+        let old = self.margins();
         match padding {
             WindowPadding::Vertical(padding) => self.vertical_padding = padding,
             WindowPadding::Horizontal(padding) => self.horizontal_padding = padding,
         }
-        self.writes.track(self.margins().tracked(shown));
+        let new = self.margins();
+        self.writes
+            .rebase(old.min - new.min, (new.min + new.max) - (old.min + old.max));
     }
 
     fn horizontal_padding(&self) -> i32 {
@@ -2051,9 +2067,11 @@ impl WindowApi for WindowOS {
     }
 
     fn set_fill(&mut self, edges: Option<Margins>) {
-        let shown = self.margins().shown(self.writes.frame());
+        let old = self.margins();
         self.fill = edges;
-        self.writes.track(self.margins().tracked(shown));
+        let new = self.margins();
+        self.writes
+            .rebase(old.min - new.min, (new.min + new.max) - (old.min + old.max));
     }
 
     fn fill(&self) -> Option<Margins> {
@@ -2626,9 +2644,11 @@ mod tests {
     }
 
     fn mid_burst_write(x: i32) -> crate::manager::window_writer::PendingWrite<()> {
+        let from = IRect::new(0, 0, 100, 100);
         crate::manager::window_writer::PendingWrite {
             window: (),
-            from: IRect::new(0, 0, 100, 100),
+            from,
+            rollback_from: from,
             to: IRect::new(x, 0, x + 100, 100),
             position: true,
             size: false,

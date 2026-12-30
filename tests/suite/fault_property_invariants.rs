@@ -1521,9 +1521,9 @@ fn prop_ecs_misbehaving_apps_and_displays_leave_every_window_in_reach() {
 /// after a change to it, turn the fix off again and look for a new sequence.
 const CAUGHT: &[(&str, Start, &[Step])] = {
     use Act::{
-        ChangeDock, Click, EnterFullScreen, Hide, LandMoves, LeaveFullScreen, Lock, Minimize,
-        MoveItself, Open, Press, Recover, RefuseNarrow, Replug, ResizeItself, Show, StopAnswering,
-        Unplug,
+        ChangeDock, Click, DelayMoves, EnterFullScreen, Hide, LandMoves, LeaveFullScreen, Lock,
+        Minimize, MoveItself, Open, Press, Recover, RefuseNarrow, Replug, ResizeItself, Show,
+        StopAnswering, Unplug,
     };
     &[
         (
@@ -1914,6 +1914,33 @@ const CAUGHT: &[(&str, Start, &[Step])] = {
                 (RefuseNarrow(11, 552), 40),
                 (Press(Operation::ToNextDisplay(MoveFocus::Follow)), 600),
                 (MoveItself(5, false, 43, 15), 160),
+            ],
+        ),
+        (
+            "miri#819: a window whose delayed write was read back stale is not reverted when its layout returns",
+            Start {
+                place: Place::Below,
+                second_app_busy: false,
+            },
+            &[
+                (ChangeDock(Dock::Right), 40),
+                (
+                    Unplug {
+                        merge: Merge::DropsExternal,
+                        early_space_change: true,
+                    },
+                    0,
+                ),
+                (Click(5), 0),
+                (ChangeDock(Dock::Right), 600),
+                (Open(9), 3000),
+                (Hide(4), 40),
+                (DelayMoves(1), 0),
+                (Click(5), 160),
+                (Press(Operation::Stack(Side::West)), 0),
+                (Show(2), 600),
+                (Lock, 0),
+                (Replug, 3000),
             ],
         ),
     ]

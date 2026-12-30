@@ -153,9 +153,12 @@ impl WriteKey {
 /// The newest frame asked for one window, and which parts of it to write.
 pub struct PendingWrite<W> {
     pub window: W,
-    /// The frame before the oldest request not yet written. Resize staging
-    /// compares the app's partial result against it.
+    /// The observed/tracked frame before the oldest request not yet written.
+    /// Resize staging compares the app's partial result against it.
     pub from: IRect,
+    /// The last frame delivered to the app before this write (incorporating
+    /// any unseen async write), used for unanswered rollback.
+    pub rollback_from: IRect,
     pub to: IRect,
     pub position: bool,
     pub size: bool,
@@ -194,6 +197,22 @@ impl<W> PendingWrite<W> {
         self.size |= newer.size;
         self.move_first |= newer.move_first;
     }
+
+    /// Inherits parts and rollback from an earlier unanswered write.
+    fn inherit_unanswered(
+        &mut self,
+        from: IRect,
+        rollback_from: IRect,
+        position: bool,
+        size: bool,
+        move_first: bool,
+    ) {
+        self.from = from;
+        self.rollback_from = rollback_from;
+        self.position |= position;
+        self.size |= size;
+        self.move_first |= move_first;
+    }
 }
 
 /// Writes one window's frame. A write of both parts sets the size at the
@@ -203,20 +222,22 @@ impl<W> PendingWrite<W> {
 /// Returns the frame read back after a size was written, if any read
 /// succeeded.
 pub fn apply<S: WriteSink>(sink: &mut S, write: &PendingWrite<S::Window>) -> Option<IRect> {
-    apply_from_until(sink, write, write.from.size(), &|| false)
+    apply_from_until(sink, write, write.from.size(), &|| false).0
 }
 
 /// [`apply`] for a window that has the size `taken`, which an app that
 /// limited the size gave it in place of the size in `write.from`.
+/// Returns `(observed_frame, moved)` where `moved` is `true` if a position
+/// write or offscreen resize-staging move was issued.
 /// Stops before the next Accessibility call once `aborted()` returns `true`.
 fn apply_from_until<S: WriteSink>(
     sink: &mut S,
     write: &PendingWrite<S::Window>,
     taken: Size,
     aborted: &impl Fn() -> bool,
-) -> Option<IRect> {
+) -> (Option<IRect>, bool) {
     if aborted() {
-        return None;
+        return (None, false);
     }
     let window = &write.window;
     let size = write.to.size();
@@ -225,10 +246,13 @@ fn apply_from_until<S: WriteSink>(
         (true, true) if narrows || write.move_first => {
             sink.set_position(window, write.to.min);
             if aborted() {
-                return None;
+                return (None, true);
             }
             let moved = IRect::from_corners(write.to.min, write.to.min + taken);
-            resize_until(sink, window, moved, size, write.to.min, aborted).frame
+            (
+                resize_until(sink, window, moved, size, write.to.min, aborted).frame,
+                true,
+            )
         }
         (true, true) => {
             // A size staged offscreen ends at the target position, not back
@@ -237,29 +261,33 @@ fn apply_from_until<S: WriteSink>(
             // hundreds of milliseconds.
             let resized = resize_until(sink, window, write.from, size, write.to.min, aborted);
             if aborted() {
-                return resized.frame;
+                return (resized.frame, resized.placed);
             }
             if !resized.placed {
                 sink.set_position(window, write.to.min);
             }
             if aborted() {
-                return resized.frame;
+                return (resized.frame, true);
             }
-            match resized.frame {
+            let frame = match resized.frame {
                 Some(observed) if observed.size() != size => {
                     let moved = IRect::from_corners(write.to.min, write.to.min + observed.size());
                     resize_until(sink, window, moved, size, write.to.min, aborted).frame
                 }
                 observed => observed
                     .map(|frame| IRect::from_corners(write.to.min, write.to.min + frame.size())),
-            }
+            };
+            (frame, true)
         }
         (true, false) => {
             sink.set_position(window, write.to.min);
-            None
+            (None, true)
         }
-        (false, true) => resize_until(sink, window, write.from, size, write.to.min, aborted).frame,
-        (false, false) => None,
+        (false, true) => {
+            let resized = resize_until(sink, window, write.from, size, write.to.min, aborted);
+            (resized.frame, resized.placed)
+        }
+        (false, false) => (None, false),
     }
 }
 
@@ -306,22 +334,26 @@ fn resize_until<S: WriteSink>(
     let mut observed = from;
     let mut last = None;
     let mut staged = None;
-    let unwind_staging = |sink: &mut S, staged: Option<Origin>| {
+    let mut saw_staged = false;
+    let abort_staged = |sink: &mut S, staged: Option<Origin>, frame| {
         if staged.is_some() {
             sink.restore_position(window, from.min);
+        }
+        Resized {
+            frame,
+            placed: false,
         }
     };
     for attempt in 1..=3 {
         if aborted() {
-            unwind_staging(sink, staged);
-            return Resized {
-                frame: last,
-                placed: false,
-            };
+            return abort_staged(sink, staged, last);
         }
         let Some(actual) = sink.read_frame(window) else {
             break;
         };
+        if staged == Some(actual.min) {
+            saw_staged = true;
+        }
         last = Some(actual);
         let Some(staging_origin) = resize_staging_origin(observed, actual, size.x) else {
             break;
@@ -335,20 +367,13 @@ fn resize_until<S: WriteSink>(
         );
         observed = actual;
         if aborted() {
-            unwind_staging(sink, staged);
-            return Resized {
-                frame: last,
-                placed: false,
-            };
+            return abort_staged(sink, staged, last);
         }
         sink.set_position(window, staging_origin);
         staged = Some(staging_origin);
+        saw_staged = false;
         if aborted() {
-            unwind_staging(sink, staged);
-            return Resized {
-                frame: last,
-                placed: false,
-            };
+            return abort_staged(sink, staged, last);
         }
         sink.set_size(window, size);
     }
@@ -360,11 +385,7 @@ fn resize_until<S: WriteSink>(
         };
     }
     if aborted() {
-        unwind_staging(sink, staged);
-        return Resized {
-            frame: last,
-            placed: false,
-        };
+        return abort_staged(sink, staged, last);
     }
     let settled = sink.read_frame(window);
     if let Some(settled) = settled {
@@ -376,20 +397,14 @@ fn resize_until<S: WriteSink>(
         last = Some(settled);
     }
     if aborted() {
-        unwind_staging(sink, staged);
-        return Resized {
-            frame: last,
-            placed: false,
-        };
+        return abort_staged(sink, staged, last);
     }
-    if settled.is_none_or(|frame| frame.min != origin) {
+    if staged.is_some_and(|s| s != origin && !saw_staged)
+        || settled.is_none_or(|frame| frame.min != origin)
+    {
         sink.set_position(window, origin);
         if aborted() {
-            unwind_staging(sink, staged);
-            return Resized {
-                frame: last,
-                placed: false,
-            };
+            return abort_staged(sink, staged, last);
         }
     }
     Resized {
@@ -434,6 +449,7 @@ pub struct WindowWriters<S: WriteSink> {
 #[derive(Clone, Copy, Debug)]
 struct UnansweredWrite {
     from: IRect,
+    rollback_from: IRect,
     position: bool,
     size: bool,
     move_first: bool,
@@ -443,6 +459,7 @@ impl UnansweredWrite {
     fn of<W>(write: &PendingWrite<W>) -> Self {
         Self {
             from: write.from,
+            rollback_from: write.rollback_from,
             position: write.position,
             size: write.size,
             move_first: write.move_first,
@@ -682,22 +699,24 @@ impl<S: WriteSink> Shared<S> {
     /// the app limited before. Returns whether the app left a part of it
     /// unanswered.
     #[cfg(test)]
-    fn write(sink: &mut S, write: &PendingWrite<S::Window>) -> bool {
+    fn write(sink: &mut S, write: &mut PendingWrite<S::Window>) -> bool {
         Self::write_until(sink, write, &|| false)
     }
 
     /// [`Self::write`] that stops before the next Accessibility call once
-    /// `aborted()` returns `true`.
+    /// `aborted()` returns `true`. Sets `write.position` if a size-only write
+    /// issued an offscreen resize-staging move so retry and unanswered tracking
+    /// know position was touched.
     fn write_until(
         sink: &mut S,
-        write: &PendingWrite<S::Window>,
+        write: &mut PendingWrite<S::Window>,
         aborted: &impl Fn() -> bool,
     ) -> bool {
         if aborted() {
             return false;
         }
         let limited = *lock(&write.size_limited);
-        let observed = match limited {
+        let (observed, moved) = match limited {
             // The app limited the size at the old position, so ask again
             // only at the new one.
             Some(taken) if !write.size => {
@@ -706,19 +725,23 @@ impl<S: WriteSink> Shared<S> {
                     return false;
                 }
                 let moved = IRect::from_corners(write.to.min, write.to.min + taken);
-                resize_until(
-                    sink,
-                    &write.window,
-                    moved,
-                    write.to.size(),
-                    write.to.min,
-                    aborted,
+                (
+                    resize_until(
+                        sink,
+                        &write.window,
+                        moved,
+                        write.to.size(),
+                        write.to.min,
+                        aborted,
+                    )
+                    .frame,
+                    true,
                 )
-                .frame
             }
             Some(taken) => apply_from_until(sink, write, taken, aborted),
             None => apply_from_until(sink, write, write.from.size(), aborted),
         };
+        write.position |= moved;
         if aborted() {
             return false;
         }
@@ -771,14 +794,14 @@ impl<S: WriteSink> Shared<S> {
                         let mut writes = batch.into_iter().collect::<Vec<_>>();
                         writes.sort_by_key(|(_, write)| write.back_first());
                         let mut again = Vec::new();
-                        for (key, write) in writes {
+                        for (key, mut write) in writes {
                             if self.is_aborted() {
                                 break;
                             }
                             let limited = *lock(&write.size_limited);
                             let asked = Instant::now();
                             let unanswered =
-                                Self::write_until(&mut sink, &write, &|| self.is_aborted());
+                                Self::write_until(&mut sink, &mut write, &|| self.is_aborted());
                             let took = asked.elapsed();
                             if took >= SLOW_WRITE {
                                 debug!(pid, to = ?write.to, ms = took.as_millis(), "slow write");
@@ -794,7 +817,7 @@ impl<S: WriteSink> Shared<S> {
                         // The app's other windows in the batch go first:
                         // writing again at once held each of them for
                         // another timeout behind the app that was busy.
-                        for (key, write, limited) in again {
+                        for (key, mut write, limited) in again {
                             if self.is_aborted() {
                                 break;
                             }
@@ -802,14 +825,17 @@ impl<S: WriteSink> Shared<S> {
                             // one's parts instead, starting from the last
                             // frame applied to the window.
                             if let Some(newer) = lock(&mailbox.queue).pending.get_mut(&key) {
-                                newer.from = write.from;
-                                newer.position |= write.position;
-                                newer.size |= write.size;
-                                newer.move_first |= write.move_first;
+                                newer.inherit_unanswered(
+                                    write.from,
+                                    write.rollback_from,
+                                    write.position,
+                                    write.size,
+                                    write.move_first,
+                                );
                                 continue;
                             }
                             debug!(pid, to = ?write.to, "writing a frame again that the app left unanswered");
-                            if Self::write_until(&mut sink, &write, &|| self.is_aborted()) {
+                            if Self::write_until(&mut sink, &mut write, &|| self.is_aborted()) {
                                 // The retry went unanswered too: restore the
                                 // pre-write size limit and either merge into a
                                 // newer write that arrived mid-retry or record
@@ -818,10 +844,13 @@ impl<S: WriteSink> Shared<S> {
                                 *lock(&write.size_limited) = limited;
                                 let mut queue = lock(&mailbox.queue);
                                 if let Some(newer) = queue.pending.get_mut(&key) {
-                                    newer.from = write.from;
-                                    newer.position |= write.position;
-                                    newer.size |= write.size;
-                                    newer.move_first |= write.move_first;
+                                    newer.inherit_unanswered(
+                                        write.from,
+                                        write.rollback_from,
+                                        write.position,
+                                        write.size,
+                                        write.move_first,
+                                    );
                                 } else {
                                     lock(&self.unanswered).insert(key, UnansweredWrite::of(&write));
                                 }
@@ -935,10 +964,13 @@ impl<S: WriteSink> WindowWriters<S> {
     /// that write unanswered.
     fn take_on_unanswered(&self, key: WriteKey, write: &mut PendingWrite<S::Window>) {
         if let Some(prev) = lock(&self.shared.unanswered).remove(&key) {
-            write.from = prev.from;
-            write.position |= prev.position;
-            write.size |= prev.size;
-            write.move_first |= prev.move_first;
+            write.inherit_unanswered(
+                prev.from,
+                prev.rollback_from,
+                prev.position,
+                prev.size,
+                prev.move_first,
+            );
         }
     }
 
@@ -1030,7 +1062,7 @@ impl<S: WriteSink> WindowWriters<S> {
         let mut sink = (self.shared.open_sink)(pid);
         objc2::rc::autoreleasepool(|_| {
             let limited = *lock(&write.size_limited);
-            if Shared::write_until(&mut sink, &write, &|| self.shared.is_aborted()) {
+            if Shared::write_until(&mut sink, &mut write, &|| self.shared.is_aborted()) {
                 *lock(&write.size_limited) = limited;
                 lock(&self.shared.unanswered).insert(key, UnansweredWrite::of(&write));
             }
@@ -1127,12 +1159,54 @@ impl<S: WriteSink> WindowWriters<S> {
     }
 }
 
+/// State of an origin or size write sent to an app whose arrival has not yet
+/// been read back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unseen<T> {
+    /// A single delivered write `T` may still be queued inside an async app.
+    Known(T),
+    /// Earlier queued or unanswered writes left the app's state ambiguous while
+    /// `T` remembers the last known delivered value for rollback. Cleared only
+    /// when ECS explicitly adopts an external frame.
+    Ambiguous(T),
+}
+
+impl<T: Copy + PartialEq> Unseen<T> {
+    fn matches(unseen: Option<Self>, target: T) -> bool {
+        match unseen {
+            None => true,
+            Some(Self::Known(asked)) => asked == target,
+            Some(Self::Ambiguous(_)) => false,
+        }
+    }
+
+    fn value(unseen: Option<Self>) -> Option<T> {
+        unseen.map(|u| match u {
+            Self::Known(value) | Self::Ambiguous(value) => value,
+        })
+    }
+
+    fn observe(slot: &mut Option<Self>, observed: T, unanswered: Option<T>) {
+        if let Some(from) = unanswered {
+            *slot = Some(Self::Ambiguous(from));
+        } else if *slot == Some(Self::Known(observed)) {
+            *slot = None;
+        }
+    }
+}
+
 /// The engine's side of one window's writes: the frame it last asked for,
 /// and the writers that carry it to the app.
 pub struct FrameWrites<S: WriteSink> {
     writers: Arc<WindowWriters<S>>,
     key: WriteKey,
     frame: IRect,
+    /// Last origin/size written to the app that a read has not yet observed.
+    /// If a read sees an older frame before an asynchronous app applies the
+    /// write, a later request back to that older frame must still be sent so
+    /// it lands after the delayed write.
+    unseen_origin: Option<Unseen<Origin>>,
+    unseen_size: Option<Unseen<Size>>,
     size_limited: Arc<Mutex<Option<Size>>>,
     /// A read [`Self::poll_frame`] asked the app's writer for. Dropped on any
     /// newer write or fresh notification so the writer skips superseded reads.
@@ -1160,6 +1234,8 @@ impl<S: WriteSink> FrameWrites<S> {
             writers,
             key: WriteKey::next(),
             frame: IRect::default(),
+            unseen_origin: None,
+            unseen_size: None,
             size_limited: Arc::default(),
             asked: None,
         }
@@ -1178,7 +1254,7 @@ impl<S: WriteSink> FrameWrites<S> {
     pub fn frame(&self) -> IRect {
         lock(&self.writers.shared.unanswered)
             .get(&self.key)
-            .map_or(self.frame, |prev| prev.from)
+            .map_or(self.frame, |prev| prev.rollback_from)
     }
 
     /// Whether the app left the last write unanswered. It may have applied any
@@ -1188,13 +1264,67 @@ impl<S: WriteSink> FrameWrites<S> {
         lock(&self.writers.shared.unanswered).contains_key(&self.key)
     }
 
-    /// Takes `frame` as the frame last asked for, after the mapping to the
-    /// window's shown frame changed under it or an external read observed it,
-    /// and clears any remembered size limit from an earlier write.
+    /// Takes `frame` as the frame last asked for, after an external read
+    /// observed it, and clears any remembered size limit from an earlier write.
+    /// Any unseen write whose origin or size has not yet appeared stays
+    /// pending so a later revert back to `frame` still supersedes it. If the
+    /// latest write went unanswered on an axis, mark that axis `Ambiguous`
+    /// until a newer write supersedes it or ECS explicitly adopts, since the
+    /// unanswered write may still have a partial or staging move queued.
     pub fn track(&mut self, frame: IRect) {
         self.frame = frame;
+        let unanswered = lock(&self.writers.shared.unanswered).remove(&self.key);
+        Unseen::observe(
+            &mut self.unseen_origin,
+            frame.min,
+            unanswered
+                .filter(|prev| prev.position)
+                .map(|prev| prev.rollback_from.min),
+        );
+        Unseen::observe(
+            &mut self.unseen_size,
+            frame.size(),
+            unanswered
+                .filter(|prev| prev.size)
+                .map(|prev| prev.rollback_from.size()),
+        );
         *lock(&self.size_limited) = None;
-        lock(&self.writers.shared.unanswered).remove(&self.key);
+    }
+
+    /// Rebases tracked coordinates after the window's padding/fill margins
+    /// change without moving the shown frame on screen.
+    pub fn rebase(&mut self, origin_delta: Origin, size_delta: Size) {
+        let shift = |rect: IRect| {
+            let min = rect.min + origin_delta;
+            let size = (rect.size() + size_delta).max(Size::ZERO);
+            IRect::from_corners(min, min + size)
+        };
+        self.frame = shift(self.frame);
+        if let Some(Unseen::Known(origin) | Unseen::Ambiguous(origin)) = &mut self.unseen_origin {
+            *origin += origin_delta;
+        }
+        if let Some(Unseen::Known(size) | Unseen::Ambiguous(size)) = &mut self.unseen_size {
+            *size = (*size + size_delta).max(Size::ZERO);
+        }
+        if let Some(prev) = lock(&self.writers.shared.unanswered).get_mut(&self.key) {
+            prev.from = shift(prev.from);
+            prev.rollback_from = shift(prev.rollback_from);
+        }
+        *lock(&self.size_limited) = None;
+    }
+
+    /// Clears any unseen origin write once ECS adopts the OS-reported origin,
+    /// so `commit_window_frame` does not echo an AX position write back during
+    /// drags or app-initiated moves.
+    pub fn adopt_origin(&mut self) {
+        self.unseen_origin = None;
+    }
+
+    /// Clears any unseen size write once ECS adopts the OS-reported size, so
+    /// `commit_window_frame` does not echo an AX size write back during edge
+    /// resizes or app-initiated resizes.
+    pub fn adopt_size(&mut self) {
+        self.unseen_size = None;
     }
 
     pub fn reposition(
@@ -1203,7 +1333,10 @@ impl<S: WriteSink> FrameWrites<S> {
         window: impl FnOnce() -> S::Window,
         origin: Origin,
     ) {
-        if self.frame.min == origin && !self.unanswered() {
+        if self.frame.min == origin
+            && Unseen::matches(self.unseen_origin, origin)
+            && !self.unanswered()
+        {
             trace!("already in position.");
             return;
         }
@@ -1212,7 +1345,10 @@ impl<S: WriteSink> FrameWrites<S> {
     }
 
     pub fn resize(&mut self, pid: Option<Pid>, window: impl FnOnce() -> S::Window, size: Size) {
-        if self.frame.size() == size && !self.unanswered() {
+        if self.frame.size() == size
+            && Unseen::matches(self.unseen_size, size)
+            && !self.unanswered()
+        {
             trace!("already correct size.");
             return;
         }
@@ -1222,8 +1358,10 @@ impl<S: WriteSink> FrameWrites<S> {
 
     /// Moves and resizes in one write, in the order [`apply`] describes.
     pub fn place(&mut self, pid: Option<Pid>, window: impl FnOnce() -> S::Window, frame: IRect) {
-        let position = self.frame.min != frame.min;
-        let size = self.frame.size() != frame.size();
+        let position =
+            self.frame.min != frame.min || !Unseen::matches(self.unseen_origin, frame.min);
+        let size =
+            self.frame.size() != frame.size() || !Unseen::matches(self.unseen_size, frame.size());
         if !position && !size && !self.unanswered() {
             trace!("already in place.");
             return;
@@ -1239,8 +1377,10 @@ impl<S: WriteSink> FrameWrites<S> {
         window: impl FnOnce() -> S::Window,
         frame: IRect,
     ) {
-        let position = self.frame.min != frame.min;
-        let size = self.frame.size() != frame.size();
+        let position =
+            self.frame.min != frame.min || !Unseen::matches(self.unseen_origin, frame.min);
+        let size =
+            self.frame.size() != frame.size() || !Unseen::matches(self.unseen_size, frame.size());
         if !position && !size && !self.unanswered() {
             trace!("already in place.");
             return;
@@ -1257,9 +1397,13 @@ impl<S: WriteSink> FrameWrites<S> {
         size: bool,
         move_first: bool,
     ) {
+        let had_unanswered = self.unanswered();
+        let rollback_origin = Unseen::value(self.unseen_origin).unwrap_or(self.frame.min);
+        let rollback_size = Unseen::value(self.unseen_size).unwrap_or_else(|| self.frame.size());
         let write = PendingWrite {
             window,
             from: self.frame,
+            rollback_from: IRect::from_corners(rollback_origin, rollback_origin + rollback_size),
             to,
             position,
             size,
@@ -1267,6 +1411,24 @@ impl<S: WriteSink> FrameWrites<S> {
             move_first,
         };
         self.frame = to;
+        if position {
+            self.unseen_origin = Some(
+                if !had_unanswered && Unseen::matches(self.unseen_origin, to.min) {
+                    Unseen::Known(to.min)
+                } else {
+                    Unseen::Ambiguous(to.min)
+                },
+            );
+        }
+        if size {
+            self.unseen_size = Some(
+                if !had_unanswered && Unseen::matches(self.unseen_size, to.size()) {
+                    Unseen::Known(to.size())
+                } else {
+                    Unseen::Ambiguous(to.size())
+                },
+            );
+        }
         // Drop any pending read now so the writer skips it before the new write.
         self.asked = None;
         match pid {
@@ -1419,6 +1581,7 @@ mod tests {
             &PendingWrite {
                 window: (),
                 from,
+                rollback_from: from,
                 to,
                 position: true,
                 size: true,
@@ -1491,9 +1654,10 @@ mod tests {
         };
         Shared::write(
             &mut app,
-            &PendingWrite {
+            &mut PendingWrite {
                 window: (),
                 from: IRect::new(100, 50, 1100, 450),
+                rollback_from: IRect::new(100, 50, 1100, 450),
                 to: target,
                 position: true,
                 size: true,
@@ -1576,6 +1740,7 @@ mod tests {
             &PendingWrite {
                 window: (),
                 from: IRect::new(-400, 40, 400, 640),
+                rollback_from: IRect::new(-400, 40, 400, 640),
                 to: IRect::new(-400, 40, 3712, 640),
                 position: false,
                 size: true,
@@ -1633,6 +1798,7 @@ mod tests {
             &PendingWrite {
                 window: (),
                 from: IRect::new(1311, -1046, 1957, -4),
+                rollback_from: IRect::new(1311, -1046, 1957, -4),
                 to,
                 position: true,
                 size: true,
@@ -1680,6 +1846,7 @@ mod tests {
             &PendingWrite {
                 window: (),
                 from: IRect::new(1311, -1046, 1957, -4),
+                rollback_from: IRect::new(1311, -1046, 1957, -4),
                 to: target,
                 position: true,
                 size: true,
@@ -1972,9 +2139,11 @@ mod writer_tests {
     }
 
     fn moved(window: u32, x: i32) -> PendingWrite<u32> {
+        let from = IRect::new(0, 0, 100, 100);
         PendingWrite {
             window,
-            from: IRect::new(0, 0, 100, 100),
+            from,
+            rollback_from: from,
             to: IRect::new(x, 0, x + 100, 100),
             position: true,
             size: false,
@@ -1984,9 +2153,11 @@ mod writer_tests {
     }
 
     fn slid(window: u32, from_x: i32, to_x: i32) -> PendingWrite<u32> {
+        let from = IRect::new(from_x, 0, from_x + 300, 100);
         PendingWrite {
             window,
-            from: IRect::new(from_x, 0, from_x + 300, 100),
+            from,
+            rollback_from: from,
             to: IRect::new(to_x, 0, to_x + 300, 100),
             position: true,
             size: false,
@@ -1996,9 +2167,11 @@ mod writer_tests {
     }
 
     fn resized(window: u32, frame: IRect) -> PendingWrite<u32> {
+        let from = IRect::new(0, 0, 100, 100);
         PendingWrite {
             window,
-            from: IRect::new(0, 0, 100, 100),
+            from,
+            rollback_from: from,
             to: frame,
             position: false,
             size: true,
@@ -2784,6 +2957,793 @@ mod writer_tests {
             applied,
             vec![Op::Size(7, slot.size()), Op::Position(7, slot.min)],
             "writer must emit both resize and move for the new padded inset"
+        );
+    }
+
+    /// An app that applies AX writes asynchronously can still report its
+    /// pre-write frame when `update_frame` reads it. Reverting back to that
+    /// earlier frame before the delayed write lands must still send both
+    /// position and size so the revert lands after the delayed write.
+    #[test]
+    fn reverted_write_after_stale_read_supersedes_delayed_write() {
+        let (probe, _entered) = Probe::new();
+        let pool = Arc::new(writers(&probe, SECOND, SETTLE));
+        let start = IRect::new(-342, 20, 58, 768);
+        let moved = IRect::new(0, 20, 400, 394);
+        let mut writes = FrameWrites::new(pool.clone()).starting_at(start);
+
+        writes.place(Some(1), || 7, moved);
+        assert!(pool.flush(SECOND));
+        // App has not applied `moved` yet, so readback returns `start`.
+        assert_eq!(writes.update_frame(Some(1), || Ok(start)).ok(), Some(start));
+        // A size-only write (such as EDGE_RELEASE) must not clear the unseen origin.
+        let release_size = Size::new(400, 274);
+        writes.resize(Some(1), || 7, release_size);
+        assert!(pool.flush(SECOND));
+        assert_eq!(writes.update_frame(Some(1), || Ok(start)).ok(), Some(start));
+
+        let before_revert = probe.log(1).len();
+        writes.place(Some(1), || 7, start);
+        assert!(pool.flush(SECOND));
+        let revert_ops: Vec<_> = probe.log(1)[before_revert..]
+            .iter()
+            .copied()
+            .filter(|op| matches!(op, Op::Position(..) | Op::Size(..)))
+            .collect();
+        assert_eq!(
+            revert_ops,
+            vec![Op::Size(7, start.size()), Op::Position(7, start.min)],
+            "revert back to the pre-write frame must emit both size and position"
+        );
+    }
+
+    /// Adopting an external OS-reported origin or size clears the matching
+    /// unseen write so `commit_window_frame` does not echo AX writes back on
+    /// every drag or edge-resize frame.
+    #[test]
+    fn adopted_external_frame_emits_no_echo_write() {
+        let (probe, _entered) = Probe::new();
+        let pool = Arc::new(writers(&probe, SECOND, SETTLE));
+        let start = IRect::new(0, 20, 400, 768);
+        let placed = IRect::new(100, 20, 500, 768);
+        let dragged = IRect::new(160, 20, 620, 700);
+        let mut writes = FrameWrites::new(pool.clone()).starting_at(start);
+
+        writes.place(Some(1), || 7, placed);
+        assert!(pool.flush(SECOND));
+        assert_eq!(
+            writes.update_frame(Some(1), || Ok(dragged)).ok(),
+            Some(dragged)
+        );
+        writes.adopt_origin();
+        writes.adopt_size();
+
+        let before = probe.log(1).len();
+        writes.reposition(Some(1), || 7, dragged.min);
+        writes.resize(Some(1), || 7, dragged.size());
+        assert!(pool.flush(SECOND));
+        assert_eq!(
+            probe.log(1).len(),
+            before,
+            "adopted external origin/size must not echo writes back to the app"
+        );
+    }
+
+    /// Rebasing margins shifts any unseen write into the new tracked space so
+    /// a later write to the same shown rect is recognized as already in place
+    /// while a revert to a different shown rect still writes.
+    #[test]
+    fn rebase_shifts_unseen_write_into_new_margin_coordinates() {
+        use crate::manager::Margins;
+        use bevy::math::IVec2;
+
+        let (probe, _entered) = Probe::new();
+        let pool = Arc::new(writers(&probe, SECOND, SETTLE));
+        let old = Margins::padding(IVec2::new(10, 10));
+        let new = Margins::padding(IVec2::ZERO);
+        let start = IRect::new(0, 20, 400, 768);
+        let moved = IRect::new(100, 20, 500, 768);
+        let mut writes = FrameWrites::new(pool.clone()).starting_at(start);
+
+        writes.place(Some(1), || 7, moved);
+        assert!(pool.flush(SECOND));
+        assert_eq!(writes.update_frame(Some(1), || Ok(start)).ok(), Some(start));
+
+        let shown = old.shown(writes.frame());
+        let rebased_start = new.tracked(shown);
+        writes.rebase(old.min - new.min, (new.min + new.max) - (old.min + old.max));
+
+        let before = probe.log(1).len();
+        writes.place(Some(1), || 7, rebased_start);
+        assert!(pool.flush(SECOND));
+        let ops: Vec<_> = probe.log(1)[before..]
+            .iter()
+            .copied()
+            .filter(|op| matches!(op, Op::Position(..) | Op::Size(..)))
+            .collect();
+        assert_eq!(
+            ops,
+            vec![Op::Position(7, rebased_start.min)],
+            "rebased unseen origin must still force a position write on revert"
+        );
+    }
+
+    /// If a delayed write (`start -> moved`) is followed by an unanswered
+    /// revert (`moved -> start`), a stale readback of `start` clears the
+    /// unanswered fallback and must still preserve `moved` as unseen so a
+    /// subsequent `place(start)` re-sends `start` to supersede `moved`.
+    #[test]
+    fn stale_read_after_unanswered_revert_preserves_unseen_previous_write() {
+        let start = IRect::new(0, 40, 400, 640);
+        let moved = IRect::new(500, 40, 900, 640);
+        let state = Arc::new(Mutex::new(FlakySinkState {
+            os_frame: start,
+            max_width: None,
+            unanswered_remaining: 0,
+            unanswered_sizes: 0,
+            wrote_since_finish: false,
+            finish_without_write: false,
+        }));
+        let shared_state = state.clone();
+        let pool = Arc::new(WindowWriters::new(SECOND, SETTLE, move |_| FlakySink {
+            state: shared_state.clone(),
+            saw_unanswered: false,
+        }));
+        let mut writes = FrameWrites::new(pool.clone()).starting_at(start);
+
+        // Write `moved` succeeds on the wire; app has not applied it yet.
+        writes.place(Some(1), || (), moved);
+        assert!(pool.flush(SECOND));
+        lock(&state).os_frame = start;
+
+        // Revert back to `start` goes unanswered on both attempts.
+        lock(&state).unanswered_remaining = 4;
+        writes.place(Some(1), || (), start);
+        assert!(pool.flush(SECOND));
+        assert_eq!(writes.frame(), moved);
+
+        // Stale readback observes pre-write `start`, clearing `unanswered`.
+        assert_eq!(writes.update_frame(Some(1), || Ok(start)).ok(), Some(start));
+
+        // App recovers and applies the earlier delayed write `moved`.
+        {
+            let mut s = lock(&state);
+            s.unanswered_remaining = 0;
+            s.os_frame = moved;
+        }
+        // Re-issuing `place(start)` must NOT skip as already in place.
+        writes.place(Some(1), || (), start);
+        assert!(pool.flush(SECOND));
+        assert_eq!(
+            lock(&state).os_frame,
+            start,
+            "place(start) after stale read of unanswered revert must supersede delayed moved write"
+        );
+    }
+
+    /// Delayed shrink (`400 -> 300`), stale read (`400`), then grow (`600`)
+    /// must compare resize staging against the observed width (`400`), not the
+    /// unseen width (`300`), so the writer does not falsely stage offscreen and
+    /// leave the window stranded at the staging origin when delayed writes land.
+    #[test]
+    fn delayed_shrink_then_grow_does_not_strand_at_staging_origin() {
+        #[derive(Default)]
+        struct DelayedState {
+            os_frame: IRect,
+            queued: Vec<Op>,
+        }
+        struct DelayedSink(Arc<Mutex<DelayedState>>);
+        impl WriteSink for DelayedSink {
+            type Window = ();
+            fn set_position(&mut self, (): &(), origin: Origin) {
+                lock(&self.0).queued.push(Op::Position(0, origin));
+            }
+            fn set_size(&mut self, (): &(), size: Size) {
+                lock(&self.0).queued.push(Op::Size(0, size));
+            }
+            fn read_frame(&mut self, (): &()) -> Option<IRect> {
+                Some(lock(&self.0).os_frame)
+            }
+            fn raise(&mut self, (): &()) {}
+            fn finish(&mut self) {}
+        }
+
+        let start = IRect::new(400, 40, 800, 640);
+        let state = Arc::new(Mutex::new(DelayedState {
+            os_frame: start,
+            queued: Vec::new(),
+        }));
+        let shared = state.clone();
+        let pool = Arc::new(WindowWriters::new(SECOND, SETTLE, move |_| {
+            DelayedSink(shared.clone())
+        }));
+        let mut writes = FrameWrites::new(pool.clone()).starting_at(start);
+
+        writes.resize(Some(1), || (), Size::new(300, 600));
+        assert!(pool.flush(SECOND));
+        assert_eq!(writes.update_frame(Some(1), || Ok(start)).ok(), Some(start));
+
+        writes.resize(Some(1), || (), Size::new(600, 600));
+        assert!(pool.flush(SECOND));
+
+        // Apply all delayed writes in FIFO order.
+        let mut frame = start;
+        for op in lock(&state).queued.drain(..) {
+            match op {
+                Op::Position(_, origin) => {
+                    frame = IRect::from_corners(origin, origin + frame.size());
+                }
+                Op::Size(_, size) => {
+                    frame = IRect::from_corners(frame.min, frame.min + size);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            frame,
+            IRect::new(400, 40, 1000, 640),
+            "delayed shrink-then-grow must not strand the window at a staging origin"
+        );
+    }
+
+    /// When a combined write's move is accepted asynchronously while its size
+    /// goes unanswered, an intervening stale read of the pre-write frame must
+    /// keep the unseen origin so a subsequent revert back to the pre-write
+    /// frame still writes position and supersedes the delayed move.
+    #[test]
+    fn partially_unanswered_write_with_delayed_move_and_stale_read_is_not_skipped() {
+        struct DelayedMoveUnansweredSizeState {
+            os_frame: IRect,
+            queued_origins: Vec<Origin>,
+            unanswered_sizes: usize,
+        }
+        struct DelayedMoveUnansweredSizeSink {
+            state: Arc<Mutex<DelayedMoveUnansweredSizeState>>,
+            saw_unanswered: bool,
+        }
+        impl WriteSink for DelayedMoveUnansweredSizeSink {
+            type Window = ();
+            fn set_position(&mut self, (): &(), origin: Origin) {
+                lock(&self.state).queued_origins.push(origin);
+            }
+            fn set_size(&mut self, (): &(), size: Size) {
+                let mut s = lock(&self.state);
+                if s.unanswered_sizes > 0 {
+                    s.unanswered_sizes -= 1;
+                    self.saw_unanswered = true;
+                    return;
+                }
+                s.os_frame.max = s.os_frame.min + size;
+            }
+            fn read_frame(&mut self, (): &()) -> Option<IRect> {
+                Some(lock(&self.state).os_frame)
+            }
+            fn raise(&mut self, (): &()) {}
+            fn take_unanswered(&mut self) -> bool {
+                std::mem::take(&mut self.saw_unanswered)
+            }
+            fn finish(&mut self) {}
+        }
+
+        let start = IRect::new(0, 40, 400, 640);
+        // Narrower than `start`, so `apply` moves first, then tries to resize.
+        let target = IRect::new(500, 40, 800, 640);
+        let state = Arc::new(Mutex::new(DelayedMoveUnansweredSizeState {
+            os_frame: start,
+            queued_origins: Vec::new(),
+            unanswered_sizes: 2,
+        }));
+        let shared = state.clone();
+        let pool = Arc::new(WindowWriters::new(SECOND, SETTLE, move |_| {
+            DelayedMoveUnansweredSizeSink {
+                state: shared.clone(),
+                saw_unanswered: false,
+            }
+        }));
+        let mut writes = FrameWrites::new(pool.clone()).starting_at(start);
+
+        writes.place(Some(1), || (), target);
+        assert!(pool.flush(SECOND));
+        // Stale read observes `start` before the async move to `target.min` lands.
+        assert_eq!(writes.update_frame(Some(1), || Ok(start)).ok(), Some(start));
+
+        // Revert to `start` must not skip position, so `start.min` queues after `target.min`.
+        writes.place(Some(1), || (), start);
+        assert!(pool.flush(SECOND));
+        assert_eq!(
+            lock(&state).queued_origins.last().copied(),
+            Some(start.min),
+            "revert after partially unanswered delayed move must still write origin"
+        );
+    }
+
+    /// Start at A, queue delayed move B, then queue move C with an unanswered
+    /// resize. Reading stale A marks origin uncertain (`Unknown`); when B
+    /// lands and is read back, uncertainty must remain so `reposition(B)`
+    /// still writes B and supersedes delayed C.
+    #[test]
+    fn second_stale_read_after_partially_unanswered_move_is_not_skipped() {
+        struct TwoReadState {
+            os_frame: IRect,
+            queued_origins: Vec<Origin>,
+            unanswered_sizes: usize,
+        }
+        struct TwoReadSink {
+            state: Arc<Mutex<TwoReadState>>,
+            saw_unanswered: bool,
+        }
+        impl WriteSink for TwoReadSink {
+            type Window = ();
+            fn set_position(&mut self, (): &(), origin: Origin) {
+                lock(&self.state).queued_origins.push(origin);
+            }
+            fn set_size(&mut self, (): &(), size: Size) {
+                let mut s = lock(&self.state);
+                if s.unanswered_sizes > 0 {
+                    s.unanswered_sizes -= 1;
+                    self.saw_unanswered = true;
+                    return;
+                }
+                s.os_frame.max = s.os_frame.min + size;
+            }
+            fn read_frame(&mut self, (): &()) -> Option<IRect> {
+                Some(lock(&self.state).os_frame)
+            }
+            fn raise(&mut self, (): &()) {}
+            fn take_unanswered(&mut self) -> bool {
+                std::mem::take(&mut self.saw_unanswered)
+            }
+            fn finish(&mut self) {}
+        }
+
+        let frame_a = IRect::new(0, 40, 400, 640);
+        let frame_b = IRect::new(200, 40, 600, 640);
+        // Narrower than B, so `apply` moves to C first and then leaves size unanswered.
+        let frame_c = IRect::new(500, 40, 800, 640);
+        let state = Arc::new(Mutex::new(TwoReadState {
+            os_frame: frame_a,
+            queued_origins: Vec::new(),
+            unanswered_sizes: 0,
+        }));
+        let shared = state.clone();
+        let pool = Arc::new(WindowWriters::new(SECOND, SETTLE, move |_| TwoReadSink {
+            state: shared.clone(),
+            saw_unanswered: false,
+        }));
+        let mut writes = FrameWrites::new(pool.clone()).starting_at(frame_a);
+
+        // Delayed move B succeeds on the wire; OS still shows A.
+        writes.reposition(Some(1), || (), frame_b.min);
+        assert!(pool.flush(SECOND));
+
+        // Combined move C + resize leaves resize unanswered while C's move is queued.
+        lock(&state).unanswered_sizes = 2;
+        writes.place(Some(1), || (), frame_c);
+        assert!(pool.flush(SECOND));
+
+        // First stale read sees A; second read sees B after B lands (before C lands).
+        assert_eq!(
+            writes.update_frame(Some(1), || Ok(frame_a)).ok(),
+            Some(frame_a)
+        );
+        lock(&state).os_frame = frame_b;
+        assert_eq!(
+            writes.update_frame(Some(1), || Ok(frame_b)).ok(),
+            Some(frame_b)
+        );
+
+        // `reposition(B)` must NOT skip, so B queues after delayed C.
+        writes.reposition(Some(1), || (), frame_b.min);
+        assert!(pool.flush(SECOND));
+        assert_eq!(
+            lock(&state).queued_origins.last().copied(),
+            Some(frame_b.min),
+            "reposition(B) after A-then-B reads must still write B to supersede delayed C"
+        );
+    }
+
+    /// Start at A. A combined write queues move B asynchronously while its
+    /// resize goes unanswered. With no intervening read, a revert to A also
+    /// goes unanswered without applying. A subsequent stale read of A must
+    /// still mark origin ambiguous so `reposition(A)` writes A after delayed B.
+    #[test]
+    fn chained_unanswered_revert_without_intervening_read_preserves_ambiguity() {
+        struct ChainedState {
+            os_frame: IRect,
+            queued_origins: Vec<Origin>,
+            unanswered_positions: usize,
+            unanswered_sizes: usize,
+        }
+        struct ChainedSink {
+            state: Arc<Mutex<ChainedState>>,
+            saw_unanswered: bool,
+        }
+        impl WriteSink for ChainedSink {
+            type Window = ();
+            fn set_position(&mut self, (): &(), origin: Origin) {
+                let mut s = lock(&self.state);
+                if s.unanswered_positions > 0 {
+                    s.unanswered_positions -= 1;
+                    self.saw_unanswered = true;
+                    return;
+                }
+                s.queued_origins.push(origin);
+            }
+            fn set_size(&mut self, (): &(), size: Size) {
+                let mut s = lock(&self.state);
+                if s.unanswered_sizes > 0 {
+                    s.unanswered_sizes -= 1;
+                    self.saw_unanswered = true;
+                    return;
+                }
+                s.os_frame.max = s.os_frame.min + size;
+            }
+            fn read_frame(&mut self, (): &()) -> Option<IRect> {
+                Some(lock(&self.state).os_frame)
+            }
+            fn raise(&mut self, (): &()) {}
+            fn take_unanswered(&mut self) -> bool {
+                std::mem::take(&mut self.saw_unanswered)
+            }
+            fn finish(&mut self) {}
+        }
+
+        let frame_a = IRect::new(0, 40, 400, 640);
+        // Narrower than A, so `apply` moves to B first and then fails resize.
+        let frame_b = IRect::new(500, 40, 800, 640);
+        let state = Arc::new(Mutex::new(ChainedState {
+            os_frame: frame_a,
+            queued_origins: Vec::new(),
+            unanswered_positions: 0,
+            unanswered_sizes: 2,
+        }));
+        let shared = state.clone();
+        let pool = Arc::new(WindowWriters::new(SECOND, SETTLE, move |_| ChainedSink {
+            state: shared.clone(),
+            saw_unanswered: false,
+        }));
+        let mut writes = FrameWrites::new(pool.clone()).starting_at(frame_a);
+
+        // Move B queues asynchronously; resize goes unanswered on both attempts.
+        writes.place(Some(1), || (), frame_b);
+        assert!(pool.flush(SECOND));
+
+        // Without any read, revert to A and drop both attempts completely.
+        {
+            let mut s = lock(&state);
+            s.unanswered_positions = 4;
+            s.unanswered_sizes = 4;
+        }
+        writes.place(Some(1), || (), frame_a);
+        assert!(pool.flush(SECOND));
+
+        // Now app recovers and a stale read sees A before delayed B lands.
+        {
+            let mut s = lock(&state);
+            s.unanswered_positions = 0;
+            s.unanswered_sizes = 0;
+        }
+        assert_eq!(
+            writes.update_frame(Some(1), || Ok(frame_a)).ok(),
+            Some(frame_a)
+        );
+
+        // `reposition(A)` must still write A so it lands after delayed B.
+        writes.reposition(Some(1), || (), frame_a.min);
+        assert!(pool.flush(SECOND));
+        assert_eq!(
+            lock(&state).queued_origins.last().copied(),
+            Some(frame_a.min),
+            "reposition(A) after chained unanswered revert must still supersede delayed B"
+        );
+    }
+
+    /// TLC counterexample regression: start at A, queue delayed move B, read
+    /// stale A, then issue a combined write targeting B's origin whose resize
+    /// goes unanswered after queuing a partial move. When B lands and is read
+    /// back, both `rollback_from.min` and `unseen_origin` equal B.min, yet
+    /// `track(B)` must keep origin ambiguous so `reposition(B)` still writes B
+    /// to supersede any partial/staging move queued by the unanswered write.
+    #[test]
+    fn unanswered_write_with_matching_rollback_and_readback_stays_ambiguous() {
+        struct StagingPartialState {
+            os_frame: IRect,
+            queued_origins: Vec<Origin>,
+            unanswered_sizes: usize,
+        }
+        struct StagingPartialSink {
+            state: Arc<Mutex<StagingPartialState>>,
+            saw_unanswered: bool,
+        }
+        impl WriteSink for StagingPartialSink {
+            type Window = ();
+            fn set_position(&mut self, (): &(), origin: Origin) {
+                lock(&self.state).queued_origins.push(origin);
+            }
+            fn set_size(&mut self, (): &(), size: Size) {
+                let mut s = lock(&self.state);
+                if s.unanswered_sizes > 0 {
+                    s.unanswered_sizes -= 1;
+                    self.saw_unanswered = true;
+                    return;
+                }
+                s.os_frame.max = s.os_frame.min + size;
+            }
+            fn read_frame(&mut self, (): &()) -> Option<IRect> {
+                Some(lock(&self.state).os_frame)
+            }
+            fn raise(&mut self, (): &()) {}
+            fn take_unanswered(&mut self) -> bool {
+                std::mem::take(&mut self.saw_unanswered)
+            }
+            fn finish(&mut self) {}
+        }
+
+        let frame_a = IRect::new(0, 40, 400, 640);
+        let origin_b = Origin::new(200, 40);
+        let frame_b = IRect::from_corners(origin_b, origin_b + frame_a.size());
+        // Narrower at the same origin B, so `apply` moves to B first and then
+        // fails resize.
+        let frame_b_narrow = IRect::new(200, 40, 500, 640);
+        let state = Arc::new(Mutex::new(StagingPartialState {
+            os_frame: frame_a,
+            queued_origins: Vec::new(),
+            unanswered_sizes: 0,
+        }));
+        let shared = state.clone();
+        let pool = Arc::new(WindowWriters::new(SECOND, SETTLE, move |_| {
+            StagingPartialSink {
+                state: shared.clone(),
+                saw_unanswered: false,
+            }
+        }));
+        let mut writes = FrameWrites::new(pool.clone()).starting_at(frame_a);
+
+        // 1. Delayed move to B.
+        writes.reposition(Some(1), || (), origin_b);
+        assert!(pool.flush(SECOND));
+
+        // 2. Stale read observes A while B is queued.
+        assert_eq!(
+            writes.update_frame(Some(1), || Ok(frame_a)).ok(),
+            Some(frame_a)
+        );
+
+        // 3. Combined write targeting B's origin with an unanswered resize.
+        lock(&state).unanswered_sizes = 2;
+        writes.place(Some(1), || (), frame_b_narrow);
+        assert!(pool.flush(SECOND));
+
+        // 4. B lands and is read back (matching both rollback_from.min and unseen_origin).
+        {
+            let mut s = lock(&state);
+            s.os_frame = frame_b;
+            s.unanswered_sizes = 0;
+            s.queued_origins.clear();
+        }
+        assert_eq!(
+            writes.update_frame(Some(1), || Ok(frame_b)).ok(),
+            Some(frame_b)
+        );
+
+        // 5. `reposition(B)` must NOT skip as already in place.
+        writes.reposition(Some(1), || (), origin_b);
+        assert!(pool.flush(SECOND));
+        assert_eq!(
+            lock(&state).queued_origins,
+            vec![origin_b],
+            "reposition(B) after unanswered write with matching rollback/readback must still write"
+        );
+    }
+
+    /// Two successful async writes A -> B -> A can be read back while the OS
+    /// is still at A before either lands. Reading A must not clear the pending
+    /// FIFO writes; once B lands and is read back, `reposition(B)` must still
+    /// write B so it lands after the queued A (S8).
+    #[test]
+    fn matching_stale_read_after_two_successful_fifo_writes_does_not_skip_revert() {
+        struct FifoSink(Arc<Mutex<(IRect, Vec<Origin>)>>);
+        impl WriteSink for FifoSink {
+            type Window = ();
+            fn set_position(&mut self, (): &(), origin: Origin) {
+                lock(&self.0).1.push(origin);
+            }
+            fn set_size(&mut self, (): &(), _: Size) {}
+            fn read_frame(&mut self, (): &()) -> Option<IRect> {
+                Some(lock(&self.0).0)
+            }
+            fn raise(&mut self, (): &()) {}
+            fn finish(&mut self) {}
+        }
+
+        let state = Arc::new(Mutex::new((
+            IRect::new(0, 40, 400, 640),
+            Vec::<Origin>::new(),
+        )));
+
+        let frame_a = IRect::new(0, 40, 400, 640);
+        let frame_b = IRect::new(300, 40, 700, 640);
+        let shared = state.clone();
+        let pool = Arc::new(WindowWriters::new(SECOND, SETTLE, move |_| {
+            FifoSink(shared.clone())
+        }));
+        let mut writes = FrameWrites::new(pool.clone()).starting_at(frame_a);
+
+        // Queue B then A successfully without either landing yet.
+        writes.reposition(Some(1), || (), frame_b.min);
+        assert!(pool.flush(SECOND));
+        writes.reposition(Some(1), || (), frame_a.min);
+        assert!(pool.flush(SECOND));
+
+        // Stale read observes A before [B, A] drain.
+        assert_eq!(
+            writes.update_frame(Some(1), || Ok(frame_a)).ok(),
+            Some(frame_a)
+        );
+
+        // B lands first; read B while A is still queued.
+        lock(&state).0 = frame_b;
+        assert_eq!(
+            writes.update_frame(Some(1), || Ok(frame_b)).ok(),
+            Some(frame_b)
+        );
+
+        // `reposition(B)` must still write B so it lands after the queued A.
+        writes.reposition(Some(1), || (), frame_b.min);
+        assert!(pool.flush(SECOND));
+        assert_eq!(
+            lock(&state).1,
+            vec![frame_b.min, frame_a.min, frame_b.min],
+            "reposition(B) after A -> B -> A FIFO stale read must still supersede queued A"
+        );
+    }
+
+    /// A size-only write that partially grows and stages a move offscreen
+    /// before subsequent size attempts go unanswered must mark position as
+    /// touched in unanswered tracking, so a stale read at the original origin
+    /// keeps origin ambiguous and `reposition(origin)` supersedes the delayed
+    /// staging move (S9).
+    #[test]
+    fn size_only_unanswered_write_that_staged_a_move_marks_origin_ambiguous() {
+        struct StagingOnlyState {
+            os_frame: IRect,
+            queued_origins: Vec<Origin>,
+            unanswered_sizes: usize,
+            grew_partially: bool,
+        }
+        struct StagingOnlySink {
+            state: Arc<Mutex<StagingOnlyState>>,
+            saw_unanswered: bool,
+        }
+        impl WriteSink for StagingOnlySink {
+            type Window = ();
+            fn set_position(&mut self, (): &(), origin: Origin) {
+                lock(&self.state).queued_origins.push(origin);
+            }
+            fn set_size(&mut self, (): &(), size: Size) {
+                let mut s = lock(&self.state);
+                if !s.grew_partially {
+                    // First set_size grows 400 -> 500 (partial growth), triggering
+                    // offscreen staging to x = -100.
+                    s.grew_partially = true;
+                    s.os_frame.max.x = s.os_frame.min.x + 500;
+                    return;
+                }
+                if s.unanswered_sizes > 0 {
+                    s.unanswered_sizes -= 1;
+                    self.saw_unanswered = true;
+                    return;
+                }
+                s.os_frame.max = s.os_frame.min + size;
+            }
+            fn read_frame(&mut self, (): &()) -> Option<IRect> {
+                Some(lock(&self.state).os_frame)
+            }
+            fn raise(&mut self, (): &()) {}
+            fn take_unanswered(&mut self) -> bool {
+                std::mem::take(&mut self.saw_unanswered)
+            }
+            fn finish(&mut self) {}
+        }
+
+        let start = IRect::new(0, 40, 400, 640);
+        let partial = IRect::new(0, 40, 500, 640);
+        let state = Arc::new(Mutex::new(StagingOnlyState {
+            os_frame: start,
+            queued_origins: Vec::new(),
+            unanswered_sizes: 4,
+            grew_partially: false,
+        }));
+        let shared = state.clone();
+        let pool = Arc::new(WindowWriters::new(SECOND, SETTLE, move |_| {
+            StagingOnlySink {
+                state: shared.clone(),
+                saw_unanswered: false,
+            }
+        }));
+        let mut writes = FrameWrites::new(pool.clone()).starting_at(start);
+
+        // Size-only grow 400 -> 600: partially reaches 500, queues staging move
+        // to (-100, 40), and leaves subsequent size attempts unanswered.
+        writes.resize(Some(1), || (), Size::new(600, 600));
+        assert!(pool.flush(SECOND));
+        assert!(
+            lock(&state).queued_origins.contains(&Origin::new(-100, 40)),
+            "expected offscreen staging move to be queued"
+        );
+
+        // App recovers; stale read observes original origin (0, 40) before the
+        // delayed staging move lands.
+        {
+            let mut s = lock(&state);
+            s.unanswered_sizes = 0;
+            s.queued_origins.clear();
+        }
+        assert_eq!(
+            writes.update_frame(Some(1), || Ok(partial)).ok(),
+            Some(partial)
+        );
+
+        // `reposition((0, 40))` must NOT skip; it must supersede the delayed staging move.
+        writes.reposition(Some(1), || (), start.min);
+        assert!(pool.flush(SECOND));
+        assert_eq!(
+            lock(&state).queued_origins,
+            vec![start.min],
+            "reposition to original origin after size-only staged unanswered write must still write"
+        );
+    }
+
+    /// Successful size-only staging must restore the original origin even when
+    /// `read_frame` still reports the stale pre-staging origin, so the delayed
+    /// staging move cannot land last (S10).
+    #[test]
+    fn successful_size_only_staging_restores_origin_despite_stale_read() {
+        struct DelayedStageState {
+            os_frame: IRect,
+            queued_origins: Vec<Origin>,
+            grew_partially: bool,
+        }
+        struct DelayedStageSink(Arc<Mutex<DelayedStageState>>);
+        impl WriteSink for DelayedStageSink {
+            type Window = ();
+            fn set_position(&mut self, (): &(), origin: Origin) {
+                lock(&self.0).queued_origins.push(origin);
+            }
+            fn set_size(&mut self, (): &(), size: Size) {
+                let mut s = lock(&self.0);
+                if s.grew_partially {
+                    s.os_frame.max = s.os_frame.min + size;
+                } else {
+                    s.grew_partially = true;
+                    s.os_frame.max.x = s.os_frame.min.x + 500;
+                }
+            }
+            fn read_frame(&mut self, (): &()) -> Option<IRect> {
+                Some(lock(&self.0).os_frame)
+            }
+            fn raise(&mut self, (): &()) {}
+            fn finish(&mut self) {}
+        }
+
+        let start = IRect::new(0, 40, 400, 640);
+        let state = Arc::new(Mutex::new(DelayedStageState {
+            os_frame: start,
+            queued_origins: Vec::new(),
+            grew_partially: false,
+        }));
+        let shared = state.clone();
+        let pool = Arc::new(WindowWriters::new(SECOND, SETTLE, move |_| {
+            DelayedStageSink(shared.clone())
+        }));
+        let mut writes = FrameWrites::new(pool.clone()).starting_at(start);
+
+        writes.resize(Some(1), || (), Size::new(600, 600));
+        assert!(pool.flush(SECOND));
+        assert_eq!(
+            lock(&state).queued_origins,
+            vec![Origin::new(-100, 40), start.min],
+            "successful size-only staging must restore origin after staging even when settled read is stale"
         );
     }
 

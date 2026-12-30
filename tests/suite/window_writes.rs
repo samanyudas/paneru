@@ -1586,6 +1586,7 @@ fn flush_waits_for_in_flight_questions_to_finish() {
         PendingWrite {
             window: (),
             from: initial,
+            rollback_from: initial,
             to: moved,
             position: true,
             size: false,
