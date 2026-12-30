@@ -4939,6 +4939,7 @@ fn assert_window_closed_while_locked_swept_after_unlock(
         window_entity(harness.world(), 1).is_none(),
         "{label}: window 1 should be despawned after unlock"
     );
+    assert_on_workspace!(harness.world(), 0, TEST_WORKSPACE_ID);
 }
 
 /// While the screen is locked, macOS moves windows across spaces when monitors

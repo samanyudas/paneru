@@ -5814,7 +5814,15 @@ fn external_and_newer_events_cancel_pending_same_app_focus() {
     use crate::events::{DestroySource, MouseButton};
     use crate::platform::ProcessSerialNumber;
 
-    let cases: [(&str, Event, Vec<MockFocusOp>); 4] = [
+    enum ExpectedOps {
+        Exact {
+            immediate: Vec<MockFocusOp>,
+            deferred: Vec<MockFocusOp>,
+        },
+        NoDeferredActivation,
+    }
+
+    let cases: [(&str, Event, ExpectedOps); 4] = [
         (
             "user click",
             Event::MouseDown {
@@ -5825,19 +5833,28 @@ fn external_and_newer_events_cancel_pending_same_app_focus() {
                 clicks: 1,
                 hold: None,
             },
-            vec![],
+            ExpectedOps::Exact {
+                immediate: vec![],
+                deferred: vec![],
+            },
         ),
         (
             "Cmd-Tab to another app",
             Event::ApplicationFrontSwitched {
                 psn: ProcessSerialNumber { high: 0, low: 99 },
             },
-            vec![],
+            ExpectedOps::Exact {
+                immediate: vec![],
+                deferred: vec![],
+            },
         ),
         (
             "newer Paneru focus_with_raise",
             window_command(Operation::Focus(Direction::East)),
-            vec![MockFocusOp::FocusWithRaise(2)],
+            ExpectedOps::Exact {
+                immediate: vec![MockFocusOp::FocusWithRaise(2)],
+                deferred: vec![],
+            },
         ),
         (
             "destroying the pending target",
@@ -5845,11 +5862,11 @@ fn external_and_newer_events_cancel_pending_same_app_focus() {
                 window_id: 1,
                 source: DestroySource::Accessibility { element: None },
             },
-            vec![],
+            ExpectedOps::NoDeferredActivation,
         ),
     ];
 
-    for (label, event, immediate_ops) in cases {
+    for (label, event, expected) in cases {
         let mut harness = setup_pending_same_app_focus();
         harness.world().write_message(event);
         harness.app.update();
@@ -5857,27 +5874,38 @@ fn external_and_newer_events_cancel_pending_same_app_focus() {
             !harness.world().contains_resource::<PendingSameAppFocus>(),
             "{label} must cancel PendingSameAppFocus"
         );
-        if immediate_ops.is_empty() {
-            let _ = harness.mock_state.take_focus_ops();
-        } else {
-            assert_eq!(
-                harness.mock_state.take_focus_ops(),
-                immediate_ops,
-                "{label}: immediate focus ops mismatch"
-            );
+        match expected {
+            ExpectedOps::Exact {
+                immediate,
+                deferred,
+            } => {
+                assert_eq!(
+                    harness.mock_state.take_focus_ops(),
+                    immediate,
+                    "{label}: immediate focus ops mismatch"
+                );
+                harness.app.update();
+                harness.app.update();
+                assert_eq!(
+                    harness.mock_state.take_focus_ops(),
+                    deferred,
+                    "{label}: deferred focus ops mismatch"
+                );
+            }
+            ExpectedOps::NoDeferredActivation => {
+                harness.app.update();
+                harness.app.update();
+                assert!(
+                    !harness.mock_state.take_focus_ops().contains(
+                        &MockFocusOp::FocusWithoutRaise {
+                            id: 1,
+                            activate: true,
+                        }
+                    ),
+                    "{label} must prevent deferred activation of window 1 across all three frames"
+                );
+            }
         }
-        harness.app.update();
-        harness.app.update();
-        assert!(
-            !harness
-                .mock_state
-                .take_focus_ops()
-                .contains(&MockFocusOp::FocusWithoutRaise {
-                    id: 1,
-                    activate: true,
-                }),
-            "{label} must prevent deferred activation of window 1"
-        );
     }
 }
 

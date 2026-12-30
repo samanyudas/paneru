@@ -223,6 +223,10 @@ fn a_held_app_stays_stuck_until_released() {
 
     swipe(&mut harness);
     run_frames(&mut harness, 3);
+    assert!(
+        eventually(FLUSH, || harness.mock_state.is_stuck(SLOW_APP)),
+        "the slow app is stuck in its first write"
+    );
 
     let held_frame = harness.mock_state.ax_frame(0);
     harness.mock_state.release_writes(SLOW_APP);

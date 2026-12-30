@@ -99,6 +99,20 @@ fn test_state_serialization_covers_all_variants() {
             slot: 1,
         }),
     });
+    let mut maximized_left = saved_window(8, 14, "com.example.left", "Maximized Left");
+    maximized_left.maximized = Some(SavedMaximize {
+        width: ViewportShare::of(512, 1024),
+        height: ViewportShare::of(768, 1024),
+        anchor: ViewportAnchor::Left,
+        stack: None,
+    });
+    let mut maximized_right = saved_window(9, 15, "com.example.right", "Maximized Right");
+    maximized_right.maximized = Some(SavedMaximize {
+        width: ViewportShare::of(384, 1024),
+        height: ViewportShare::of(768, 1024),
+        anchor: ViewportAnchor::Right,
+        stack: None,
+    });
     let mut sized_window = saved_window(2, 10, "com.example.sized", "Sized");
     sized_window.width = Some(ViewportShare::of(640, 1024));
 
@@ -130,6 +144,8 @@ fn test_state_serialization_covers_all_variants() {
                 }),
                 columns: vec![
                     SavedColumn::Single(maximized_window),
+                    SavedColumn::Single(maximized_left),
+                    SavedColumn::Single(maximized_right),
                     SavedColumn::Stack(vec![
                         SavedStackItem::Single(sized_window),
                         SavedStackItem::Tabs(vec![

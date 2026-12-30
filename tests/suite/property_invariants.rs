@@ -1284,8 +1284,9 @@ fn assert_deminimize_keeps_focused_maximized(
     config: Config,
     configure_window_0: impl FnOnce(&mut MockWindowData),
     minimized_id: i32,
-    maximized_id: i32,
-    check_frame_1: bool,
+    explicit_focus_before_maximize: Option<i32>,
+    expected_maximized_id: Option<i32>,
+    animated: bool,
 ) {
     let mut harness = TestHarness::new()
         .with_config(config)
@@ -1293,57 +1294,71 @@ fn assert_deminimize_keeps_focused_maximized(
         .with_window(1, |_| {})
         .with_window(2, |_| {});
     harness.settle();
-    harness.advance(Duration::from_secs(1));
+    if animated {
+        harness.advance(Duration::from_secs(1));
+    }
 
     harness.mock_state.focus_window(0);
     harness.settle();
     harness.mock_state.os_minimize_window(minimized_id, true);
     harness.settle();
-    harness.mock_state.focus_window(maximized_id);
+    if let Some(focus_id) = explicit_focus_before_maximize {
+        harness.mock_state.focus_window(focus_id);
+        harness.settle();
+    }
+    harness
+        .world()
+        .write_message(window_command(Operation::Maximize));
     harness.settle();
-    harness.run_cmd(Operation::Maximize);
-    let maximized_frame = window_frame(harness.world(), maximized_id);
+    let maximized_frame = expected_maximized_id.map(|id| window_frame(harness.world(), id));
 
     harness.mock_state.os_minimize_window(minimized_id, false);
-    if check_frame_1 {
+    if animated {
         harness.advance(Duration::from_millis(50));
-        assert_focused!(harness.world(), maximized_id);
+        if let (Some(max_id), Some(max_frame)) = (expected_maximized_id, maximized_frame) {
+            assert_focused!(harness.world(), max_id);
+            assert_eq!(
+                window_frame(harness.world(), max_id),
+                max_frame,
+                "{label}: focused maximized window jumped on frame 1"
+            );
+        }
         assert_eq!(
             check_world_invariants(&mut harness, None),
             Ok(()),
             "{label}: frame 1 of deminimize pushed focused maximized window out of viewport"
         );
-        assert_eq!(
-            window_frame(harness.world(), maximized_id),
-            maximized_frame,
-            "{label}: focused maximized window jumped on frame 1"
-        );
     }
 
     harness.settle();
-    harness.advance(Duration::from_secs(1));
-    assert_focused!(harness.world(), maximized_id);
+    if animated {
+        harness.advance(Duration::from_secs(1));
+    }
     assert_eq!(
         check_world_invariants(&mut harness, None),
         Ok(()),
         "{label}: deminimize pushed focused maximized window out of viewport"
     );
-    assert_eq!(
-        window_frame(harness.world(), maximized_id),
-        maximized_frame,
-        "{label}: focused maximized window must remain filling the viewport"
-    );
+    if let (Some(max_id), Some(max_frame)) = (expected_maximized_id, maximized_frame) {
+        assert_focused!(harness.world(), max_id);
+        assert_eq!(
+            window_frame(harness.world(), max_id),
+            max_frame,
+            "{label}: focused maximized window must remain filling the viewport"
+        );
+    }
 }
 
 #[test]
 fn bug_repro_deminimize_keeps_focused_maximized_window_in_viewport_matrix() {
     // Minimized reproducer from seed 15: [Minimize(0), Maximize, Deminimize(0)]
     assert_deminimize_keeps_focused_maximized(
-        "deminimize left of focused maximized",
+        "deminimize left of focused maximized (seed 15)",
         no_anim_config(),
         |_| {},
         0,
-        1,
+        None,
+        None,
         false,
     );
     assert_deminimize_keeps_focused_maximized(
@@ -1351,7 +1366,8 @@ fn bug_repro_deminimize_keeps_focused_maximized_window_in_viewport_matrix() {
         no_anim_config(),
         |_| {},
         1,
-        0,
+        None,
+        Some(0),
         false,
     );
     // #597 (Sol R2 S3): fixed width rule larger than recorded WidthLimits.max
@@ -1367,7 +1383,8 @@ fn bug_repro_deminimize_keeps_focused_maximized_window_in_viewport_matrix() {
             window.maximum_size = Some(Size::new(400, TEST_DISPLAY_HEIGHT));
         },
         0,
-        1,
+        Some(1),
+        Some(1),
         true,
     );
     // #597 (Sol R3 S5): width rule that rounds to zero falls back to retained frame width
@@ -1382,7 +1399,8 @@ fn bug_repro_deminimize_keeps_focused_maximized_window_in_viewport_matrix() {
             window.title = "TinyWidth".to_string();
         },
         0,
-        1,
+        Some(1),
+        Some(1),
         true,
     );
 }
