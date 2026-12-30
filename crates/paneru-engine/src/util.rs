@@ -1,13 +1,13 @@
 use accessibility_sys::{
-    AXUIElementRef, kAXFocusedWindowAttribute, kAXMinimizedAttribute, kAXRoleAttribute,
-    kAXSubroleAttribute, kAXTitleAttribute, kAXWindowsAttribute,
+    AXUIElementRef, kAXChildrenAttribute, kAXFocusedWindowAttribute, kAXMinimizedAttribute,
+    kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXWindowsAttribute,
 };
 use core::ptr::NonNull;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::NSScreen;
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFNumber, CFNumberType, CFRetained, CFRunLoop, CFRunLoopMode,
-    CFRunLoopSource, CFString, CFType, Type, kCFTypeArrayCallBacks,
+    CFArray, CFBoolean, CFNumber, CFRetained, CFRunLoop, CFRunLoopMode, CFRunLoopSource, CFString,
+    CFType, Type, kCFTypeArrayCallBacks,
 };
 use objc2_core_graphics::{CGDirectDisplayID, CGError};
 use objc2_foundation::{NSNumber, NSUserDefaults, ns_string};
@@ -55,7 +55,7 @@ impl AXUIWrapper {
         NonNull::from(self).cast::<T>().as_ptr()
     }
 
-    pub fn from_ptr<T>(ptr: *mut T) -> Result<NonNull<Self>> {
+    fn from_ptr<T>(ptr: *mut T) -> Result<NonNull<Self>> {
         NonNull::new(ptr)
             .map(std::ptr::NonNull::cast)
             .ok_or(Error::InvalidInput(format!(
@@ -65,7 +65,12 @@ impl AXUIWrapper {
     }
 
     /// Takes ownership of an already-retained CoreFoundation pointer.
-    pub fn from_retained<T>(ptr: *mut T) -> Result<CFRetained<Self>> {
+    ///
+    /// # Safety
+    ///
+    /// If `ptr` is non-null, it must be a valid `+1` retained CoreFoundation
+    /// object whose ownership is transferred to the returned `CFRetained`.
+    pub unsafe fn from_retained<T>(ptr: *mut T) -> Result<CFRetained<Self>> {
         let ptr = Self::from_ptr(ptr)?;
         // SAFETY: `ptr` is non-null (checked by `from_ptr`) and the caller transfers
         // an already-retained (+1) CoreFoundation reference.
@@ -73,7 +78,12 @@ impl AXUIWrapper {
     }
 
     /// Increments the retain count of a borrowed CoreFoundation pointer.
-    pub fn retain<T>(ptr: *mut T) -> Result<CFRetained<Self>> {
+    ///
+    /// # Safety
+    ///
+    /// If `ptr` is non-null, it must point to a live CoreFoundation object
+    /// valid for the duration of this call.
+    pub unsafe fn retain<T>(ptr: *mut T) -> Result<CFRetained<Self>> {
         let ptr = Self::from_ptr(ptr)?;
         // SAFETY: `ptr` is non-null (checked by `from_ptr`) and points to a live
         // CoreFoundation object borrowed for the duration of `retain()`.
@@ -97,70 +107,84 @@ impl std::fmt::Display for AXUIWrapper {
 
 pub trait AXUIAttributes {
     fn subrole(&self) -> Result<String> {
-        let axname = CFString::from_static_str(kAXSubroleAttribute);
-        self.get_attribute::<CFString>(&axname)
-            .map(|value| value.to_string())
+        self.string_attribute(kAXSubroleAttribute)
     }
 
     fn role(&self) -> Result<String> {
-        let axname = CFString::from_static_str(kAXRoleAttribute);
-        self.get_attribute::<CFString>(&axname)
-            .map(|value| value.to_string())
+        self.string_attribute(kAXRoleAttribute)
     }
 
     fn title(&self) -> Result<String> {
-        let axname = CFString::from_static_str(kAXTitleAttribute);
-        self.get_attribute::<CFString>(&axname)
-            .map(|value| value.to_string())
+        self.string_attribute(kAXTitleAttribute)
     }
 
     fn identifier(&self) -> Result<String> {
-        let axname = CFString::from_static_str("AXIdentifier");
-        self.get_attribute::<CFString>(&axname)
-            .map(|value| value.to_string())
+        self.string_attribute("AXIdentifier")
     }
 
     fn minimized(&self) -> Result<bool> {
-        let axname = CFString::from_static_str(kAXMinimizedAttribute);
-        self.get_attribute::<CFBoolean>(&axname)
-            .map(|value| CFBoolean::value(&value))
+        self.bool_attribute(kAXMinimizedAttribute)
     }
 
     fn full_screen(&self) -> Result<bool> {
-        let axname = CFString::from_static_str("AXFullScreen");
-        self.get_attribute::<CFBoolean>(&axname)
-            .map(|value| CFBoolean::value(&value))
+        self.bool_attribute("AXFullScreen")
     }
 
     fn full_screen_button(&self) -> Result<CFRetained<AXUIWrapper>> {
-        let axname = CFString::from_static_str("AXFullScreenButton");
-        self.get_attribute::<AXUIWrapper>(&axname)
+        self.element_attribute("AXFullScreenButton")
     }
 
     fn focused_window_element(&self) -> Result<CFRetained<AXUIWrapper>> {
-        let axname = CFString::from_static_str(kAXFocusedWindowAttribute);
-        self.get_attribute::<AXUIWrapper>(&axname)
+        self.element_attribute(kAXFocusedWindowAttribute)
     }
 
     fn focused_window_id(&self) -> Result<WinID> {
         self.focused_window_element()
-            .and_then(|focused| ax_window_id(focused.as_ptr()))
+            .and_then(|focused| ax_window_id(&focused))
     }
 
     fn windows(&self) -> Result<Vec<CFRetained<AXUIWrapper>>> {
-        let axname = CFString::from_static_str(kAXWindowsAttribute);
-        let array = self.get_attribute::<CFArray<AXUIWrapper>>(&axname)?;
-        Ok(array.to_vec())
+        self.element_array_attribute(kAXWindowsAttribute)
     }
 
-    fn get_attribute<T: Type>(&self, name: &CFRetained<CFString>) -> Result<CFRetained<T>>;
+    fn children(&self) -> Result<Vec<CFRetained<AXUIWrapper>>> {
+        self.element_array_attribute(kAXChildrenAttribute)
+    }
+
+    fn raw_attribute(&self, name: &CFString) -> Result<CFRetained<CFType>>;
+
+    fn string_attribute(&self, name: &'static str) -> Result<String> {
+        let axname = CFString::from_static_str(name);
+        self.raw_attribute(&axname)?
+            .downcast::<CFString>()
+            .map(|value| value.to_string())
+            .map_err(|_| Error::InvalidInput(format!("unexpected CFType for attribute {name}.")))
+    }
+
+    fn bool_attribute(&self, name: &'static str) -> Result<bool> {
+        let axname = CFString::from_static_str(name);
+        self.raw_attribute(&axname)?
+            .downcast::<CFBoolean>()
+            .map(|value| CFBoolean::value(&value))
+            .map_err(|_| Error::InvalidInput(format!("unexpected CFType for attribute {name}.")))
+    }
+
+    fn element_attribute(&self, name: &'static str) -> Result<CFRetained<AXUIWrapper>> {
+        let axname = CFString::from_static_str(name);
+        ax_ffi::downcast_element(self.raw_attribute(&axname)?)
+            .map_err(|_| Error::InvalidInput(format!("unexpected CFType for attribute {name}.")))
+    }
+
+    fn element_array_attribute(&self, name: &'static str) -> Result<Vec<CFRetained<AXUIWrapper>>> {
+        let axname = CFString::from_static_str(name);
+        ax_ffi::downcast_element_array(self.raw_attribute(&axname)?)
+            .ok_or_else(|| Error::InvalidInput(format!("unexpected CFType for attribute {name}.")))
+    }
 }
 
 impl AXUIAttributes for CFRetained<AXUIWrapper> {
-    fn get_attribute<T: Type>(&self, name: &CFRetained<CFString>) -> Result<CFRetained<T>> {
-        // SAFETY: `self` is a retained `AXUIElementRef`, and the caller's `T` matches the
-        // Core Foundation object type returned for `name`.
-        let value = unsafe { ax_ffi::copy_attribute_value_as::<T>(self, name) }
+    fn raw_attribute(&self, name: &CFString) -> Result<CFRetained<CFType>> {
+        let value = ax_ffi::copy_attribute_value(self, name)
             .map_err(|err| ax_ffi::map_error(err, function_name!()))?;
         value.ok_or(Error::InvalidInput(format!(
             "nullptr while getting attribute {name}.",
@@ -168,14 +192,28 @@ impl AXUIAttributes for CFRetained<AXUIWrapper> {
     }
 }
 
-pub fn create_array<T>(values: &[T], cftype: CFNumberType) -> Result<CFRetained<CFArray>> {
+/// Types that convert safely to a CoreFoundation `CFNumber`.
+pub trait IntoCFNumber: Copy {
+    fn into_cf_number(self) -> CFRetained<CFNumber>;
+}
+
+impl IntoCFNumber for i32 {
+    fn into_cf_number(self) -> CFRetained<CFNumber> {
+        CFNumber::new_i32(self)
+    }
+}
+
+impl IntoCFNumber for u64 {
+    fn into_cf_number(self) -> CFRetained<CFNumber> {
+        CFNumber::new_i64(self.cast_signed())
+    }
+}
+
+pub fn create_array<T: IntoCFNumber>(values: &[T]) -> Result<CFRetained<CFArray>> {
     let numbers = values
         .iter()
-        .filter_map(|value: &T| {
-            // SAFETY: `value` is a live reference matching `cftype`, and
-            // `CFNumber::new` copies its bytes without retaining the pointer.
-            unsafe { CFNumber::new(None, cftype, NonNull::from(value).as_ptr().cast()) }
-        })
+        .copied()
+        .map(IntoCFNumber::into_cf_number)
         .collect::<Vec<_>>();
 
     let mut ptrs = numbers

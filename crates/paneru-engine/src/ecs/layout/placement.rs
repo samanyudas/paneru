@@ -605,7 +605,6 @@ pub(super) fn column_to_show(
 }
 
 /// Watches for size changes to windows and if they are changed, signals to the layout strip.
-#[instrument(level = Level::DEBUG, skip_all)]
 pub(in crate::ecs) fn layout_sizes_changed(
     changed_sizes: ResizedWindows,
     workspaces: Query<&mut LayoutStrip>,
@@ -1608,7 +1607,6 @@ pub(crate) fn ensure_visible_in_strip(
 
 /// Reacts to changes in the position or target offset of the `LayoutStrip`, and
 /// marks all the windows in the strip as requiring re-positioning.
-#[instrument(level = Level::DEBUG, skip_all)]
 pub(crate) fn position_layout_strips(
     moved_strips: MovedStrips,
     mut windows: Query<&mut LayoutPosition, (With<Window>, Without<LayoutStrip>)>,

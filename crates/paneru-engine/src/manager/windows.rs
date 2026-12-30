@@ -1,5 +1,5 @@
 use accessibility_sys::{
-    AXUIElementRef, AXValueCreate, AXValueGetValue, kAXChildrenAttribute, kAXCloseButtonAttribute,
+    AXValueCreate, AXValueGetValue, kAXChildrenAttribute, kAXCloseButtonAttribute,
     kAXErrorAttributeUnsupported, kAXErrorCannotComplete, kAXErrorNoValue, kAXErrorSuccess,
     kAXFloatingWindowSubrole, kAXMinimizedAttribute, kAXParentAttribute, kAXPositionAttribute,
     kAXRaiseAction, kAXRoleAttribute, kAXSizeAttribute, kAXStandardWindowSubrole, kAXToolbarRole,
@@ -13,7 +13,7 @@ use derive_more::{DerefMut, with_trait::Deref};
 use mockall::automock;
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
-    CGSize, Type, kCFBooleanFalse, kCFBooleanTrue,
+    CGSize, kCFBooleanFalse, kCFBooleanTrue,
 };
 use objc2_core_graphics::{
     CGWindowLevelForKey, CGWindowLevelKey, CGWindowListCopyWindowInfo, CGWindowListOption,
@@ -708,7 +708,8 @@ fn set_ax_position(element: &AXUIWrapper, origin: Origin) -> ax_ffi::AxResult<()
             NonNull::from(&mut point).as_ptr().cast(),
         )
     };
-    AXUIWrapper::from_retained(position_ref).map_or(Ok(()), |position| {
+    // SAFETY: `position_ref` is either null or a `+1` retained `AXValueRef` created above.
+    unsafe { AXUIWrapper::from_retained(position_ref) }.map_or(Ok(()), |position| {
         ax_ffi::set_attribute_value(
             element,
             CFString::from_static_str(kAXPositionAttribute).as_ref(),
@@ -728,7 +729,8 @@ fn set_ax_size(element: &AXUIWrapper, size: Size) -> ax_ffi::AxResult<()> {
             NonNull::from(&mut cgsize).as_ptr().cast(),
         )
     };
-    AXUIWrapper::from_retained(size_ref).map_or(Ok(()), |size_value| {
+    // SAFETY: `size_ref` is either null or a `+1` retained `AXValueRef` created above.
+    unsafe { AXUIWrapper::from_retained(size_ref) }.map_or(Ok(()), |size_value| {
         ax_ffi::set_attribute_value(
             element,
             CFString::from_static_str(kAXSizeAttribute).as_ref(),
@@ -953,19 +955,19 @@ impl Window {
 ///
 /// # Arguments
 ///
-/// * `element_ref` - The `AXUIElementRef` to extract the window ID from.
+/// * `element` - The `AXUIElement` wrapper to extract the window ID from.
 ///
 /// # Returns
 ///
 /// `Ok(WinID)` with the window ID if successful, otherwise `Err(Error)`.
-pub fn ax_window_id(element_ref: AXUIElementRef) -> Result<WinID> {
-    read_ax_window_id(element_ref).map_err(|status| match status {
+pub fn ax_window_id(element: &AXUIWrapper) -> Result<WinID> {
+    read_ax_window_id(element).map_err(|status| match status {
         accessibility_sys::kAXErrorCannotComplete => {
             Error::CannotComplete(function_name!().to_string())
         }
         accessibility_sys::kAXErrorAPIDisabled => ax_ffi::map_error(status, function_name!()),
         _ => Error::InvalidInput(format!(
-            "{}: Unable to get window id from element {element_ref:?}.",
+            "{}: Unable to get window id from element {element}.",
             function_name!()
         )),
     })
@@ -976,15 +978,14 @@ pub fn ax_window_id(element_ref: AXUIElementRef) -> Result<WinID> {
 /// [`crate::manager::bruteforce_windows`] calls this tens of thousands of times in
 /// a row and discards nearly every result, so the error path must not format a
 /// message it will only drop.
-pub fn try_ax_window_id(element_ref: AXUIElementRef) -> Option<WinID> {
-    read_ax_window_id(element_ref).ok()
+pub fn try_ax_window_id(element: &AXUIWrapper) -> Option<WinID> {
+    read_ax_window_id(element).ok()
 }
 
-/// The window id of `element_ref`, or the status of the failed read. A read
+/// The window id of `element`, or the status of the failed read. A read
 /// that succeeds without an id fails with status 0.
-fn read_ax_window_id(element_ref: AXUIElementRef) -> std::result::Result<WinID, OSStatus> {
-    // SAFETY: Callers pass a live `AXUIElementRef` (or null, which `ax_ffi::window_id` rejects).
-    match unsafe { ax_ffi::window_id(element_ref) } {
+fn read_ax_window_id(element: &AXUIWrapper) -> std::result::Result<WinID, OSStatus> {
+    match ax_ffi::window_id(element) {
         Ok(window_id) if window_id != 0 => Ok(window_id),
         Ok(_) => Err(kAXErrorSuccess),
         Err(status) => Err(status),
@@ -1151,13 +1152,16 @@ fn ax_frame_until(
             ));
         }
         let name = CFString::from_static_str(attribute);
-        // SAFETY: `kAXPositionAttribute` and `kAXSizeAttribute` yield `AXValue` objects wrapped
-        // as `AXUIWrapper`.
-        unsafe { ax_ffi::copy_attribute_value_as::<AXUIWrapper>(element, &name) }
+        let raw = ax_ffi::copy_attribute_value(element, &name)
             .map_err(|err| ax_ffi::map_error(err, function_name!()))?
             .ok_or_else(|| {
                 Error::InvalidInput(format!("nullptr while getting attribute {attribute}."))
-            })
+            })?;
+        ax_ffi::downcast_value(raw).map_err(|_| {
+            Error::InvalidInput(format!(
+                "unexpected CFType while getting attribute {attribute}."
+            ))
+        })
     };
     let position = read(kAXPositionAttribute)?;
     let size = read(kAXSizeAttribute)?;
@@ -1248,17 +1252,29 @@ impl AxTopBarTree {
         }
     }
 
-    /// Reads an attribute, telling an element that lacks it apart from a
+    /// Reads a raw attribute, telling an element that lacks it apart from a
     /// read that failed.
-    fn read<T: Type>(
+    fn read_raw(
         element: &CFRetained<AXUIWrapper>,
         attribute: &'static str,
-    ) -> Result<Option<CFRetained<T>>> {
+    ) -> Result<Option<CFRetained<CFType>>> {
         let name = CFString::from_static_str(attribute);
-        // SAFETY: The caller's `T` matches the Core Foundation object type returned for
-        // `attribute`.
-        let result = unsafe { ax_ffi::copy_attribute_value_as::<T>(element, &name) };
+        let result = ax_ffi::copy_attribute_value(element, &name);
         Self::decode_read(attribute, result)
+    }
+
+    fn read_value(
+        element: &CFRetained<AXUIWrapper>,
+        attribute: &'static str,
+    ) -> Result<Option<CFRetained<AXUIWrapper>>> {
+        Ok(Self::read_raw(element, attribute)?.and_then(|raw| ax_ffi::downcast_value(raw).ok()))
+    }
+
+    fn read_element(
+        element: &CFRetained<AXUIWrapper>,
+        attribute: &'static str,
+    ) -> Result<Option<CFRetained<AXUIWrapper>>> {
+        Ok(Self::read_raw(element, attribute)?.and_then(|raw| ax_ffi::downcast_element(raw).ok()))
     }
 }
 
@@ -1266,25 +1282,25 @@ impl TopBarTree for AxTopBarTree {
     type Node = CFRetained<AXUIWrapper>;
 
     fn frame(&self, node: &Self::Node) -> Result<Option<IRect>> {
-        let position = Self::read::<AXUIWrapper>(node, kAXPositionAttribute)?;
-        let size = Self::read::<AXUIWrapper>(node, kAXSizeAttribute)?;
+        let position = Self::read_value(node, kAXPositionAttribute)?;
+        let size = Self::read_value(node, kAXSizeAttribute)?;
         Ok(position.zip(size).map(|(pos, sz)| ax_rect(&pos, &sz)))
     }
 
     fn close_button(&self, node: &Self::Node) -> Result<Option<Self::Node>> {
-        Self::read::<AXUIWrapper>(node, kAXCloseButtonAttribute)
+        Self::read_element(node, kAXCloseButtonAttribute)
     }
 
     fn children(&self, node: &Self::Node) -> Result<Vec<Self::Node>> {
-        Ok(
-            Self::read::<CFArray<AXUIWrapper>>(node, kAXChildrenAttribute)?
-                .map(|children| children.to_vec())
-                .unwrap_or_default(),
-        )
+        Ok(Self::read_raw(node, kAXChildrenAttribute)?
+            .and_then(ax_ffi::downcast_element_array)
+            .unwrap_or_default())
     }
 
     fn role(&self, node: &Self::Node) -> Result<Option<String>> {
-        Ok(Self::read::<CFString>(node, kAXRoleAttribute)?.map(|role| role.to_string()))
+        Ok(Self::read_raw(node, kAXRoleAttribute)?
+            .and_then(|raw| raw.downcast::<CFString>().ok())
+            .map(|role| role.to_string()))
     }
 }
 
@@ -1603,7 +1619,7 @@ impl WindowOS {
     /// # Returns
     ///
     /// `Ok(Window)` if the window is created successfully, otherwise `Err(Error)`.
-    #[instrument(level = Level::TRACE, ret)]
+    #[instrument(level = Level::TRACE, skip(config), ret)]
     pub fn new_with_config(
         element: &CFRetained<AXUIWrapper>,
         config: &Config,
@@ -1617,7 +1633,7 @@ impl WindowOS {
         config: &Config,
         resolve_bundle_id: impl FnOnce(&Self) -> Option<String>,
     ) -> Result<Self> {
-        let id = ax_window_id(element.as_ptr())?;
+        let id = ax_window_id(element)?;
         let window = Self {
             id,
             ax_element: element.clone(),
@@ -1812,12 +1828,12 @@ impl WindowApi for WindowOS {
         self.ax_element.role()
     }
 
-    #[instrument(level = Level::DEBUG, ret)]
+    #[instrument(level = Level::DEBUG, skip(self), fields(id = self.id), ret)]
     fn is_minimized(&self) -> bool {
         self.ax_element.minimized().is_ok_and(|minimized| minimized)
     }
 
-    #[instrument(level = Level::DEBUG, ret)]
+    #[instrument(level = Level::DEBUG, skip(self), fields(id = self.id), ret)]
     fn unminimize(&self) -> Result<()> {
         // SAFETY: `kCFBooleanFalse` is an immutable CoreFoundation singleton.
         let Some(value) = (unsafe { kCFBooleanFalse }) else {
@@ -1883,28 +1899,28 @@ impl WindowApi for WindowOS {
         above
     }
 
-    #[instrument(level = Level::TRACE)]
+    #[instrument(level = Level::TRACE, skip(self), fields(id = self.id))]
     fn reposition(&mut self, origin: Origin) {
         let pid = self.pid().ok();
         let window = self.ax_window();
         self.writes.reposition(pid, || window, origin);
     }
 
-    #[instrument(level = Level::TRACE)]
+    #[instrument(level = Level::TRACE, skip(self), fields(id = self.id))]
     fn resize(&mut self, size: Size) {
         let pid = self.pid().ok();
         let window = self.ax_window();
         self.writes.resize(pid, || window, size);
     }
 
-    #[instrument(level = Level::TRACE)]
+    #[instrument(level = Level::TRACE, skip(self), fields(id = self.id))]
     fn place(&mut self, frame: IRect) {
         let pid = self.pid().ok();
         let window = self.ax_window();
         self.writes.place(pid, || window, frame);
     }
 
-    #[instrument(level = Level::TRACE)]
+    #[instrument(level = Level::TRACE, skip(self), fields(id = self.id))]
     fn place_moved_first(&mut self, frame: IRect) {
         let pid = self.pid().ok();
         let window = self.ax_window();
@@ -1938,7 +1954,7 @@ impl WindowApi for WindowOS {
     /// half of a same-app non-raising focus switch. The ECS schedules the
     /// matching [`Self::focus_without_raise`] after a short gap so the main
     /// thread and `CGEventTap` never sleep waiting on it.
-    #[instrument(level = Level::DEBUG)]
+    #[instrument(level = Level::DEBUG, skip(self), fields(id = self.id))]
     fn deactivate_window(&self, psn: ProcessSerialNumber) {
         let window_id = self.id();
         debug!("{window_id}");
@@ -1947,7 +1963,7 @@ impl WindowApi for WindowOS {
 
     /// Focuses the window without raising it, optionally sending the matching
     /// same-app window-gained-focus event first.
-    #[instrument(level = Level::DEBUG)]
+    #[instrument(level = Level::DEBUG, skip(self), fields(id = self.id))]
     fn focus_without_raise(&self, psn: ProcessSerialNumber, send_activate: bool) {
         let window_id = self.id();
         debug!("{window_id}");
@@ -1961,13 +1977,13 @@ impl WindowApi for WindowOS {
     /// raise on its main thread, up to 206 ms later when busy (miri#326), so the
     /// raise goes to the app's writer and the frame that starts the slide
     /// does not wait for it.
-    #[instrument(level = Level::DEBUG)]
+    #[instrument(level = Level::DEBUG, skip(self), fields(id = self.id))]
     fn focus_with_raise(&self, psn: ProcessSerialNumber) {
         front_and_key(psn, self.id());
         self.writes.raise(self.pid().ok(), self.ax_window());
     }
 
-    #[instrument(level = Level::DEBUG)]
+    #[instrument(level = Level::DEBUG, skip(self), fields(id = self.id))]
     fn raise_without_focus(&self) {
         ax_raise(&self.ax_element);
     }
@@ -2086,8 +2102,7 @@ impl WindowApi for WindowOS {
                 Some(role) if role == kAXWindowRole => return Ok(false),
                 _ => {}
             }
-            let Some(parent) = AxTopBarTree::read::<AXUIWrapper>(&element, kAXParentAttribute)?
-            else {
+            let Some(parent) = AxTopBarTree::read_element(&element, kAXParentAttribute)? else {
                 return Ok(false);
             };
             element = parent;

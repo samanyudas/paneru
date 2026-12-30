@@ -51,7 +51,6 @@ type ManagedWindowPadding<'w, 's> = Populated<
 /// Only windows whose clamped padding actually changed are mutated or marked
 /// dirty; floating, minimized, and hidden windows are excluded (becoming tiled
 /// again re-applies padding in [`super::window_managed_trigger`]).
-#[instrument(level = Level::DEBUG, skip_all)]
 pub(in crate::ecs) fn refresh_window_padding(
     mut windows: ManagedWindowPadding,
     apps: Query<&Application>,

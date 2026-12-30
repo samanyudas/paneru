@@ -15,7 +15,6 @@ use bevy::math::IRect;
 use bevy::time::Time;
 use std::collections::VecDeque;
 use std::time::Duration;
-use tracing::{Level, instrument};
 
 use crate::commands::{Direction, FocusSource, focus_with_verification};
 use crate::config::swipe::{SwipeGestureDirection, SwipeTarget, focus_direction};
@@ -789,7 +788,6 @@ fn apply_scroll_event(
 /// Moves a strip with the fingers or the wheel. A swipe drives the strip it
 /// started on until that strip lands, whatever happens to focus or the active
 /// display meanwhile; [`swiped_strip`] picks it.
-#[instrument(level = Level::TRACE, skip_all)]
 pub(crate) fn swipe_gesture(
     mut messages: MessageReader<InputEvent>,
     mut strips: SwipedStrips,
@@ -997,7 +995,6 @@ fn new_swipe_target(
         .or(active)
 }
 
-#[instrument(level = Level::TRACE, skip_all)]
 pub(super) fn swiping_timeout(
     strips: ScrollingStrips,
     moves: CoverMoves,
@@ -1109,7 +1106,6 @@ fn land_unshown_strips(
     }
 }
 
-#[instrument(level = Level::TRACE, skip_all)]
 pub(crate) fn apply_inertia(
     mut strips: Populated<(Entity, &mut Scrolling), With<LayoutStrip>>,
     moves: CoverMoves,
@@ -1137,7 +1133,6 @@ pub(crate) fn apply_inertia(
     }
 }
 
-#[instrument(level = Level::TRACE, skip_all)]
 fn apply_snap_force(
     strips: ScrollingStrips,
     moves: CoverMoves,
@@ -1654,7 +1649,6 @@ fn resolve_settle_target(
     Some(target)
 }
 
-#[instrument(level = Level::TRACE, skip_all)]
 fn settle_strip(
     strips: Populated<SettlingStrip, (With<LayoutStrip>, Without<Window>)>,
     mut env: SettleStripEnv,
@@ -2105,7 +2099,6 @@ fn direction_modifier(config: &Config) -> f64 {
     }
 }
 
-#[instrument(level = Level::TRACE, skip_all)]
 fn scrolling_integrator(
     strips: ScrollingStrips,
     moves: CoverMoves,
@@ -2138,7 +2131,6 @@ fn scrolling_integrator(
     }
 }
 
-#[instrument(level = Level::TRACE, skip_all)]
 fn apply_scrolling_constraints(
     strips: ScrollingStrips,
     moves: CoverMoves,
@@ -2344,7 +2336,6 @@ fn constrain_settle_bounds(
     false
 }
 
-#[instrument(level = Level::TRACE, skip_all)]
 fn clamp_viewport_offset(
     current_offset: i32,
     layout_strip: &LayoutStrip,

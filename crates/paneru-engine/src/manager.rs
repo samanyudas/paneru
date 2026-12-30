@@ -1,6 +1,5 @@
 use accessibility_sys::{
-    AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXChildrenAttribute, kAXListRole,
-    kAXTrustedCheckOptionPrompt,
+    AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXListRole, kAXTrustedCheckOptionPrompt,
 };
 use bevy::ecs::resource::Resource;
 use bevy::math::{IRect, IVec2};
@@ -11,9 +10,9 @@ use derive_more::{DerefMut, with_trait::Deref};
 use mockall::automock;
 use notify::{RecursiveMode, Watcher};
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFDictionary, CFMutableData, CFNumber, CFNumberType,
-    CFPreferencesAppSynchronize, CFPreferencesGetAppBooleanValue, CFRetained, CFString, CFType,
-    CGPoint, CGRect, CGSize, kCFBooleanTrue,
+    CFArray, CFBoolean, CFDictionary, CFMutableData, CFNumber, CFPreferencesAppSynchronize,
+    CFPreferencesGetAppBooleanValue, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
+    kCFBooleanTrue,
 };
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGDirectDisplayID, CGDisplayBounds,
@@ -41,7 +40,7 @@ use crate::errors::{Error, Result};
 use crate::events::{Event, EventSender};
 use crate::platform::slice_tap::{self, SlicePress};
 use crate::platform::{ConnID, Pid, ProcessSerialNumber, WinID, WorkspaceId};
-use crate::util::{AXUIAttributes, AXUIWrapper, MacResult, create_array, round_px, symlink_target};
+use crate::util::{AXUIAttributes, MacResult, create_array, round_px, symlink_target};
 use app::ApplicationOS;
 pub use app::{Application, ApplicationApi};
 pub use display::{Display, DockFrame};
@@ -717,10 +716,8 @@ impl WindowManagerApi for WindowManagerOS {
         let pid =
             crate::platform::pid_for_bundle_id(objc2_foundation::ns_string!("com.apple.dock"))?;
         let app = ax_ffi::create_application(pid).ok()?;
-        let children = CFString::from_static_str(kAXChildrenAttribute);
-        app.get_attribute::<CFArray<AXUIWrapper>>(&children)
+        app.children()
             .ok()?
-            .to_vec()
             .into_iter()
             .find(|child| child.role().is_ok_and(|role| role == kAXListRole))
             .and_then(|list| windows::ax_frame(&list).ok())
@@ -933,7 +930,7 @@ pub(crate) fn shown_frames(ids: &[WinID]) -> Vec<(WinID, IRect)> {
     let Some(cid) = connection else {
         return Vec::new();
     };
-    let Ok(windows) = create_array(ids, CFNumberType::SInt32Type) else {
+    let Ok(windows) = create_array(ids) else {
         return Vec::new();
     };
     let Ok(count) = isize::try_from(ids.len()) else {
@@ -1029,15 +1026,16 @@ fn floating_overlay_window_ids_os() -> Vec<WinID> {
 fn window_ids(options: CGWindowListOption) -> Option<Vec<WinID>> {
     let window_list_info = CGWindowListCopyWindowInfo(options, kCGNullWindowID);
     window_list_info.map(|window_info| {
-        // SAFETY: `CGWindowListCopyWindowInfo` returns a `CFArray` of `CFDictionary` entries keyed
-        // by `CFString`, and only `kCGWindowNumber` (whose value is a `CFNumber`) is read.
-        let array = unsafe { window_info.cast_unchecked::<CFDictionary<CFString, CFNumber>>() };
+        // SAFETY: `CGWindowListCopyWindowInfo` returns a `CFArray` of `CFDictionary` entries
+        // keyed by `CFString` with heterogeneous `CFType` values.
+        let array = unsafe { window_info.cast_unchecked::<CFDictionary<CFString, CFType>>() };
         array
             .iter()
             .filter_map(|dict| {
                 // SAFETY: `kCGWindowNumber` is an immutable CoreGraphics extern static `CFString`
                 // key.
                 dict.get(unsafe { kCGWindowNumber })
+                    .and_then(|value| value.downcast::<CFNumber>().ok())
                     .and_then(|id| id.as_i32())
             })
             .collect::<Vec<_>>()
@@ -1094,7 +1092,7 @@ fn window_iterator_for_connection(
     cid: Option<ConnID>,
     also_minimized: bool,
 ) -> Result<CFRetained<CFType>> {
-    let space_list_ref = create_array(spaces, CFNumberType::SInt64Type)?;
+    let space_list_ref = create_array(spaces)?;
 
     let mut set_tags = 0i64;
     let mut clear_tags = 0i64;
@@ -1163,7 +1161,7 @@ pub fn window_iterator_for_id(window_id: WinID) -> Option<CFRetained<CFType>> {
     // SAFETY: `SLSMainConnectionID` takes no arguments and returns this process's SkyLight
     // connection ID.
     let cid = unsafe { SLSMainConnectionID() };
-    let windows = create_array(&[window_id], CFNumberType::SInt32Type).ok()?;
+    let windows = create_array(&[window_id]).ok()?;
     window_iterator_for_array(cid, &windows, 1).ok()
 }
 
@@ -1374,7 +1372,7 @@ pub fn bruteforce_windows(
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), data_ptr.add(0xc), bytes.len());
                 }
                 let element_ref = ax_ffi::create_with_remote_token(data_ref.as_ref()).ok()?;
-                let window_id = try_ax_window_id(element_ref.as_ptr())?;
+                let window_id = try_ax_window_id(&element_ref)?;
                 Some((window_id, element_ref))
             },
             |element_ref| {

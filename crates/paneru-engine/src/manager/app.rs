@@ -281,7 +281,7 @@ impl ApplicationApi for ApplicationOS {
             .map(|windows| {
                 windows
                     .iter()
-                    .filter_map(|element| ax_window_id(element.as_ptr()).ok())
+                    .filter_map(|element| ax_window_id(element).ok())
                     .collect()
             })
             .unwrap_or_default()
@@ -536,7 +536,7 @@ impl WindowResolver {
             .name("ax-window-resolver".into())
             .spawn(move || {
                 while let Some(pending) = worker_queue.recv() {
-                    match ax_window_id(pending.element.as_ptr()) {
+                    match ax_window_id(&pending.element) {
                         Ok(window_id) => {
                             _ = events.send(pending.kind.into_event(window_id));
                         }
@@ -578,18 +578,33 @@ struct ObserverContext {
 }
 
 impl ObserverContext {
-    fn notify(&self, notification: &str, element: AXUIElementRef) {
+    /// # Safety
+    ///
+    /// If `element` is non-null, it must point to a live `AXUIElementRef`
+    /// borrowed for the duration of the AX observer callback.
+    unsafe fn notify(&self, notification: &str, element: AXUIElementRef) {
         match self.which {
-            ObserverType::Application => self.notify_app(notification, element),
-            ObserverType::Window(id) => self.notify_window(notification, id, element),
+            ObserverType::Application => {
+                // SAFETY: Caller guarantees `element` is null or a live borrowed `AXUIElementRef`.
+                unsafe { self.notify_app(notification, element) };
+            }
+            ObserverType::Window(id) => {
+                // SAFETY: Caller guarantees `element` is null or a live borrowed `AXUIElementRef`.
+                unsafe { self.notify_window(notification, id, element) };
+            }
         }
     }
 
-    fn notify_app(&self, notification: &str, element: AXUIElementRef) {
+    /// # Safety
+    ///
+    /// If `element` is non-null, it must point to a live `AXUIElementRef`
+    /// borrowed for the duration of the AX observer callback.
+    unsafe fn notify_app(&self, notification: &str, element: AXUIElementRef) {
         // Handled before the window-id lookup below: a creation notification is
         // the one case whose element is not yet a window paneru knows about.
         if notification == accessibility_sys::kAXCreatedNotification {
-            let Ok(element) = AXUIWrapper::retain(element).inspect_err(|err| {
+            // SAFETY: Caller guarantees `element` is null or a live borrowed `AXUIElementRef`.
+            let Ok(element) = (unsafe { AXUIWrapper::retain(element) }).inspect_err(|err| {
                 error!("invalid element {element:?}: {err}");
             }) else {
                 return;
@@ -602,7 +617,8 @@ impl ObserverContext {
             error!("unhandled application notification: {notification:?}");
             return;
         };
-        let Ok(element) = AXUIWrapper::retain(element).inspect_err(|err| {
+        // SAFETY: Caller guarantees `element` is null or a live borrowed `AXUIElementRef`.
+        let Ok(element) = (unsafe { AXUIWrapper::retain(element) }).inspect_err(|err| {
             error!("invalid element {element:?}: {err}");
         }) else {
             return;
@@ -611,7 +627,11 @@ impl ObserverContext {
         self.resolver.send(PendingNotification { kind, element });
     }
 
-    fn notify_window(&self, notification: &str, window_id: WinID, element: AXUIElementRef) {
+    /// # Safety
+    ///
+    /// If `element` is non-null, it must point to a live `AXUIElementRef`
+    /// borrowed for the duration of the AX observer callback.
+    unsafe fn notify_window(&self, notification: &str, window_id: WinID, element: AXUIElementRef) {
         let event = match notification {
             accessibility_sys::kAXWindowMiniaturizedNotification => {
                 Event::WindowMinimized { window_id }
@@ -622,7 +642,8 @@ impl ObserverContext {
             accessibility_sys::kAXUIElementDestroyedNotification => Event::WindowDestroyed {
                 window_id,
                 source: DestroySource::Accessibility {
-                    element: AXUIWrapper::retain(element).ok(),
+                    // SAFETY: Caller guarantees `element` is null or a live borrowed `AXUIElementRef`.
+                    element: unsafe { AXUIWrapper::retain(element) }.ok(),
                 },
             },
             accessibility_sys::kAXTitleChangedNotification => {
@@ -803,7 +824,9 @@ impl AxObserverHandler {
             return;
         };
 
-        context.notify(&notification, element);
+        // SAFETY: macOS invokes `callback` with either null or a live borrowed `AXUIElementRef`
+        // valid for the duration of this callback.
+        unsafe { context.notify(&notification, element) };
     }
 
     fn get_context(&self, which: ObserverType) -> Option<NonNull<ObserverContext>> {
@@ -841,7 +864,9 @@ mod tests {
     #[test]
     fn same_observer_type_reuses_stable_context_pointer() {
         let fake_ptr = NonNull::<AXUIWrapper>::dangling().as_ptr();
-        let observer = AXUIWrapper::from_retained(fake_ptr).unwrap();
+        // SAFETY: `observer` is wrapped in `ManuallyDrop` below and never dereferenced or
+        // passed to CoreFoundation, so `CFRelease` never runs on `fake_ptr`.
+        let observer = unsafe { AXUIWrapper::from_retained(fake_ptr) }.unwrap();
         let (events, _receiver) = EventSender::new();
         let resolver = WindowResolverSender::new(Arc::new(NotificationQueue {
             state: Mutex::new(NotificationQueueState {
