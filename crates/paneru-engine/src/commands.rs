@@ -235,7 +235,7 @@ pub fn filter_window_operations<'a, F: Fn(&Operation) -> bool>(
     })
 }
 
-#[instrument(level = Level::DEBUG, ret)]
+#[instrument(level = Level::DEBUG, skip(strip), ret)]
 pub(crate) fn get_window_in_direction(
     direction: &Direction,
     entity: Entity,
@@ -1425,7 +1425,6 @@ fn command_center_window(
     }
 }
 
-#[instrument(level = Level::DEBUG, skip_all)]
 pub fn command_quit_handler(
     mut messages: MessageReader<Event>,
     window_manager: Res<WindowManager>,

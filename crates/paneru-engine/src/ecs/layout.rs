@@ -1416,7 +1416,6 @@ impl LayoutStrip {
     /// Each column with its left edge, laid edge to edge with `sizing` so
     /// every column's slot width matches [`Self::relative_positions_with`].
     /// A maximized column is `viewport_width` wide.
-    #[instrument(level = Level::TRACE, skip_all)]
     pub fn column_positions<'a, S: ColumnWidthSource>(
         &'a self,
         viewport_width: i32,

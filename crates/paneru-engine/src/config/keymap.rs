@@ -460,8 +460,8 @@ pub(super) fn generate_virtual_keymap() -> Vec<(String, u8)> {
     // SAFETY: `KEYBOARD_LAYOUT_API` serializes Carbon TIS calls; the returned
     // `TISInputSourceRef` is owned per the CoreFoundation Copy rule and null-checked
     // by `AXUIWrapper::from_retained`.
-    let Ok(keyboard) = AXUIWrapper::from_retained(unsafe {
-        TISCopyCurrentASCIICapableKeyboardLayoutInputSource()
+    let Ok(keyboard) = (unsafe {
+        AXUIWrapper::from_retained(TISCopyCurrentASCIICapableKeyboardLayoutInputSource())
     }) else {
         error!(
             "{}: problem fetching current virtual keyboard layout.",
