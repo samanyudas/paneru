@@ -2187,8 +2187,7 @@ mod tests {
         .unwrap();
         drop(guard);
 
-        let mut harness =
-            TestHarness::new().with_app(pid, "terminated", "TerminatedApp", |_| {});
+        let mut harness = TestHarness::new().with_app(pid, "terminated", "TerminatedApp", |_| {});
         harness.run_event(Event::ApplicationTerminated { psn });
         let world = harness.world();
         assert!(
@@ -2238,8 +2237,7 @@ mod tests {
         .unwrap();
         assert!(guard.is_none());
 
-        let mut harness =
-            TestHarness::new().with_app(pid, "terminated", "TerminatedApp", |_| {});
+        let mut harness = TestHarness::new().with_app(pid, "terminated", "TerminatedApp", |_| {});
         harness.run_event(Event::ApplicationTerminated {
             psn: ProcessSerialNumber {
                 high: 0,
@@ -2291,8 +2289,7 @@ mod tests {
         .unwrap();
         let mut old_guard = Some(old_guard);
 
-        let mut harness =
-            TestHarness::new().with_app(pid, "terminated", "TerminatedApp", |_| {});
+        let mut harness = TestHarness::new().with_app(pid, "terminated", "TerminatedApp", |_| {});
         harness.run_event(Event::ApplicationTerminated {
             psn: ProcessSerialNumber {
                 high: 0,

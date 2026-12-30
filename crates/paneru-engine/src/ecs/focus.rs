@@ -2483,7 +2483,11 @@ mod tests {
         assert_eq!(last_run(harness.world()), before);
     }
 
-    fn spawn_app_state(world: &mut World, frontmost: bool, focused_id: WinID) -> (MockState, Entity) {
+    fn spawn_app_state(
+        world: &mut World,
+        frontmost: bool,
+        focused_id: WinID,
+    ) -> (MockState, Entity) {
         let state = MockState::new();
         state.spawn_app(1, "test.app", "TestApp");
         state.update_app(1, |app| {
