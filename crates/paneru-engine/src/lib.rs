@@ -32,6 +32,7 @@ pub mod parent_watch;
 pub mod pasteboard;
 pub mod platform;
 pub mod reader;
+pub mod screen_capture;
 pub mod slice_screen;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

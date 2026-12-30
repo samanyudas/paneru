@@ -1262,28 +1262,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "num_enum"
-version = "0.7.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d0bca838442ec211fa11de3a8b0e0e8f3a4522575b5c4c06ed722e005036f26"
-dependencies = [
- "num_enum_derive",
- "rustversion",
-]
-
-[[package]]
-name = "num_enum_derive"
-version = "0.7.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "680998035259dcfcafe653688bf2aa6d3e2dc05e98be6ab46afb089dc84f1df8"
-dependencies = [
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 2.0.117",
-]
-
-[[package]]
 name = "objc2"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1556,7 +1534,6 @@ dependencies = [
 name = "paneru"
 version = "0.6.1"
 dependencies = [
- "cfg-if",
  "clap",
  "ctrlc",
  "embed_plist",
@@ -1600,7 +1577,6 @@ dependencies = [
  "async-executor",
  "bitflags",
  "block2",
- "clap",
  "derive_more",
  "dispatch2",
  "futures-lite",
@@ -1610,7 +1586,6 @@ dependencies = [
  "mlua",
  "mockall",
  "notify",
- "num_enum",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
@@ -1736,15 +1711,6 @@ checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
 dependencies = [
  "proc-macro2",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "proc-macro-crate"
-version = "3.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
-dependencies = [
- "toml_edit",
 ]
 
 [[package]]

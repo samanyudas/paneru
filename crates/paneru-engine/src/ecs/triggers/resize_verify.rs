@@ -380,7 +380,7 @@ impl RefusalAccess for SizeVerification<'_, '_> {
             strip
                 .index_of(entity)
                 .ok()
-                .and_then(|idx| strip.get(idx).ok())
+                .and_then(|idx| strip.get(idx).ok().cloned())
         })
     }
 

@@ -5,7 +5,7 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGColor, CGImage};
 
 use super::super::color;
-use super::super::wallpaper::resized;
+use super::super::wallpaper::sample_resized;
 
 pub(in super::super) type Rgb = [f64; 3];
 
@@ -24,9 +24,7 @@ pub(super) const GREY: Rgb = [0.52, 0.55, 0.60];
 
 /// The main colour of `icon`.
 pub(in super::super) fn of(icon: &CGImage) -> Rgb {
-    let mut main = GREY;
-    _ = resized(icon, SAMPLE, |pixels, _| main = main_colour(pixels));
-    main
+    sample_resized(icon, SAMPLE, |pixels, _| main_colour(pixels)).unwrap_or(GREY)
 }
 
 /// The colours of the glass at the top and the bottom of a card, for the main

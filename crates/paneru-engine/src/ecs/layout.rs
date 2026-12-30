@@ -554,14 +554,11 @@ impl LayoutStrip {
     /// # Returns
     ///
     /// `Ok(Panel)` with the panel if the index is valid, otherwise `Err(Error)`.
-    pub fn get(&self, at: usize) -> Result<Column> {
-        self.columns
-            .get(at)
-            .cloned()
-            .ok_or(Error::InvalidInput(format!(
-                "{}: {at} out of bounds",
-                function_name!()
-            )))
+    pub fn get(&self, at: usize) -> Result<&Column> {
+        self.columns.get(at).ok_or(Error::InvalidInput(format!(
+            "{}: {at} out of bounds",
+            function_name!()
+        )))
     }
 
     /// Every window in `entity`'s column, itself included, or none if it isn't
@@ -601,8 +598,8 @@ impl LayoutStrip {
     /// # Returns
     ///
     /// `Ok(Panel)` with the first panel, otherwise `Err(Error)` if the pane is empty.
-    pub fn first(&self) -> Result<Column> {
-        self.columns.front().cloned().ok_or(Error::NotFound(format!(
+    pub fn first(&self) -> Result<&Column> {
+        self.columns.front().ok_or(Error::NotFound(format!(
             "{}: can not find first element.",
             function_name!()
         )))
@@ -613,8 +610,8 @@ impl LayoutStrip {
     /// # Returns
     ///
     /// `Ok(Panel)` with the last panel, otherwise `Err(Error)` if the pane is empty.
-    pub fn last(&self) -> Result<Column> {
-        self.columns.back().cloned().ok_or(Error::NotFound(format!(
+    pub fn last(&self) -> Result<&Column> {
+        self.columns.back().ok_or(Error::NotFound(format!(
             "{}: can not find last element.",
             function_name!()
         )))
@@ -1275,7 +1272,7 @@ impl LayoutStrip {
     /// window's frame. Non-fullscreen columns that have not opted into an
     /// oversized width are capped at `viewport.x` before per-window minimum
     /// widths apply.
-    #[instrument(level = Level::TRACE, skip_all, fields(viewport))]
+    #[instrument(level = Level::TRACE, skip_all, fields(?viewport))]
     pub fn relative_positions_with(
         &self,
         viewport: Size,

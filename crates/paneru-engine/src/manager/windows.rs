@@ -1514,6 +1514,9 @@ pub struct WindowOS {
     /// window just after it shows it, and
     /// [`WindowApi::refresh_above_ordinary_windows`] then reads it again.
     above_ordinary: RwLock<Option<bool>>,
+    /// Whether this Finder window represents a mounted disk image, cached
+    /// alongside [`Self::title`] and cleared in [`Self::invalidate_title`].
+    mounted_disk_image: RwLock<Option<bool>>,
 }
 
 /// Resolves whether a window is resizable from an `AXUIElementIsAttributeSettable`
@@ -1627,6 +1630,7 @@ impl WindowOS {
             subrole: OnceLock::new(),
             resizable: OnceLock::new(),
             above_ordinary: RwLock::new(None),
+            mounted_disk_image: RwLock::new(None),
         };
 
         // A read the app did not answer says nothing about the window, so
@@ -1759,6 +1763,7 @@ impl WindowApi for WindowOS {
 
     fn invalidate_title(&self) {
         self.title.force_write().take();
+        self.mounted_disk_image.force_write().take();
     }
 
     fn identifier(&self) -> Result<String> {
@@ -1847,13 +1852,15 @@ impl WindowApi for WindowOS {
     }
 
     fn is_mounted_disk_image(&self) -> bool {
+        if let Some(cached) = *self.mounted_disk_image.force_read() {
+            return cached;
+        }
         let Ok(title) = self.title() else {
             return false;
         };
-        if !is_mounted_disk_image_volume(&title) {
-            return false;
-        }
-        !window_has_toolbar(&self.ax_element)
+        let mounted = is_mounted_disk_image_volume(&title) && !window_has_toolbar(&self.ax_element);
+        *self.mounted_disk_image.force_write() = Some(mounted);
+        mounted
     }
 
     fn is_above_ordinary_windows(&self) -> bool {
@@ -2015,28 +2022,30 @@ impl WindowApi for WindowOS {
         reason = "screen coordinates and counts fit well within floating-point precision"
     )]
     fn border_radius(&self) -> Option<f64> {
+        type CornerRadiiFn = unsafe extern "C" fn(*const CFType) -> *mut CFArray<CFNumber>;
+        static CORNER_RADII_FN: OnceLock<Option<CornerRadiiFn>> = OnceLock::new();
+
         *self.border_radius.get_or_init(|| {
+            let get_radii = (*CORNER_RADII_FN.get_or_init(|| {
+                // Load the function dynamically, because it exists only on macOS 26.x.
+                let s = c"SLSWindowIteratorGetCornerRadii";
+                // SAFETY: `RTLD_DEFAULT` and the NUL-terminated symbol literal are valid inputs to
+                // `dlsym`. When non-null, `SLSWindowIteratorGetCornerRadii` matches `CornerRadiiFn`.
+                unsafe {
+                    let p = libc::dlsym(libc::RTLD_DEFAULT, s.as_ptr());
+                    (!p.is_null())
+                        .then(|| std::mem::transmute::<*mut libc::c_void, CornerRadiiFn>(p))
+                }
+            }))?;
             let iterator = super::window_iterator_for_id(self.id)?;
             // SAFETY: `iterator` is a valid retained SkyLight window iterator from
             // `window_iterator_for_id`.
             if !unsafe { SLSWindowIteratorAdvance(&raw const *iterator) } {
                 return None;
             }
-
-            // SAFETY: `RTLD_DEFAULT` and the NUL-terminated symbol literal are valid inputs to
-            // `dlsym`. When non-null, `SLSWindowIteratorGetCornerRadii` matches the C ABI
-            // signature and `iterator` is valid and positioned on an entry after advance.
-            let radii_ref = unsafe {
-                // Load the function dynamicaly, because it exists only on macOS 26.x
-                let s = c"SLSWindowIteratorGetCornerRadii";
-                let p = libc::dlsym(libc::RTLD_DEFAULT, s.as_ptr());
-                if p.is_null() {
-                    return None;
-                }
-                let f: unsafe extern "C" fn(*const CFType) -> *mut CFArray<CFNumber> =
-                    std::mem::transmute(p);
-                f(&raw const *iterator)
-            };
+            // SAFETY: `get_radii` is `SLSWindowIteratorGetCornerRadii` and `iterator` is valid
+            // and positioned on an entry after advance.
+            let radii_ref = unsafe { get_radii(&raw const *iterator) };
             // SAFETY: `NonNull::new` checks for null and `SLSWindowIteratorGetCornerRadii` returns
             // a `+1` retained `CFArray<CFNumber>` adopted by `CFRetained::from_raw`.
             let radii: CFRetained<CFArray<CFNumber>> =

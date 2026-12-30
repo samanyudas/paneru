@@ -6,11 +6,13 @@ use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAffineTransformNSAppKitAdditions, NSAnimatablePropertyContainer, NSAnimationContext,
-    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType, NSBezierPath, NSColor,
-    NSCompositingOperation, NSFont, NSFontWeightSemibold, NSGlassEffectView,
+    NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSAttributedStringNSStringDrawing,
+    NSBackingStoreType, NSBezierPath, NSColor, NSCompositingOperation, NSFont, NSFontAttributeName,
+    NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
     NSGlassEffectViewStyle, NSGradient, NSGradientDrawingOptions, NSGraphicsContext, NSImage,
-    NSImageSymbolConfiguration, NSParagraphStyle, NSScreen, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSImageSymbolConfiguration, NSLineBreakMode, NSParagraphStyle, NSParagraphStyleAttributeName,
+    NSScreen, NSTextAlignment, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWorkspace,
 };
 use objc2_core_foundation::CGFloat;
 use objc2_foundation::{
@@ -189,6 +191,71 @@ fn make_overlay_window(
     window
 }
 
+// ── Per-screen overlay window pool ──────────────────────────────────────
+
+/// Per-display overlay windows indexed in lockstep with `NSScreen::screens`.
+/// Rebuilds from scratch whenever the screen count changes.
+struct ScreenOverlayPool<T> {
+    entries: Vec<(Retained<NSWindow>, T)>,
+}
+
+impl<T> ScreenOverlayPool<T> {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn sync_screen_count(&mut self, count: usize) {
+        if self.entries.len() != count {
+            self.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        for (window, _) in self.entries.drain(..) {
+            window.orderOut(None::<&AnyObject>);
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<(&NSWindow, &T)> {
+        self.entries
+            .get(index)
+            .map(|(window, item)| (&**window, item))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&NSWindow, &T)> {
+        self.entries.iter().map(|(window, item)| (&**window, item))
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&NSWindow, &mut T)> {
+        self.entries
+            .iter_mut()
+            .map(|(window, item)| (&**window, item))
+    }
+
+    /// Returns `(window, payload, created, resized)` for display `index`,
+    /// creating the entry when new and syncing its frame when the screen moved
+    /// or resized.
+    fn ensure_at(
+        &mut self,
+        index: usize,
+        frame: NSRect,
+        create: impl FnOnce(NSRect) -> (Retained<NSWindow>, T),
+    ) -> (&NSWindow, &mut T, bool, bool) {
+        let created = index == self.entries.len();
+        if created {
+            self.entries.push(create(frame));
+        }
+        let (window, item) = &mut self.entries[index];
+        let resized = !created && window.frame() != frame;
+        if resized {
+            window.setFrame_display(frame, false);
+        }
+        (window, item, created, resized)
+    }
+}
+
 // ── OverlayManager ──────────────────────────────────────────────────────
 
 pub struct OverlayManager {
@@ -196,8 +263,8 @@ pub struct OverlayManager {
     /// One overlay window per display. macOS will not reliably let a single
     /// window span multiple displays (with "Displays have separate Spaces" it
     /// renders on only one), so each screen gets its own overlay drawn in that
-    /// screen's local coordinates. Indexed in lockstep with `NSScreen::screens`.
-    overlays: Vec<(Retained<NSWindow>, Retained<DimView>)>,
+    /// screen's local coordinates.
+    overlays: ScreenOverlayPool<Retained<DimView>>,
     hidden: bool,
 }
 
@@ -205,7 +272,7 @@ impl OverlayManager {
     pub fn new(mtm: MainThreadMarker) -> Self {
         Self {
             mtm: Some(mtm),
-            overlays: Vec::new(),
+            overlays: ScreenOverlayPool::new(),
             hidden: false,
         }
     }
@@ -216,7 +283,7 @@ impl OverlayManager {
     pub fn new_headless() -> Self {
         Self {
             mtm: None,
-            overlays: Vec::new(),
+            overlays: ScreenOverlayPool::new(),
             hidden: false,
         }
     }
@@ -253,12 +320,7 @@ impl OverlayManager {
             cg_abs_to_cocoa(rect, screen_h)
         });
 
-        // A display was added/removed - tear down and rebuild from scratch.
-        if self.overlays.len() != screens.len() {
-            for (window, _) in self.overlays.drain(..) {
-                window.orderOut(None::<&AnyObject>);
-            }
-        }
+        self.overlays.sync_screen_count(screens.len());
 
         for (i, screen) in (&screens).into_iter().enumerate() {
             let frame = screen.frame();
@@ -277,32 +339,27 @@ impl OverlayManager {
                 border: border.cloned(),
             };
 
-            if let Some((window, view)) = self.overlays.get(i) {
-                if view.update_params(params) {
-                    view.setNeedsDisplay(true);
-                }
-                if window.frame() != frame {
-                    window.setFrame_display(frame, false);
+            let (window, view, created, resized) = self.overlays.ensure_at(i, frame, |frame| {
+                let window = make_overlay_window(mtm, frame, OverlayLevel::DimOverlay);
+                let view = DimView::new(mtm, frame, params.clone());
+                window.setContentView(Some(&view));
+                window.orderFront(None::<&AnyObject>);
+                (window, view)
+            });
+            if !created {
+                if view.update_params(params) || resized {
                     view.setNeedsDisplay(true);
                 }
                 if self.hidden {
                     window.orderFront(None::<&AnyObject>);
                 }
-            } else {
-                let window = make_overlay_window(mtm, frame, OverlayLevel::DimOverlay);
-                let view = DimView::new(mtm, frame, params);
-                window.setContentView(Some(&view));
-                window.orderFront(None::<&AnyObject>);
-                self.overlays.push((window, view));
             }
         }
         self.hidden = false;
     }
 
     pub fn remove_all(&mut self) {
-        for (window, _) in self.overlays.drain(..) {
-            window.orderOut(None::<&AnyObject>);
-        }
+        self.overlays.clear();
         self.hidden = false;
     }
 
@@ -310,7 +367,7 @@ impl OverlayManager {
         if self.hidden {
             return;
         }
-        for (window, _) in &self.overlays {
+        for (window, _) in self.overlays.iter() {
             window.orderOut(None::<&AnyObject>);
         }
         self.hidden = true;
@@ -868,11 +925,10 @@ fn draw_ambient_aura(glow: LocalEdgeGlow, color: (f64, f64, f64), a11y: Accessib
     ctx.restoreGraphicsState();
 }
 
-/// Per-display overlay window for insertion/refusal marks. Uses
+/// Per-display overlay payload for insertion/refusal marks. Uses
 /// `NSGlassEffectView` on macOS 26+ and falls back to drawing directly in
 /// `content` on macOS 15.
 struct GlassOverlaySlot {
-    window: Retained<NSWindow>,
     glass: Option<Retained<NSGlassEffectView>>,
     content: Retained<DragGlassContentView>,
     showing: bool,
@@ -897,10 +953,10 @@ pub struct DragOverlay {
     mtm: MainThreadMarker,
     symbol: Option<Retained<NSImage>>,
     /// Indexed in lockstep with `NSScreen::screens`.
-    overlays: Vec<GlassOverlaySlot>,
+    overlays: ScreenOverlayPool<GlassOverlaySlot>,
     /// Independent per-display windows for the display-edge proximity aura:
-    /// `(window, view, showing)`.
-    auras: Vec<(Retained<NSWindow>, Retained<DragAuraView>, bool)>,
+    /// `(view, showing)`.
+    auras: ScreenOverlayPool<(Retained<DragAuraView>, bool)>,
     /// Whether the refusal medallion shows, so hiding fades it out.
     refusing: bool,
 }
@@ -910,8 +966,8 @@ impl DragOverlay {
         Self {
             mtm,
             symbol: refusal_symbol(),
-            overlays: Vec::new(),
-            auras: Vec::new(),
+            overlays: ScreenOverlayPool::new(),
+            auras: ScreenOverlayPool::new(),
             refusing: false,
         }
     }
@@ -929,11 +985,7 @@ impl DragOverlay {
         ) -> (NSRect, GlassMark, Retained<NSColor>),
     ) {
         let screens = NSScreen::screens(self.mtm);
-        if self.overlays.len() != screens.len() {
-            for slot in self.overlays.drain(..) {
-                slot.window.orderOut(None::<&AnyObject>);
-            }
-        }
+        self.overlays.sync_screen_count(screens.len());
         let hit_cocoa = cocoa_frame(self.mtm, hit_rect);
         let cocoa = cocoa_frame(self.mtm, shape);
         let a11y = AccessibilityDisplay::current();
@@ -941,18 +993,20 @@ impl DragOverlay {
 
         for (i, screen) in (&screens).into_iter().enumerate() {
             let frame = screen.frame();
-            if i == self.overlays.len() {
-                let window = make_overlay_window(self.mtm, frame, OverlayLevel::DimOverlay);
+            let mtm = self.mtm;
+            let symbol = &self.symbol;
+            let (window, slot, _, _) = self.overlays.ensure_at(i, frame, |frame| {
+                let window = make_overlay_window(mtm, frame, OverlayLevel::DimOverlay);
                 let root_bounds = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
-                let root = NSView::initWithFrame(NSView::alloc(self.mtm), root_bounds);
+                let root = NSView::initWithFrame(NSView::alloc(mtm), root_bounds);
                 let content = DragGlassContentView::new(
-                    self.mtm,
+                    mtm,
                     NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0)),
-                    self.symbol.clone(),
+                    symbol.clone(),
                 );
                 let glass = if has_glass {
                     let glass = NSGlassEffectView::initWithFrame(
-                        NSGlassEffectView::alloc(self.mtm),
+                        NSGlassEffectView::alloc(mtm),
                         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0)),
                     );
                     glass.setStyle(NSGlassEffectViewStyle::Regular);
@@ -965,26 +1019,24 @@ impl DragOverlay {
                 };
                 window.setContentView(Some(&root));
                 window.setAlphaValue(0.0);
-                self.overlays.push(GlassOverlaySlot {
+                (
                     window,
-                    glass,
-                    content,
-                    showing: false,
-                });
-            }
-            let slot = &mut self.overlays[i];
-            if slot.window.frame() != frame {
-                slot.window.setFrame_display(frame, false);
-            }
+                    GlassOverlaySlot {
+                        glass,
+                        content,
+                        showing: false,
+                    },
+                )
+            });
             if !rects_intersect(hit_cocoa, frame) {
                 slot.content.ivars().mark.set(None);
-                slot.window.orderOut(None::<&AnyObject>);
+                window.orderOut(None::<&AnyObject>);
                 slot.showing = false;
                 continue;
             }
             let local_flipped = cocoa_to_local_flipped(cocoa, frame);
             let local_bounds = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
-            let is_dark = is_dark_appearance(&slot.window);
+            let is_dark = is_dark_appearance(window);
             let draw_a11y = AccessibilityDisplay {
                 reduce_transparency: a11y.reduce_transparency || slot.glass.is_none(),
                 ..a11y
@@ -1005,21 +1057,21 @@ impl DragOverlay {
                 // Already visible: retarget the frame without cutting off an
                 // in-flight entrance opacity animation.
                 slot.mark_view().setFrame(target_frame);
-                slot.window.orderFront(None::<&AnyObject>);
+                window.orderFront(None::<&AnyObject>);
             } else {
                 // First appearance on this display: materialize smoothly from
                 // scale(0.95) + opacity 0, or pure opacity fade under Reduce Motion.
-                slot.window.setAlphaValue(0.0);
+                window.setAlphaValue(0.0);
                 if a11y.reduce_motion {
                     slot.mark_view().setFrame(target_frame);
-                    slot.window.orderFront(None::<&AnyObject>);
-                    fade_eased(&slot.window, REDUCED_MOTION_FADE, 1.0, None);
+                    window.orderFront(None::<&AnyObject>);
+                    fade_eased(window, REDUCED_MOTION_FADE, 1.0, None);
                 } else {
                     slot.mark_view()
                         .setFrame(centered_scaled_rect(target_frame, MATERIALIZE_START_SCALE));
-                    slot.window.orderFront(None::<&AnyObject>);
+                    window.orderFront(None::<&AnyObject>);
                     animate_glass_materialize(
-                        &slot.window,
+                        window,
                         slot.mark_view(),
                         target_frame,
                         enter_duration,
@@ -1033,7 +1085,7 @@ impl DragOverlay {
     /// Idempotent aura fade-out so repeated `set_glow(None, _)` calls never
     /// cut off an in-flight 120 ms fade.
     fn fade_out_auras(&mut self) {
-        for (window, _, showing) in &mut self.auras {
+        for (window, (_, showing)) in self.auras.iter_mut() {
             if *showing {
                 fade_aura(window, AURA_FADE_OUT, 0.0);
                 *showing = false;
@@ -1072,11 +1124,7 @@ impl DragOverlayApi for DragOverlay {
             return;
         };
         let screens = NSScreen::screens(self.mtm);
-        if self.auras.len() != screens.len() {
-            for (window, _, _) in self.auras.drain(..) {
-                window.orderOut(None::<&AnyObject>);
-            }
-        }
+        self.auras.sync_screen_count(screens.len());
         let edge_cocoa = cocoa_frame(self.mtm, glow.edge);
         let focus_cocoa = cocoa_frame(
             self.mtm,
@@ -1091,17 +1139,14 @@ impl DragOverlayApi for DragOverlay {
 
         for (i, screen) in (&screens).into_iter().enumerate() {
             let frame = screen.frame();
-            if i == self.auras.len() {
-                let window = make_overlay_window(self.mtm, frame, OverlayLevel::DimOverlay);
-                let view = DragAuraView::new(self.mtm, frame);
+            let mtm = self.mtm;
+            let (window, (view, showing), _, _) = self.auras.ensure_at(i, frame, |frame| {
+                let window = make_overlay_window(mtm, frame, OverlayLevel::DimOverlay);
+                let view = DragAuraView::new(mtm, frame);
                 window.setContentView(Some(&view));
                 window.setAlphaValue(0.0);
-                self.auras.push((window, view, false));
-            }
-            let (window, view, showing) = &mut self.auras[i];
-            if window.frame() != frame {
-                window.setFrame_display(frame, false);
-            }
+                (window, (view, false))
+            });
             if !rects_intersect(edge_cocoa, frame) {
                 if *showing {
                     fade_aura(window, AURA_FADE_OUT, 0.0);
@@ -1125,10 +1170,10 @@ impl DragOverlayApi for DragOverlay {
             if !*showing {
                 window.orderFront(None::<&AnyObject>);
                 // Keep any visible insertion ribbon or refusal medallion above the aura.
-                if let Some(slot) = self.overlays.get(i)
-                    && slot.window.isVisible()
+                if let Some((overlay_window, _)) = self.overlays.get(i)
+                    && overlay_window.isVisible()
                 {
-                    slot.window.orderFront(None::<&AnyObject>);
+                    overlay_window.orderFront(None::<&AnyObject>);
                 }
                 fade_aura(window, AURA_FADE_IN, 1.0);
                 *showing = true;
@@ -1158,17 +1203,13 @@ impl DragOverlayApi for DragOverlay {
     /// The refusal medallion fades out while the window returns; an insertion
     /// ribbon/bar goes at once.
     fn hide(&mut self) {
-        for slot in &mut self.overlays {
-            if self.refusing && slot.window.isVisible() {
-                fade_eased(
-                    &slot.window,
-                    REFUSAL_FADE,
-                    0.0,
-                    Some((0.23, 1.0, 0.32, 1.0)),
-                );
+        let refusing = self.refusing;
+        for (window, slot) in self.overlays.iter_mut() {
+            if refusing && window.isVisible() {
+                fade_eased(window, REFUSAL_FADE, 0.0, Some((0.23, 1.0, 0.32, 1.0)));
             } else {
                 slot.content.ivars().mark.set(None);
-                slot.window.orderOut(None::<&AnyObject>);
+                window.orderOut(None::<&AnyObject>);
             }
             slot.showing = false;
         }
@@ -1176,12 +1217,8 @@ impl DragOverlayApi for DragOverlay {
     }
 
     fn remove(&mut self) {
-        for slot in self.overlays.drain(..) {
-            slot.window.orderOut(None::<&AnyObject>);
-        }
-        for (window, _, _) in self.auras.drain(..) {
-            window.orderOut(None::<&AnyObject>);
-        }
+        self.overlays.clear();
+        self.auras.clear();
         self.refusing = false;
     }
 }
@@ -1300,38 +1337,32 @@ define_class!(
             };
             let color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.95);
 
-            // SAFETY: `defaultParagraphStyle().mutableCopy()` returns an
-            // `NSMutableParagraphStyle`, which implements `setAlignment:` and
-            // `setLineBreakMode:` taking `NSInteger` (`isize`) on the main thread.
-            let paragraph_style = unsafe {
-                let style = NSParagraphStyle::defaultParagraphStyle().mutableCopy();
-                let _: () = msg_send![&style, setAlignment: 1isize]; // NSTextAlignmentCenter
-                let _: () = msg_send![&style, setLineBreakMode: 4isize]; // NSLineBreakByTruncatingTail
-                style
-            };
+            let paragraph_style = NSParagraphStyle::defaultParagraphStyle().mutableCopy();
+            paragraph_style.setAlignment(NSTextAlignment::Center);
+            paragraph_style.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
 
-            // SAFETY: `initWithString:attributes:` initializes the freshly allocated
-            // `NSAttributedString` with a valid `NSString` and AppKit attribute dictionary.
-            let attr_str: Retained<NSAttributedString> = unsafe {
-                let font_key = NSString::from_str("NSFont");
-                let color_key = NSString::from_str("NSColor");
-                let para_key = NSString::from_str("NSParagraphStyle");
-
-                let keys = [&*font_key, &*color_key, &*para_key];
+            // SAFETY: AppKit's attribute key externs are immutable static `NSString`s and
+            // `attributes` maps each key to its required AppKit value type.
+            let attr_str = unsafe {
+                let keys = [
+                    NSFontAttributeName,
+                    NSForegroundColorAttributeName,
+                    NSParagraphStyleAttributeName,
+                ];
                 let objects = [
                     &*font as &AnyObject,
                     &*color as &AnyObject,
                     &*paragraph_style as &AnyObject,
                 ];
-
                 let attributes = NSDictionary::from_slices(&keys, &objects);
-                let alloc = NSAttributedString::alloc();
-                msg_send![alloc, initWithString: &*state.message, attributes: &*attributes]
+                NSAttributedString::initWithString_attributes(
+                    NSAttributedString::alloc(),
+                    &state.message,
+                    Some(&attributes),
+                )
             };
 
-            // SAFETY: AppKit's `NSStringDrawing` category adds `-[NSAttributedString size]`
-            // returning `NSSize`; called on the main thread during `drawRect:`.
-            let text_size: NSSize = unsafe { msg_send![&attr_str, size] };
+            let text_size = attr_str.size();
 
             let text_rect = if is_badge {
                 NSRect::new(
@@ -1353,11 +1384,7 @@ define_class!(
                 )
             };
 
-            // SAFETY: AppKit's `NSStringDrawing` category adds `-[NSAttributedString drawInRect:]`
-            // taking `NSRect`; called on the main thread with an active graphics context.
-            unsafe {
-                let _: () = msg_send![&attr_str, drawInRect: text_rect];
-            };
+            attr_str.drawInRect(text_rect);
         }
     }
 );
@@ -1431,19 +1458,19 @@ impl FlashMessageManager {
             NSSize::new(150.0, 150.0)
         } else {
             let font = NSFont::systemFontOfSize(FLASH_TEXT_FONT_SIZE);
-            let font_key = NSString::from_str("NSFont");
-            let keys = [&*font_key];
-            let objects = [&*font as &AnyObject];
-            let attributes = NSDictionary::from_slices(&keys, &objects);
-            // SAFETY: `initWithString:attributes:` initializes the freshly allocated
-            // `NSAttributedString` with a valid `NSString` and `NSFont` attribute dictionary.
-            let attr_str: Retained<NSAttributedString> = unsafe {
-                let alloc = NSAttributedString::alloc();
-                msg_send![alloc, initWithString: &*msg_ns, attributes: &*attributes]
+            // SAFETY: `NSFontAttributeName` is an immutable static `NSString` and `font`
+            // is a valid `NSFont`.
+            let attr_str = unsafe {
+                let keys = [NSFontAttributeName];
+                let objects = [&*font as &AnyObject];
+                let attributes = NSDictionary::from_slices(&keys, &objects);
+                NSAttributedString::initWithString_attributes(
+                    NSAttributedString::alloc(),
+                    &msg_ns,
+                    Some(&attributes),
+                )
             };
-            // SAFETY: AppKit's `NSStringDrawing` category adds `-[NSAttributedString size]`
-            // returning `NSSize`; `FlashMessageManager` holds `MainThreadMarker`.
-            let text_size: NSSize = unsafe { msg_send![&attr_str, size] };
+            let text_size = attr_str.size();
             let width = (text_size.width + 48.0).clamp(140.0, 780.0);
             NSSize::new(width, 64.0)
         };

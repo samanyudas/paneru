@@ -52,7 +52,7 @@ use crate::types::commands::Side;
 /// or caches remain avoids per-frame `SkyLight` space lookups when shared edge
 /// slices are disabled.
 fn slices_presentable(access: Res<SliceAccess>, slices: Res<Slices>) -> bool {
-    *access == SliceAccess::On
+    *access == SliceAccess::ON
         || !slices.showing.is_empty()
         || !slices.kept.is_empty()
         || !slices.renewing.is_empty()
@@ -305,17 +305,99 @@ pub trait SliceScreen {
 /// The slice screen the engine draws with, as a non-send resource.
 pub struct SliceScreenHandle(pub Box<dyn SliceScreen>);
 
-/// Whether shared edges show slices.
-#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SliceAccess {
-    /// The switch is off, or the engine may not photograph windows.
+/// Shared capture-permission state machine used by edge slices and strip covers.
+///
+/// [`SliceAccess`] wraps this in its own Bevy `Resource` so
+/// `resource_changed::<SliceAccess>` stays independent of `Slices` mutations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CaptureAccess {
+    /// Unknown until the first preflight check (used by strip covers).
+    Unchecked,
+    /// The feature switch is off or macOS does not allow screen capture.
     #[default]
     Off,
-    On,
-    /// macOS refused a photo. Shared edges stay empty until the config changes,
-    /// so transient `tccd` failures cannot flap back to `On` and repeat
-    /// permission prompts.
+    /// Screen capture is allowed.
+    Allowed,
+    /// macOS refused a capture in the current config epoch; stays latched until
+    /// the next config reload so transient failures cannot repeat prompts.
     Refused,
+}
+
+/// Shared config-epoch generation tracking for `ScreenCaptureKit` refusal latching.
+#[derive(Debug, Default)]
+pub(crate) struct CaptureEpoch {
+    generation: u32,
+    config_epoch_generation: u32,
+    config_reloaded: bool,
+}
+
+impl CaptureEpoch {
+    pub(crate) fn next_generation(&mut self) -> u32 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    pub(crate) fn is_current_epoch(&self, generation: u32) -> bool {
+        let issued = self.generation.wrapping_sub(self.config_epoch_generation);
+        let offset = generation.wrapping_sub(self.config_epoch_generation);
+        offset > 0 && offset <= issued
+    }
+
+    pub(crate) fn on_config_reload(&mut self) {
+        self.config_epoch_generation = self.generation;
+        self.config_reloaded = true;
+    }
+
+    pub(crate) fn is_config_reloaded(&self) -> bool {
+        self.config_reloaded
+    }
+
+    pub(crate) fn take_config_reloaded(&mut self) -> bool {
+        std::mem::take(&mut self.config_reloaded)
+    }
+
+    pub(crate) fn clear_config_reloaded(&mut self) {
+        self.config_reloaded = false;
+    }
+
+    pub(crate) fn should_latch_refusal(
+        &self,
+        enabled: bool,
+        access: CaptureAccess,
+        generation: u32,
+    ) -> bool {
+        enabled && access != CaptureAccess::Refused && self.is_current_epoch(generation)
+    }
+
+    pub(crate) fn resolve_access(
+        access: CaptureAccess,
+        enabled: bool,
+        config_changed: bool,
+        may_photograph: impl FnOnce() -> bool,
+    ) -> CaptureAccess {
+        if !enabled {
+            return CaptureAccess::Off;
+        }
+        if access == CaptureAccess::Refused && !config_changed {
+            return CaptureAccess::Refused;
+        }
+        if may_photograph() {
+            CaptureAccess::Allowed
+        } else {
+            CaptureAccess::Off
+        }
+    }
+}
+
+/// Whether shared edges show slices. Kept as its own Bevy `Resource` so
+/// `resource_changed::<SliceAccess>` only fires on permission transitions.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SliceAccess(CaptureAccess);
+
+impl SliceAccess {
+    const OFF: Self = Self(CaptureAccess::Off);
+    const ON: Self = Self(CaptureAccess::Allowed);
+    const REFUSED: Self = Self(CaptureAccess::Refused);
 }
 
 /// The photo of one slice with a panel.
@@ -392,18 +474,8 @@ struct Slices {
     /// photo is renewed, or its first one taken, while it is in view: when a
     /// swipe starts, and every [`REFRESH`].
     renewing: BTreeMap<WinID, Renewal>,
-    /// The generation of the latest photo asked for, so a photo of an
-    /// earlier ask is told apart.
-    generation: u32,
-    /// The generation value at the start of the current config epoch (advanced
-    /// on every `Config` reload). Any `PhotoError::Refused` issued after this
-    /// point belongs to the current config and latches `Refused` even if its
-    /// specific ask was superseded, timed out, or arrived after a transient
-    /// `may_photograph() == false` flip.
-    config_epoch_generation: u32,
-    /// Set by `reset_slice_config_epoch` whenever `Config` changes, and
-    /// consumed by `update_access` on its next run.
-    config_reloaded: bool,
+    /// Generation and config-epoch state for refusal latching.
+    epoch: CaptureEpoch,
     /// The refresh's photos, started one at a time. `ScreenCaptureKit`
     /// answers one capture at a time, so a photo the engine waits for, such
     /// as a window's leaving the screen, would otherwise queue behind every
@@ -438,14 +510,6 @@ impl Slices {
             .map(|(_, _, photo)| photo)
     }
 
-    /// Whether `generation` was issued during the current config epoch
-    /// (after `config_epoch_generation` and up to `generation`).
-    fn is_current_epoch(&self, generation: u32) -> bool {
-        let issued = self.generation.wrapping_sub(self.config_epoch_generation);
-        let offset = generation.wrapping_sub(self.config_epoch_generation);
-        offset > 0 && offset <= issued
-    }
-
     /// Whether a photo of `window` that shows `size` can show now: its panel
     /// shows one, or it has no panel and one is kept.
     fn has_photo(&self, window: WinID, size: IVec2) -> bool {
@@ -472,18 +536,18 @@ fn kept_photo(
 
 fn ask(
     screen: &mut dyn SliceScreen,
-    generation: &mut u32,
+    epoch: &mut CaptureEpoch,
     window: WinID,
     slice: &EdgeSlice,
     last: Option<Digest>,
     lookup: Lookup,
 ) -> SlicePhoto {
-    *generation = generation.wrapping_add(1);
+    let generation = epoch.next_generation();
     let ticket = Ticket::default();
-    screen.photograph(window, slice, *generation, ticket.clone(), lookup);
+    screen.photograph(window, slice, generation, ticket.clone(), lookup);
     debug!("edge slice photo asked: window {window} generation {generation}");
     SlicePhoto::Asked {
-        generation: *generation,
+        generation,
         last,
         kept_wait: None,
         _wanted: Wanted(ticket),
@@ -494,23 +558,23 @@ fn ask(
 /// it have answered.
 fn ask_queued(
     queued: &mut VecDeque<Queued>,
-    generation: &mut u32,
+    epoch: &mut CaptureEpoch,
     window: WinID,
     slice: &EdgeSlice,
     last: Option<Digest>,
 ) -> SlicePhoto {
-    *generation = generation.wrapping_add(1);
+    let generation = epoch.next_generation();
     let ticket = Ticket::default();
     queued.push_back(Queued {
         window,
         slice: *slice,
-        generation: *generation,
+        generation,
         ticket: ticket.clone(),
         kind: QueuedKind::Slice,
     });
     debug!("edge slice photo queued: window {window} generation {generation}");
     SlicePhoto::Asked {
-        generation: *generation,
+        generation,
         last,
         kept_wait: None,
         _wanted: Wanted(ticket),
@@ -532,7 +596,7 @@ fn start_queued_photos(
     let Some(mut screen) = screen else {
         return;
     };
-    if *access != SliceAccess::On {
+    if *access != SliceAccess::ON {
         slices.queued.clear();
         slices.in_flight = None;
         slices.last_queued_start = None;
@@ -612,11 +676,10 @@ fn start_queued_photos(
 /// Re-stamps a queued photo whose generation predates the current config epoch
 /// so its answer is not dropped as stale.
 fn refresh_queued_epoch(slices: &mut Slices, next: &mut Queued) {
-    if slices.is_current_epoch(next.generation) {
+    if slices.epoch.is_current_epoch(next.generation) {
         return;
     }
-    slices.generation = slices.generation.wrapping_add(1);
-    let fresh = slices.generation;
+    let fresh = slices.epoch.next_generation();
     match next.kind {
         QueuedKind::Slice => {
             if let Some((_, _, SlicePhoto::Asked { generation, .. })) =
@@ -710,7 +773,7 @@ fn apply_cached_refresh_photo(
 }
 
 fn slice_config_reloaded(slices: Res<Slices>) -> bool {
-    slices.config_reloaded
+    slices.epoch.is_config_reloaded()
 }
 
 /// Advances the slice config epoch on every `Config` change before
@@ -722,11 +785,10 @@ fn reset_slice_config_epoch(
     mut access: ResMut<SliceAccess>,
     mut slices: ResMut<Slices>,
 ) {
-    slices.config_epoch_generation = slices.generation;
+    slices.epoch.on_config_reload();
     if !config.shared_edge_slices() {
-        access.set_if_neq(SliceAccess::Off);
+        access.set_if_neq(SliceAccess::OFF);
     }
-    slices.config_reloaded = true;
 }
 
 fn update_access(
@@ -735,20 +797,13 @@ fn update_access(
     mut slices: ResMut<Slices>,
     screen: Option<NonSend<SliceScreenHandle>>,
 ) {
-    let config_changed = std::mem::take(&mut slices.config_reloaded);
-    if !config.shared_edge_slices() {
-        access.set_if_neq(SliceAccess::Off);
-        return;
-    }
-    if *access == SliceAccess::Refused && !config_changed {
-        return;
-    }
-    let may = screen.is_some_and(|screen| screen.0.may_photograph());
-    let next = if may {
-        SliceAccess::On
-    } else {
-        SliceAccess::Off
-    };
+    let config_changed = slices.epoch.take_config_reloaded();
+    let next = SliceAccess(CaptureEpoch::resolve_access(
+        access.0,
+        config.shared_edge_slices(),
+        config_changed,
+        || screen.is_some_and(|screen| screen.0.may_photograph()),
+    ));
     access.set_if_neq(next);
 }
 
@@ -780,10 +835,10 @@ fn present_slices(
         showing: shown,
         kept,
         renewing,
-        generation,
+        epoch,
         ..
     } = &mut *slices;
-    let showing = if *access == SliceAccess::On {
+    let showing = if *access == SliceAccess::ON {
         kept.retain(|id, _| windows.iter().any(|(window, _)| window.id() == *id));
         showing
     } else {
@@ -791,7 +846,7 @@ fn present_slices(
         Vec::new()
     };
     // A first photo is on its way for a window with none kept yet.
-    if *access == SliceAccess::On {
+    if *access == SliceAccess::ON {
         renewing.retain(|id, _| windows.iter().any(|(window, _)| window.id() == *id));
     } else {
         renewing.clear();
@@ -813,14 +868,8 @@ fn present_slices(
                 }
                 last => match kept_photo(kept, id, slice.size) {
                     Some(_) if leaving(id) => {
-                        let mut asked = ask(
-                            screen.0.as_mut(),
-                            generation,
-                            id,
-                            &slice,
-                            None,
-                            Lookup::Reuse,
-                        );
+                        let mut asked =
+                            ask(screen.0.as_mut(), epoch, id, &slice, None, Lookup::Reuse);
                         if let SlicePhoto::Asked { kept_wait, .. } = &mut asked {
                             *kept_wait = Some(PhotoWait::Asked);
                         }
@@ -832,14 +881,7 @@ fn present_slices(
                             digest: photo.digest,
                         }
                     }
-                    None => ask(
-                        screen.0.as_mut(),
-                        generation,
-                        id,
-                        &slice,
-                        last,
-                        Lookup::Fresh,
-                    ),
+                    None => ask(screen.0.as_mut(), epoch, id, &slice, last, Lookup::Fresh),
                 },
             },
         };
@@ -869,7 +911,7 @@ fn refresh_slices(
     };
     let Slices {
         showing,
-        generation,
+        epoch,
         queued,
         ..
     } = &mut *slices;
@@ -881,10 +923,10 @@ fn refresh_slices(
             debug!("edge slice photo skipped, panel unseen: window {id}");
             continue;
         }
-        *photo = ask_queued(queued, generation, *id, slice, Some(digest));
+        *photo = ask_queued(queued, epoch, *id, slice, Some(digest));
     }
     // The panels someone sees go before the kept photos of windows in view.
-    if *access == SliceAccess::On {
+    if *access == SliceAccess::ON {
         let (visible, next) = next.find(&in_view);
         renew_kept(None, &mut slices, &in_view, &visible, &next);
     }
@@ -893,13 +935,13 @@ fn refresh_slices(
 /// Latches a Screen Recording refusal and drops every queued or kept capture
 /// so no further screenshot requests go to macOS until the config changes.
 fn refuse_slice_access(window_id: WinID, access: &mut ResMut<SliceAccess>, slices: &mut Slices) {
-    if **access != SliceAccess::Refused {
+    if **access != SliceAccess::REFUSED {
         warn!(
             "macOS refused a photo of window {window_id}: shared edges show nothing until the config changes"
         );
     }
-    access.set_if_neq(SliceAccess::Refused);
-    slices.config_reloaded = false;
+    access.set_if_neq(SliceAccess::REFUSED);
+    slices.epoch.clear_config_reloaded();
     slices.queued.clear();
     slices.in_flight = None;
     slices.last_queued_start = None;
@@ -922,9 +964,9 @@ fn handle_refused_photo(
     config: &Config,
     screen: &mut dyn SliceScreen,
 ) -> bool {
-    if config.shared_edge_slices()
-        && **access != SliceAccess::Refused
-        && slices.is_current_epoch(generation)
+    if slices
+        .epoch
+        .should_latch_refusal(config.shared_edge_slices(), access.0, generation)
     {
         refuse_slice_access(window_id, access, slices);
         return false;
@@ -940,7 +982,7 @@ fn handle_refused_photo(
     let Slices {
         showing,
         kept,
-        generation: latest,
+        epoch,
         queued,
         ..
     } = slices;
@@ -953,7 +995,7 @@ fn handle_refused_photo(
     }) else {
         return false;
     };
-    if **access == SliceAccess::On {
+    if **access == SliceAccess::ON {
         let last = if let SlicePhoto::Asked { last, .. } = *photo {
             last
         } else {
@@ -964,7 +1006,7 @@ fn handle_refused_photo(
             screen.paint(window_id, kept);
             Some(kept.digest)
         });
-        *photo = ask_queued(queued, latest, window_id, slice, fallback);
+        *photo = ask_queued(queued, epoch, window_id, slice, fallback);
         false
     } else if let SlicePhoto::Asked {
         last: Some(digest), ..
@@ -990,7 +1032,7 @@ fn resolve_asked_photo(
         showing,
         kept,
         renewing,
-        generation: latest,
+        epoch,
         ..
     } = slices;
     let asked = showing
@@ -1037,7 +1079,7 @@ fn resolve_asked_photo(
             }) =>
         {
             debug!("edge slice photo blank: window {window_id} still shows, asking again");
-            ask(screen, latest, window_id, &slice, None, Lookup::Reuse)
+            ask(screen, epoch, window_id, &slice, None, Lookup::Reuse)
         }
         (Err(error), _) => {
             debug!("edge slice photo failed: window {window_id}: {error:?}, closing its panel");
@@ -1086,7 +1128,7 @@ fn receive_photos(
             );
             continue;
         }
-        if *access != SliceAccess::On {
+        if *access != SliceAccess::ON {
             continue;
         }
         if receive_renewal(
@@ -1107,7 +1149,7 @@ fn receive_photos(
             screen.0.as_mut(),
         );
     }
-    if ended && *access == SliceAccess::On {
+    if ended && *access == SliceAccess::ON {
         screen.0.place(&slices.placed(), &slices.remembered());
     }
 }
@@ -1134,7 +1176,7 @@ fn renew_kept(
         showing,
         kept,
         renewing,
-        generation,
+        epoch,
         queued,
         ..
     } = slices;
@@ -1160,16 +1202,16 @@ fn renew_kept(
                 None => continue,
             },
         };
-        *generation = generation.wrapping_add(1);
+        let generation = epoch.next_generation();
         let ticket = Ticket::default();
         match screen.as_deref_mut() {
             Some(screen) => {
-                screen.photograph(id, &slice, *generation, ticket.clone(), Lookup::Reuse);
+                screen.photograph(id, &slice, generation, ticket.clone(), Lookup::Reuse);
             }
             None => queued.push_back(Queued {
                 window: id,
                 slice,
-                generation: *generation,
+                generation,
                 ticket: ticket.clone(),
                 kind: QueuedKind::Renewal,
             }),
@@ -1178,7 +1220,7 @@ fn renew_kept(
         renewing.insert(
             id,
             Renewal {
-                generation: *generation,
+                generation,
                 slice,
                 swiped: screen.is_some(),
                 _wanted: Wanted(ticket),
@@ -1284,7 +1326,7 @@ fn renew_kept_on_swipe(
     let swiping = scrolls.iter().any(|scrolling| scrolling.is_user_swiping);
     if swiping
         && !*was_swiping
-        && *access == SliceAccess::On
+        && *access == SliceAccess::ON
         && let Some(mut screen) = screen
     {
         let (visible, next) = next.find(&in_view);
@@ -1567,7 +1609,7 @@ fn step_leaving_photo(
     let on_its_way = photo.is_some_and(|photo| !matches!(photo, SlicePhoto::Ended));
     let no_photos = !env.config.shared_edge_slices();
     let waits = no_photos
-        || *env.access == SliceAccess::On
+        || *env.access == SliceAccess::ON
             && match wait {
                 PhotoWait::Unasked => true,
                 PhotoWait::Asked => on_its_way,

@@ -164,12 +164,6 @@ type OverlayFocusedMoved<'w, 's> = Query<
     ),
 >;
 
-/// Registers the Bevy systems for the `WindowManager`.
-/// This function adds various systems to the `Update` schedule, including event dispatchers,
-/// process/application/window lifecycle management, animation, and periodic watchers.
-///
-/// # Arguments
-///
 #[derive(SystemParam)]
 struct OverlaysDirtyParams<'w, 's> {
     config: Option<Res<'w, Config>>,
@@ -1885,7 +1879,7 @@ impl WindowProperties {
     pub fn new(app: &Application, window: &Window, config: &Config) -> Self {
         let bundle_id = app.bundle_id().unwrap_or_default();
         let title = window.title().unwrap_or_default();
-        // ponytail: a transient AX failure here yields None, so rules keyed on
+        // A transient AX failure here yields None, so rules keyed on
         // role/subrole/identifier silently miss this window and are never re-matched.
         // Retry the match once the role becomes readable if this bites.
         let role = window.role().ok();

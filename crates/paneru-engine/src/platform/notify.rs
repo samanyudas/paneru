@@ -1,5 +1,4 @@
 use core::ptr::NonNull;
-use num_enum::{IntoPrimitive, TryFromPrimitive};
 use std::ffi::c_void;
 use std::sync::{PoisonError, RwLock};
 use stdext::function_name;
@@ -81,7 +80,7 @@ impl NotifyHandler {
             // SAFETY: `cid` is the main SkyLight connection, `Self::callback` matches the
             // C notify proc ABI, and `context` points to a leaked `'static NotifyState`
             // that remains valid for the entire process lifetime.
-            unsafe { SLSRegisterConnectionNotifyProc(cid, Self::callback, event.into(), context) }
+            unsafe { SLSRegisterConnectionNotifyProc(cid, Self::callback, event as u32, context) }
                 .to_result(function_name!())?;
         }
 
@@ -108,7 +107,7 @@ impl NotifyHandler {
 }
 
 impl NotifyState {
-    #[instrument(level = Level::DEBUG, skip_all, fields(event_id, len))]
+    #[instrument(level = Level::DEBUG, skip_all, fields(event_id = event_id, len = len))]
     fn notify_handler(&self, event_id: u32, data: *mut c_void, len: usize, _cid: ConnID) {
         let Ok(event) = SpaceEvent::try_from(event_id) else {
             debug!("Unknown event received: {event_id}");
@@ -201,10 +200,24 @@ unsafe fn from_bytes<T: Copy>(data: *const c_void, len: usize) -> Option<T> {
 // - https://github.com/acsandmann/rift
 // Full catalog of observed IDs and payload layouts: docs/skylight-notifications.md.
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, IntoPrimitive, TryFromPrimitive)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SpaceEvent {
     WindowDestroyed = 1326,
     Created = 1327,
     Destroyed = 1328,
     CurrentChanged = 1329,
+}
+
+impl TryFrom<u32> for SpaceEvent {
+    type Error = u32;
+
+    fn try_from(value: u32) -> std::result::Result<Self, Self::Error> {
+        match value {
+            1326 => Ok(Self::WindowDestroyed),
+            1327 => Ok(Self::Created),
+            1328 => Ok(Self::Destroyed),
+            1329 => Ok(Self::CurrentChanged),
+            other => Err(other),
+        }
+    }
 }

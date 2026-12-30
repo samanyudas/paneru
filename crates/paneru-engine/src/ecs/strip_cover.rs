@@ -46,7 +46,7 @@ use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{LayoutStrip, ensure_visible_in_strip, position_layout_strips};
 use crate::ecs::scroll;
 use crate::ecs::shared_edge::EdgeSlice;
-use crate::ecs::slice_photos::{Photo, PhotoError};
+use crate::ecs::slice_photos::{CaptureAccess, CaptureEpoch, Photo, PhotoError};
 use crate::ecs::systems::AnimationStep;
 use crate::ecs::workspace::spawn_snap_strip_guard;
 use crate::ecs::{
@@ -278,21 +278,6 @@ struct Asked {
     focused: bool,
 }
 
-/// Whether the engine may take pictures for the cover.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Access {
-    /// Unknown until the first check.
-    #[default]
-    Unchecked,
-    Allowed,
-    /// The switch is off, or macOS does not allow pictures.
-    Off,
-    /// macOS refused a picture. The cover stays off until the config changes,
-    /// so transient `tccd` failures cannot flap back to `Allowed` and repeat
-    /// permission prompts.
-    Refused,
-}
-
 /// A morph capture reply waiting for the frame's resize layout to resolve
 /// before touching the cache or unveiling on a morph cover.
 #[derive(Debug)]
@@ -322,7 +307,7 @@ pub(super) struct BackgroundCoverUpdate {
 }
 
 /// The pictures the engine keeps for the cover.
-#[derive(Resource, Debug, Default)]
+#[derive(Resource, Debug)]
 pub struct CoverPhotos {
     windows: HashMap<WinID, Kept>,
     /// Each window's last picture at the size it had before its current one.
@@ -355,26 +340,33 @@ pub struct CoverPhotos {
     /// Background replies for displays covered by a [`CoverMorph`], validated
     /// and applied in `Layout` after `cover_resizes` and `start_waiting_morphs`.
     cover_updates: Vec<BackgroundCoverUpdate>,
-    generation: u32,
-    /// The generation value at the start of the current config epoch (advanced
-    /// on every `Config` reload). Any `PhotoError::Refused` issued since then
-    /// latches `Refused` even if its ask already timed out past `ASK_TIMEOUT`,
-    /// was superseded by a title change, belonged to an aborted morph, or
-    /// arrived after a transient `may_photograph() == false` flip.
-    config_epoch_generation: u32,
-    access: Access,
+    epoch: CaptureEpoch,
+    access: CaptureAccess,
     checked_at: Option<Duration>,
-    /// Set by `reset_cover_config_epoch` whenever `Config` changes, and
-    /// consumed by `refresh_cover_photos` on its next run.
-    config_reloaded: bool,
+}
+
+impl Default for CoverPhotos {
+    fn default() -> Self {
+        Self {
+            windows: HashMap::new(),
+            previous: HashMap::new(),
+            title_epoch: HashMap::new(),
+            desktops: HashMap::new(),
+            blank_until: HashMap::new(),
+            timed_out: HashSet::new(),
+            failed_until: HashMap::new(),
+            asked: None,
+            morph_asked: Vec::new(),
+            morph_replies: Vec::new(),
+            cover_updates: Vec::new(),
+            epoch: CaptureEpoch::default(),
+            access: CaptureAccess::Unchecked,
+            checked_at: None,
+        }
+    }
 }
 
 impl CoverPhotos {
-    fn is_current_epoch(&self, generation: u32) -> bool {
-        let issued = self.generation.wrapping_sub(self.config_epoch_generation);
-        let offset = generation.wrapping_sub(self.config_epoch_generation);
-        offset > 0 && offset <= issued
-    }
     fn window(&self, id: WinID, size: IVec2) -> Option<&Photo> {
         self.windows
             .get(&id)
@@ -510,14 +502,14 @@ impl CoverPhotos {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn allows(&self) -> bool {
-        self.access == Access::Allowed
+        self.access == CaptureAccess::Allowed
     }
 
     /// Stops allowing pictures until the next check, as a test asks, with
     /// nothing else forgotten yet.
     #[cfg(any(test, feature = "test-support"))]
     pub fn switch_off(&mut self) {
-        self.access = Access::Off;
+        self.access = CaptureAccess::Off;
     }
 
     /// Whether the engine keeps no picture and asks for none, as a test
@@ -556,6 +548,143 @@ fn close(a: IVec2, b: IVec2) -> bool {
     (a - b).abs().max_element() <= 2
 }
 
+/// Shared spring-curve clock for [`CoverSlide`] and [`resize::CoverMorph`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CoverClock {
+    /// Where the animation entered the curve, as a share of its time.
+    pub(super) entry: f64,
+    /// How long the animation has run in animation time.
+    pub(super) elapsed: f64,
+    /// How long the whole curve lasts.
+    pub(super) duration: f64,
+    /// How long the animation has run by the engine's count, for when Core
+    /// Animation cannot report presented progress.
+    pub(super) counted: f64,
+}
+
+impl CoverClock {
+    pub(super) const fn new(entry: f64, duration: f64) -> Self {
+        Self {
+            entry,
+            elapsed: 0.0,
+            duration,
+            counted: 0.0,
+        }
+    }
+
+    pub(super) const fn zero() -> Self {
+        Self::new(0.0, 0.0)
+    }
+
+    pub(super) fn restart(&mut self, entry: f64, duration: f64) {
+        *self = Self::new(entry, duration);
+    }
+
+    pub(super) fn reset_elapsed(&mut self) {
+        self.counted = 0.0;
+        self.elapsed = 0.0;
+    }
+
+    pub(super) fn length(&self) -> f64 {
+        self.duration * (1.0 - self.entry)
+    }
+
+    pub(super) fn is_done(&self) -> bool {
+        self.elapsed >= self.length()
+    }
+
+    pub(super) fn share_at(&self, at: f64) -> f64 {
+        if self.duration <= 0.0 {
+            return 1.0;
+        }
+        ease::share(self.entry, self.entry + (at / self.duration).max(0.0))
+    }
+
+    pub(super) fn share_rate(&self, at: f64) -> f64 {
+        ease::Curve::Spring.share_rate(self.entry, at, self.duration)
+    }
+
+    pub(super) fn phase_of(&self, share: f64) -> f64 {
+        let (mut low, mut high) = (0.0, self.length());
+        for _ in 0..40 {
+            let mid = f64::midpoint(low, high);
+            if self.share_at(mid) < share {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        high
+    }
+
+    pub(super) fn sample_steps(&self, sample: impl Fn(f64) -> f64, end: f64) -> Vec<f64> {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "bounded non-negative pixel cast"
+        )]
+        let steps = (self.length() / PATH_STEP).ceil().max(1.0) as usize;
+        let mut values = (0..steps)
+            .map(|step| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "screen coordinates and counts fit well within floating-point precision"
+                )]
+                let at = step as f64 * PATH_STEP;
+                sample(at)
+            })
+            .collect::<Vec<_>>();
+        values.push(end);
+        values
+    }
+
+    pub(super) fn shares(&self) -> Vec<f64> {
+        self.sample_steps(|at| self.share_at(at), 1.0)
+    }
+
+    pub(super) fn advance_by_share(&mut self, step: f64, presented: Option<f64>) {
+        self.counted += step;
+        self.elapsed = match presented {
+            Some(share) if self.counted < self.length() + SHOWN_GRACE => {
+                if share >= 1.0 {
+                    self.length()
+                } else {
+                    self.phase_of(share)
+                }
+            }
+            _ => self.counted,
+        };
+    }
+}
+
+/// Shared eligibility/abort guard state checked by slide, swipe, and resize covers.
+pub(super) struct CoverGuardState<'a> {
+    pub(super) config: &'a Config,
+    pub(super) photos: &'a CoverPhotos,
+    pub(super) dragging: bool,
+    pub(super) mission_control: bool,
+}
+
+impl CoverGuardState<'_> {
+    pub(super) fn block_reason(&self, shown_here: bool, same_place: bool) -> Option<&'static str> {
+        if !cover_enabled(self.config) {
+            Some("switched off")
+        } else if !has_access(self.photos) {
+            Some("capture access lost")
+        } else if !shown_here {
+            Some("strip not shown")
+        } else if !same_place {
+            Some("display or viewport changed")
+        } else if self.dragging {
+            Some("drag")
+        } else if self.mission_control {
+            Some("Mission Control")
+        } else {
+            None
+        }
+    }
+}
+
 /// A strip move under the cover.
 #[derive(bevy::ecs::component::Component, Clone, Debug)]
 pub struct CoverSlide {
@@ -563,13 +692,7 @@ pub struct CoverSlide {
     /// Where the strip origin starts, in global points, and where it heads.
     from: f64,
     target: IVec2,
-    /// Where the slide entered the curve, as a share of its time.
-    entry: f64,
-    /// How long the slide has run, in animation time, which leaves out the
-    /// engine's idle sleep, and how long the whole curve lasts. A slide that
-    /// entered the curve partway lasts only the rest of it.
-    elapsed: f64,
-    duration: f64,
+    clock: CoverClock,
     /// Once the pictures land: when the cover comes off at the latest, and
     /// for how many frames in a row the windows have been in place.
     landing: Option<(Duration, u8)>,
@@ -586,11 +709,9 @@ pub struct CoverSlide {
     /// lands, at any start, turn, or landing of the slide: the window server
     /// may still show it there.
     hid: Vec<Entity>,
-    /// Where the pictures showed when a swipe caught them mid-way: the
-    /// swipe's scroll state was moved there before the scroll systems held
-    /// it to the strip's ends and columns, so the cover hands over to it
-    /// as it is.
-    caught: Option<f64>,
+    /// Whether a swipe already caught the pictures mid-way and rebased its
+    /// scroll state to where they showed.
+    caught: bool,
     /// The strip x the real windows are laid out at: where the slide began,
     /// until they land at its target. A swipe or a move that the cover
     /// gives way to puts the strip back here, so no window takes a place
@@ -599,10 +720,6 @@ pub struct CoverSlide {
     /// Where the pictures show in this frame, as of when: a frame samples
     /// them once, however many systems look.
     sampled: Option<(Duration, f64)>,
-    /// How long the slide has run by the engine's count, for when Core
-    /// Animation cannot tell where it shows: the landing waits at most
-    /// [`SHOWN_GRACE`] past the slide's length for the screen.
-    counted: f64,
     /// The strip's layout when the slide began, as [`layout_print`] gives it.
     layout: u64,
 }
@@ -630,29 +747,22 @@ impl CoverSlide {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn shown_x(&self) -> f64 {
-        self.x_at(self.elapsed)
+        self.x_at(self.clock.elapsed)
     }
 
     /// Where the strip shows `at` seconds into the slide.
     fn x_at(&self, at: f64) -> f64 {
         let to = f64::from(self.target.x);
-        if self.duration <= 0.0 {
+        if self.clock.duration <= 0.0 {
             return to;
         }
-        let s = (at / self.duration).max(0.0);
-        self.from + (to - self.from) * ease::share(self.entry, self.entry + s)
+        self.from + (to - self.from) * self.clock.share_at(at)
     }
 
     /// How fast the strip moves `at` seconds into the slide, in points per
     /// second.
     fn speed_at(&self, at: f64) -> f64 {
-        let to = f64::from(self.target.x);
-        (to - self.from) * ease::Curve::Spring.share_rate(self.entry, at, self.duration)
-    }
-
-    /// How long the slide lasts.
-    fn length(&self) -> f64 {
-        self.duration * (1.0 - self.entry)
+        (f64::from(self.target.x) - self.from) * self.clock.share_rate(at)
     }
 
     /// How far into the slide the strip shows at strip x `x`, in seconds:
@@ -660,38 +770,16 @@ impl CoverSlide {
     fn phase_of(&self, x: f64) -> f64 {
         let to = f64::from(self.target.x);
         if (to - self.from).abs() < f64::EPSILON {
-            return self.length();
+            return self.clock.length();
         }
         let share = ((x - self.from) / (to - self.from)).clamp(0.0, 1.0);
-        let (mut low, mut high) = (0.0, self.length());
-        for _ in 0..40 {
-            let mid = f64::midpoint(low, high);
-            if (self.x_at(mid) - self.from) / (to - self.from) < share {
-                low = mid;
-            } else {
-                high = mid;
-            }
-        }
-        high
+        self.clock.phase_of(share)
     }
 
     /// The strip x at each [`PATH_STEP`] of the slide, ending on its target.
     fn path(&self) -> Vec<f64> {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "bounded non-negative pixel cast"
-        )]
-        let steps = (self.length() / PATH_STEP).ceil().max(1.0) as usize;
-        let mut path = (0..steps)
-            .map(|step| {
-                #[expect(clippy::cast_precision_loss, reason = "screen coordinates and counts fit well within floating-point precision")]
-                let at = step as f64 * PATH_STEP;
-                self.x_at(at)
-            })
-            .collect::<Vec<_>>();
-        path.push(f64::from(self.target.x));
-        path
+        self.clock
+            .sample_steps(|at| self.x_at(at), f64::from(self.target.x))
     }
 }
 
@@ -808,19 +896,18 @@ pub(crate) fn cover_enabled(config: &Config) -> bool {
 
 /// Whether the engine currently has capture access to take or show pictures.
 pub(super) fn has_access(photos: &CoverPhotos) -> bool {
-    photos.access == Access::Allowed
+    photos.access == CaptureAccess::Allowed
 }
 
 /// Advances the cover config epoch on `Config` changes before `keep_cover_photos`
 /// reads any replies on the same frame, so stale refusals from an earlier
 /// config never poison a reloaded session.
 fn reset_cover_config_epoch(config: Res<Config>, mut photos: ResMut<CoverPhotos>) {
-    photos.config_epoch_generation = photos.generation;
+    photos.epoch.on_config_reload();
     if !cover_enabled(&config) {
-        photos.access = Access::Off;
+        photos.access = CaptureAccess::Off;
     }
     photos.checked_at = None;
-    photos.config_reloaded = true;
 }
 
 /// Windows with their committed bounds and any pending resize target, used to
@@ -851,7 +938,7 @@ fn keep_cover_photos(
     let enabled = cover_enabled(&config);
     // A picture that arrives after the switch or the permission went, or
     // after a refusal in this batch, is dropped, never kept.
-    let allowed = |photos: &CoverPhotos| enabled && photos.access == Access::Allowed;
+    let allowed = |photos: &CoverPhotos| enabled && has_access(photos);
     let now = time.elapsed();
     // Replies wait until every event of this batch is read, so a title
     // change that comes after a reply in the same batch still counts.
@@ -888,10 +975,13 @@ fn keep_cover_photos(
             // Accept refusals from captures started under the current config
             // even if a transient `may_photograph() == false` check flipped
             // access to `Off` before this reply arrived.
-            if enabled && photos.access != Access::Refused && photos.is_current_epoch(*generation) {
+            if photos
+                .epoch
+                .should_latch_refusal(enabled, photos.access, *generation)
+            {
                 debug!("cover pictures refused by macOS");
-                photos.access = Access::Refused;
-                photos.config_reloaded = false;
+                photos.access = CaptureAccess::Refused;
+                photos.epoch.clear_config_reloaded();
                 photos.clear();
                 if let Some(screen) = screen.as_deref_mut() {
                     screen.0.forget(None);
@@ -1494,6 +1584,15 @@ impl CoverMoveEnv<'_, '_> {
             .as_ref()
             .is_some_and(|drag| drag.held_window().is_some())
     }
+
+    fn guards(&self) -> CoverGuardState<'_> {
+        CoverGuardState {
+            config: &self.config,
+            photos: &self.photos,
+            dragging: self.is_dragging(),
+            mission_control: self.mission_control.0,
+        }
+    }
 }
 
 struct SlideStripCtx<'a> {
@@ -1523,7 +1622,7 @@ fn handoff_slide_to_swipe(
     // target, then jumped them to where the fingers had moved
     // the strip.
     end_guard(slide.guard.take(), commands);
-    if slide.landing.is_none() && slide.caught.is_none() {
+    if slide.landing.is_none() && !slide.caught {
         // The swipe began from the real windows' place, but the
         // pictures show the strip elsewhere: the fingers move it
         // on from there, and it rests where the slide headed.
@@ -1567,8 +1666,8 @@ fn turn_active_slide(
     // A slide shown landed has no speed left to carry on. A
     // swipe that starts with it gives way to it, as a strip
     // move during a covered swipe does.
-    let speed = if slide.landing.is_none() && slide.elapsed < slide.length() {
-        slide.speed_at(slide.elapsed)
+    let speed = if slide.landing.is_none() && !slide.clock.is_done() {
+        slide.speed_at(slide.clock.elapsed)
     } else {
         0.0
     };
@@ -1615,20 +1714,10 @@ fn active_slide_end_reason(
     (has_scrolling, has_turn, turns_height): (bool, bool, bool),
     env: &CoverMoveEnv,
 ) -> Option<&'static str> {
-    if !cover_enabled(&env.config) {
-        Some("switched off")
-    } else if !has_access(&env.photos) {
-        Some("capture access lost")
-    } else if !ctx.shown_here {
-        Some("strip not shown")
-    } else if !same_place {
-        Some("display or viewport changed")
+    if let Some(reason) = env.guards().block_reason(ctx.shown_here, same_place) {
+        Some(reason)
     } else if has_scrolling && !has_turn && !turns_height {
         Some("scroll")
-    } else if env.is_dragging() {
-        Some("drag")
-    } else if env.mission_control.0 {
-        Some("Mission Control")
     } else if turns_height {
         Some("vertical move")
     } else if layout_print(ctx.strip, &env.windows, &env.config) != slide.layout {
@@ -1670,12 +1759,10 @@ fn update_active_slide(
         .target
         .is_some_and(|target| fresh && target.y != position.0.y);
     let turn = ctx.target.filter(|_| fresh && !turns_height);
-    let keeps = cover_enabled(&env.config)
-        && has_access(&env.photos)
-        && ctx.shown_here
-        && same_place
-        && !env.is_dragging()
-        && !env.mission_control.0
+    let keeps = env
+        .guards()
+        .block_reason(ctx.shown_here, same_place)
+        .is_none()
         && layout_print(ctx.strip, &env.windows, &env.config) == slide.layout;
     // Only a swipe with no strip move of its own this frame takes the
     // pictures over: a move goes to its turn or ends the cover.
@@ -1739,7 +1826,7 @@ fn update_active_slide(
         );
         return;
     }
-    if slide.landing.is_none() && slide.elapsed >= slide.length() {
+    if slide.landing.is_none() && slide.clock.is_done() {
         // The pictures have landed: the real windows follow in one
         // step under the cover.
         let (area, target) = (slide.area, slide.target);
@@ -1779,31 +1866,23 @@ fn start_new_slide(
         // A target where the strip rests moves nothing to cover.
         return;
     }
-    let refused = if !cover_enabled(&env.config) {
-        Some("switched off")
-    } else if !has_access(&env.photos) {
-        Some("capture access lost")
-    } else if !ctx.shown_here {
-        Some("strip not shown")
-    } else if has_scrolling {
-        Some("swipe")
-    } else if ctx.fullscreen {
-        Some("fullscreen")
-    } else if env.is_dragging() {
-        Some("drag")
-    } else if env.mission_control.0 {
-        Some("mission control")
-    } else if target.y != position.y {
-        Some("vertical move")
-    } else if env.layouts.0.get(&ctx.entity)
-        != Some(&layout_print(ctx.strip, &env.windows, &env.config))
-    {
-        // A layout that changed in this pass shows its windows where
-        // they were, not where the pictures would put them.
-        Some("layout changed")
-    } else {
-        None
-    };
+    let refused = env.guards().block_reason(ctx.shown_here, true).or_else(|| {
+        if has_scrolling {
+            Some("swipe")
+        } else if ctx.fullscreen {
+            Some("fullscreen")
+        } else if target.y != position.y {
+            Some("vertical move")
+        } else if env.layouts.0.get(&ctx.entity)
+            != Some(&layout_print(ctx.strip, &env.windows, &env.config))
+        {
+            // A layout that changed in this pass shows its windows where
+            // they were, not where the pictures would put them.
+            Some("layout changed")
+        } else {
+            None
+        }
+    });
     if let Some(reason) = refused {
         debug!("cover skipped over strip {}: {reason}", ctx.entity);
         return;
@@ -1926,24 +2005,24 @@ fn sample(slide: &mut CoverSlide, screen: &dyn CoverScreen, step: f64, now: Dura
     {
         return showing;
     }
-    slide.counted += step;
+    slide.clock.counted += step;
     let showing = match screen.showing(slide.display) {
         // Core Animation runs on while the engine stalls, and the engine's
         // count can run ahead of it, so the slide's clock is where the
         // screen shows it: a turn and the landing follow the screen.
-        Some(showing) if slide.counted < slide.length() + SHOWN_GRACE => {
+        Some(showing) if slide.clock.counted < slide.clock.length() + SHOWN_GRACE => {
             // Within half a point of the target, the slide shows landed,
             // whatever rounding is left in the sample.
-            slide.elapsed = if (showing - f64::from(slide.target.x)).abs() < 0.5 {
-                slide.length()
+            slide.clock.elapsed = if (showing - f64::from(slide.target.x)).abs() < 0.5 {
+                slide.clock.length()
             } else {
                 slide.phase_of(showing)
             };
             showing
         }
         _ => {
-            slide.elapsed = slide.counted;
-            slide.x_at(slide.elapsed)
+            slide.clock.elapsed = slide.clock.counted;
+            slide.x_at(slide.clock.elapsed)
         }
     };
     slide.sampled = Some((now, showing));
@@ -1990,7 +2069,7 @@ fn catch_slides(
             f64::from(slide.target.x)
         };
         rebase(&mut scroll, showing, slide.target.x);
-        slide.caught = Some(showing);
+        slide.caught = true;
     }
 }
 
@@ -2010,19 +2089,16 @@ fn start_slide(
         display,
         from,
         target,
-        entry,
-        elapsed: 0.0,
-        duration,
+        clock: CoverClock::new(entry, duration),
         landing: None,
         guard: None,
         bounds,
         viewport,
         area,
         hid: Vec::new(),
-        caught: None,
+        caught: false,
         rest: round_px(from),
         sampled: None,
-        counted: 0.0,
         layout: 0,
     }
 }
@@ -2242,19 +2318,16 @@ fn finish_or_abort_swipe(
         display: swipe.display,
         from: f64::from(position.0.x),
         target: position.0,
-        entry: 0.0,
-        elapsed: 0.0,
-        duration: 0.0,
+        clock: CoverClock::zero(),
         landing: Some((env.time.elapsed() + LANDING_TIMEOUT, 0)),
         guard: Some(guard),
         bounds: ctx.display.bounds(),
         viewport: ctx.display.actual_display_bounds(ctx.dock, &env.config),
         area: swipe.area,
         hid,
-        caught: None,
+        caught: false,
         rest: position.0.x,
         sampled: None,
-        counted: 0.0,
         layout: swipe.layout,
     });
     debug!(
@@ -2287,25 +2360,18 @@ fn update_active_swipe(
     }
     let same_place = ctx.display.bounds() == swipe.bounds
         && ctx.display.actual_display_bounds(ctx.dock, &env.config) == swipe.viewport;
-    let ended = if !cover_enabled(&env.config) {
-        Some("switched off")
-    } else if !has_access(&env.photos) {
-        Some("capture access lost")
-    } else if !ctx.shown_here {
-        Some("strip not shown")
-    } else if !same_place {
-        Some("display or viewport changed")
-    } else if env.is_dragging() {
-        Some("drag")
-    } else if env.mission_control.0 {
-        Some("Mission Control")
-    } else if layout_print(ctx.strip, &env.windows, &env.config) != swipe.layout {
-        Some("layout changed")
-    } else if moved {
-        Some("strip move")
-    } else {
-        None
-    };
+    let ended = env
+        .guards()
+        .block_reason(ctx.shown_here, same_place)
+        .or_else(|| {
+            if layout_print(ctx.strip, &env.windows, &env.config) != swipe.layout {
+                Some("layout changed")
+            } else if moved {
+                Some("strip move")
+            } else {
+                None
+            }
+        });
     if ended == Some("strip move")
         && let Some(marker) = marker.as_ref()
         && marker.0.y == position.0.y
@@ -2348,11 +2414,7 @@ fn start_new_swipe(
     commands: &mut Commands,
 ) {
     if ctx.blocked_start
-        || !cover_enabled(&env.config)
-        || !has_access(&env.photos)
-        || !ctx.shown_here
-        || env.is_dragging()
-        || env.mission_control.0
+        || env.guards().block_reason(ctx.shown_here, true).is_some()
         || env.layouts.0.get(&ctx.entity)
             != Some(&layout_print(ctx.strip, &env.windows, &env.config))
     {
@@ -2511,7 +2573,7 @@ fn refresh_cover_photos(
         return;
     };
     let now = env.time.elapsed();
-    let config_changed = std::mem::take(&mut env.photos.config_reloaded);
+    let config_changed = env.photos.epoch.take_config_reloaded();
     if config_changed {
         env.photos.checked_at = None;
     }
@@ -2522,7 +2584,7 @@ fn refresh_cover_photos(
         screen.0.as_ref(),
         now,
     );
-    if env.photos.access != Access::Allowed || !cover_enabled(&env.config) {
+    if !has_access(&env.photos) || !cover_enabled(&env.config) {
         // A resize's cover forgets the fresh pictures it asked for or holds
         // until its frame fits, as the kept ones go.
         for mut morph in &mut morphs {
@@ -2576,8 +2638,7 @@ fn refresh_cover_photos(
     let Some(want) = next_picture(&rows, &env, resizing, routine, now) else {
         return;
     };
-    env.photos.generation = env.photos.generation.wrapping_add(1);
-    let generation = env.photos.generation;
+    let generation = env.photos.epoch.next_generation();
     env.photos.supersede(want.subject);
     match want.subject {
         CoverSubject::Window(id) => {
@@ -2647,11 +2708,11 @@ fn check_access(
     now: Duration,
 ) {
     if !cover_enabled(config) {
-        photos.access = Access::Off;
+        photos.access = CaptureAccess::Off;
         photos.checked_at = Some(now);
         return;
     }
-    if photos.access == Access::Refused && !config_changed {
+    if photos.access == CaptureAccess::Refused && !config_changed {
         return;
     }
     if photos
@@ -2661,11 +2722,9 @@ fn check_access(
         return;
     }
     photos.checked_at = Some(now);
-    photos.access = if screen.may_photograph() {
-        Access::Allowed
-    } else {
-        Access::Off
-    };
+    photos.access = CaptureEpoch::resolve_access(photos.access, true, config_changed, || {
+        screen.may_photograph()
+    });
 }
 
 /// A picture the cover wants.

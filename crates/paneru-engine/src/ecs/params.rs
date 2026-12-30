@@ -404,13 +404,6 @@ impl Windows<'_, '_> {
         self.get_all(entity).map(|(window, _, _, _)| window)
     }
 
-    pub fn parent(&self, entity: Entity) -> Option<Entity> {
-        self.all
-            .get(entity)
-            .ok()
-            .map(|(_, _, child, _)| child.parent())
-    }
-
     pub fn find(&self, window_id: WinID) -> Option<(&Window, Entity)> {
         self.all
             .into_iter()
@@ -468,7 +461,7 @@ impl Windows<'_, '_> {
         entity: Entity,
         apps: &Query<&Application>,
     ) -> Option<ProcessSerialNumber> {
-        self.parent(entity)
+        self.parent_of(entity)
             .and_then(|parent| apps.get(parent).ok())
             .map(|app| app.psn())
     }

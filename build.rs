@@ -1,31 +1,22 @@
-use cfg_if::cfg_if;
-
-macro_rules! lua_version_cfg_if {
-    ( $( $feat:literal => $ver:literal ),+ $(,)? ) => {
-        cfg_if! {
-            $(
-                if #[cfg(feature = $feat)] {
-                    pub(crate) const LUA_VERSION: &'static str = $ver;
-                } else
-            )+
-            {
-                pub(crate) const LUA_VERSION: &'static str = "unknown";
-            }
-        }
-    };
+const fn lua_version() -> &'static str {
+    if cfg!(feature = "lua54") {
+        "Lua 5.4"
+    } else if cfg!(feature = "lua53") {
+        "Lua 5.3"
+    } else if cfg!(feature = "lua55") {
+        "Lua 5.5"
+    } else if cfg!(feature = "lua52") {
+        "Lua 5.2"
+    } else if cfg!(feature = "luajit") {
+        "LuaJIT"
+    } else {
+        "unknown"
+    }
 }
-
-lua_version_cfg_if!(
-    "lua54" => "Lua 5.4",
-    "lua53" => "Lua 5.3",
-    "lua55" => "Lua 5.5",
-    "lua52" => "Lua 5.2",
-    "luajit" => "LuaJIT",
-);
 
 fn main() {
     if cfg!(feature = "lua") || cfg!(feature = "module") {
-        println!("cargo:rustc-env=PANERU_LUA_VERSION={LUA_VERSION}");
+        println!("cargo:rustc-env=PANERU_LUA_VERSION={}", lua_version());
     }
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {

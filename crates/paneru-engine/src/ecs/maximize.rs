@@ -850,63 +850,61 @@ fn hold_frames(
             }
             continue;
         }
-        {
-            // The user's edge resize is no zoom to undo. The hold ends here,
-            // before the frame update, which takes the new size.
-            if env.gesture.resizes(entity, now) {
-                end_hold(entity, &mut env.refusals, &mut commands);
+        // The user's edge resize is no zoom to undo. The hold ends here,
+        // before the frame update, which takes the new size.
+        if env.gesture.resizes(entity, now) {
+            end_hold(entity, &mut env.refusals, &mut commands);
+            continue;
+        }
+        // Only a window maximized in its strip can refuse the
+        // maximized width: a restored one heads back to its column.
+        let tiled_maximized = maximized.is_none()
+            && strips
+                .iter()
+                .any(|(_, strip, _)| strip.maximized(entity).is_some());
+        if !ends && tiled_maximized && frame.width() + REFUSED_SLACK < target.width() {
+            let refusal = env.refusals.entry(entity).or_insert(WidthRefusal {
+                count: 0,
+                since: now,
+            });
+            refusal.count = refusal.count.saturating_add(1);
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.try_insert(RefusingWidth);
+            }
+            if refusal.count >= REFUSALS
+                && now.saturating_sub(refusal.since) >= REFUSED_GRACE
+                && undo_refused_maximize(
+                    entity,
+                    (frame.width(), target.width()),
+                    now,
+                    &mut strips,
+                    &env.displays,
+                    &env.config,
+                    &mut commands,
+                )
+            {
+                env.refusals.remove(&entity);
                 continue;
             }
-            // Only a window maximized in its strip can refuse the
-            // maximized width: a restored one heads back to its column.
-            let tiled_maximized = maximized.is_none()
-                && strips
-                    .iter()
-                    .any(|(_, strip, _)| strip.maximized(entity).is_some());
-            if !ends && tiled_maximized && frame.width() + REFUSED_SLACK < target.width() {
-                let refusal = env.refusals.entry(entity).or_insert(WidthRefusal {
-                    count: 0,
-                    since: now,
-                });
-                refusal.count = refusal.count.saturating_add(1);
-                if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                    entity_commands.try_insert(RefusingWidth);
-                }
-                if refusal.count >= REFUSALS
-                    && now.saturating_sub(refusal.since) >= REFUSED_GRACE
-                    && undo_refused_maximize(
-                        entity,
-                        (frame.width(), target.width()),
-                        now,
-                        &mut strips,
-                        &env.displays,
-                        &env.config,
-                        &mut commands,
-                    )
-                {
-                    env.refusals.remove(&entity);
-                    continue;
-                }
-            } else if env.refusals.remove(&entity).is_some()
-                && let Ok(mut entity_commands) = commands.get_entity(entity)
-            {
-                entity_commands.try_remove::<RefusingWidth>();
-            }
-            // Past the hold, an app that keeps refusing the frame its window
-            // returns to gets a column that fits it.
-            if ends
-                && maximized.is_none()
-                && strips.iter().any(|(_, strip, _)| strip.contains(entity))
-                && let Ok(mut entity_commands) = commands.get_entity(entity)
-            {
-                entity_commands.try_insert(VerifyWindowSize::default());
-            }
-            debug!(
-                "holding window {} at {target:?}, from {frame:?}",
-                window.id()
-            );
-            approach(&mut window, frame, target);
+        } else if env.refusals.remove(&entity).is_some()
+            && let Ok(mut entity_commands) = commands.get_entity(entity)
+        {
+            entity_commands.try_remove::<RefusingWidth>();
         }
+        // Past the hold, an app that keeps refusing the frame its window
+        // returns to gets a column that fits it.
+        if ends
+            && maximized.is_none()
+            && strips.iter().any(|(_, strip, _)| strip.contains(entity))
+            && let Ok(mut entity_commands) = commands.get_entity(entity)
+        {
+            entity_commands.try_insert(VerifyWindowSize::default());
+        }
+        debug!(
+            "holding window {} at {target:?}, from {frame:?}",
+            window.id()
+        );
+        approach(&mut window, frame, target);
     }
 }
 

@@ -1421,14 +1421,14 @@ enum LandingRest {
 /// A window-landing `step` instead lands one column on from the column the
 /// swipe began on, whatever the column widths, or springs back to where the
 /// swipe began.
-fn landing(
+fn landing<'a>(
     resting: i32,
     step: Option<Step>,
-    strip: &LayoutStrip,
+    strip: &'a LayoutStrip,
     windows: &Windows,
     (bounds, viewport): (IRect, IRect),
     auto_center: bool,
-) -> Option<(Column, i32)> {
+) -> Option<(&'a Column, i32)> {
     let rest = if auto_center {
         LandingRest::Centered
     } else {
@@ -1479,7 +1479,7 @@ fn landing(
                     LandingRest::Edges(edges) => step.from.clamp(*edges.start(), *edges.end()),
                     LandingRest::Centered => centered_offset(*slot, *width, bounds, viewport),
                 };
-                return Some(((*column).clone(), offset));
+                return Some((*column, offset));
             }
             index
         }
@@ -1497,7 +1497,7 @@ fn landing(
         }
         LandingRest::Centered => centered_offset(*slot, *width, bounds, viewport),
     };
-    Some(((*column).clone(), offset))
+    Some((*column, offset))
 }
 
 /// Where a window-landing swipe goes: one column on from the column it began
@@ -1637,11 +1637,11 @@ fn resolve_settle_target(
     // there, so a resisting release flicks only as fast as it shows.
     scroll.position = f64::from(position_x);
     scroll.velocity *= scroll.slope;
-    let column_anchor = live_column_anchor(&column, &env.windows).map(|(entity, _, _)| entity);
+    let column_anchor = live_column_anchor(column, &env.windows).map(|(entity, _, _)| entity);
     if window_landing && env.config.swipe_gesture_haptics() && column_anchor != scroll.detent {
         env.haptics.write(PageHapticRequest);
     }
-    if let Some(window) = live_landing_focus(&column, &env.windows, &env.focus_history) {
+    if let Some(window) = live_landing_focus(column, &env.windows, &env.focus_history) {
         if window_landing {
             // An app can take a moment to answer a focus request,
             // which would stall the landing partway, so it waits for
@@ -1793,6 +1793,97 @@ pub(crate) struct ColumnDelta {
     pub(crate) clamp_rightward: Option<i32>,
 }
 
+/// Parameters for shifting a strip origin, pending reposition, and active
+/// scroll/settle state together when a column changes width or disappears.
+#[derive(Clone, Copy)]
+pub(crate) struct StripShift {
+    pub delta_width: i32,
+    pub shift_current: bool,
+    pub shift_settle: bool,
+    pub clamp_rightward: Option<i32>,
+    pub clear_ease_without_settle: bool,
+}
+
+/// Shifts a strip origin (and any in-flight reposition/scroll state) by
+/// `-shift.delta_width` points, retargeting an active settle ease when the
+/// current position or destination target moves.
+pub(crate) fn shift_strip_and_scroll(
+    shift: StripShift,
+    position: &mut Position,
+    reposition: Option<&mut RepositionMarker>,
+    scrolling: Option<&mut Scrolling>,
+    config: &Config,
+) {
+    let delta = -f64::from(shift.delta_width);
+    let shift_px = |x: i32| {
+        if shift.delta_width < 0
+            && let Some(viewport_min_x) = shift.clamp_rightward
+        {
+            crate::ecs::layout::shift_origin_after_left_removal(
+                x,
+                -shift.delta_width,
+                viewport_min_x,
+                true,
+            )
+        } else {
+            x - shift.delta_width
+        }
+    };
+    let shift_scroll = |x: f64| {
+        let shifted = x + delta;
+        if shift.delta_width < 0
+            && let Some(viewport_min_x) = shift.clamp_rightward
+        {
+            shifted.min(f64::from(viewport_min_x).max(x))
+        } else {
+            shifted
+        }
+    };
+    if shift.shift_current {
+        position.0.x = shift_px(position.0.x);
+        if let Some(target) = reposition {
+            target.0.x = shift_px(target.0.x);
+        }
+    }
+    let Some(scrolling) = scrolling else {
+        return;
+    };
+    let old_pos = scrolling.position;
+    let old_settle = scrolling.settle;
+    if shift.shift_current {
+        scrolling.position = shift_scroll(old_pos);
+        scrolling.anchor = shift_scroll(scrolling.anchor);
+        scrolling.origin = shift_scroll(scrolling.origin);
+    }
+    if shift.shift_settle
+        && let Some(settle) = &mut scrolling.settle
+    {
+        *settle = shift_scroll(*settle);
+    }
+    let new_pos = scrolling.position;
+    let new_settle = scrolling.settle;
+    if !shift.shift_current && !shift.shift_settle {
+        return;
+    }
+    if let (Some(old_target), Some(new_target)) = (old_settle, new_settle) {
+        if let Some(ease) = &mut scrolling.ease {
+            retarget_settle_ease(ease, old_pos, old_target, new_pos, new_target, config);
+        } else if (new_target - new_pos).abs() < 0.5
+            && ((new_pos - old_pos) - (new_target - old_target)).abs() >= 1e-6
+        {
+            scrolling.ease = Some(SettleEase {
+                from: new_target,
+                start: 1.0,
+                elapsed: 0.0,
+                animation_speed: config.animation_speed(),
+                flick: None,
+            });
+        }
+    } else if shift.clear_ease_without_settle {
+        scrolling.ease = None;
+    }
+}
+
 /// Shifts a strip, and/or any animation or scroll under way, by `-delta.delta_width`
 /// points so columns after `delta.column_index` keep their place on screen (`delta.shift_current`)
 /// and any pending swipe settle target after `delta.column_index` tracks its shifted slot.
@@ -1817,76 +1908,28 @@ pub(crate) fn absorb_column_delta(
     if delta_width == 0 {
         return;
     }
-    let delta = -f64::from(delta_width);
-    let shift_px = |x: i32| {
-        if delta_width < 0
-            && let Some(viewport_min_x) = clamp_rightward
-        {
-            crate::ecs::layout::shift_origin_after_left_removal(
-                x,
-                -delta_width,
-                viewport_min_x,
-                true,
-            )
-        } else {
-            x - delta_width
-        }
-    };
-    let shift_scroll = |x: f64| {
-        let shifted = x + delta;
-        if delta_width < 0
-            && let Some(viewport_min_x) = clamp_rightward
-        {
-            shifted.min(f64::from(viewport_min_x).max(x))
-        } else {
-            shifted
-        }
-    };
-    if shift_current {
-        position.0.x = shift_px(position.0.x);
-        if let Some(target) = reposition {
-            target.0.x = shift_px(target.0.x);
-        }
-    }
-    let Some(scrolling) = scrolling else {
-        return;
-    };
-    let old_pos = scrolling.position;
-    let old_settle = scrolling.settle;
-    if shift_current {
-        scrolling.position = shift_scroll(old_pos);
-        scrolling.anchor = shift_scroll(scrolling.anchor);
-        scrolling.origin = shift_scroll(scrolling.origin);
-    }
     // A pending settle whose destination column sits before `column_index` did
     // not shift in slot coordinates. It keeps its target, while the ease
     // retargets whenever either current position or destination target shifted.
-    let dest_shifted = scrolling
-        .landing_focus
-        .and_then(|dest| strip.index_of(dest).ok())
-        .map_or(shift_current, |dest_idx| dest_idx > column_index);
-    if dest_shifted && let Some(settle) = &mut scrolling.settle {
-        *settle = shift_scroll(*settle);
-    }
-    let new_pos = scrolling.position;
-    let new_settle = scrolling.settle;
-    if (shift_current || dest_shifted)
-        && let (Some(old_target), Some(new_target)) = (old_settle, new_settle)
-    {
-        if let Some(ease) = &mut scrolling.ease {
-            retarget_settle_ease(ease, old_pos, old_target, new_pos, new_target, config);
-        } else if (new_target - new_pos).abs() < 0.5
-            && ((new_pos - old_pos) - (new_target - old_target)).abs() >= 1e-6
-        {
-            scrolling.ease = Some(SettleEase {
-                from: new_target,
-                start: 1.0,
-                elapsed: 0.0,
-                animation_speed: config.animation_speed(),
-                flick: None,
-            });
-        }
-    }
+    let shift_settle = scrolling.as_deref().is_some_and(|scrolling| {
+        scrolling
+            .landing_focus
+            .and_then(|dest| strip.index_of(dest).ok())
+            .map_or(shift_current, |dest_idx| dest_idx > column_index)
+    });
+    shift_strip_and_scroll(
+        StripShift {
+            delta_width,
+            shift_current,
+            shift_settle,
+            clamp_rightward,
+            clear_ease_without_settle: false,
+        },
+        position,
+        reposition,
+        scrolling,
+        config,
+    );
 }
 
 /// Shifts a strip, and any animation or scroll under way, `width` points
@@ -2031,7 +2074,7 @@ fn landing_detents(
                 (bounds, viewport),
                 auto_center,
             )
-            .and_then(|(column, _)| live_column_anchor(&column, &windows))
+            .and_then(|(column, _)| live_column_anchor(column, &windows))
             .map(|(entity, _, _)| entity)
         };
         // A swipe starts on the column it began on, even when its first frame
@@ -2472,14 +2515,14 @@ mod paging_tests {
             landing(0, Some(step), &strip, &windows, (viewport, viewport), false)
                 .expect("stack with live lower member must be selectable as a landing target");
         assert!(
-            matches!(column, Column::Stack(ref items) if items == &[StackItem::Single(stale_top), StackItem::Single(live_bottom)]),
+            matches!(column, Column::Stack(items) if items == &[StackItem::Single(stale_top), StackItem::Single(live_bottom)]),
             "landing must select the stack column instead of dropping it: {column:?}"
         );
         assert_eq!(offset, -200);
 
         let history = FocusHistory::default();
         assert_eq!(
-            live_landing_focus(&column, &windows, &history),
+            live_landing_focus(column, &windows, &history),
             Some(live_bottom),
             "fallback focus must skip the stale top and pick the live lower member"
         );

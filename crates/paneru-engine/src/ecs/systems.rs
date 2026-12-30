@@ -448,7 +448,7 @@ pub fn finish_setup(
 
         if !restoring
             && active_strip
-            && let Some(entity) = strip.first().ok().and_then(|column| column.top())
+            && let Some(entity) = strip.first().ok().and_then(crate::ecs::layout::Column::top)
         {
             commands.focus_entity(entity, true);
             focused_managed_window = true;

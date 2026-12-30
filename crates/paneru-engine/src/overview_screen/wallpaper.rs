@@ -14,10 +14,12 @@ use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGImage, CGImageAlphaInfo, CGInterpolationQuality,
 };
 use objc2_foundation::NSString;
-use objc2_screen_capture_kit::{SCContentFilter, SCShareableContent, SCWindow};
+use objc2_screen_capture_kit::{SCShareableContent, SCWindow};
 
 use crate::ecs::slice_photos::Picture;
-use crate::slice_screen::{CaptureOptions, capture, with_shareable_content};
+use crate::screen_capture::{
+    CaptureOptions, capture, desktop_independent_filter, shareable_windows, with_shareable_content,
+};
 
 /// How wide the blurred picture is, in pixels, as it has no detail to lose,
 /// and how far each round of its blur reaches.
@@ -91,10 +93,7 @@ pub(super) fn photograph(
                 done(None);
                 return;
             };
-            // SAFETY: `window` is a valid window that ScreenCaptureKit listed.
-            let filter = unsafe {
-                SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
-            };
+            let filter = desktop_independent_filter(&window);
             let height = (WIDTH * bounds.size.height / bounds.size.width.max(1.0)).round();
             let size = DVec2::new(WIDTH, height).as_ivec2().max(IVec2::ONE);
             let options = CaptureOptions {
@@ -115,13 +114,15 @@ pub(super) fn photograph(
 /// The window that macOS shows the desktop picture in on the display with
 /// `bounds`.
 fn wallpaper_window(content: &SCShareableContent, bounds: CGRect) -> Option<Retained<SCWindow>> {
-    // SAFETY: plain reads of the windows that ScreenCaptureKit listed.
-    unsafe { content.windows() }.iter().find(|window| unsafe {
-        window.isOnScreen()
-            && window.frame() == bounds
-            && window
-                .owningApplication()
-                .is_some_and(|app| app.bundleIdentifier().to_string() == AGENT)
+    shareable_windows(content).iter().find(|window| {
+        // SAFETY: plain reads of a valid `SCWindow` from `content`.
+        unsafe {
+            window.isOnScreen()
+                && window.frame() == bounds
+                && window
+                    .owningApplication()
+                    .is_some_and(|app| app.bundleIdentifier().to_string() == AGENT)
+        }
     })
 }
 
@@ -149,6 +150,16 @@ fn soft(image: &CGImage) -> Option<Wallpaper> {
     Some(Wallpaper(image))
 }
 
+/// Draws `image` resized to `to` pixels wide into an RGBA buffer and passes the
+/// pixels and row width to `inspect` without allocating an output `CGImage`.
+pub(super) fn sample_resized<R>(
+    image: &CGImage,
+    to: f64,
+    inspect: impl FnOnce(&[u8], usize) -> R,
+) -> Option<R> {
+    with_resized(image, to, |pixels, width, _| inspect(pixels, width))
+}
+
 /// `image` made `to` pixels wide, after `change` had its pixels, four bytes
 /// each, and the number of them in a row.
 pub(super) fn resized(
@@ -156,6 +167,18 @@ pub(super) fn resized(
     to: f64,
     change: impl FnOnce(&mut [u8], usize),
 ) -> Option<CFRetained<CGImage>> {
+    with_resized(image, to, |pixels, width, context| {
+        change(pixels, width);
+        // This copies the pixels.
+        CGBitmapContextCreateImage(Some(context))
+    })?
+}
+
+fn with_resized<R>(
+    image: &CGImage,
+    to: f64,
+    finish: impl FnOnce(&mut [u8], usize, &CGContext) -> R,
+) -> Option<R> {
     #[expect(
         clippy::cast_precision_loss,
         reason = "a picture has far fewer pixels than an f64 can count"
@@ -191,36 +214,42 @@ pub(super) fn resized(
         CGRect::new(CGPoint::ZERO, size),
         Some(image),
     );
-    change(&mut pixels, width);
-    // This copies the pixels.
-    CGBitmapContextCreateImage(Some(&context))
+    let out = finish(&mut pixels, width, &context);
+    drop(context);
+    Some(out)
 }
 
 /// Blurs a picture with `width` pixels in a row. Three rounds of plain means
 /// look like a Gaussian blur.
 fn blur(pixels: &mut [u8], width: usize) {
     let height = pixels.len() / 4 / width;
+    let mut scratch = Vec::with_capacity(width.max(height));
     for _ in 0..3 {
         for row in 0..height {
-            blur_line(pixels, row * width, 1, width);
+            blur_line(pixels, row * width, 1, width, &mut scratch);
         }
         for column in 0..width {
-            blur_line(pixels, column, width, height);
+            blur_line(pixels, column, width, height, &mut scratch);
         }
     }
 }
 
 /// Makes each of the `length` pixels from `first`, `step` apart, the mean of
 /// those within [`REACH`]. The pixel at an end stands for those past it.
-fn blur_line(pixels: &mut [u8], first: usize, step: usize, length: usize) {
+fn blur_line(
+    pixels: &mut [u8],
+    first: usize,
+    step: usize,
+    length: usize,
+    scratch: &mut Vec<usize>,
+) {
     for channel in 0..4 {
         let at = |index: usize| (first + index * step) * 4 + channel;
-        let line = (0..length)
-            .map(|index| usize::from(pixels[at(index)]))
-            .collect::<Vec<_>>();
+        scratch.clear();
+        scratch.extend((0..length).map(|index| usize::from(pixels[at(index)])));
         for index in 0..length {
             let sum = (0..=2 * REACH)
-                .map(|near| line[(index + near).saturating_sub(REACH).min(length - 1)])
+                .map(|near| scratch[(index + near).saturating_sub(REACH).min(length - 1)])
                 .sum::<usize>();
             pixels[at(index)] = u8::try_from(sum / (2 * REACH + 1)).unwrap_or(u8::MAX);
         }

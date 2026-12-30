@@ -19,14 +19,17 @@ use objc2_core_video::CVPixelBufferGetIOSurface;
 use objc2_foundation::NSError;
 use objc2_quartz_core::{CALayer, CATransaction};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCStream, SCStreamConfiguration, SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCStream, SCStreamConfiguration, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use tracing::{debug, warn};
 
 use crate::ecs::slice_photos::PhotoError;
 use crate::events::{Event, EventSender};
 use crate::platform::WinID;
-use crate::slice_screen::{ShareableSnapshot, photo_error, with_shareable_content};
+use crate::screen_capture::{
+    ShareableSnapshot, desktop_independent_filter, find_shareable_window, has_shareable_window,
+    photo_error, with_shareable_content,
+};
 
 const FRAMES_PER_SECOND: i32 = 30;
 
@@ -286,20 +289,15 @@ impl Live {
         let windows = self
             .pending
             .iter()
-            .map(|wanted| wanted.window.cast_unsigned())
+            .map(|wanted| wanted.window)
             .collect::<Vec<_>>();
         let found = self.found.0.clone();
         let events = self.events.clone();
         with_shareable_content(
             move |content| {
-                // SAFETY: plain reads of a valid snapshot and its windows.
-                let known = unsafe { content.windows() };
-                windows.iter().all(|wanted| {
-                    known.iter().any(|window| {
-                        // SAFETY: a plain read of a window of the snapshot.
-                        (unsafe { window.windowID() }) == *wanted
-                    })
-                })
+                windows
+                    .iter()
+                    .all(|wanted| has_shareable_window(content, *wanted))
             },
             move |result| {
                 if found.send((lookup, result)).is_ok() {
@@ -320,14 +318,8 @@ impl Live {
                 self.pending.clear();
                 continue;
             };
-            // SAFETY: a plain read of a valid snapshot.
-            let windows = unsafe { snapshot.content().windows() };
             for wanted in std::mem::take(&mut self.pending) {
-                let window = windows.iter().find(|window| {
-                    // SAFETY: a plain read of a window of the snapshot.
-                    (unsafe { window.windowID() }) == wanted.window.cast_unsigned()
-                });
-                let Some(window) = window else {
+                let Some(window) = find_shareable_window(snapshot.content(), wanted.window) else {
                     debug!("window {} has no live picture", wanted.window);
                     continue;
                 };
@@ -342,18 +334,16 @@ impl Live {
     fn stream(&self, window: &SCWindow, wanted: Wanted) -> Option<Stream> {
         let id = wanted.window;
         let pixels = wanted.pixels.max(IVec2::ONE).as_uvec2();
-        // SAFETY: `window` is a valid window of a snapshot, and the
-        // configuration is a new object that nothing else holds.
-        let (filter, configuration) = unsafe {
-            let filter =
-                SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), window);
+        let filter = desktop_independent_filter(window);
+        // SAFETY: the configuration is a freshly allocated object owned here.
+        let configuration = unsafe {
             let configuration = SCStreamConfiguration::new();
             configuration.setWidth(pixels.x as usize);
             configuration.setHeight(pixels.y as usize);
             configuration.setMinimumFrameInterval(CMTime::new(1, FRAMES_PER_SECOND));
             configuration.setShowsCursor(false);
             configuration.setIgnoreShadowsSingleWindow(true);
-            (filter, configuration)
+            configuration
         };
         // SAFETY: both arguments are valid, and there is no delegate.
         let capture = unsafe {

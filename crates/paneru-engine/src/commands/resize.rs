@@ -553,7 +553,7 @@ pub(super) fn resize_window_vertical(
     apply_vertical_step_heights(
         entity,
         position,
-        &items,
+        items,
         (&heights, &new_heights),
         (&windows, &step_partners),
         &mut commands,

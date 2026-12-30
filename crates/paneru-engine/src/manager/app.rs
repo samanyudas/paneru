@@ -10,10 +10,9 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
-use stdext::sync::rw_lock::RwLockExt;
 
 use stdext::function_name;
 use tracing::{debug, error};
@@ -643,7 +642,7 @@ struct AxObserverHandler {
     observer: CFRetained<AXUIWrapper>,
     events: EventSender,
     resolver: WindowResolverSender,
-    contexts: Arc<RwLock<Vec<Pin<Box<ObserverContext>>>>>,
+    contexts: Vec<Pin<Box<ObserverContext>>>,
 }
 
 impl Drop for AxObserverHandler {
@@ -694,7 +693,7 @@ impl AxObserverHandler {
             observer,
             events,
             resolver,
-            contexts: Arc::new(RwLock::new(Vec::new())),
+            contexts: Vec::new(),
         })
     }
 
@@ -808,24 +807,15 @@ impl AxObserverHandler {
     }
 
     fn get_context(&self, which: ObserverType) -> Option<NonNull<ObserverContext>> {
-        let contexts = self.contexts.force_read();
-        contexts
+        self.contexts
             .iter()
             .find(|context| context.which == which)
             .map(|context| NonNull::from_ref(context.as_ref().get_ref()))
     }
 
-    fn get_or_insert_context(
-        &self,
-        // contexts: &mut Vec<Pin<Box<ObserverContext>>>,
-        which: ObserverType,
-    ) -> NonNull<ObserverContext> {
+    fn get_or_insert_context(&mut self, which: ObserverType) -> NonNull<ObserverContext> {
         if let Some(context) = self.get_context(which) {
             return context;
-        }
-        let mut contexts = self.contexts.force_write();
-        if let Some(context) = contexts.iter().find(|context| context.which == which) {
-            return NonNull::from_ref(context.as_ref().get_ref());
         }
         let boxed = Box::pin(ObserverContext {
             events: self.events.clone(),
@@ -833,19 +823,14 @@ impl AxObserverHandler {
             which,
         });
         let ptr = NonNull::from_ref(boxed.as_ref().get_ref());
-        contexts.push(boxed);
+        self.contexts.push(boxed);
         ptr
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        mem::ManuallyDrop,
-        ptr::NonNull,
-        sync::{Arc, RwLock},
-    };
-    use stdext::sync::rw_lock::RwLockExt as _;
+    use std::{mem::ManuallyDrop, ptr::NonNull, sync::Arc};
 
     use super::{NotificationQueue, NotificationQueueState, ObserverType, WindowResolverSender};
     use crate::{events::EventSender, manager::app::AxObserverHandler, util::AXUIWrapper};
@@ -866,18 +851,18 @@ mod tests {
             wake: Condvar::new(),
             senders: AtomicUsize::new(1),
         }));
-        let handler = ManuallyDrop::new(AxObserverHandler {
+        let mut handler = ManuallyDrop::new(AxObserverHandler {
             observer,
             events,
             resolver,
-            contexts: Arc::new(RwLock::new(Vec::new())),
+            contexts: Vec::new(),
         });
 
         let first = handler.get_or_insert_context(ObserverType::Window(42));
         let reused = handler.get_or_insert_context(ObserverType::Window(42));
 
         assert_eq!(reused, first);
-        assert_eq!(handler.contexts.as_ref().force_read().len(), 1);
+        assert_eq!(handler.contexts.len(), 1);
     }
 }
 

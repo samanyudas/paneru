@@ -421,7 +421,7 @@ pub(super) fn focus_display(
                     if let Some(entity) = strip
                         .get(index)
                         .ok()
-                        .and_then(|column| env.focus_history.last_focused_in(&column))
+                        .and_then(|column| env.focus_history.last_focused_in(column))
                     {
                         focus_into_view(entity, focused, &mut commands);
                     }

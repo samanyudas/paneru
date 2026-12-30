@@ -51,10 +51,7 @@ fn swap_to_an_end_moves_the_whole_stack() {
     assert_eq!(swap_in_strip(&mut strip, e1, &Direction::Last), Some(()));
     assert_eq!(strip.index_of(e0).ok(), Some(2));
     assert_eq!(strip.index_of(e1).ok(), Some(2));
-    assert_eq!(
-        strip.first().ok().and_then(|column| column.top()),
-        Some(entities[2])
-    );
+    assert_eq!(strip.first().ok().and_then(Column::top), Some(entities[2]));
     assert!(matches!(strip.last(), Ok(Column::Stack(items)) if items.len() == 2));
     assert_eq!(strip.index_of(e3).ok(), Some(1));
 }

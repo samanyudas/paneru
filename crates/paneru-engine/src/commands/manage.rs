@@ -391,7 +391,7 @@ pub fn consume_windows_handler(
             Column::Stack(items) => items.len(),
             Column::Fullscreen(_) => 0,
         };
-        if item_count(&own_col) + item_count(&neighbor_col) > limit {
+        if item_count(own_col) + item_count(neighbor_col) > limit {
             return;
         }
         let master_share = own_col.top().and_then(|master| windows.width_ratio(master));

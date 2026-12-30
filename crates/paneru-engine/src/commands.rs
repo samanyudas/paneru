@@ -247,11 +247,11 @@ pub(crate) fn get_window_in_direction(
         Direction::West => strip.left_neighbour(entity),
         Direction::East => strip.right_neighbour(entity),
 
-        Direction::First => strip.first().ok().and_then(|column| column.top()),
+        Direction::First => strip.first().ok().and_then(Column::top),
 
-        Direction::Last => strip.last().ok().and_then(|column| column.top()),
+        Direction::Last => strip.last().ok().and_then(Column::top),
 
-        Direction::Nth(index) => strip.get(*index).ok().and_then(|column| column.top()),
+        Direction::Nth(index) => strip.get(*index).ok().and_then(Column::top),
 
         Direction::North => match strip.get(index).ok()? {
             Column::Single(_) | Column::Tabs(_) | Column::Fullscreen(_) | Column::Maximized(_) => {
@@ -650,7 +650,7 @@ fn crossing_landing(
         Side::West => strip.last(),
     }
     .ok()?;
-    focus_history.last_focused_in(&column)
+    focus_history.last_focused_in(column)
 }
 
 /// Floating windows of `workspace_id` that are on `display_bounds`.
@@ -812,7 +812,7 @@ fn active_focus_candidate(
             .filter(|col| active_strip.column_is_full_height_stack(col, config)),
         Direction::North | Direction::South | Direction::West | Direction::East => None,
     }
-    .map(|column| focus_history.last_focused_in(&column));
+    .map(|column| focus_history.last_focused_in(column));
     if let Some(target) = column_jump {
         target
     } else if active_strip.contains(focused_entity) {
@@ -826,14 +826,14 @@ fn active_focus_candidate(
                     .find(|(strip, _, fullscreen)| {
                         fullscreen.is_some() && strip.id() != active_strip.id()
                     })
-                    .and_then(|(strip, _, _)| strip.get(0).ok().and_then(|col| col.top()))
+                    .and_then(|(strip, _, _)| strip.get(0).ok().and_then(Column::top))
             })
             .flatten()
         })
     } else {
         match direction {
-            Direction::East => active_strip.first().ok().and_then(|col| col.top()),
-            Direction::West => active_strip.last().ok().and_then(|col| col.top()),
+            Direction::East => active_strip.first().ok().and_then(Column::top),
+            Direction::West => active_strip.last().ok().and_then(Column::top),
             _ => None,
         }
     }
@@ -1036,7 +1036,7 @@ fn focus_from_fullscreen(
             .find_map(|(strip, _, _)| (strip.id() == fullscreen.workspace_id).then_some(strip));
     }
 
-    if let Some(entity) = strip.and_then(|strip| strip.last().ok().and_then(|col| col.top())) {
+    if let Some(entity) = strip.and_then(|strip| strip.last().ok().and_then(Column::top)) {
         debug!("fullscreen: swap raising {entity}");
         focus_with_verification(
             entity,

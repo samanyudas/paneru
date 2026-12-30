@@ -122,6 +122,3 @@ objc2-foundation = { version = "0.3", features = ["NSBundle"] }
 paneru-engine = { path = "crates/paneru-engine", features = ["test-support"] }
 proc-macro2 = "1"
 syn = { version = "2", features = ["full", "visit"] }
-
-[build-dependencies]
-cfg-if = "1.0"

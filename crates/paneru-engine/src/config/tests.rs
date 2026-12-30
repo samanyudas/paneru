@@ -1626,57 +1626,22 @@ fn test_window_resize_step_falls_back_to_five_points() {
     }
 }
 
-const STARTUP_LOOKUP_CHILD: &str = "PANERU_TEST_STARTUP_LOOKUP_CHILD";
-
-/// Child half of [`startup_config_lookup`]. The guard keeps an
-/// `--include-ignored` run from reading the real environment.
-#[test]
-#[ignore = "run by startup_config_lookup in a child process"]
-fn startup_config_lookup_child() {
-    if std::env::var_os(STARTUP_LOOKUP_CHILD).is_none() {
-        return;
-    }
+/// Resolves the startup configuration against a synthetic environment whose
+/// `HOME`, XDG directories, and `$PANERU_CONFIG` all point into `root`.
+fn startup_config_lookup(root: &Path, explicit: &Path) -> Option<PathBuf> {
+    let env_lookup = |key: &str| -> Option<std::ffi::OsString> {
+        match key {
+            "HOME" => Some(root.join("home").into_os_string()),
+            "XDG_CONFIG_HOME" => Some(root.join("xdg").into_os_string()),
+            "XDG_CONFIG_DIRS" => Some(root.join("xdg-dirs").into_os_string()),
+            "PANERU_CONFIG" => Some(explicit.as_os_str().to_os_string()),
+            _ => None,
+        }
+    };
     // Same order as `setup_bevy_app`.
     #[cfg(feature = "lua")]
-    ensure_lua_file().unwrap();
-    let found = CONFIGURATION_FILE
-        .as_deref()
-        .map(|path| path.display().to_string());
-    println!("{STARTUP_LOOKUP_CHILD}={}", found.unwrap_or_default());
-}
-
-/// Resolves the startup configuration in a child test process whose `HOME`,
-/// XDG directories, and `$PANERU_CONFIG` all point into `root`. The lookup
-/// reads process-wide state (the environment and a `LazyLock`), so it cannot
-/// run in this shared test process.
-fn startup_config_lookup(root: &Path, explicit: &Path) -> Option<PathBuf> {
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "config::tests::startup_config_lookup_child",
-            "--exact",
-            "--ignored",
-            "--nocapture",
-        ])
-        .current_dir(root)
-        .env(STARTUP_LOOKUP_CHILD, "1")
-        .env("HOME", root.join("home"))
-        .env("XDG_CONFIG_HOME", root.join("xdg"))
-        .env("XDG_CONFIG_DIRS", root.join("xdg-dirs"))
-        .env("PANERU_CONFIG", explicit)
-        .env_remove("PANERU_LUA")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "child lookup failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let found = stdout
-        .lines()
-        .find_map(|line| line.strip_prefix(&format!("{STARTUP_LOOKUP_CHILD}=")))
-        .unwrap_or_else(|| panic!("child lookup did not run:\n{stdout}"));
-    (!found.is_empty()).then(|| PathBuf::from(found))
+    ensure_lua_file_with(&env_lookup, root).unwrap();
+    resolve_startup_configuration(&env_lookup, root).unwrap()
 }
 
 fn scratch_config_root(name: &str) -> PathBuf {
