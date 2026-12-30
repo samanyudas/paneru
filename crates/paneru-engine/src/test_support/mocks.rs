@@ -150,7 +150,7 @@ pub struct MockWindowData {
     pub frame_read_delay: std::time::Duration,
     pub resize_writes: usize,
     pub position_writes: usize,
-    pub frame_reads: usize,
+    pub poll_frame_calls: usize,
     pub place_calls: usize,
     pub size_constraint: Option<Box<dyn Fn(IRect, Size) -> Size + Send + Sync>>,
     pub dropped_positions: u16,
@@ -247,7 +247,7 @@ impl Default for MockWindowData {
             frame_read_delay: std::time::Duration::ZERO,
             resize_writes: 0,
             position_writes: 0,
-            frame_reads: 0,
+            poll_frame_calls: 0,
             place_calls: 0,
             size_constraint: None,
             dropped_positions: 0,
@@ -425,8 +425,10 @@ struct MockStateInner {
     wm_calls: MockWmCalls,
     dim_calls: Vec<Vec<(WinID, f32)>>,
     floating_overlay_ids: Vec<WinID>,
-    on_wait_writes_landed: Option<Box<dyn FnOnce(Duration) + Send + Sync>>,
+    on_wait_writes_landed: Option<WaitWritesLandedHook>,
 }
+
+type WaitWritesLandedHook = Box<dyn FnOnce(&MockState, Duration) + Send + Sync>;
 
 impl MockStateInner {
     /// Where macOS puts window `id` when it is moved to `origin`. A window that
@@ -792,7 +794,6 @@ fn mock_read_frame(
         .get_mut(&id)
         .filter(|w| w.ax_generation == ax_generation)
         .ok_or(Error::InvalidWindow)?;
-    window.frame_reads += 1;
     if apps.get(&window.pid).is_some_and(|app| app.ax.busy) {
         return Err(Error::CannotComplete(format!("window {id} frame")));
     }
@@ -1573,12 +1574,12 @@ impl MockState {
         self.inner.force_write().floating_overlay_ids = ids;
     }
 
-    pub fn frame_reads(&self, id: WinID) -> usize {
+    pub fn poll_frame_calls(&self, id: WinID) -> usize {
         self.inner
             .force_read()
             .windows
             .get(&id)
-            .map_or(0, |w| w.frame_reads)
+            .map_or(0, |w| w.poll_frame_calls)
     }
 
     pub fn place_calls(&self, id: WinID) -> usize {
@@ -1589,11 +1590,11 @@ impl MockState {
             .map_or(0, |w| w.place_calls)
     }
 
-    /// Runs `hook` once with the requested timeout the next time
+    /// Runs `hook` once with the mock state and requested timeout the next time
     /// `wait_window_writes_landed` observes writes still in flight.
     pub fn on_next_wait_writes_landed(
         &self,
-        hook: impl FnOnce(Duration) + Send + Sync + 'static,
+        hook: impl FnOnce(&MockState, Duration) + Send + Sync + 'static,
     ) {
         self.inner.force_write().on_wait_writes_landed = Some(Box::new(hook));
     }
@@ -2327,6 +2328,9 @@ impl WindowApi for FakeWindow {
     }
 
     fn poll_frame(&mut self, fresh: bool) -> Poll<Result<IRect>> {
+        if let Some(w) = self.state.inner.force_write().windows.get_mut(&self.id) {
+            w.poll_frame_calls += 1;
+        }
         let margins = fill_margins(&self.state.inner, self.id);
         match &self.writes {
             FakeWindowWrites::Inline => Poll::Ready(
@@ -2995,7 +2999,7 @@ impl WindowManagerApi for FakeWindowManager {
             self.state.inner.force_write().on_wait_writes_landed.take()
         };
         if let Some(hook) = hook {
-            hook(timeout);
+            hook(&self.state, timeout);
         }
         self.state.wait_writes_landed(timeout)
     }

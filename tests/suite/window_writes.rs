@@ -295,11 +295,10 @@ fn exit_cleanup_returns_only_once_a_slow_app_has_its_exit_frames() {
     harness.mock_state.hold_writes(SLOW_APP);
     let waited_timeout = Arc::new(Mutex::new(None));
     {
-        let mock_state = harness.mock_state.clone();
         let observed = waited_timeout.clone();
         harness
             .mock_state
-            .on_next_wait_writes_landed(move |timeout| {
+            .on_next_wait_writes_landed(move |mock_state, timeout| {
                 assert!(
                     mock_state.wait_until_stuck(SLOW_APP, FLUSH),
                     "the slow app is stuck in its exit write"

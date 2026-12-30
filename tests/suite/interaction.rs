@@ -5085,7 +5085,7 @@ fn assert_window_moved_dedup_per_frame() {
     harness
         .mock_state
         .update_window(0, |w| w.frame = moved_frame);
-    let reads_before = harness.mock_state.frame_reads(0);
+    let polls_before = harness.mock_state.poll_frame_calls(0);
 
     let world = harness.world();
     assert!(
@@ -5099,7 +5099,7 @@ fn assert_window_moved_dedup_per_frame() {
         .run_system_once(crate::ecs::systems::window_frame_update)
         .expect("running window_frame_update");
 
-    assert_eq!(harness.mock_state.frame_reads(0) - reads_before, 1);
+    assert_eq!(harness.mock_state.poll_frame_calls(0) - polls_before, 1);
     assert_eq!(
         harness
             .world()
@@ -5169,7 +5169,7 @@ fn assert_window_resized_dedup_per_frame() {
     harness
         .mock_state
         .update_window(1, |w| w.frame = resized_frame);
-    let reads_before = harness.mock_state.frame_reads(1);
+    let polls_before = harness.mock_state.poll_frame_calls(1);
 
     let world = harness.world();
     for _ in 0..4 {
@@ -5179,7 +5179,7 @@ fn assert_window_resized_dedup_per_frame() {
         .run_system_once(crate::ecs::systems::window_frame_update)
         .expect("running window_frame_update");
 
-    assert_eq!(harness.mock_state.frame_reads(1) - reads_before, 1);
+    assert_eq!(harness.mock_state.poll_frame_calls(1) - polls_before, 1);
     let world = harness.world();
     assert_eq!(
         world.get::<Bounds>(bottom_entity).expect("bottom bounds").0,
