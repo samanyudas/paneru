@@ -300,6 +300,13 @@ pub fn add_existing_application(
     let thread_pool = AsyncComputeTaskPool::get();
 
     for (mut app, entity) in fresh_apps {
+        // Every app lists no window while the screen is locked, and nothing
+        // scans again on unlock. The lock can come after `wait_for_unlock` let
+        // the engine start, or while other apps are listed, so each app left,
+        // and with them the rest of startup, waits here too.
+        if window_manager.screen_locked_fresh() {
+            return;
+        }
         let mut offscreen_windows = vec![];
 
         match app.observe() {

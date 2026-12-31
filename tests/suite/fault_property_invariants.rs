@@ -12,6 +12,8 @@
 //! the frame the engine thinks it has, and within reach.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bevy::math::{IRect, IVec2};
@@ -25,6 +27,7 @@ use crate::ecs::conflict::{
     SINGLE_WINDOW_REVERSALS, WindowConflictGuard,
 };
 use crate::ecs::layout::LayoutStrip;
+use crate::ecs::state::{PaneruState, SaveSession, StateFile};
 use crate::ecs::{
     DockPosition, Position, RepositionMarker, Scrolling, SelectedVirtualMarker, SpawnWindowTrigger,
     Unmanaged,
@@ -124,6 +127,10 @@ enum Act {
         early_space_change: bool,
     },
     Replug,
+    /// The engine saves its session, as it does every five minutes.
+    SaveSession,
+    /// The engine dies on the spot, and Miri starts a new one.
+    Crash,
 }
 
 /// Every kind of misbehavior the sequences must contain.
@@ -175,6 +182,10 @@ const SIZE_READ: u64 = 1000;
 /// How long macOS takes to notice that a cable came out or went in.
 const CABLE_NOTICED: u64 = 100;
 
+/// How long Miri waits before it starts a crashed engine again
+/// (`EngineSupervisor.restartDelay`).
+const RESTART: u64 = 1000;
+
 /// What keeps an app from answering the engine.
 const LATE: [&str; 3] = ["app busy at start", "app stops answering", "screen locks"];
 /// The engine asks such an app for a frame once. It can miss the last frame,
@@ -212,23 +223,48 @@ struct Mac {
     /// The app that hid before the engine had read such a frame. The engine
     /// reads it once the app shows.
     unread_frame: Option<Pid>,
+    session: SessionFile,
     counts: Counts,
+}
+
+/// Where the engine saves its session, for the next one to restore.
+struct SessionFile(PathBuf);
+
+impl SessionFile {
+    fn new() -> Self {
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        Self(std::env::temp_dir().join(format!(
+            "paneru-faults-{}-{}.json",
+            std::process::id(),
+            RUNS.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+}
+
+impl Drop for SessionFile {
+    fn drop(&mut self) {
+        _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn config() -> Config {
+    (
+        MainOptions {
+            animation_speed: Some(1000.0),
+            focus_follows_mouse: Some(false),
+            ..MainOptions::default()
+        },
+        vec![],
+    )
+        .into()
 }
 
 impl Mac {
     fn start(start: Start) -> Self {
-        let config: Config = (
-            MainOptions {
-                animation_speed: Some(1000.0),
-                focus_follows_mouse: Some(false),
-                ..MainOptions::default()
-            },
-            vec![],
-        )
-            .into();
+        let session = SessionFile::new();
         let mut harness = TestHarness::new()
             .with_display(EXTERNAL, start.place.bounds(), vec![EXT_WORKSPACE_ID])
-            .with_config(config)
+            .with_config(config())
             .with_app(SECOND_APP, "com.example.second", "SecondApp", |app| {
                 app.ax.busy = start.second_app_busy;
             });
@@ -260,6 +296,9 @@ impl Mac {
             );
         }
         harness.existed_at_launch(windows.iter().copied());
+        harness
+            .world()
+            .insert_resource(StateFile(session.0.clone()));
 
         let mut mac = Self {
             harness,
@@ -280,6 +319,7 @@ impl Mac {
             screens_back: 0,
             frame_read: 0,
             unread_frame: None,
+            session,
             counts: Counts::new(),
         };
         for &id in &mac.windows {
@@ -802,6 +842,10 @@ impl Mac {
                 early_space_change,
             } => self.pull_cable(merge, early_space_change),
             Act::Replug => self.push_cable(),
+            Act::SaveSession => {
+                self.harness.world().write_message(SaveSession);
+            }
+            Act::Crash => self.crash(),
         }
     }
 
@@ -1134,6 +1178,89 @@ impl Mac {
             self.count("replug");
             self.replug();
             self.screens_back = self.now + SCREENS_DARK;
+        }
+    }
+
+    /// Kills the engine wherever it is in its work. Miri then brings back the
+    /// windows that are out of view and starts a new engine, which has only the
+    /// session that the old one last saved.
+    ///
+    /// Does nothing while a window is in full screen. An engine that starts then
+    /// takes that window for an ordinary one, and a command can move it to
+    /// another display. That is a known gap.
+    fn crash(&mut self) {
+        if self.windows.iter().any(|&id| self.full_screen(id)) {
+            return;
+        }
+        self.count("engine crashes");
+        if self.locked {
+            // Miri cannot read a window now, and the new engine waits for the
+            // unlock (`wait_for_unlock`).
+            self.count("engine crashes behind the lock screen");
+            self.unlock();
+        } else {
+            self.bring_back_windows();
+        }
+        self.now += RESTART;
+        let session = PaneruState::load_from_file(&self.session.0);
+        if session.is_some() {
+            self.count("engine crashes with a saved session");
+        }
+        self.harness.restart_engine(&APPS, config(), session);
+        self.harness
+            .world()
+            .insert_resource(StateFile(self.session.0.clone()));
+    }
+
+    /// Miri's `WindowRestorer`, which needs no engine. An app that does not
+    /// answer keeps its windows where they are.
+    fn bring_back_windows(&mut self) {
+        const TITLE_BAR: i32 = 28;
+        let area = |rect: IRect| i64::from(rect.width()) * i64::from(rect.height());
+        let screens: Vec<IRect> = self
+            .displays()
+            .into_iter()
+            .map(|(_, bounds)| {
+                IRect::from_corners(bounds.min + IVec2::new(0, TEST_MENUBAR_HEIGHT), bounds.max)
+            })
+            .collect();
+        for id in self.windows.clone() {
+            if self.busy(self.owner(id))
+                || self.full_screen(id)
+                || self.window(id, |window| {
+                    window.minimized || window.late_writes.is_some()
+                })
+            {
+                continue;
+            }
+            let frame = self.window(id, |window| window.frame);
+            let title = IRect::from_corners(frame.min, frame.max.with_y(frame.min.y + TITLE_BAR));
+            let shown = |rect: IRect| -> i64 {
+                screens
+                    .iter()
+                    .map(|screen| area(screen.intersect(rect)))
+                    .sum()
+            };
+            if shown(frame) * 2 >= area(frame) && shown(title) > 0 {
+                continue;
+            }
+            let screen = screens
+                .iter()
+                .find(|screen| screen.contains(frame.center()))
+                .or_else(|| {
+                    screens
+                        .iter()
+                        .filter(|screen| area(screen.intersect(frame)) > 0)
+                        .max_by_key(|screen| area(screen.intersect(frame)))
+                })
+                .unwrap_or(&screens[0]);
+            let size = frame.size().min(screen.size() * 9 / 10);
+            let min = screen.center() - size / 2;
+            self.count("Miri brings a window back");
+            self.window(id, |window| {
+                window.frame = IRect::from_corners(min, min + size);
+            });
+            self.follow_frame(id);
         }
     }
 
@@ -1516,13 +1643,51 @@ fn prop_ecs_misbehaving_apps_and_displays_leave_every_window_in_reach() {
     assert!(missing.is_empty(), "no sequence contained {missing:?}");
 }
 
+/// The sequence that `seed` stands for, with an engine crash after a random step
+/// and, in half of them, a session saved at some point before it.
+fn sequence_with_crash(seed: u64) -> (Start, Vec<Step>) {
+    let (start, mut steps) = sequence(0x4352_4153_4800 ^ seed);
+    let mut rng = SplitMix64::new(0x4352_4153_4801 ^ seed);
+    let crash = rng.usize(steps.len() + 1);
+    steps.insert(crash, (Act::Crash, *rng.pick(&PAUSES)));
+    if rng.bool() {
+        let saved = rng.usize(crash + 1);
+        steps.insert(saved, (Act::SaveSession, *rng.pick(&PAUSES)));
+    }
+    (start, steps)
+}
+
+#[test]
+fn prop_ecs_an_engine_crash_at_any_moment_leaves_every_window_in_reach() {
+    let mut counts = Counts::new();
+    for seed in prop_seeds(24) {
+        let (start, steps) = sequence_with_crash(seed);
+        let (failure, run_counts) = run(start, &steps);
+        if failure.is_some() {
+            let (minimal, reason) = shrink_sequence(&steps, |steps| run(start, steps).0);
+            panic!("seed {seed}: {reason}\nstart: {start:?}\nshortened steps: {minimal:#?}");
+        }
+        for (what, count) in run_counts {
+            *counts.entry(what).or_default() += count;
+        }
+    }
+    println!("faults: {counts:#?}");
+    for what in [
+        "engine crashes",
+        "engine crashes with a saved session",
+        "Miri brings a window back",
+    ] {
+        assert!(counts.contains_key(what), "no sequence contained {what:?}");
+    }
+}
+
 /// The shortest sequences that broke the layout while one fix was turned off,
 /// each with what went wrong. The numbers mean something only to this driver:
 /// after a change to it, turn the fix off again and look for a new sequence.
 const CAUGHT: &[(&str, Start, &[Step])] = {
     use Act::{
-        ChangeDock, Click, DelayMoves, EnterFullScreen, Hide, LandMoves, LeaveFullScreen, Lock,
-        Minimize, MoveItself, Open, Press, Recover, RefuseNarrow, Replug, ResizeItself, Show,
+        ChangeDock, Click, Crash, DelayMoves, EnterFullScreen, Hide, LandMoves, LeaveFullScreen,
+        Lock, Minimize, MoveItself, Open, Press, Recover, RefuseNarrow, Replug, ResizeItself, Show,
         StopAnswering, Unplug,
     };
     &[
@@ -1943,6 +2108,34 @@ const CAUGHT: &[(&str, Start, &[Step])] = {
                 (Replug, 3000),
             ],
         ),
+        (
+            "an engine that starts just before the screen locks never finds a window",
+            Start {
+                place: Place::Right,
+                second_app_busy: false,
+            },
+            &[(Crash, 0), (Lock, 3000)],
+        ),
+        (
+            "a window that a restarted engine finds late is restored to a Space that is gone",
+            Start {
+                place: Place::Left,
+                second_app_busy: false,
+            },
+            &[
+                (Press(Operation::Maximize), 0),
+                (StopAnswering(0), 40),
+                (
+                    Unplug {
+                        merge: Merge::DropsExternal,
+                        early_space_change: true,
+                    },
+                    0,
+                ),
+                (Crash, 0),
+                (LandMoves(0), 160),
+            ],
+        ),
     ]
 };
 
@@ -1953,4 +2146,35 @@ fn sequences_that_once_broke_the_layout_stay_fixed() {
         assert_eq!(failure, None, "{what}");
         assert!(!counts.contains_key(CAUGHT_UP), "{what}");
     }
+}
+
+/// The session can be minutes old when the engine crashes. A window that has
+/// changed desktop since then stays where it is, also when its app is slow and
+/// the new engine finds it only after the others are restored.
+#[test]
+fn a_late_window_is_not_restored_to_the_desktop_it_has_left() {
+    let mut mac = Mac::start(Start {
+        place: Place::Right,
+        second_app_busy: false,
+    });
+    mac.act(&Act::Click(0));
+    mac.wait(SETTLED);
+    mac.act(&Act::SaveSession);
+    mac.wait(SETTLED);
+    let id = mac.windows[0];
+    let saved_in = mac.harness.mock_state.space_of(id);
+    mac.act(&Act::Press(Operation::ToNextDisplay(MoveFocus::Follow)));
+    mac.wait(SETTLED);
+    let moved_to = mac.harness.mock_state.space_of(id);
+    assert_ne!(moved_to, saved_in, "the window changed desktop");
+
+    mac.act(&Act::StopAnswering(0));
+    mac.crash();
+    mac.wait(600);
+    mac.act(&Act::Recover(0));
+    mac.wait(SETTLED);
+    mac.calm();
+
+    assert_eq!(mac.harness.mock_state.space_of(id), moved_to);
+    assert_eq!(mac.check_end(), Ok(()));
 }

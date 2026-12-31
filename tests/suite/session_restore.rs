@@ -2225,6 +2225,72 @@ fn test_startup_restore_follows_windows_to_their_renumbered_space() {
     );
 }
 
+/// The windows of a saved Space are now in two others. Each stays where it is,
+/// whether the saved Space is empty or gone.
+#[test]
+fn test_startup_restore_keeps_windows_in_the_spaces_they_moved_to() {
+    const OTHER_WORKSPACE_ID: WorkspaceId = EXT_WORKSPACE_ID + 1;
+    const GONE_WORKSPACE_ID: WorkspaceId = 99;
+    for saved_in in [TEST_WORKSPACE_ID, GONE_WORKSPACE_ID] {
+        let ext_bounds = IRect::new(
+            TEST_DISPLAY_WIDTH,
+            0,
+            TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+            EXT_DISPLAY_HEIGHT,
+        );
+        let mut harness = TestHarness::new();
+        harness.mock_state.add_display(
+            EXT_DISPLAY_ID,
+            ext_bounds,
+            vec![EXT_WORKSPACE_ID, OTHER_WORKSPACE_ID],
+        );
+        let frame = IRect::from_corners(
+            ext_bounds.min,
+            ext_bounds.min + Size::new(TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT),
+        );
+        let moved = [(300, EXT_WORKSPACE_ID), (301, OTHER_WORKSPACE_ID)];
+        for (id, space) in moved {
+            harness
+                .mock_state
+                .spawn_window(TEST_PROCESS_ID, space, id, frame);
+        }
+        harness.world().insert_resource(PaneruState {
+            version: 2,
+            timestamp: 123_456_789,
+            active_display_id: Some(TEST_DISPLAY_ID),
+            displays: vec![saved_display(TEST_DISPLAY_ID, true)],
+            workspaces: vec![SavedWorkspace {
+                workspace_id: saved_in,
+                display_id: Some(TEST_DISPLAY_ID),
+                active_virtual_index: Some(0),
+                strips: vec![SavedStrip {
+                    view: None,
+                    virtual_index: 0,
+                    columns: moved
+                        .iter()
+                        .map(|(id, _)| SavedColumn::Single(saved_window(*id)))
+                        .collect(),
+                }],
+            }],
+        });
+        for _ in 0..5 {
+            harness.app.update();
+        }
+
+        let world = harness.world();
+        for (id, space) in moved {
+            let window = find_window_entity(id, world);
+            let holding: Vec<WorkspaceId> = world
+                .query::<&LayoutStrip>()
+                .iter(world)
+                .filter(|strip| strip.contains(window))
+                .map(LayoutStrip::id)
+                .collect();
+            assert_eq!(holding, [space], "window {id}, saved in {saved_in}");
+        }
+    }
+}
+
 /// A saved Space can follow its window to a Space that another saved Space
 /// also restores, which remaps it to that Space's display. Both saved Spaces
 /// then fill one strip, in saved order, and no window is parked in a second
