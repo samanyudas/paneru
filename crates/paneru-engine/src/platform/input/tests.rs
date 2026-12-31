@@ -2468,6 +2468,7 @@ mod overview_tests {
     fn scroll(handler: &mut InputHandler, x: i32, y: i32, phase: i64, momentum: i64) -> bool {
         let event = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, y, x, 0)
             .expect("an event");
+        CGEvent::set_location(Some(&event), CGPoint::new(30.0, 40.0));
         for (field, value) in [
             (CGEventField::ScrollWheelEventScrollPhase, phase),
             (CGEventField::ScrollWheelEventMomentumPhase, momentum),
@@ -2624,17 +2625,14 @@ mod overview_tests {
         {
             let _open = Open::new();
             assert!(scroll(&mut handler, -30, 4, CG_SCROLL_PHASE_BEGAN, 0));
-            assert!(scroll(&mut handler, 0, -10, 0, 0));
+            assert!(scroll(&mut handler, 0, -10, 0, 2));
         }
-        let deltas = sent(&receiver)
-            .into_iter()
-            .map(|input| match input {
-                Input::Pan { delta, .. } => delta,
-                other => panic!("expected a pan, got {other:?}"),
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(deltas.len(), 2);
-        assert!((deltas[0] - 30.0).abs() < 1e-9 && (deltas[1] - 10.0).abs() < 1e-9);
+        let pan = |delta, coasting| Input::Pan {
+            point: CGPoint::new(30.0, 40.0),
+            delta,
+            coasting,
+        };
+        assert_eq!(sent(&receiver), [pan(30.0, false), pan(10.0, true)]);
         // The rest of that scroll, and its momentum, are not the app's.
         assert!(scroll(&mut handler, -30, 0, 2, 0));
         assert!(scroll(&mut handler, -30, 0, 0, 2));
@@ -2649,7 +2647,7 @@ mod overview_tests {
     }
 
     #[test]
-    fn a_swipe_up_opens_it_and_one_down_closes_it() {
+    fn a_swipe_up_opens_it_and_one_down_picks_a_card() {
         let mut tap = OverviewTap::default();
         assert_eq!(tap.swiped(&vertical(-0.04, true), 4), None);
         assert_eq!(tap.swiped(&vertical(-0.04, false), 4), Some(Input::Open));
@@ -2658,7 +2656,7 @@ mod overview_tests {
         assert_eq!(tap.swiped(&vertical(-0.2, false), 4), None);
         // A new swipe starts from nothing.
         assert_eq!(tap.swiped(&vertical(0.04, true), 4), None);
-        assert_eq!(tap.swiped(&vertical(0.04, false), 4), Some(Input::Close));
+        assert_eq!(tap.swiped(&vertical(0.04, false), 4), Some(Input::Pick));
         assert_eq!(tap.swiped(&SwipeSampleOutcome::Pending, 4), None);
     }
 }

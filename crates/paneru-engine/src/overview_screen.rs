@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
 
 use bevy::math::{DVec2, IVec2};
 use block2::RcBlock;
@@ -13,24 +12,27 @@ use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly as _};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameDarkAqua, NSColor, NSPanel,
-    NSScreen, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWorkspace,
+    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindowCollectionBehavior, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGDirectDisplayID};
 use objc2_foundation::{NSArray, NSNumber, NSPoint, NSRect, NSString, NSValue, ns_string};
 use objc2_quartz_core::{
-    CAGradientLayer, CALayer, CAMediaTiming as _, CASpringAnimation, CATransaction,
-    kCAFillModeBackwards, kCAGravityResizeAspectFill,
+    CABasicAnimation, CACurrentMediaTime, CAGradientLayer, CALayer, CAMediaTiming as _,
+    CAMediaTimingFunction, CASpringAnimation, CATransaction, kCAFillModeBackwards,
+    kCAMediaTimingFunctionEaseInEaseOut,
 };
+use tracing::debug;
 
 use crate::ecs::overview::layout::DRect;
-use crate::ecs::overview::{CardScene, Motion, OverviewScreen, RowScene, Scene};
+use crate::ecs::overview::{CardHit, CardScene, Motion, OverviewScreen, RowScene, Scene};
 use crate::ecs::slice_photos::Photo;
 use crate::events::{Event, EventSender};
-use crate::platform::WinID;
+use crate::manager::move_to_space;
 use crate::platform::cocoa_ui::{OverlayLevel, cocoa_frame, make_layer_panel, scale_at};
 use crate::platform::input::set_overview_open;
+use crate::platform::{WinID, WorkspaceId};
 use crate::screen_capture::{
     CaptureOptions, CaptureTarget, WindowFilterCache, preflight_screen_capture_access, share,
 };
@@ -40,14 +42,12 @@ mod icons;
 mod keys;
 mod live;
 mod map;
-mod wallpaper;
 
 use card::CardLayers;
 use icons::Icons;
 use keys::{Keys, SpokenCard};
 use live::{Live, Wanted};
 use map::MapLayers;
-use wallpaper::Wallpaper;
 
 /// How long the spring takes to respond at Miri's own animation speed, in
 /// seconds. Critically damped, so nothing overshoots.
@@ -58,16 +58,15 @@ fn color(red: f64, green: f64, blue: f64, alpha: f64) -> CFRetained<CGColor> {
     CGColor::new_srgb(red, green, blue, alpha)
 }
 
-/// The overview on one display.
+/// The overview on one desktop of a display.
 struct Panel {
     window: Retained<NSPanel>,
+    /// Its desktop is not the one the display shows.
+    beside: bool,
     size: DVec2,
     scale: f64,
     /// Holds everything the overview draws.
     canvas: Retained<CALayer>,
-    /// The desktop picture, blurred, behind everything. Empty while there is
-    /// none, which leaves the blurred desktop itself.
-    backdrop: Retained<CALayer>,
     /// The display itself, as a sheet of glass behind the cards of what it
     /// shows now.
     screen: Retained<CALayer>,
@@ -76,27 +75,86 @@ struct Panel {
     shelf: Retained<CALayer>,
     map: Option<MapLayers>,
     cards: HashMap<WinID, CardLayers>,
+    selected: Option<WinID>,
+}
+
+#[derive(Clone, Copy)]
+struct PresentedCard {
+    window: WinID,
+    floating: bool,
+    selected: bool,
+    /// Core Animation sibling index inside its holder (`shelf` or `strip`);
+    /// higher indices paint on top of lower ones.
+    order: usize,
+    frame: CGRect,
+}
+
+fn sublayer_order(holder: &CALayer) -> HashMap<*const CALayer, usize> {
+    // SAFETY: plain read of the holder's current back-to-front sublayer list.
+    unsafe { holder.sublayers() }
+        .into_iter()
+        .flat_map(|layers| layers.into_iter().enumerate())
+        .map(|(index, layer)| (Retained::as_ptr(&layer), index))
+        .collect()
+}
+
+fn contains_cg(rect: CGRect, point: CGPoint) -> bool {
+    rect.origin.x.is_finite()
+        && rect.origin.y.is_finite()
+        && rect.size.width.is_finite()
+        && rect.size.height.is_finite()
+        && point.x >= rect.origin.x
+        && point.x < rect.origin.x + rect.size.width
+        && point.y >= rect.origin.y
+        && point.y < rect.origin.y + rect.size.height
+}
+
+/// Hit-tests presented card bounds in front-to-back order (shelf above strip,
+/// selected card above siblings, then Core Animation sibling paint order),
+/// converting top-down `point` into Core Animation coordinates.
+fn hit_presented(
+    size: DVec2,
+    strip_pos: CGPoint,
+    cards: impl IntoIterator<Item = PresentedCard>,
+    point: DVec2,
+) -> Option<WinID> {
+    let point_ca = CGPoint::new(point.x, size.y - point.y);
+    let strip_origin = if strip_pos.x.is_finite() && strip_pos.y.is_finite() {
+        CGPoint::new(strip_pos.x - size.x / 2.0, strip_pos.y - size.y / 2.0)
+    } else {
+        CGPoint::ZERO
+    };
+    let strip_point = CGPoint::new(point_ca.x - strip_origin.x, point_ca.y - strip_origin.y);
+    let mut best: Option<((bool, bool, usize), WinID)> = None;
+    for card in cards {
+        let target = if card.floating { point_ca } else { strip_point };
+        if !contains_cg(card.frame, target) {
+            continue;
+        }
+        let rank = (card.floating, card.selected, card.order);
+        if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+            best = Some((rank, card.window));
+        }
+    }
+    best.map(|(_, window)| window)
 }
 
 pub struct OverviewScreenOS {
     mtm: MainThreadMarker,
     events: EventSender,
-    panels: HashMap<CGDirectDisplayID, Panel>,
+    panels: HashMap<(CGDirectDisplayID, WorkspaceId), Panel>,
+    /// The desktops that macOS let no panel on while they are not shown.
+    refused: HashSet<(CGDirectDisplayID, WorkspaceId)>,
     keys: Option<Keys>,
     filters: WindowFilterCache,
     live: Live,
-    /// How the overview opened.
+    /// How the overview opened. A selection moves this way also while the
+    /// row follows a scroll at once.
     motion: Motion,
     /// Set once the pictures asked for so far are no longer wanted.
     unwanted: Arc<AtomicBool>,
-    /// The last desktop picture of each display, for the next opening to start
-    /// with.
-    wallpapers: HashMap<CGDirectDisplayID, Wallpaper>,
-    loaded: (Sender<LoadedWallpaper>, Receiver<LoadedWallpaper>),
     icons: Icons,
 }
-
-type LoadedWallpaper = (CGDirectDisplayID, Option<Wallpaper>);
 
 impl OverviewScreenOS {
     pub fn new(mtm: MainThreadMarker, events: EventSender) -> Self {
@@ -106,12 +164,11 @@ impl OverviewScreenOS {
             icons: Icons::new(events.clone()),
             events,
             panels: HashMap::new(),
+            refused: HashSet::new(),
             keys: None,
             filters: WindowFilterCache::default(),
             motion: Motion::Instant,
             unwanted: Arc::default(),
-            wallpapers: HashMap::new(),
-            loaded: channel(),
         }
     }
 
@@ -148,44 +205,6 @@ impl OverviewScreenOS {
         );
     }
 
-    /// Shows the desktop picture that `display` had last, and gets the one it
-    /// has now.
-    fn load_wallpaper(&self, display: CGDirectDisplayID) {
-        self.show_wallpaper(display);
-        let file = ns_screen(self.mtm, display).and_then(|screen| wallpaper::file(&screen));
-        let loaded = self.loaded.0.clone();
-        let events = self.events.clone();
-        let done = move |photo: Option<Wallpaper>| {
-            let picture = photo.or_else(|| wallpaper::load(file.as_deref()?));
-            if loaded.send((display, picture)).is_ok() {
-                _ = events.send(Event::OverviewReady);
-            }
-        };
-        if self.may_photograph() {
-            wallpaper::photograph(display, done);
-        } else {
-            std::thread::spawn(move || done(None));
-        }
-    }
-
-    fn show_wallpaper(&self, display: CGDirectDisplayID) {
-        if let Some(panel) = self.panels.get(&display) {
-            let picture = self.wallpapers.get(&display);
-            // SAFETY: a layer takes a `CGImage` as its contents.
-            unsafe {
-                panel
-                    .backdrop
-                    .setContents(picture.map(|picture| (*picture.0).as_ref()));
-            };
-        }
-    }
-
-    fn card(&self, window: WinID) -> Option<&CardLayers> {
-        self.panels
-            .values()
-            .find_map(|panel| panel.cards.get(&window))
-    }
-
     fn describe(&mut self, scene: &Scene) {
         let mut spoken = Vec::new();
         for row in &scene.rows {
@@ -216,16 +235,6 @@ fn spoken_label(title: &str, app: &str) -> String {
         (title, app) if title == app => title.to_string(),
         (title, app) => format!("{title}, {app}"),
     }
-}
-
-fn ns_screen(mtm: MainThreadMarker, display: CGDirectDisplayID) -> Option<Retained<NSScreen>> {
-    NSScreen::screens(mtm).iter().find(|screen| {
-        screen
-            .deviceDescription()
-            .objectForKey(ns_string!("NSScreenNumber"))
-            .and_then(|number| number.downcast::<NSNumber>().ok())
-            .is_some_and(|number| number.unsignedIntValue() == display)
-    })
 }
 
 /// The bottom-left based rectangle, in a layer `height` points high, of one
@@ -330,34 +339,33 @@ fn animate(layer: &CALayer, key: &NSString, from: &AnyObject, to: &AnyObject, mo
     }
 }
 
-/// Moves `layer` to `to` from where it shows now, or from `from`. One that is
-/// already on its way there keeps going, in step with its scale.
-fn move_layer(layer: &CALayer, from: Option<CGPoint>, to: CGPoint, motion: Motion) {
-    if from.is_none() && layer.position() == to {
-        return;
-    }
-    // SAFETY: a main-thread read of what Core Animation shows now.
-    let shown = unsafe { layer.presentationLayer() };
-    let from = from.unwrap_or_else(|| shown.map_or(layer.position(), |shown| shown.position()));
-    layer.setPosition(to);
-    if motion == Motion::Instant || from != to {
-        let value = |point: CGPoint| NSValue::new(NSPoint::new(point.x, point.y));
-        animate(
-            layer,
-            ns_string!("position"),
-            &value(from),
-            &value(to),
-            motion,
-        );
+/// Lets `layer` start `offset` away from its value and spring to it. Core
+/// Animation adds this to the springs that still run on the layer, so one
+/// that gets a new target keeps its speed and turns toward it.
+fn settle(layer: &CALayer, key: &NSString, offset: &AnyObject, zero: &AnyObject, motion: Motion) {
+    if let Motion::Spring(speed) = motion {
+        let animation = spring(key, offset, zero, speed);
+        animation.setAdditive(true);
+        layer.addAnimation_forKey(&animation, None);
     }
 }
 
-/// Scales `layer` to `to` from how it shows now, or from `from`.
+/// Moves `layer` to `to` from where it was going, or from `from`.
+fn move_layer(layer: &CALayer, from: Option<CGPoint>, to: CGPoint, motion: Motion) {
+    let from = from.unwrap_or_else(|| layer.position());
+    layer.setPosition(to);
+    if from != to {
+        let value = |x, y| NSValue::new(NSPoint::new(x, y));
+        let offset = value(from.x - to.x, from.y - to.y);
+        let zero = value(0.0, 0.0);
+        settle(layer, ns_string!("position"), &offset, &zero, motion);
+    }
+}
+
+/// Scales `layer` to `to` from the scale it was going to, or from `from`.
 fn scale_layer(layer: &CALayer, from: Option<(f64, f64)>, to: (f64, f64), motion: Motion) {
-    // SAFETY: a main-thread read of what Core Animation shows now.
-    let shown = unsafe { layer.presentationLayer() };
     let from = from.unwrap_or_else(|| {
-        let now = shown.map_or(layer.transform(), |shown| shown.transform());
+        let now = layer.transform();
         (now.m11, now.m22)
     });
     let axes = [
@@ -365,28 +373,75 @@ fn scale_layer(layer: &CALayer, from: Option<(f64, f64)>, to: (f64, f64), motion
         (ns_string!("transform.scale.y"), from.1, to.1),
     ];
     for (key, from, to) in axes {
-        let (from, to) = (NSNumber::new_f64(from), NSNumber::new_f64(to));
         // SAFETY: the key path takes a number.
         unsafe {
-            let () = objc2::msg_send![layer, setValue: &*to, forKeyPath: key];
+            let () = objc2::msg_send![layer, setValue: &*NSNumber::new_f64(to), forKeyPath: key];
         }
-        animate(layer, key, &from, &to, motion);
+        if (from - to).abs() > 1e-6 {
+            let (offset, zero) = (NSNumber::new_f64(from - to), NSNumber::new_f64(0.0));
+            settle(layer, key, &offset, &zero, motion);
+        }
     }
 }
 
-fn fade_layer(layer: &CALayer, from: f32, to: f32, motion: Motion) {
+/// When a fade starts and how long it takes, in seconds at Miri's own
+/// animation speed.
+struct Fade {
+    wait: f64,
+    length: f64,
+}
+
+/// A part of the overview that comes or goes.
+const PART: Fade = Fade {
+    wait: 0.0,
+    length: 0.15,
+};
+/// The whole overview comes while the cards are still about where their
+/// windows are, and goes once they are there again. In between it hides the
+/// windows, so nothing is on screen twice.
+const OPENING: Fade = Fade {
+    wait: 0.0,
+    length: 0.1,
+};
+const CLOSING: Fade = Fade {
+    wait: 0.16,
+    length: 0.14,
+};
+
+/// Fades `layer` to `to` from the opacity it was going to, or from `from`.
+fn fade_layer(layer: &CALayer, from: Option<f32>, to: f32, fade: &Fade, motion: Motion) {
+    let from = from.unwrap_or_else(|| layer.opacity());
     layer.setOpacity(to);
-    animate(
-        layer,
-        ns_string!("opacity"),
-        &NSNumber::new_f32(from),
-        &NSNumber::new_f32(to),
-        motion,
-    );
+    let Motion::Spring(speed) = motion else {
+        return;
+    };
+    if (from - to).abs() < f32::EPSILON {
+        return;
+    }
+    let pace = MIRI_SPEED / speed;
+    let animation = CABasicAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
+    // SAFETY: the key path takes numbers.
+    unsafe {
+        animation.setFromValue(Some(&NSNumber::new_f32(from - to)));
+        animation.setToValue(Some(&NSNumber::new_f32(0.0)));
+    }
+    animation.setAdditive(true);
+    animation.setDuration(fade.length * pace);
+    if fade.wait > 0.0 {
+        animation.setBeginTime(CACurrentMediaTime() + fade.wait * pace);
+    }
+    // SAFETY: plain reads of constants.
+    unsafe {
+        animation.setFillMode(kCAFillModeBackwards);
+        animation.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(
+            kCAMediaTimingFunctionEaseInEaseOut,
+        )));
+    }
+    layer.addAnimation_forKey(&animation, None);
 }
 
 impl Panel {
-    fn new(mtm: MainThreadMarker, row: &RowScene) -> Option<Self> {
+    fn new(mtm: MainThreadMarker, row: &RowScene, beside: bool) -> Option<Self> {
         let window = make_layer_panel(
             mtm,
             cocoa_frame(mtm, row.bounds),
@@ -395,6 +450,18 @@ impl Panel {
             &NSColor::clearColor(),
             true,
         );
+        // It stays on its desktop, and slides away and back with it. One that
+        // is `Transient`, the default at this level, goes to the shown one.
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle
+                | NSWindowCollectionBehavior::FullScreenNone,
+        );
+        let id = WinID::try_from(window.windowNumber()).ok()?;
+        if beside && !move_to_space(id, row.space) {
+            debug!("no overview on desktop {}, which is not shown", row.space);
+            return None;
+        }
         let content = window.contentView()?;
         content.addSubview(&blurred_desktop(mtm, content.bounds()));
         // Above the blur, as a view's own layers are below its subviews.
@@ -406,13 +473,28 @@ impl Panel {
         // The blur of a white window is too bright for white text on glass.
         canvas.setBackgroundColor(Some(&color(0.0, 0.0, 0.0, 0.2)));
         let size = row.bounds.size().as_dvec2();
+        let [strip, shelf, screen] = Self::holders(&canvas, size, row.screen.size());
+        Some(Self {
+            window,
+            beside,
+            canvas,
+            size,
+            scale: scale_at(mtm, row.bounds),
+            screen,
+            strip,
+            shelf,
+            map: None,
+            cards: HashMap::new(),
+            selected: None,
+        })
+    }
+
+    /// The layers that hold the strip's cards and the shelf's in `canvas`, and
+    /// the sheet of glass in the first, which is as large as `place`.
+    fn holders(canvas: &CALayer, size: DVec2, place: DVec2) -> [Retained<CALayer>; 3] {
         let whole = CGRect::new(CGPoint::ZERO, CGSize::new(size.x, size.y));
-        let backdrop = plain(whole);
-        // SAFETY: a plain read of a constant.
-        backdrop.setContentsGravity(unsafe { kCAGravityResizeAspectFill });
         let strip = plain(whole);
         let shelf = plain(whole);
-        let place = row.screen.size();
         let screen = plain(CGRect::new(CGPoint::ZERO, CGSize::new(place.x, place.y)));
         screen.setCornerRadius(card::RADIUS + 4.0);
         screen.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.12)));
@@ -420,26 +502,50 @@ impl Panel {
         screen.setBorderColor(Some(&color(1.0, 1.0, 1.0, 0.22)));
         screen.setZPosition(-1.0);
         strip.addSublayer(&screen);
-        for layer in [&backdrop, &strip, &shelf] {
+        for layer in [&strip, &shelf] {
             canvas.addSublayer(layer);
         }
-        Some(Self {
-            window,
-            canvas,
-            size,
-            scale: scale_at(mtm, row.bounds),
-            backdrop,
-            screen,
-            strip,
-            shelf,
-            map: None,
-            cards: HashMap::new(),
-        })
+        [strip, shelf, screen]
     }
 
     /// Where the strip layer is with its row panned by `pan`.
     fn panned(&self, pan: f64) -> CGPoint {
         CGPoint::new(self.size.x / 2.0 - pan, self.size.y / 2.0)
+    }
+
+    /// Hit-tests every card's live presentation bounds (animated pan, position,
+    /// and scale including selected-card lift) in top-down display coordinates.
+    fn hit_card(&self, point: DVec2) -> Option<WinID> {
+        // SAFETY: main-thread read of the live presentation layer Core
+        // Animation shows for `strip` and each card layer.
+        let strip_pos = unsafe { self.strip.presentationLayer() }
+            .unwrap_or_else(|| self.strip.clone())
+            .position();
+        let strip_order = sublayer_order(&self.strip);
+        let shelf_order = sublayer_order(&self.shelf);
+        let selected = self.selected;
+        let cards = self.cards.iter().map(|(&window, card)| {
+            // SAFETY: main-thread read of the card's live presentation layer.
+            let frame = unsafe { card.layer.presentationLayer() }
+                .unwrap_or_else(|| card.layer.clone())
+                .frame();
+            let order = if card.scene.floating {
+                &shelf_order
+            } else {
+                &strip_order
+            }
+            .get(&Retained::as_ptr(&card.layer))
+            .copied()
+            .unwrap_or(0);
+            PresentedCard {
+                window,
+                floating: card.scene.floating,
+                selected: selected == Some(window),
+                order,
+                frame,
+            }
+        });
+        hit_presented(self.size, strip_pos, cards, point)
     }
 
     /// The whole display in the strip's layer.
@@ -460,11 +566,12 @@ impl Panel {
     fn show(
         &mut self,
         row: &RowScene,
-        selected: Option<WinID>,
         icons: &Icons,
         motion: Motion,
         opening: bool,
+        marking: Motion,
     ) {
+        self.selected = row.selected;
         self.cards.retain(|window, card| {
             let keep = row.cards.iter().any(|shown| shown.window == *window);
             if !keep {
@@ -500,17 +607,16 @@ impl Panel {
                 centre(place),
                 card_motion,
             );
-            let to = card.select(selected == Some(scene.window));
-            if from.is_some() || (card.layer.transform().m11 - to).abs() > 1e-6 {
-                let from = from.map(|(_, x, y)| (x, y));
-                scale_layer(&card.layer, from, (to, to), card_motion);
-            }
+            let marking = if is_new { card_motion } else { marking };
+            let to = card.select(row.selected == Some(scene.window), marking);
+            let from = from.map(|(_, x, y)| (x, y));
+            scale_layer(&card.layer, from, (to, to), marking);
             self.cards.insert(scene.window, card);
         }
-        self.show_map(row, selected, icons, motion);
+        self.show_map(row, icons, marking);
     }
 
-    fn show_map(&mut self, row: &RowScene, selected: Option<WinID>, icons: &Icons, motion: Motion) {
+    fn show_map(&mut self, row: &RowScene, icons: &Icons, motion: Motion) {
         if !self.map.as_ref().is_some_and(|map| map.draws(row)) {
             if let Some(old) = self.map.take() {
                 old.layer.removeFromSuperlayer();
@@ -521,7 +627,7 @@ impl Panel {
             }
         }
         if let Some(map) = &self.map {
-            map.select(selected, self.size.y, motion);
+            map.select(row.selected, self.size.y, motion);
         }
     }
 
@@ -550,8 +656,16 @@ impl Panel {
         }
     }
 
-    /// Sends the cards to their windows as `row` has them.
+    /// Sends the cards to their windows as `row` has them, and clears away
+    /// everything else.
     fn leave(&self, row: Option<&RowScene>, motion: Motion) {
+        let map = self.map.as_ref().map(|map| &map.layer);
+        for part in [&self.screen].into_iter().chain(map) {
+            fade_layer(part, None, 0.0, &PART, motion);
+        }
+        for card in self.cards.values() {
+            card.unmark(motion);
+        }
         if let Some(row) = row {
             let size = self.screen.bounds().size;
             let (to, x, y) = over_window(self.whole(row.pan), size);
@@ -596,6 +710,22 @@ impl OverviewScreen for OverviewScreenOS {
         NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
     }
 
+    fn hit_card(
+        &self,
+        display: CGDirectDisplayID,
+        space: WorkspaceId,
+        point: DVec2,
+    ) -> Option<CardHit> {
+        let panel = self.panels.get(&(display, space))?;
+        (!panel.beside).then(|| panel.hit_card(point).map_or(CardHit::Miss, CardHit::Card))
+    }
+
+    fn take_keyboard(&mut self) {
+        if let Some(keys) = &self.keys {
+            keys.take_keyboard();
+        }
+    }
+
     fn show(&mut self, scene: &Scene, motion: Motion) {
         let opening = self.keys.is_none();
         if opening {
@@ -603,33 +733,53 @@ impl OverviewScreen for OverviewScreenOS {
             // Icons that came after the last closing are used from the start.
             self.icons.arrived();
         }
-        let cards = scene.rows.iter().flat_map(|row| &row.cards);
+        let shown = scene.rows.iter().map(|row| (row, false));
+        let beside = scene.beside.iter().map(|row| (row, true));
+        let rows = shown.chain(beside).collect::<Vec<_>>();
+        let cards = rows.iter().flat_map(|(row, _)| &row.cards);
         let apps = cards.map(|card| card.pid).collect::<HashSet<_>>();
         self.icons.show(&apps);
-        self.panels.retain(|display, panel| {
-            let keep = scene.rows.iter().any(|row| row.display == *display);
+        self.panels.retain(|place, panel| {
+            let keep = rows
+                .iter()
+                .any(|(row, _)| (row.display, row.space) == *place);
             if !keep {
                 panel.window.orderOut(None);
             }
             keep
         });
-        for row in &scene.rows {
-            let is_new = !self.panels.contains_key(&row.display);
+        for (row, beside) in rows {
+            let place = (row.display, row.space);
+            let is_new = !self.panels.contains_key(&place);
             if is_new {
-                let Some(panel) = Panel::new(self.mtm, row) else {
+                if beside && self.refused.contains(&place) {
+                    continue;
+                }
+                let Some(panel) = Panel::new(self.mtm, row, beside) else {
+                    self.refused.insert(place);
                     continue;
                 };
-                self.panels.insert(row.display, panel);
-                self.load_wallpaper(row.display);
+                self.panels.insert(place, panel);
             }
-            let Some(panel) = self.panels.get_mut(&row.display) else {
+            let Some(panel) = self.panels.get_mut(&place) else {
                 continue;
             };
+            if panel.beside != beside {
+                panel.beside = beside;
+                // A window on all desktops has a card on each, and its live
+                // picture goes to the one that is shown.
+                self.live.stop_all();
+            }
+            let opening = opening && !beside;
+            // One that comes while the overview is open appears in place.
+            let at_once = beside || (is_new && !opening);
+            let motion = if at_once { Motion::Instant } else { motion };
             transact(
                 || {
-                    panel.show(row, scene.selected, &self.icons, motion, opening);
+                    let marking = self.motion;
+                    panel.show(row, &self.icons, motion, opening, marking);
                     if opening && let Some(root) = panel.root() {
-                        fade_layer(&root, 0.0, 1.0, motion);
+                        fade_layer(&root, Some(0.0), 1.0, &OPENING, motion);
                     }
                 },
                 None,
@@ -658,24 +808,30 @@ impl OverviewScreen for OverviewScreenOS {
         self.keys = None;
         self.live.stop_all();
         self.cancel_photos();
-        for (display, panel) in self.panels.drain() {
-            if motion == Motion::Instant {
+        self.refused.clear();
+        for (place, panel) in self.panels.drain() {
+            if motion == Motion::Instant || panel.beside {
                 panel.window.orderOut(None);
                 continue;
             }
             panel.window.setIgnoresMouseEvents(true);
-            let row = scene.rows.iter().find(|row| row.display == display);
+            let mut rows = scene.rows.iter();
+            let row = rows.find(|row| (row.display, row.space) == place);
             let window = panel.window.clone();
             transact(
                 || {
                     panel.leave(row, motion);
                     if let Some(root) = panel.root() {
-                        fade_layer(&root, 1.0, 0.0, motion);
+                        fade_layer(&root, Some(1.0), 0.0, &CLOSING, motion);
                     }
                 },
                 Some(Box::new(move || window.orderOut(None))),
             );
         }
+    }
+
+    fn has_panel(&self, display: CGDirectDisplayID, space: WorkspaceId) -> bool {
+        self.panels.contains_key(&(display, space))
     }
 
     fn photograph(
@@ -688,7 +844,9 @@ impl OverviewScreen for OverviewScreenOS {
         let events = self.events.clone();
         let unwanted = self.unwanted.clone();
         let late = unwanted.clone();
-        let scale = self.panels.get(&display).map_or(1.0, |panel| panel.scale);
+        let mut panels = self.panels.iter();
+        let panel = panels.find(|((id, _), _)| *id == display);
+        let scale = panel.map_or(1.0, |(_, panel)| panel.scale);
         self.filters.capture_window(
             CaptureTarget {
                 window,
@@ -716,11 +874,11 @@ impl OverviewScreen for OverviewScreenOS {
     }
 
     fn set_photo(&mut self, window: WinID, photo: &Photo) {
-        // A late still must not cover a picture that is live.
-        if self.live.is_live(window) {
-            return;
-        }
-        if let Some(card) = self.card(window) {
+        // A late still must not cover a picture that is live, which only one
+        // on the shown desktop is.
+        let live = self.live.is_live(window);
+        let panels = self.panels.values().filter(|panel| panel.beside || !live);
+        for card in panels.filter_map(|panel| panel.cards.get(&window)) {
             transact(|| card.set_picture(Some(photo.image.contents())), None);
         }
     }
@@ -734,6 +892,7 @@ impl OverviewScreen for OverviewScreenOS {
                 let (panel, card) = self
                     .panels
                     .values()
+                    .filter(|panel| !panel.beside)
                     .find_map(|panel| Some((panel, panel.cards.get(window)?)))?;
                 let real = card.scene.real.size().as_dvec2().max(DVec2::ONE);
                 let shown = card.scene.frame.size();
@@ -768,43 +927,12 @@ impl OverviewScreen for OverviewScreenOS {
     fn ready(&mut self) {
         self.live.poll();
         self.show_icons();
-        while let Ok((display, picture)) = self.loaded.1.try_recv() {
-            let old = match picture {
-                Some(picture) => self.wallpapers.insert(display, picture),
-                None => self.wallpapers.remove(&display),
-            };
-            transact(
-                || {
-                    self.show_wallpaper(display);
-                    if old.is_none()
-                        && self.wallpapers.contains_key(&display)
-                        && let Some(panel) = self.panels.get(&display)
-                    {
-                        fade_layer(&panel.backdrop, 0.0, 1.0, self.motion);
-                    }
-                },
-                None,
-            );
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_layer_on_its_way_is_not_stopped_by_the_same_target() {
-        let layer = CALayer::new();
-        let (from, to) = (CGPoint::new(900.0, 0.0), CGPoint::new(100.0, 0.0));
-        let moves = || layer.animationKeys().is_some_and(|keys| !keys.is_empty());
-        move_layer(&layer, Some(from), to, Motion::Spring(MIRI_SPEED));
-        assert!(moves());
-        move_layer(&layer, None, to, Motion::Instant);
-        assert!(moves());
-        move_layer(&layer, None, from, Motion::Instant);
-        assert!(!moves());
-    }
 
     #[test]
     fn voiceover_reads_the_title_then_the_app_once_each() {
@@ -823,5 +951,71 @@ mod tests {
         assert!((at.x - 500.0).abs() < f64::EPSILON);
         assert!((at.y - 550.0).abs() < f64::EPSILON);
         assert!((x - 2.0).abs() < f64::EPSILON && (y - 3.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn hit_presented_respects_strip_pan_lifted_scale_and_z_order() {
+        let size = DVec2::new(1000.0, 800.0);
+        // Strip panned left by 200 pt -> strip_pos.x = 500 - 200 = 300.
+        let strip_pos = CGPoint::new(300.0, 400.0);
+        // Unscaled strip card at x=[400..600], y_top=[300..500] -> CA y=[300..500].
+        // Selected card lifted by 10% -> CA rect x=[390..610], y=[290..510],
+        // visibly at top-down x=[190..410], y=[290..510].
+        let selected_card = PresentedCard {
+            window: 1,
+            floating: false,
+            selected: true,
+            order: 0,
+            frame: CGRect::new(CGPoint::new(390.0, 290.0), CGSize::new(220.0, 220.0)),
+        };
+        // Unselected neighbour overlapping the lifted rim at CA x=[602..802].
+        let neighbour = PresentedCard {
+            window: 2,
+            floating: false,
+            selected: false,
+            order: 1,
+            frame: CGRect::new(CGPoint::new(602.0, 300.0), CGSize::new(200.0, 200.0)),
+        };
+        // Two overlapping unselected floating shelf cards (higher sibling order
+        // paints on top even when passed later in iteration order).
+        let shelf_back = PresentedCard {
+            window: 9,
+            floating: true,
+            selected: false,
+            order: 0,
+            frame: CGRect::new(CGPoint::new(700.0, 650.0), CGSize::new(120.0, 100.0)),
+        };
+        let shelf_front = PresentedCard {
+            window: 10,
+            floating: true,
+            selected: false,
+            order: 1,
+            frame: CGRect::new(CGPoint::new(720.0, 650.0), CGSize::new(120.0, 100.0)),
+        };
+        let cards = [neighbour, selected_card, shelf_back, shelf_front];
+        // Outer enlarged top-left rim of selected card (outside unscaled [200..400, 300..500]).
+        assert_eq!(
+            hit_presented(size, strip_pos, cards, DVec2::new(195.0, 295.0)),
+            Some(1)
+        );
+        // Overlap between selected card's lifted right edge and neighbour: selected wins.
+        assert_eq!(
+            hit_presented(size, strip_pos, cards, DVec2::new(405.0, 400.0)),
+            Some(1)
+        );
+        // Floating shelf hit ignores strip pan, and front sibling beats back sibling.
+        assert_eq!(
+            hit_presented(size, strip_pos, cards, DVec2::new(750.0, 100.0)),
+            Some(10)
+        );
+        assert_eq!(
+            hit_presented(size, strip_pos, cards, DVec2::new(710.0, 100.0)),
+            Some(9)
+        );
+        // Outside all presented bounds misses.
+        assert_eq!(
+            hit_presented(size, strip_pos, cards, DVec2::new(50.0, 400.0)),
+            None
+        );
     }
 }

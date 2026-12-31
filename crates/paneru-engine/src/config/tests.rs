@@ -1787,18 +1787,18 @@ fn test_animation_speed_nonpositive_and_nonfinite_snap_instantly() {
 }
 
 #[test]
-fn the_overview_takes_no_pictures_and_no_swipe_by_default() {
+fn the_overview_shows_pictures_and_has_no_swipe_by_default() {
     let empty = Config::try_from("").expect("empty config parses");
-    assert!(!empty.overview_previews());
+    assert!(empty.overview_previews());
     assert_eq!(empty.overview_live_previews(), 4);
     assert_eq!(empty.overview_swipe_fingers(), None);
 
     let set = Config::try_from(
-        "[overview]\npreviews = true\nlive_previews = 2\n\
+        "[overview]\npreviews = false\nlive_previews = 2\n\
          [swipe.gesture]\nfingers_count = 3\noverview_fingers = 4\n",
     )
     .expect("parses");
-    assert!(set.overview_previews());
+    assert!(!set.overview_previews());
     assert_eq!(set.overview_live_previews(), 2);
     assert_eq!(set.overview_swipe_fingers(), Some(4));
 }

@@ -354,7 +354,7 @@ impl Config {
             .or(config.options.swipe_gesture_fingers)
     }
 
-    /// How many fingers swipe the window overview open and closed. `None`
+    /// How many fingers swipe up to the window overview and down out of it. `None`
     /// when the strip swipe uses the same number.
     pub fn overview_swipe_fingers(&self) -> Option<usize> {
         self.inner()
@@ -367,7 +367,7 @@ impl Config {
 
     /// Whether the cards of the window overview show pictures of the windows.
     pub fn overview_previews(&self) -> bool {
-        self.inner().overview.previews.unwrap_or(false)
+        self.inner().overview.previews.unwrap_or(true)
     }
 
     /// How many pictures in the window overview are live.

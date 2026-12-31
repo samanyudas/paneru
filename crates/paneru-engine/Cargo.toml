@@ -112,6 +112,7 @@ objc2-io-surface = { version = "0.3", default-features = false, features = [
   "objc2-core-foundation",
 ] }
 objc2-quartz-core = { version = "0.3", features = [
+  "CABase",
   "CAAnimation",
   "CAGradientLayer",
   "CALayer",

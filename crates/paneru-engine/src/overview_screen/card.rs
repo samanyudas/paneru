@@ -11,7 +11,7 @@ use objc2_quartz_core::{
 };
 
 use super::icons::{Icon, icon_layer, set_icon};
-use super::{Motion, animate, color, colors, gradient, plain};
+use super::{Motion, PART, animate, color, colors, fade_layer, gradient, plain};
 use crate::ecs::overview::CardScene;
 use crate::ecs::overview::layout::crop;
 
@@ -61,7 +61,7 @@ impl CardLayers {
         ring.setCornerRadius(RADIUS + RING_WIDTH);
         ring.setBorderWidth(RING_WIDTH);
         ring.setBorderColor(Some(&color(1.0, 1.0, 1.0, 1.0)));
-        ring.setHidden(true);
+        ring.setOpacity(0.0);
 
         let face = plain(whole);
         face.setCornerRadius(RADIUS);
@@ -115,6 +115,8 @@ impl CardLayers {
         let new = Self::new(scene, icon, scale);
         new.layer.setPosition(self.layer.position());
         new.layer.setTransform(self.layer.transform());
+        new.ring.setOpacity(self.ring.opacity());
+        new.veil.setOpacity(self.veil.opacity());
         for (kept, made) in [
             (&self.blank, &new.blank),
             (&self.picture, &new.picture),
@@ -152,12 +154,19 @@ impl CardLayers {
     }
 
     /// Marks the card as selected or not, and returns the scale it then has.
-    pub(super) fn select(&self, selected: bool) -> f64 {
-        self.ring.setHidden(!selected);
-        self.veil.setHidden(selected);
+    pub(super) fn select(&self, selected: bool, motion: Motion) -> f64 {
+        let (ring, veil) = if selected { (1.0, 0.0) } else { (0.0, 1.0) };
+        fade_layer(&self.ring, None, ring, &PART, motion);
+        fade_layer(&self.veil, None, veil, &PART, motion);
         self.layer.setZPosition(if selected { 1.0 } else { 0.0 });
         let longer = self.scene.frame.size().max_element().max(1.0);
         if selected { 1.0 + LIFT / longer } else { 1.0 }
+    }
+
+    /// Takes the ring and the shade off a card that goes to its window.
+    pub(super) fn unmark(&self, motion: Motion) {
+        fade_layer(&self.ring, None, 0.0, &PART, motion);
+        fade_layer(&self.veil, None, 0.0, &PART, motion);
     }
 
     /// Shows the app's icon and its tint, which came after the card.

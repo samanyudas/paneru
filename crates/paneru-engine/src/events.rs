@@ -361,8 +361,8 @@ pub enum Event {
         >,
     },
 
-    /// The desktop picture of a display is ready for the window overview, or
-    /// its live pictures can start.
+    /// An app icon is ready for the window overview, or its live pictures can
+    /// start.
     OverviewReady,
 
     /// Emitted when holding Control+Option alone past the hold delay shows,

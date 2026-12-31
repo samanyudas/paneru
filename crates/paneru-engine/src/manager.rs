@@ -45,13 +45,14 @@ pub use display::{Display, DockFrame};
 pub(crate) use process::ProcessKvoContext;
 pub use process::{Process, ProcessApi};
 use skylight::{
-    SLSCopyActiveMenuBarDisplayIdentifier, SLSCopyManagedDisplaySpaces,
+    SLSCopyActiveMenuBarDisplayIdentifier, SLSCopyManagedDisplaySpaces, SLSCopySpacesForWindows,
     SLSCopyWindowsWithOptionsAndTags, SLSFindWindowAndOwner, SLSGetConnectionIDForPSN,
     SLSGetCurrentCursorLocation, SLSGetSpaceManagementMode, SLSMainConnectionID,
-    SLSManagedDisplayGetCurrentSpace, SLSNewConnection, SLSSpaceGetType, SLSWindowIsOrderedIn,
-    SLSWindowIteratorAdvance, SLSWindowIteratorGetAttributes, SLSWindowIteratorGetBounds,
-    SLSWindowIteratorGetParentID, SLSWindowIteratorGetTags, SLSWindowIteratorGetWindowID,
-    SLSWindowQueryResultCopyWindows, SLSWindowQueryWindows,
+    SLSManagedDisplayGetCurrentSpace, SLSMoveWindowsToManagedSpace, SLSNewConnection,
+    SLSSpaceGetType, SLSWindowIsOrderedIn, SLSWindowIteratorAdvance,
+    SLSWindowIteratorGetAttributes, SLSWindowIteratorGetBounds, SLSWindowIteratorGetParentID,
+    SLSWindowIteratorGetTags, SLSWindowIteratorGetWindowID, SLSWindowQueryResultCopyWindows,
+    SLSWindowQueryWindows,
 };
 pub use window_writer::Answer;
 pub(crate) use windows::forget_enhanced_ui_state;
@@ -1161,6 +1162,27 @@ pub fn window_iterator_for_id(window_id: WinID) -> Option<CFRetained<CFType>> {
     let cid = unsafe { SLSMainConnectionID() };
     let windows = create_array(&[window_id]).ok()?;
     window_iterator_for_array(cid, &windows, 1).ok()
+}
+
+/// Moves `window`, one of the engine's own, to the desktop `space`, and
+/// returns whether it is there and on no other.
+pub(crate) fn move_to_space(window: WinID, space: WorkspaceId) -> bool {
+    let Ok(windows) = create_array(&[window]) else {
+        return false;
+    };
+    // SAFETY: `SLSMainConnectionID` takes no arguments, `windows` is an array
+    // of window IDs that lives through both calls, and the second returns a
+    // `+1` retained array of space IDs or null.
+    let spaces = unsafe {
+        let cid = SLSMainConnectionID();
+        SLSMoveWindowsToManagedSpace(cid, &raw const *windows, space);
+        NonNull::new(SLSCopySpacesForWindows(cid, 0x7, &raw const *windows))
+            .map(|spaces| CFRetained::from_raw(spaces.cast::<CFArray<CFType>>()))
+    };
+    spaces.is_some_and(|spaces| {
+        let mut spaces = spaces.iter().map(|on| cf_space_id(&on));
+        spaces.next() == Some(Some(space)) && spaces.next().is_none()
+    })
 }
 
 /// Determines if a window is valid based on its parent ID, attributes, and tags.

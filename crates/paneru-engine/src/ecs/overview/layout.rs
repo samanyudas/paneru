@@ -8,11 +8,12 @@ use bevy::math::{DVec2, IRect, IVec2};
 use objc2_core_graphics::CGDirectDisplayID;
 
 use crate::commands::{Direction, display_in_direction};
-use crate::platform::WinID;
+use crate::ecs::overview::CardHit;
+use crate::platform::{WinID, WorkspaceId};
 
 /// The strip is drawn at this share of its size.
 pub const SCALE: f64 = 0.43;
-/// The least space left of the first card and right of the last one.
+/// The least space beside the shelf and the map.
 const MARGIN: f64 = 40.0;
 /// How far a card's edges are inside its window's, so cards keep apart when
 /// the windows have no gap.
@@ -71,6 +72,8 @@ impl DRect {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Content {
     pub display: CGDirectDisplayID,
+    /// The desktop it shows.
+    pub space: WorkspaceId,
     pub bounds: IRect,
     /// The part of `bounds` that windows tile in.
     pub area: IRect,
@@ -82,12 +85,26 @@ pub struct Content {
 }
 
 impl Content {
+    /// The desktop, with the display it is on.
+    pub fn desktop(&self) -> (CGDirectDisplayID, WorkspaceId) {
+        (self.display, self.space)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.columns.is_empty() && self.floating.is_empty()
+    }
+
+    fn places(&self) -> impl Iterator<Item = &(WinID, IRect)> {
+        self.columns.iter().flatten().chain(&self.floating)
+    }
+
+    pub fn windows(&self) -> impl Iterator<Item = WinID> {
+        self.places().map(|(window, _)| *window)
+    }
+
     /// The place of `window`, in global points.
     pub fn place(&self, window: WinID) -> Option<IRect> {
-        self.columns
-            .iter()
-            .flatten()
-            .chain(&self.floating)
+        self.places()
             .find_map(|(id, place)| (*id == window).then_some(*place))
     }
 }
@@ -174,6 +191,8 @@ impl Map {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub display: CGDirectDisplayID,
+    /// The desktop its windows are on.
+    pub space: WorkspaceId,
     pub bounds: IRect,
     pub columns: Vec<Vec<Card>>,
     /// The floating windows, on a shelf in the top right corner.
@@ -212,6 +231,7 @@ impl Row {
         let columns = columns.collect::<Vec<_>>();
         Self {
             display: content.display,
+            space: content.space,
             bounds: content.bounds,
             map: Map::new(&columns, screen, size),
             columns,
@@ -225,37 +245,44 @@ impl Row {
         self.columns.is_empty() && self.shelf.is_empty()
     }
 
-    /// How far the row pans left and right: to show its ends with the margin
-    /// beside them, and always to what the display shows now.
+    /// How far the row pans left and right: to where its first and its last
+    /// column are in the middle.
     fn pan_ends(&self) -> (f64, f64) {
-        let cards = || self.columns.iter().flatten().map(|card| card.frame);
-        let first = cards().map(|card| card.min.x - MARGIN);
-        let width = f64::from(self.bounds.width());
-        let last = cards().map(|card| card.max.x + MARGIN - width);
-        (first.fold(0.0, f64::min), last.fold(0.0, f64::max))
+        let pan = |column: Option<&Vec<Card>>| column.map_or(0.0, |cards| self.centring(&cards[0]));
+        (pan(self.columns.first()), pan(self.columns.last()))
+    }
+
+    /// The pan that puts `card` in the middle of the display.
+    fn centring(&self, card: &Card) -> f64 {
+        card.frame.center().x - self.screen.center().x
     }
 
     /// Pans the row by `delta` points, no farther than its ends.
-    pub fn pan_by(&mut self, delta: f64) {
+    fn pan_by(&mut self, delta: f64) {
         let (first, last) = self.pan_ends();
-        self.pan = (self.pan + delta).clamp(first, last);
+        self.pan = (self.pan + delta).min(last).max(first);
     }
 
-    /// Pans the row just far enough to show the card of `window` whole, with
-    /// the margin beside it.
-    fn reveal(&mut self, window: WinID) {
-        let Some(card) = self
+    /// The card nearest to the middle of the display. In a stack it is the
+    /// one of `selected`, or else the top one.
+    fn in_the_middle(&self, selected: Option<WinID>) -> Option<&Card> {
+        let away = |cards: &[Card]| (self.centring(&cards[0]) - self.pan).abs();
+        let cards = self
             .columns
             .iter()
-            .flatten()
-            .find(|card| card.window == window)
-        else {
-            return;
-        };
-        let width = f64::from(self.bounds.width());
-        let last = card.frame.min.x - MARGIN;
-        let first = card.frame.max.x + MARGIN - width;
-        self.pan = self.pan.max(first).min(last);
+            .min_by(|a, b| away(a).total_cmp(&away(b)))?;
+        let chosen = cards.iter().find(|card| Some(card.window) == selected);
+        chosen.or(cards.first())
+    }
+
+    /// Puts the card of `selected` in the middle, or the one that is nearest
+    /// to it when that window is not in this strip.
+    pub fn centre(&mut self, selected: WinID) {
+        let mut cards = self.columns.iter().flatten();
+        let card = cards.find(|card| card.window == selected);
+        if let Some(card) = card.or_else(|| self.in_the_middle(None)) {
+            self.pan = self.centring(card);
+        }
     }
 
     /// Every card with the slot it is in: the strip's, then the shelf's.
@@ -283,17 +310,30 @@ impl Row {
         DRect::new(card.frame.min - DVec2::new(pan, 0.0), card.frame.size())
     }
 
-    /// The window whose card or map icon is at `point`, the shelf's cards
-    /// before one of the strip below them.
-    fn hit(&self, point: DVec2) -> Option<WinID> {
-        let card = || {
-            self.slots()
-                .filter(|(slot, card)| self.shown(*slot, card).contains(point))
-                .last()
-                .map(|(_, card)| card.window)
-        };
-        let map = self.map.as_ref();
-        map.and_then(|map| map.hit(point)).or_else(card)
+    /// The window whose card is at `point`, the shelf's cards before one of
+    /// the strip below them.
+    fn hit_card(&self, point: DVec2) -> Option<WinID> {
+        self.slots()
+            .filter(|(slot, card)| self.shown(*slot, card).contains(point))
+            .last()
+            .map(|(_, card)| card.window)
+    }
+
+    /// The window whose card or map icon is at `point`, using `hit_card` for
+    /// presented card bounds when the screen provides them.
+    fn hit_with(
+        &self,
+        point: DVec2,
+        hit_card: impl FnOnce(CGDirectDisplayID, WorkspaceId, DVec2) -> Option<CardHit>,
+    ) -> Option<WinID> {
+        if let Some(window) = self.map.as_ref().and_then(|map| map.hit(point)) {
+            return Some(window);
+        }
+        match hit_card(self.display, self.space, point) {
+            Some(CardHit::Card(window)) => Some(window),
+            Some(CardHit::Miss) => None,
+            None => self.hit_card(point),
+        }
     }
 
     /// The card of a group whose shown centre is nearest to `from` along
@@ -469,9 +509,36 @@ impl Rows {
         })
     }
 
-    pub fn reveal(&mut self, window: WinID) {
+    /// The display that shows `window`.
+    pub fn display_of(&self, window: WinID) -> Option<CGDirectDisplayID> {
+        self.find(window).map(|(row, ..)| row.display)
+    }
+
+    /// The display and desktop that show `window`.
+    pub fn desktop_of(&self, window: WinID) -> Option<(CGDirectDisplayID, WorkspaceId)> {
+        self.find(window).map(|(row, ..)| (row.display, row.space))
+    }
+
+    /// The display and desktop whose row covers `point`, in global points.
+    pub fn desktop_at(&self, point: DVec2) -> Option<(CGDirectDisplayID, WorkspaceId)> {
+        let row = &self.0[self.at(point)?];
+        Some((row.display, row.space))
+    }
+
+    /// Has every row show a card in the middle: `selected` in its own.
+    pub fn centre(&mut self, selected: WinID) {
         for row in &mut self.0 {
-            row.reveal(window);
+            row.centre(selected);
+        }
+    }
+
+    /// Starts every row where the row of the same desktop is in `before`.
+    pub fn keep_pans(&mut self, before: &Self) {
+        for row in &mut self.0 {
+            let same = |old: &&Row| (old.display, old.space) == (row.display, row.space);
+            if let Some(old) = before.0.iter().find(same) {
+                row.pan_by(old.pan);
+            }
         }
     }
 
@@ -482,17 +549,30 @@ impl Rows {
         })
     }
 
-    /// The window whose card or map icon is at `point`, in global points.
-    pub fn hit(&self, point: DVec2) -> Option<WinID> {
+    /// The window whose card or map icon is at `point`, in global points,
+    /// using `hit_card` for presented card bounds when the screen provides them.
+    pub fn hit_with(
+        &self,
+        point: DVec2,
+        hit_card: impl FnOnce(CGDirectDisplayID, WorkspaceId, DVec2) -> Option<CardHit>,
+    ) -> Option<WinID> {
         let row = &self.0[self.at(point)?];
-        row.hit(point - row.bounds.min.as_dvec2())
+        row.hit_with(point - row.bounds.min.as_dvec2(), hit_card)
     }
 
-    /// Pans the row on the display at `point` by `delta`.
-    pub fn pan(&mut self, point: DVec2, delta: f64) {
-        if let Some(row) = self.at(point) {
-            self.0[row].pan_by(delta);
-        }
+    /// The window whose card or map icon is at `point`, in global points.
+    #[cfg(test)]
+    pub fn hit(&self, point: DVec2) -> Option<WinID> {
+        self.hit_with(point, |_, _, _| None)
+    }
+
+    /// Pans the row on the display at `point` by `delta`, and returns the
+    /// window whose card that brings nearest to the middle.
+    pub fn pan(&mut self, point: DVec2, delta: f64, selected: Option<WinID>) -> Option<WinID> {
+        let row = self.at(point)?;
+        let row = &mut self.0[row];
+        row.pan_by(delta);
+        row.in_the_middle(selected).map(|card| card.window)
     }
 
     /// The card one step in `direction` from the card of `window`: in its own
@@ -539,6 +619,7 @@ mod tests {
     fn content(columns: Vec<Vec<(WinID, IRect)>>, floating: Vec<(WinID, IRect)>) -> Content {
         Content {
             display: 1,
+            space: 1,
             bounds: DISPLAY,
             area: IRect::new(0, 30, 1440, 830),
             columns,
@@ -600,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn a_row_pans_to_both_ends_of_the_strip() {
+    fn a_row_pans_until_its_first_or_last_card_is_in_the_middle() {
         let mut windows = singles(1..21, 720);
         for (_, place) in windows.iter_mut().flatten() {
             place.min.x -= 3600;
@@ -609,18 +690,43 @@ mod tests {
         let mut row = Row::new(&content(windows, vec![]));
         let all = cards(&row);
         row.pan_by(1e9);
-        assert!(near(all[19].frame.max.x - row.pan, 1440.0 - MARGIN));
+        assert!(near(all[19].frame.center().x - row.pan, 720.0));
         row.pan_by(-1e9);
-        assert!(near(all[0].frame.min.x - row.pan, MARGIN));
+        assert!(near(all[0].frame.center().x - row.pan, 720.0));
+    }
+
+    /// Also in a strip that fits the display, so the card that a swipe down
+    /// picks is always at the same place.
+    #[test]
+    fn the_selected_card_is_in_the_middle() {
+        let mut rows = Rows::new(&[content(singles(1..4, 480), floats(50..51))]);
+        for (column, window) in (1..4).enumerate() {
+            rows.centre(window);
+            let row = &rows.0[0];
+            let card = row.columns[column][0].frame;
+            assert!(near(card.center().x - row.pan, 720.0));
+        }
+        // One on the shelf leaves the row where it is.
+        let before = rows.0[0].pan;
+        rows.centre(50);
+        assert!(near(rows.0[0].pan, before));
     }
 
     #[test]
-    fn a_strip_that_fits_does_not_pan() {
-        let mut row = Row::new(&content(singles(1..3, 720), vec![]));
-        for delta in [500.0, -500.0] {
-            row.pan_by(delta);
-            assert!(row.pan.abs() < f64::EPSILON);
-        }
+    fn a_pan_names_the_card_it_brings_to_the_middle() {
+        let mut columns = singles(1..4, 480);
+        columns[1] = vec![
+            (2, IRect::new(480, 30, 960, 430)),
+            (20, IRect::new(480, 430, 960, 830)),
+        ];
+        let mut rows = Rows::new(&[content(columns, vec![])]);
+        let (point, step) = (DVec2::new(10.0, 10.0), 480.0 * SCALE);
+        rows.centre(1);
+        assert_eq!(rows.pan(point, 0.4 * step, Some(1)), Some(1));
+        assert_eq!(rows.pan(point, 0.2 * step, Some(1)), Some(2));
+        assert_eq!(rows.pan(point, 0.1 * step, Some(20)), Some(20));
+        assert_eq!(rows.pan(point, 1e9, Some(20)), Some(3));
+        assert_eq!(rows.pan(DVec2::new(-9.0, 0.0), 1.0, Some(3)), None);
     }
 
     #[test]
@@ -670,7 +776,7 @@ mod tests {
         assert!(near(map.frame.center().x, 720.0));
         assert!(map.frame.min.y > rows.0[0].screen.max.y);
 
-        rows.pan(DVec2::new(10.0, 10.0), 900.0);
+        _ = rows.pan(DVec2::new(10.0, 10.0), 900.0, None);
         for icon in &map.icons {
             assert_eq!(rows.hit(icon.frame.center()), Some(icon.window));
         }
@@ -684,20 +790,6 @@ mod tests {
         let mut pairs = map.icons.windows(2);
         assert!(pairs.all(|pair| pair[0].frame.max.x < pair[1].frame.min.x));
         assert_eq!(Row::new(&content(singles(1..2, 720), vec![])).map, None);
-    }
-
-    #[test]
-    fn revealing_a_card_pans_no_farther_than_it_must() {
-        let mut rows = Rows::new(&[content(singles(1..21, 720), vec![])]);
-        rows.reveal(2);
-        assert!(rows.0[0].pan.abs() < f64::EPSILON);
-        rows.reveal(10);
-        let row = &rows.0[0];
-        let card = row.columns[9][0].frame;
-        assert!(near(card.max.x - row.pan, 1440.0 - MARGIN));
-        let before = row.pan;
-        rows.reveal(9);
-        assert!(near(rows.0[0].pan, before));
     }
 
     #[test]
@@ -737,9 +829,10 @@ mod tests {
     #[test]
     fn a_click_finds_the_card_where_the_pan_shows_it() {
         let mut rows = Rows::new(&[on_the_right(content(singles(1..21, 720), vec![]))]);
-        let point = DVec2::new(1440.0 + rows.0[0].screen.min.x + 10.0, 450.0);
+        let point = DVec2::new(1440.0 + 720.0, 450.0);
+        rows.centre(1);
         assert_eq!(rows.hit(point), Some(1));
-        rows.pan(DVec2::new(2000.0, 450.0), 720.0 * SCALE);
+        _ = rows.pan(DVec2::new(2000.0, 450.0), 720.0 * SCALE, None);
         assert_eq!(rows.hit(point), Some(2));
         assert_eq!(rows.hit(DVec2::new(2000.0, 5.0)), None);
         assert_eq!(rows.hit(DVec2::new(100.0, 450.0)), None);

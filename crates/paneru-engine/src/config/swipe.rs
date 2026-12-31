@@ -74,7 +74,7 @@ pub struct GestureOptions {
     pub window_landing: Option<bool>,
 
     /// How many fingers, from 3, swiped up open the window overview and
-    /// swiped down close it. Ignored when `fingers_count` is the same number.
+    /// swiped down focus the window in the middle. Ignored when `fingers_count` is the same number.
     /// Default: none, so no swipe opens it.
     pub overview_fingers: Option<usize>,
 

@@ -5,7 +5,7 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGColor, CGImage};
 
 use super::super::color;
-use super::super::wallpaper::sample_resized;
+use super::super::icons::sample_resized;
 
 pub(in super::super) type Rgb = [f64; 3];
 
@@ -107,8 +107,11 @@ fn luminance(rgb: Rgb) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::wallpaper::BRIGHTEST as BEHIND;
     use super::*;
+
+    /// How bright a white window shows through the blur behind the cards, of
+    /// 255.
+    const BEHIND: u8 = 132;
 
     fn icon(parts: &[([u8; 4], usize)]) -> Vec<u8> {
         let pixels = parts.iter().flat_map(|(pixel, count)| vec![*pixel; *count]);
@@ -129,7 +132,7 @@ mod tests {
     }
 
     #[test]
-    fn white_text_stands_out_from_any_tint_over_a_white_desktop_picture() {
+    fn white_text_stands_out_from_any_tint_over_a_white_window() {
         let behind = f64::from(BEHIND) / 255.0;
         for step in 0..512 {
             let part = |shift: u32| f64::from((step >> shift) & 7) / 7.0;
