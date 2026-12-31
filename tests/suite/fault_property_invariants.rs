@@ -21,7 +21,7 @@ use bevy::prelude::{ChildOf, Entity, Has, Or, With, Without};
 
 use super::*;
 use crate::commands::{Direction, MoveFocus, Operation, ResizeDirection, Side};
-use crate::config::{Config, MainOptions};
+use crate::config::{Config, DisplayTarget, InitialWindowWidth, MainOptions, WindowParams};
 use crate::ecs::conflict::{
     CONFLICT_WINDOW, MULTI_WINDOW_MIN_WINDOWS, MULTI_WINDOW_REVERSALS_EACH,
     SINGLE_WINDOW_REVERSALS, WindowConflictGuard,
@@ -30,7 +30,7 @@ use crate::ecs::layout::LayoutStrip;
 use crate::ecs::state::{PaneruState, SaveSession, StateFile};
 use crate::ecs::{
     DockPosition, FocusedMarker, NativeFullscreenMarker, Position, RepositionMarker, Scrolling,
-    SelectedVirtualMarker, SpawnWindowTrigger, Unmanaged,
+    SelectedVirtualMarker, SpawnWindowTrigger, Unmanaged, WidthLimits, WidthRatio,
 };
 use crate::events::Event;
 use crate::manager::{Display, DockFrame, Size, Window};
@@ -227,6 +227,8 @@ struct Mac {
     /// reads it once the app shows.
     unread_frame: Option<Pid>,
     session: SessionFile,
+    /// What the next engine starts with.
+    config: Config,
     counts: Counts,
 }
 
@@ -324,6 +326,7 @@ impl Mac {
             frame_read: 0,
             unread_frame: None,
             session,
+            config: config(),
             counts: Counts::new(),
         };
         for &id in &mac.windows {
@@ -1210,7 +1213,8 @@ impl Mac {
         if session.is_some() {
             self.count("engine crashes with a saved session");
         }
-        self.harness.restart_engine(&APPS, config(), session);
+        self.harness
+            .restart_engine(&APPS, self.config.clone(), session);
         self.harness
             .world()
             .insert_resource(StateFile(self.session.0.clone()));
@@ -2332,4 +2336,113 @@ fn a_window_that_left_full_screen_while_the_engine_was_down_is_tiled() {
         "full-screen strips that nothing marks: {lone:?}"
     );
     assert_eq!(mac.check_end(), Ok(()));
+}
+
+/// A rule that names another display does not take a window out of full screen
+/// when its app is slow, so that the new engine finds the window late.
+#[test]
+fn a_display_rule_leaves_a_late_full_screen_window_alone() {
+    let mut mac = Mac::start(Start {
+        place: Place::Right,
+        second_app_busy: false,
+    });
+    mac.wait(SETTLED);
+    let id = mac.windows[1];
+    mac.enter_full_screen(id);
+    mac.wait(SETTLED);
+    let mut rule = WindowParams::new("^Window 1$", None);
+    rule.display = Some(DisplayTarget::External);
+    mac.config = (MainOptions::default(), vec![rule]).into();
+    mac.act(&Act::StopAnswering(1));
+    mac.crash();
+    mac.wait(600);
+    mac.act(&Act::Recover(1));
+    mac.wait(SETTLED);
+    mac.wait(SETTLED);
+    let space = mac.harness.mock_state.space_of(id);
+    assert_eq!(engine_has(&mut mac, id), [(space, BUILTIN, true)]);
+}
+
+/// A window that left full screen while the engine was down joins the end of
+/// its desktop, and the place it had before full screen does not scroll that
+/// desktop. The session lists its Spaces in any order.
+#[test]
+fn a_window_that_left_full_screen_does_not_scroll_its_desktop_away() {
+    for full_screen_first in [false, true] {
+        let mut mac = Mac::start(Start {
+            place: Place::Right,
+            second_app_busy: false,
+        });
+        mac.wait(SETTLED);
+        let id = mac.windows[2];
+        mac.enter_full_screen(id);
+        let full_screen = mac.harness.mock_state.space_of(id);
+        mac.wait(SETTLED);
+        mac.act(&Act::SaveSession);
+        mac.wait(SETTLED);
+        let mut session = PaneruState::load_from_file(&mac.session.0).unwrap();
+        session
+            .workspaces
+            .sort_by_key(|workspace| (workspace.workspace_id == full_screen) != full_screen_first);
+        std::fs::write(&mac.session.0, serde_json::to_string(&session).unwrap()).unwrap();
+        mac.leave_full_screen(id);
+        // A window on the other display has focus when the new engine starts.
+        mac.harness.mock_state.focus_window(mac.windows[4]);
+        mac.crash();
+        mac.wait(SETTLED);
+        mac.wait(SETTLED);
+
+        let desktop = mac.harness.mock_state.space_of(id);
+        let entity = find_window_entity(id, mac.harness.world());
+        let world = mac.harness.world();
+        let (index, x) = world
+            .query::<(&LayoutStrip, &Position)>()
+            .iter(world)
+            .find(|(strip, _)| strip.id() == desktop)
+            .map(|(strip, position)| (strip.index_of(entity).ok(), position.0.x))
+            .unwrap();
+        let what = format!("full-screen Space first: {full_screen_first}");
+        assert_eq!(index, Some(2), "{what}");
+        // Three windows of 400 are wider than the display, so they fill it.
+        let display = builtin_bounds();
+        assert!(
+            x <= display.min.x && x + 3 * 400 >= display.max.x,
+            "{what}: the desktop starts at {x}"
+        );
+    }
+}
+
+/// A new engine that finds a full-screen window late does not size it as a new
+/// column. macOS would keep the size, which says nothing about the narrowest
+/// the app allows, and the window would lose the width its rule gives it.
+#[test]
+fn a_late_full_screen_window_is_not_sized_as_a_new_column() {
+    let mut mac = Mac::start(Start {
+        place: Place::Right,
+        second_app_busy: false,
+    });
+    mac.wait(SETTLED);
+    let id = mac.windows[1];
+    mac.enter_full_screen(id);
+    mac.wait(SETTLED);
+    let padded = MainOptions {
+        padding_left: Some(40),
+        padding_right: Some(40),
+        ..MainOptions::default()
+    };
+    let mut half = WindowParams::new("^Window 1$", None);
+    half.width = Some(InitialWindowWidth::Ratio(0.5));
+    mac.config = (padded, vec![half]).into();
+    mac.act(&Act::StopAnswering(1));
+    mac.crash();
+    mac.wait(600);
+    mac.act(&Act::Recover(1));
+    mac.wait(SETTLED);
+    mac.wait(SETTLED);
+    let entity = find_window_entity(id, mac.harness.world());
+    let world = mac.harness.world();
+    let limits = world.get::<WidthLimits>(entity);
+    assert_eq!(limits.and_then(|limits| limits.min), None);
+    let share = world.get::<WidthRatio>(entity).unwrap().0;
+    assert!((share - 0.5).abs() < f64::EPSILON, "the share is {share}");
 }

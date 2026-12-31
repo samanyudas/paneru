@@ -19,6 +19,7 @@ use super::display_homes::{Arrival, WIDTH_TOLERANCE, apply};
 use super::layout::LayoutStrip;
 use super::native_membership::{NativeMembership, shown_on_another_display};
 use super::scroll::absorb_inserted_column;
+use super::workspace::is_in_fullscreen_space;
 use super::{
     Bounds, DockPosition, FocusedMarker, LayoutPosition, NativeFullscreenMarker, Position,
     RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt, Unmanaged,
@@ -115,13 +116,17 @@ pub(crate) fn place(
     world.flush();
 }
 
-/// The strip holding `entity`, other than a native fullscreen one.
+/// The strip holding `entity`, unless the window is in native full screen.
 fn strip_of(world: &mut World, entity: Entity) -> Option<Entity> {
-    world
+    let (strip, space_id) = world
         .query::<(Entity, &LayoutStrip, Has<NativeFullscreenMarker>)>()
         .iter(world)
         .find(|(_, strip, fullscreen)| !fullscreen && strip.contains(entity))
-        .map(|(strip, _, _)| strip)
+        .map(|(entity, strip, _)| (entity, strip.id()))?;
+    // A window that was in full screen before the engine knew it can still be
+    // on an ordinary strip.
+    let id = world.get::<Window>(entity)?.id();
+    (!is_in_fullscreen_space(world.resource::<WindowManager>(), space_id, id)).then_some(strip)
 }
 
 fn viewport(world: &World, display: Entity) -> Option<IRect> {

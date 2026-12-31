@@ -288,7 +288,10 @@ impl<'a> RestorePlanner<'a> {
         let mut plan = RestorePlan::default();
         let mut expanded_siblings = EntityHashSet::default();
 
-        for workspace in &self.state.workspaces {
+        // A window that has left full screen joins the end of its desktop.
+        let mut workspaces: Vec<_> = self.state.workspaces.iter().collect();
+        workspaces.sort_by_key(|workspace| workspace.strips.iter().all(was_fullscreen));
+        for workspace in workspaces {
             let space = self.space_of_saved(workspace, current, &plan, &expanded_siblings);
             // A window that is in another Space now stays there.
             let candidates: Vec<_> = current
@@ -386,7 +389,8 @@ impl<'a> RestorePlanner<'a> {
             display_id: workspace.display_id,
             virtual_index: strip.virtual_index,
             columns,
-            view: strip.view,
+            // Says nothing about the desktop that the window is in now.
+            view: strip.view.filter(|_| !was_fullscreen(strip)),
         })
     }
 
@@ -1268,6 +1272,13 @@ fn add_spaces_of_late_windows(
         }
     }
     current_spaces.retain(|entity, _| !on_several.contains(entity));
+}
+
+fn was_fullscreen(strip: &SavedStrip) -> bool {
+    strip
+        .columns
+        .iter()
+        .any(|column| matches!(column, SavedColumn::Fullscreen(_)))
 }
 
 /// Each native Space has one strip. A Space's virtual workspace rows from an

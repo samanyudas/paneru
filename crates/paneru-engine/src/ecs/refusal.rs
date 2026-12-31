@@ -356,6 +356,14 @@ fn adopt_refused_size(
         actual_size
     );
     bounds.0 = actual_size;
+    // macOS keeps the size of a full-screen window, whatever its app allows.
+    if window.is_full_screen() {
+        return RefusedSize {
+            wider: false,
+            height_refused: false,
+            new_limits: None,
+        };
+    }
     let mut new_limits = None;
     if let Ok(mut entity_commands) = commands.get_entity(entity) {
         // A non-resizable window has one height, whichever way it refused; a

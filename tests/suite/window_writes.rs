@@ -756,6 +756,36 @@ fn a_configured_width_survives_a_busy_app() {
     );
 }
 
+/// The same, for a window that is in full screen. macOS keeps its size, and the
+/// engine does not take that for the narrowest the app allows.
+#[test]
+fn a_configured_width_teaches_no_limit_in_full_screen() {
+    use crate::config::{InitialWindowWidth, WindowParams};
+
+    let mut harness = harness_with(|harness| {
+        let mut params = WindowParams::new(".*", None);
+        params.width = Some(InitialWindowWidth::Ratio(0.5));
+        harness.with_config((MainOptions::default(), vec![params]).into())
+    });
+    harness.mock_state.hold_writes(SLOW_APP);
+    let frame = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    let window = harness
+        .mock_state
+        .spawn_window(SLOW_APP, TEST_WORKSPACE_ID, 3, frame);
+    harness
+        .mock_state
+        .update_window(3, |window| window.is_full_screen = true);
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.advance(FRAME);
+    release_slow_app(&mut harness);
+    harness.advance(Duration::from_secs(2));
+    assert!(harness.mock_state.flush_writes(FLUSH));
+
+    let entity = find_window_entity(3, harness.world());
+    let limits = harness.world().get::<crate::ecs::WidthLimits>(entity);
+    assert_eq!(limits.and_then(|limits| limits.min), None);
+}
+
 // --- Questions for a busy app go to its writer ---
 
 /// Holds the slow app, whose frame and focus reads then wait as its writes
