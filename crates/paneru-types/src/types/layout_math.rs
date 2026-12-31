@@ -754,6 +754,42 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(5)]
+    fn verify_div_rem_nonneg_fast_paths_match_plain_division() {
+        let numerator: i64 = kani::any();
+        kani::assume(numerator >= 0);
+        for divisor in [1, 2, 4] {
+            kani::assert(
+                div_rem_nonneg(numerator, divisor) == (numerator / divisor, numerator % divisor),
+                "the fast paths divide exactly like / and %",
+            );
+        }
+    }
+
+    /// Covers a fast path for any other small divisor. Symbolic 64-bit division
+    /// is too slow to prove without bounds.
+    #[kani::proof]
+    fn verify_div_rem_nonneg_matches_plain_division_for_screen_sizes() {
+        let numerator: i64 = kani::any();
+        let divisor: i64 = kani::any();
+        kani::assume((0..=16_384).contains(&numerator) && (1..=64).contains(&divisor));
+        kani::assert(
+            div_rem_nonneg(numerator, divisor) == (numerator / divisor, numerator % divisor),
+            "every divisor divides exactly like / and %",
+        );
+    }
+
+    #[kani::proof]
+    fn verify_checked_mul_small_matches_checked_mul() {
+        let value: i64 = kani::any();
+        let factor: i64 = kani::any();
+        kani::assert(
+            checked_mul_small(value, factor) == value.checked_mul(factor),
+            "the fast paths multiply and overflow exactly like checked_mul",
+        );
+    }
+
+    #[kani::proof]
     fn verify_round_px_total_and_signed() {
         let value: f64 = kani::any();
         let px = round_px(value);
