@@ -893,18 +893,35 @@ impl Overview {
             _ = self.reconcile(screen, desk, retitled);
             return;
         };
+        if self.keeps_keyboard(screen, desk, snapshot)
+            && retitled
+            && let Some(session) = self.session.as_mut()
+        {
+            session.show(screen, desk, Motion::Instant);
+        }
+    }
+
+    /// Takes the keyboard back when a change of desktop took it away. Closes
+    /// the overview and returns false when something else did.
+    fn keeps_keyboard(
+        &mut self,
+        screen: &mut dyn OverviewScreen,
+        desk: &Desk,
+        contents: &[Content],
+    ) -> bool {
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
         let now = desk.time.elapsed();
         let turning = session.turned.is_some_and(|at| now < at + TURN);
         if turning && session.unkeyed.take().is_some() {
             screen.take_keyboard();
         }
-        if session.unkeyed.is_some_and(|at| now >= at + UNKEYED) {
-            self.leave(screen, desk, Some(snapshot));
-            return;
+        let lost = session.unkeyed.is_some_and(|at| now >= at + UNKEYED);
+        if lost {
+            self.leave(screen, desk, Some(contents));
         }
-        if retitled {
-            session.show(screen, desk, Motion::Instant);
-        }
+        !lost
     }
 
     /// Reconciles the open overview with the desktops and windows currently
@@ -929,22 +946,23 @@ impl Overview {
         let turned = session.turned;
         let within = |time: Duration| turned.is_some_and(|at| now < at + time);
         let turning = within(TURN);
-        if turning && session.unkeyed.take().is_some() {
-            screen.take_keyboard();
-        }
-        if session.unkeyed.is_some_and(|at| now >= at + UNKEYED) {
-            self.leave(screen, desk, Some(&contents));
-            return Some(contents);
-        }
-        // A desktop's windows are not always all known at once.
+        // A desktop's windows are not always all known at once. A full-screen
+        // app is there at once, and its display gets no row.
         let bare = session.contents.iter().any(|was| {
             let mut rows = contents.iter();
             let row = rows.find(|row| row.display == was.display);
-            !was.is_empty() && row.is_none_or(Content::is_empty)
+            !was.is_empty()
+                && row.is_none_or(Content::is_empty)
+                && !desk.window_manager.is_fullscreen_space(was.display)
         });
-        if bare && within(EMPTY) {
+        let waits = bare && within(EMPTY);
+        // With no window left to show it closes below. The keyboard is then
+        // for what is there instead, such as a full-screen app.
+        let stays = waits || !contents.iter().all(Content::is_empty);
+        if (stays && !self.keeps_keyboard(screen, desk, &contents)) || waits {
             return Some(contents);
         }
+        let session = self.session.as_mut()?;
         // Reading them asks the window server for the windows of each.
         let mut same_beside = true;
         if switched || contents != session.contents || now < session.stirred + STIR {

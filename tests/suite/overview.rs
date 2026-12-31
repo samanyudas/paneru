@@ -163,6 +163,8 @@ fn two_displays() -> (TestHarness, Log) {
 }
 
 const OTHER_DESKTOP: WorkspaceId = 77;
+/// The desktop of a full-screen app.
+const FULL_SCREEN: WorkspaceId = 900;
 
 /// As [`harness`] with three windows, on a display with another desktop that
 /// has windows 10 and 11.
@@ -854,6 +856,107 @@ fn a_full_screen_desktop_has_no_row() {
     assert!(is_open(&mut harness));
     assert_eq!(log.borrow().keyboard, 1);
     assert_eq!(cards(&shown(&log)).len(), 2);
+}
+
+/// Goes to a full-screen app on the test display: macOS takes the keyboard for
+/// it, and `input` comes in the same update.
+fn go_to_full_screen(harness: &mut TestHarness, input: Option<Input>) {
+    let state = &harness.mock_state;
+    state.activate_workspace(TEST_DISPLAY_ID, FULL_SCREEN, true);
+    for input in [Some(Input::LostKeyboard), input].into_iter().flatten() {
+        harness.world().write_message(Event::Overview(input));
+    }
+    harness.advance(ONE_FRAME);
+}
+
+/// Where `window`'s card is on its display.
+fn on_card(scene: &Scene, window: WinID) -> CGPoint {
+    let mut rows = scene.rows.iter();
+    let row = rows.find(|row| row.cards.iter().any(|card| card.window == window));
+    let row = row.expect("a row with the card");
+    let at = card(scene, window).frame.center() - DVec2::new(row.pan, 0.0);
+    let at = at + row.bounds.min.as_dvec2();
+    CGPoint::new(at.x, at.y)
+}
+
+/// A full-screen app gets the keyboard at once when no other display has a
+/// row, and an input of the same update picks nothing.
+#[test]
+fn it_closes_at_once_when_its_only_display_goes_to_full_screen() {
+    for beside_an_empty_display in [false, true] {
+        for input in ["none", "pick", "click"] {
+            let case = format!("{input}, beside an empty display: {beside_an_empty_display}");
+            let mut start = TestHarness::new().with_windows(3);
+            if beside_an_empty_display {
+                start = start.with_display(EXT_DISPLAY_ID, EXT_BOUNDS, vec![EXT_WORKSPACE_ID]);
+            }
+            let (mut harness, log) = install(start);
+            harness.run(vec![overview(), focus(Direction::East)]);
+            let scene = shown(&log);
+            let strip = cards(&scene)[0].1.clone();
+            let input = match input {
+                "pick" => Some(Input::Pick),
+                "click" => Some(Input::Click(on_card(&scene, strip[1]))),
+                _ => None,
+            };
+
+            go_to_full_screen(&mut harness, input);
+            assert!(!is_open(&mut harness), "{case}");
+            harness.advance(SETTLE);
+            assert_eq!(log.borrow().keyboard, 0, "{case}");
+            assert_eq!(log.borrow().hidden.len(), 1, "{case}");
+            assert_focused!(harness.world(), strip[0]);
+        }
+    }
+}
+
+/// With another display left the overview stays open there. The selection goes
+/// there at once, and so does what the user types.
+#[test]
+fn another_display_keeps_it_when_one_goes_to_full_screen() {
+    let (mut harness, log) = two_displays();
+    harness.run(vec![overview()]);
+    let rows = cards(&shown(&log));
+    let there = rows[1].1.clone();
+    assert!(rows[0].1.contains(&selected(&mut harness).unwrap()));
+
+    go_to_full_screen(&mut harness, None);
+    assert!(is_open(&mut harness));
+    assert_eq!(cards(&shown(&log)), [(EXT_DISPLAY_ID, there.clone())]);
+    assert_eq!(selected(&mut harness), Some(there[0]));
+    assert_eq!(log.borrow().keyboard, 1);
+    harness
+        .world()
+        .write_message(Event::Overview(Input::Step(Direction::East)));
+    harness.advance(ONE_FRAME);
+    assert_eq!(selected(&mut harness), Some(there[1]));
+    harness.run(vec![Event::Overview(Input::Pick)]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_focused!(harness.world(), there[1]);
+}
+
+/// Return in the update that takes a display to full screen picks the card
+/// that is selected then, and a click on the row that left picks none.
+#[test]
+fn an_input_as_a_display_goes_to_full_screen_picks_no_window_there() {
+    let (mut harness, log) = two_displays();
+    harness.run(vec![overview()]);
+    let there = cards(&shown(&log))[1].1.clone();
+    go_to_full_screen(&mut harness, Some(Input::Pick));
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_focused!(harness.world(), there[0]);
+
+    let (mut harness, log) = two_displays();
+    harness.run(vec![overview()]);
+    let scene = shown(&log);
+    let strip = cards(&scene)[0].1.clone();
+    let click = Input::Click(on_card(&scene, strip[1]));
+    go_to_full_screen(&mut harness, Some(click));
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness), "it is beside every card");
+    assert_focused!(harness.world(), strip[0]);
 }
 
 /// The display that goes to another desktop takes the selection, also from
