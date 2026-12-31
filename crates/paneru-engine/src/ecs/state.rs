@@ -477,7 +477,7 @@ impl PaneruState {
                 .and_then(|entity| displays.get(entity).ok())
                 .and_then(|(display, _, _)| {
                     let (origin, remembered) = match parked {
-                        Some(previous) => (previous.origin, previous.focus),
+                        Some(previous) => (previous.origin, previous.focus_in(strip)),
                         None => (position?.0, None),
                     };
                     SavedView::of(strip, origin, remembered, display.bounds(), windows)

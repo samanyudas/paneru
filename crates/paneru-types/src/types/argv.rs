@@ -139,6 +139,7 @@ fn parse_operation(argv: &[&str]) -> Result<Operation> {
         "virtualfocus" => Operation::FocusOrVirtual(Direction::parse(argument()?)?),
         "virtualnum" => Operation::VirtualNumber(parse_virtual_workspace_number(argument()?)?),
         "virtualadd" => Operation::VirtualAdd,
+        "virtualclose" => Operation::VirtualClose,
         "virtualmove" => virtual_target(
             argument()?,
             |direction| Operation::VirtualMove(direction, MoveFocus::Follow),
@@ -291,6 +292,7 @@ impl Operation {
                 vec!["virtualnum".to_string(), (index + 1).to_string()]
             }
             Operation::VirtualAdd => owned(&["virtualadd"]),
+            Operation::VirtualClose => owned(&["virtualclose"]),
             Operation::VirtualMove(direction, MoveFocus::Follow) => {
                 vec!["virtualmove".to_string(), direction.token()]
             }
@@ -423,6 +425,8 @@ mod tests {
             Operation::FocusOrVirtual(Direction::North),
             Operation::FocusOrVirtual(Direction::South),
             Operation::VirtualNumber(2),
+            Operation::VirtualAdd,
+            Operation::VirtualClose,
             Operation::VirtualMove(Direction::East, MoveFocus::Follow),
             Operation::VirtualMove(Direction::East, MoveFocus::Stay),
             Operation::VirtualMoveNumber(0, MoveFocus::Follow),

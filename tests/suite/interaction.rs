@@ -4104,7 +4104,7 @@ fn test_parked_strip_with_previous_position_skips_reshuffle_until_unparked() {
         strip.get_mut::<Position>().unwrap().0 = parked_origin;
         strip.insert(crate::ecs::workspace::PreviousStripPosition {
             origin: Origin::new(-176, TEST_MENUBAR_HEIGHT),
-            focus: None,
+            focus: Vec::new(),
         });
     }
 

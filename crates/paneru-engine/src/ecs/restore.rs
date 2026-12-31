@@ -896,7 +896,7 @@ fn park_competing_strips(
         {
             let existing_previous = PreviousStripPosition {
                 origin: viewport.min,
-                focus: strip.window_iter().next(),
+                focus: strip.window_iter().collect(),
             };
             entity_commands
                 .try_remove::<ActiveWorkspaceMarker>()
@@ -1000,7 +1000,7 @@ fn restore_into_activated_workspace(
     } else {
         let previous = PreviousStripPosition {
             origin: viewport.min,
-            focus: strip.window_iter().next(),
+            focus: strip.window_iter().collect(),
         };
         let mut spawned = commands.spawn_parked_strip(
             strip,
@@ -1095,7 +1095,9 @@ fn restore_planned_strip(
         origin: shown,
         focus: view
             .map(|(anchor, _)| anchor)
-            .or_else(|| strip.window_iter().next()),
+            .into_iter()
+            .chain(strip.window_iter())
+            .collect(),
     };
     let focused = ctx
         .windows
