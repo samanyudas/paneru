@@ -163,7 +163,9 @@ impl Plugin for WorkspaceEventsPlugin {
         );
         app.add_systems(
             Update,
-            show_active_workspace.in_set(super::UpdateSet::Workspace),
+            (recognize_fullscreen_spaces, show_active_workspace)
+                .chain()
+                .in_set(super::UpdateSet::Workspace),
         );
         app.add_systems(
             PostUpdate,
@@ -308,10 +310,24 @@ fn spawn_fullscreen_strip(
     Some(spawned.id())
 }
 
+/// Whether macOS has window `id` in Space `space_id`, and that Space is full
+/// screen.
+pub(crate) fn is_in_fullscreen_space(
+    window_manager: &WindowManager,
+    space_id: WorkspaceId,
+    id: WinID,
+) -> bool {
+    window_manager.space_is_fullscreen(space_id)
+        && window_manager
+            .windows_in_workspace(space_id)
+            .is_ok_and(|members| members.contains(&id))
+}
+
 /// Makes the strip of a full-screen Space a full-screen strip once it has its
 /// window. `workspace_change_handler` does that when a window enters full
 /// screen. This covers a Space that was there before, as when the engine
-/// starts, where every Space first gets an ordinary strip.
+/// starts, where every Space first gets an ordinary strip. It runs before the
+/// layout, which would give the window the frame of an ordinary column.
 pub(crate) fn recognize_fullscreen_spaces(
     mut strips: Query<
         (Entity, &mut LayoutStrip, &mut Position, &ChildOf),
@@ -333,11 +349,11 @@ pub(crate) fn recognize_fullscreen_spaces(
             // Any new window can be put on the strip of the shown Space until
             // the window server says where it is.
             let id = windows.get(window).ok()?.id();
-            (window_manager.space_is_fullscreen(strip.id())
-                && window_manager
-                    .windows_in_workspace(strip.id())
-                    .is_ok_and(|members| members.contains(&id)))
-            .then_some((entity, strip.id(), window))
+            is_in_fullscreen_space(&window_manager, strip.id(), id).then_some((
+                entity,
+                strip.id(),
+                window,
+            ))
         })
         .collect();
     if found.is_empty() {

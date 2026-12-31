@@ -19,6 +19,7 @@ use crate::ecs::layout::LayoutStrip;
 use crate::ecs::params::{WindowCtx, Windows};
 use crate::ecs::state::PaneruState;
 use crate::ecs::tile_overrides::TileOverrides;
+use crate::ecs::workspace::is_in_fullscreen_space;
 use crate::ecs::{
     AboveOrdinaryCheck, ActiveDisplayMarker, ActiveWorkspaceMarker, AwaitsTitleMatch, Bounds,
     DockPosition, FloatsWhenRestored, FocusedMarker, Initializing, LaunchWindows, LayoutPosition,
@@ -853,7 +854,10 @@ fn insert_new_window_into_strip(
         .and_then(|parent| displays.get(parent).ok())
         .or_else(|| displays.iter().find(|(_, _, _, active)| *active))
         .map(|(display_entity, display, dock, _)| (display_entity, display, dock));
-    let resized_width = target_display.and_then(|(display_entity, display, dock)| {
+    // A window in full screen is no column, and macOS keeps its size.
+    let sizing_display =
+        target_display.filter(|_| !is_in_fullscreen_space(window_manager, strip.id(), window.id()));
+    let resized_width = sizing_display.and_then(|(display_entity, display, dock)| {
         let target_rule_width = (Some(display_entity) != active_display_entity)
             .then(|| properties.fixed_width_ratio())
             .flatten();
