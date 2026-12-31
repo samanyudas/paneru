@@ -830,6 +830,10 @@ impl OverviewScreen for OverviewScreenOS {
         }
     }
 
+    fn has_panel(&self, display: CGDirectDisplayID, space: WorkspaceId) -> bool {
+        self.panels.contains_key(&(display, space))
+    }
+
     fn photograph(
         &mut self,
         window: WinID,

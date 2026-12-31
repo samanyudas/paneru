@@ -180,6 +180,9 @@ pub trait OverviewScreen {
     /// Takes the overview down, with each card ending where its window is in
     /// `scene`, and lets go of every picture.
     fn hide(&mut self, scene: &Scene, motion: Motion);
+    /// Whether the last scene got a panel on this desktop. macOS can refuse
+    /// one on a desktop that is not shown, and no card takes a picture there.
+    fn has_panel(&self, display: CGDirectDisplayID, space: WorkspaceId) -> bool;
     /// Takes a still picture of a window, `size` in points. It answers with
     /// [`Event::OverviewPhoto`].
     fn photograph(
@@ -237,7 +240,7 @@ struct Session {
     follows_focus: bool,
     /// When something last happened that can change the other desktops.
     stirred: Duration,
-    /// The cards that a picture was asked for.
+    /// The cards that a picture was asked for, each on a panel.
     asked: HashSet<(Place, WinID)>,
     /// When another app or window took the keyboard.
     unkeyed: Option<Duration>,
@@ -1085,8 +1088,10 @@ impl Session {
         if !self.previews {
             return;
         }
-        let rows = || self.scene.rows.iter().chain(&self.scene.beside);
-        let cards = rows().flat_map(|row| {
+        let rows = self.scene.rows.iter().chain(&self.scene.beside);
+        let rows = rows.filter(|row| screen.has_panel(row.display, row.space));
+        let rows = rows.collect::<Vec<_>>();
+        let cards = rows.iter().flat_map(|row| {
             let windows = row.cards.iter().map(|card| card.window);
             windows.map(|window| ((row.display, row.space), window))
         });
@@ -1100,7 +1105,7 @@ impl Session {
             if !new.remove(&window) {
                 continue;
             }
-            let found = rows().find_map(|row| {
+            let found = rows.iter().find_map(|row| {
                 let card = row.cards.iter().find(|card| card.window == window)?;
                 Some((row.display, card))
             });

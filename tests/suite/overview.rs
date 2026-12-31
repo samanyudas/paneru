@@ -1,6 +1,7 @@
 //! The window overview: one row of cards on every display (miri#809).
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -13,7 +14,8 @@ use crate::commands::{Command, Direction, Operation, Reach, Side};
 use crate::config::Config;
 use crate::ecs::Unmanaged;
 use crate::ecs::overview::{
-    CardHit, CardScene, Input, Motion, Overview, OverviewScreen, OverviewScreenHandle, Scene,
+    CardHit, CardScene, Input, Motion, Overview, OverviewScreen, OverviewScreenHandle, RowScene,
+    Scene,
 };
 use crate::ecs::slice_photos::{Photo, PhotoError};
 use crate::events::Event;
@@ -36,6 +38,10 @@ struct Screen {
     denied: bool,
     reduced: bool,
     presented_hit: Option<CardHit>,
+    /// Desktops that macOS lets no panel on while they are not shown.
+    refused: Vec<WorkspaceId>,
+    /// The desktops that have a panel.
+    panels: HashSet<(CGDirectDisplayID, WorkspaceId)>,
     shown: Vec<(Scene, Motion)>,
     hidden: Vec<(Scene, Motion)>,
     asked: Vec<(WinID, u32)>,
@@ -72,8 +78,18 @@ impl OverviewScreen for RecordingScreen {
         self.0.borrow_mut().keyboard += 1;
     }
 
+    /// Like the real one, it keeps the panel of a desktop with a row, and
+    /// makes one on a desktop that is shown or takes it before that.
     fn show(&mut self, scene: &Scene, motion: Motion) {
-        self.0.borrow_mut().shown.push((scene.clone(), motion));
+        let mut screen = self.0.borrow_mut();
+        let place = |row: &RowScene| (row.display, row.space);
+        let beside =
+            scene.beside.iter().map(place).filter(|place| {
+                screen.panels.contains(place) || !screen.refused.contains(&place.1)
+            });
+        let panels = scene.rows.iter().map(place).chain(beside).collect();
+        screen.panels = panels;
+        screen.shown.push((scene.clone(), motion));
     }
 
     /// Like the real one, it stops every stream and drops every picture.
@@ -82,6 +98,11 @@ impl OverviewScreen for RecordingScreen {
         screen.hidden.push((scene.clone(), motion));
         screen.live.clear();
         screen.photos.clear();
+        screen.panels.clear();
+    }
+
+    fn has_panel(&self, display: CGDirectDisplayID, space: WorkspaceId) -> bool {
+        self.0.borrow().panels.contains(&(display, space))
     }
 
     fn photograph(
@@ -201,7 +222,7 @@ fn shown(log: &Log) -> Scene {
 }
 
 fn cards(scene: &Scene) -> Vec<(CGDirectDisplayID, Vec<WinID>)> {
-    let row = |row: &crate::ecs::overview::RowScene| {
+    let row = |row: &RowScene| {
         let windows = row.cards.iter().map(|card| card.window).collect();
         (row.display, windows)
     };
@@ -1008,6 +1029,23 @@ fn it_photographs_a_window_once_on_any_desktop() {
     go_to(&mut harness, OTHER_DESKTOP);
     go_to(&mut harness, TEST_WORKSPACE_ID);
     assert_eq!(sorted(asked()), [0, 1, 2, 10, 11, 12]);
+}
+
+/// macOS can let no panel on a desktop that is not shown. Its windows are
+/// photographed once it has one, as the user goes there, and then only once.
+#[test]
+fn it_photographs_the_windows_of_a_desktop_once_that_has_a_panel() {
+    let (mut harness, log) = two_desktops();
+    log.borrow_mut().refused.push(OTHER_DESKTOP);
+    harness.run(vec![overview()]);
+    let asked = || sorted(log.borrow().asked.iter().map(|(id, _)| *id).collect());
+    assert_eq!(asked(), [0, 1, 2], "no card would take the others");
+
+    go_to(&mut harness, OTHER_DESKTOP);
+    assert_eq!(asked(), [0, 1, 2, 10, 11]);
+    go_to(&mut harness, TEST_WORKSPACE_ID);
+    go_to(&mut harness, OTHER_DESKTOP);
+    assert_eq!(asked(), [0, 1, 2, 10, 11]);
 }
 
 /// Mission Control or a display change takes it down at once.
