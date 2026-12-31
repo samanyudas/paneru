@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bevy::math::{IRect, IVec2};
-use bevy::prelude::{ChildOf, Entity, Has, Or, With};
+use bevy::prelude::{ChildOf, Entity, Has, Or, With, Without};
 
 use super::*;
 use crate::commands::{Direction, MoveFocus, Operation, ResizeDirection, Side};
@@ -29,8 +29,8 @@ use crate::ecs::conflict::{
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::state::{PaneruState, SaveSession, StateFile};
 use crate::ecs::{
-    DockPosition, Position, RepositionMarker, Scrolling, SelectedVirtualMarker, SpawnWindowTrigger,
-    Unmanaged,
+    DockPosition, FocusedMarker, NativeFullscreenMarker, Position, RepositionMarker, Scrolling,
+    SelectedVirtualMarker, SpawnWindowTrigger, Unmanaged,
 };
 use crate::events::Event;
 use crate::manager::{Display, DockFrame, Size, Window};
@@ -203,6 +203,9 @@ struct Mac {
     reported_spaces: HashMap<WinID, WorkspaceId>,
     /// The desktop each full-screen window left.
     left_desktop: HashMap<WinID, WorkspaceId>,
+    /// Whether macOS removes a full-screen Space only after it has shown the
+    /// desktop again.
+    late_space_removal: bool,
     /// Full-screen Spaces that belong on the second display.
     external_full_screen: Vec<WorkspaceId>,
     last_merge: Merge,
@@ -308,6 +311,7 @@ impl Mac {
             reported_spaces: HashMap::new(),
             windows,
             left_desktop: HashMap::new(),
+            late_space_removal: false,
             external_full_screen: Vec::new(),
             last_merge: Merge::Keeps,
             unreported_moves: Vec::new(),
@@ -669,9 +673,16 @@ impl Mac {
         spaces.insert(0, desktop);
         self.harness.mock_state.add_display(display, bounds, spaces);
         self.external_full_screen.retain(|&other| other != space);
-        self.send(Event::SpaceDestroyed { space_id: space });
-        self.send(Event::SpaceChanged);
-        self.report_frame(id);
+        if self.late_space_removal {
+            self.send(Event::SpaceChanged);
+            self.report_frame(id);
+            self.wait(ANIMATED);
+            self.send(Event::SpaceDestroyed { space_id: space });
+        } else {
+            self.send(Event::SpaceDestroyed { space_id: space });
+            self.send(Event::SpaceChanged);
+            self.report_frame(id);
+        }
         self.wait(ANIMATED);
     }
 
@@ -1184,14 +1195,7 @@ impl Mac {
     /// Kills the engine wherever it is in its work. Miri then brings back the
     /// windows that are out of view and starts a new engine, which has only the
     /// session that the old one last saved.
-    ///
-    /// Does nothing while a window is in full screen. An engine that starts then
-    /// takes that window for an ordinary one, and a command can move it to
-    /// another display. That is a known gap.
     fn crash(&mut self) {
-        if self.windows.iter().any(|&id| self.full_screen(id)) {
-            return;
-        }
         self.count("engine crashes");
         if self.locked {
             // Miri cannot read a window now, and the new engine waits for the
@@ -2136,6 +2140,20 @@ const CAUGHT: &[(&str, Start, &[Step])] = {
                 (LandMoves(0), 160),
             ],
         ),
+        (
+            "an engine that starts takes another window for the one in full screen",
+            Start {
+                place: Place::Right,
+                second_app_busy: true,
+            },
+            &[
+                (Hide(7), 0),
+                (Recover(7), 160),
+                (EnterFullScreen(5), 3000),
+                (StopAnswering(4), 0),
+                (Crash, 40),
+            ],
+        ),
     ]
 };
 
@@ -2176,5 +2194,142 @@ fn a_late_window_is_not_restored_to_the_desktop_it_has_left() {
     mac.calm();
 
     assert_eq!(mac.harness.mock_state.space_of(id), moved_to);
+    assert_eq!(mac.check_end(), Ok(()));
+}
+
+/// Where the engine has window `id`: its Space, its display, and whether it
+/// knows that the window is in full screen.
+fn engine_has(mac: &mut Mac, id: WinID) -> Vec<(WorkspaceId, u32, bool)> {
+    let entity = find_window_entity(id, mac.harness.world());
+    let world = mac.harness.world();
+    world
+        .query::<(&LayoutStrip, &ChildOf, Has<NativeFullscreenMarker>)>()
+        .iter(world)
+        .filter(|(strip, _, _)| strip.contains(entity))
+        .map(|(strip, parent, marker)| {
+            let display = world.get::<Display>(parent.parent()).unwrap().id();
+            (strip.id(), display, marker && strip.is_fullscreen())
+        })
+        .collect()
+}
+
+/// A Mac with window 1 in full screen, whose engine has just started again.
+fn started_in_full_screen(saved: bool, slow_app: bool) -> (Mac, WinID) {
+    let mut mac = Mac::start(Start {
+        place: Place::Right,
+        second_app_busy: false,
+    });
+    mac.wait(SETTLED);
+    let id = mac.windows[1];
+    mac.enter_full_screen(id);
+    // macOS can put the full-screen Space beside another desktop than the one
+    // the window left.
+    let mut spaces = mac.harness.mock_state.spaces_on(BUILTIN);
+    let other = mac.new_space();
+    spaces.insert(1, other);
+    mac.harness
+        .mock_state
+        .add_display(BUILTIN, builtin_bounds(), spaces);
+    mac.send(Event::SpaceCreated { space_id: other });
+    mac.wait(SETTLED);
+    if saved {
+        mac.act(&Act::SaveSession);
+        mac.wait(SETTLED);
+    }
+    let pick = mac.windows.iter().position(|&other| other == id).unwrap();
+    if slow_app {
+        mac.act(&Act::StopAnswering(pick));
+    }
+    mac.crash();
+    mac.wait(600);
+    if slow_app {
+        mac.act(&Act::Recover(pick));
+    }
+    mac.wait(SETTLED);
+    mac.wait(SETTLED);
+    (mac, id)
+}
+
+#[test]
+fn an_engine_that_starts_with_a_full_screen_window_leaves_it_in_full_screen() {
+    for case in 0..8 {
+        let [saved, slow_app, late_space_removal] = [1, 2, 4].map(|bit| case & bit != 0);
+        let what = format!(
+            "saved session: {saved}, slow app: {slow_app}, late Space removal: {late_space_removal}"
+        );
+        let (mut mac, id) = started_in_full_screen(saved, slow_app);
+        mac.late_space_removal = late_space_removal;
+        let space = mac.harness.mock_state.space_of(id);
+        assert_eq!(engine_has(&mut mac, id), [(space, BUILTIN, true)], "{what}");
+
+        mac.harness.mock_state.focus_window(id);
+        mac.wait(SETTLED);
+        mac.act(&Act::Press(Operation::ToNextDisplay(MoveFocus::Follow)));
+        mac.wait(SETTLED);
+        assert_eq!(engine_has(&mut mac, id), [(space, BUILTIN, true)], "{what}");
+        assert_eq!(mac.check_structure(), Ok(()), "{what}");
+
+        mac.act(&Act::Press(Operation::Focus(Direction::West)));
+        mac.wait(SETTLED);
+        let world = mac.harness.world();
+        let focused = world
+            .query_filtered::<&Window, With<FocusedMarker>>()
+            .single(world)
+            .unwrap()
+            .id();
+        assert_eq!(
+            mac.harness.mock_state.space_of(focused),
+            mac.left_desktop[&id],
+            "{what}: west of full screen is the nearest desktop with a window"
+        );
+
+        mac.leave_full_screen(id);
+        mac.wait(SETTLED);
+        let desktop = mac.harness.mock_state.space_of(id);
+        assert_eq!(
+            engine_has(&mut mac, id),
+            [(desktop, BUILTIN, false)],
+            "{what}"
+        );
+        let frame = mac.harness.mock_state.ax_frame(id);
+        let shown = frame.intersect(builtin_bounds());
+        assert!(
+            shown.width() * 2 >= frame.width(),
+            "{what}: the window the person just used is out of view at {frame:?}"
+        );
+        assert_eq!(mac.check_end(), Ok(()), "{what}");
+    }
+}
+
+/// The session says full screen, but macOS decides what is.
+#[test]
+fn a_window_that_left_full_screen_while_the_engine_was_down_is_tiled() {
+    let mut mac = Mac::start(Start {
+        place: Place::Right,
+        second_app_busy: false,
+    });
+    mac.wait(SETTLED);
+    let id = mac.windows[1];
+    mac.enter_full_screen(id);
+    mac.wait(SETTLED);
+    mac.act(&Act::SaveSession);
+    mac.wait(SETTLED);
+    mac.leave_full_screen(id);
+    mac.crash();
+    mac.wait(SETTLED);
+    mac.wait(SETTLED);
+    let desktop = mac.harness.mock_state.space_of(id);
+    assert_eq!(engine_has(&mut mac, id), [(desktop, BUILTIN, false)]);
+    let world = mac.harness.world();
+    let lone: Vec<WorkspaceId> = world
+        .query_filtered::<&LayoutStrip, Without<NativeFullscreenMarker>>()
+        .iter(world)
+        .filter(|strip| strip.is_fullscreen())
+        .map(LayoutStrip::id)
+        .collect();
+    assert!(
+        lone.is_empty(),
+        "full-screen strips that nothing marks: {lone:?}"
+    );
     assert_eq!(mac.check_end(), Ok(()));
 }

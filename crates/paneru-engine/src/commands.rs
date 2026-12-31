@@ -934,7 +934,8 @@ fn command_move_focus(
     {
         focus_from_fullscreen(
             fullscreen,
-            &env.workspaces,
+            active_strip.id(),
+            &env,
             &windows,
             is_page,
             &mut paging.page_state,
@@ -1021,20 +1022,38 @@ fn command_move_focus(
 
 fn focus_from_fullscreen(
     fullscreen: &NativeFullscreenMarker,
-    workspaces: &Query<(&LayoutStrip, Entity, Option<&NativeFullscreenMarker>)>,
+    space_id: WorkspaceId,
+    env: &MoveFocusEnv,
     windows: &Windows,
     is_page: bool,
     page_state: &mut PageGestureState,
     commands: &mut Commands,
 ) {
-    let mut strip = workspaces
-        .iter()
-        .find_map(|(strip, entity, _)| (entity == fullscreen.layout_strip).then_some(strip));
-    if strip.is_none() {
-        strip = workspaces
+    let strip = if let Some(origin) = &fullscreen.origin {
+        env.workspaces
             .iter()
-            .find_map(|(strip, _, _)| (strip.id() == fullscreen.workspace_id).then_some(strip));
-    }
+            .find(|(_, entity, _)| *entity == origin.layout_strip)
+            .or_else(|| {
+                env.workspaces
+                    .iter()
+                    .find(|(strip, _, _)| strip.id() == origin.workspace_id)
+            })
+            .map(|(strip, _, _)| strip)
+    } else {
+        // The nearest desktop with a window to the left, or else to the right.
+        let displays = env.window_manager.present_displays();
+        let spaces = displays
+            .iter()
+            .find_map(|(_, spaces)| spaces.contains(&space_id).then_some(&spaces[..]))
+            .unwrap_or_default();
+        let at = spaces.iter().position(|id| *id == space_id).unwrap_or(0);
+        let (before, after) = spaces.split_at(at);
+        before.iter().rev().chain(after).find_map(|id| {
+            env.workspaces.iter().find_map(|(strip, _, marker)| {
+                (strip.id() == *id && marker.is_none() && !strip.is_empty()).then_some(strip)
+            })
+        })
+    };
 
     if let Some(entity) = strip.and_then(|strip| strip.last().ok().and_then(Column::top)) {
         debug!("fullscreen: swap raising {entity}");

@@ -225,7 +225,7 @@ fn test_startup_restore_keeps_unmatched_windows_on_the_restored_row() {
 }
 
 #[test]
-fn test_startup_restore_keeps_fullscreen_separate_from_unmatched_windows() {
+fn test_startup_restore_tiles_a_window_that_has_left_full_screen() {
     let mut harness = TestHarness::new().with_windows(2);
 
     harness.world().insert_resource(PaneruState {
@@ -258,17 +258,11 @@ fn test_startup_restore_keeps_fullscreen_separate_from_unmatched_windows() {
         .filter(|strip| strip.id() == TEST_WORKSPACE_ID)
         .collect::<Vec<_>>();
 
-    assert_eq!(matching.len(), 2);
-    let fullscreen = matching
-        .iter()
-        .find(|strip| strip.is_fullscreen())
-        .expect("fullscreen restore should rebuild a fullscreen strip");
-    assert_eq!(fullscreen.all_windows(), vec![restored_window]);
-    assert!(
-        matching
-            .iter()
-            .any(|strip| !strip.is_fullscreen() && strip.contains(unmatched_window))
-    );
+    let [strip] = matching[..] else {
+        panic!("one desktop has {} strips", matching.len());
+    };
+    assert!(!strip.is_fullscreen());
+    assert!(strip.contains(restored_window) && strip.contains(unmatched_window));
 }
 
 #[test]

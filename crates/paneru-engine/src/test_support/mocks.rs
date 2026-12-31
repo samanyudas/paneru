@@ -2808,6 +2808,14 @@ impl WindowManagerApi for FakeWindowManager {
             .is_some_and(|workspace_id| inner.fullscreen_spaces.contains(workspace_id))
     }
 
+    fn space_is_fullscreen(&self, space_id: WorkspaceId) -> bool {
+        self.state
+            .inner
+            .force_read()
+            .fullscreen_spaces
+            .contains(&space_id)
+    }
+
     fn warp_mouse(&self, origin: Origin) {
         self.state.inner.force_write().cursor_position = origin;
     }
