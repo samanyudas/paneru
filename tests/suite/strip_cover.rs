@@ -974,6 +974,27 @@ fn a_swipe_during_a_slides_landing_carries_on_under_the_cover() {
     assert_eq!(log.borrow().shown.len(), 1);
 }
 
+/// A swipe that catches a keyboard slide and is taken back sends the strip
+/// where the key sent it. The strip must not go back to where the key found
+/// it, where the real windows still wait under the cover.
+#[test]
+fn a_swipe_that_catches_a_slide_and_is_taken_back_leaves_the_key_its_place() {
+    for touches_down in [true, false] {
+        let (mut harness, _log, strip, target) = start_east_slide();
+        if touches_down {
+            send(&mut harness, Event::TouchpadDown);
+        }
+        send(&mut harness, swipe(0.01));
+        harness.advance(ONE_FRAME);
+        send(&mut harness, Event::SwipeCancel);
+        harness.advance(SETTLE);
+        assert!(!covered(harness.world()), "the cover lifts once it lands");
+        let at = strip_x(harness.world(), strip);
+        assert_eq!(at, target.x, "touches_down={touches_down}");
+        assert_focused!(harness.world(), 1);
+    }
+}
+
 /// A swipe that catches a keyboard slide mid-way takes the pictures over
 /// where they show: the strip neither jumps to the slide's target nor back
 /// to where the real windows wait, and the cover stays up.

@@ -2125,7 +2125,7 @@ fn a_cancelled_swipe_goes_back_to_where_it_began() {
         ("auto_center = true", "window_landing = false"),
     ] {
         for animation in ["animation_speed = 14.0", ""] {
-            for lifted_for in [None, Some(20), Some(80)] {
+            for lifted_for in [None, Some(0), Some(20), Some(80), Some(2_000)] {
                 let label = format!("{options}, {gesture}, {animation}, lifted {lifted_for:?} ms");
                 let config = Config::try_from(
                     format!(
@@ -2145,17 +2145,14 @@ fn a_cancelled_swipe_goes_back_to_where_it_began() {
                 assert_ne!(window_x(harness.world(), 1), before, "{label}: it moved");
                 if let Some(ms) = lifted_for {
                     send(&mut harness, Event::TouchpadUp);
-                    harness.advance(Duration::from_millis(ms));
+                    if ms > 0 {
+                        harness.advance(Duration::from_millis(ms));
+                    }
                 }
                 send(&mut harness, Event::SwipeCancel);
                 harness.advance(SETTLE);
 
-                // Without animation, 80 ms is enough for the swipe to land.
-                // It is done then, and nothing is left to take back.
                 assert!(!is_scrolling(harness.world()), "{label}: it ends");
-                if animation.is_empty() && lifted_for == Some(80) {
-                    continue;
-                }
                 assert_eq!(window_x(harness.world(), 1), before, "{label}");
                 assert_focused!(harness.world(), 1);
             }
@@ -2187,6 +2184,15 @@ fn a_cancelled_swipe_keeps_the_swipe_before_it() {
         assert!(!is_scrolling(harness.world()));
         assert_focused!(harness.world(), 1);
     }
+}
+
+fn focused_id(harness: &mut TestHarness) -> WinID {
+    harness
+        .world()
+        .query_filtered::<&Window, With<crate::ecs::FocusedMarker>>()
+        .single(harness.world())
+        .expect("a focused window")
+        .id()
 }
 
 /// Runs frames of 8 ms, finer than those of [`TestHarness::advance`].
@@ -2263,12 +2269,7 @@ fn a_cancelled_swipe_never_undoes_the_swipe_before_it() {
                         }
                         harness.advance(SETTLE);
                         assert!(!is_scrolling(harness.world()), "it ends");
-                        let focused = harness
-                            .world()
-                            .query_filtered::<&Window, With<crate::ecs::FocusedMarker>>()
-                            .single(harness.world())
-                            .expect("a focused window")
-                            .id();
+                        let focused = focused_id(&mut harness);
                         (window_x(harness.world(), 0), focused)
                     };
                     // The first swipe alone, whose lift macOS reported.
@@ -2315,43 +2316,6 @@ fn a_swipe_after_a_lost_lift_report_stands_alone() {
         send(&mut harness, Event::TouchpadUp);
         harness.advance(SETTLE);
         assert_focused!(harness.world(), 2);
-    }
-}
-
-/// Without animation a swipe lands at once, but not while the trackpad may only
-/// have lost the fingers for a moment.
-#[test]
-fn a_swipe_waits_for_a_retouch_before_it_lands() {
-    for animation_speed in ["animation_speed = 14", ""] {
-        for (event, focused) in [(Event::SwipeCancel, 0), (Event::TouchpadRetouch, 1)] {
-            let config = Config::try_from(
-                format!("[options]\n{animation_speed}\n[swipe.gesture]\nfingers_count = 3\nwindow_landing = true\nhaptics = false\n")
-                    .as_str(),
-            )
-            .expect("valid config");
-            let mut harness = harness_with_config(&[700, 700, 700, 700], config);
-            harness.mock_state.set_cursor_position(IVec2::new(1000, 5));
-            send(&mut harness, Event::TouchpadDown);
-            move_fingers(&mut harness, 0.06, 3);
-            // They hold still for a moment before the trackpad loses them.
-            short_frames(&mut harness, 48);
-            send(&mut harness, Event::TouchpadUp);
-            short_frames(&mut harness, 40);
-            assert_focused!(harness.world(), 0);
-            let goes_on = matches!(event, Event::TouchpadRetouch);
-            send(&mut harness, event);
-            if goes_on {
-                move_fingers(&mut harness, 0.03, 1);
-                assert_focused!(harness.world(), 0);
-                send(&mut harness, Event::TouchpadUp);
-            }
-            harness.advance(SETTLE);
-            assert!(!is_scrolling(harness.world()));
-            assert_focused!(harness.world(), focused);
-            if !goes_on {
-                assert_eq!(window_x(harness.world(), 0), 0);
-            }
-        }
     }
 }
 
@@ -2419,4 +2383,295 @@ fn a_cancelled_swipe_turns_no_page() {
     send(&mut harness, page(-1.0));
     harness.advance(SETTLE);
     assert_focused!(harness.world(), 1);
+}
+
+/// Outcome 10. The trackpad loses the fingers for up to 40 ms, and the engine
+/// hears of what comes next one or two frames later. By then the swipe settles
+/// or has landed, and what comes next still belongs to it.
+#[test]
+fn a_swipe_that_settles_or_landed_still_goes_on_or_back() {
+    for animation_speed in ["animation_speed = 14", ""] {
+        for heard_after in [8, 40, 48, 56, 64, 400] {
+            for (what, events, focused) in [
+                ("one more", vec![Event::SwipeCancel], 0),
+                (
+                    "a retouch and then one more",
+                    vec![Event::TouchpadRetouch, swipe(0.01), Event::SwipeCancel],
+                    0,
+                ),
+                (
+                    "a retouch",
+                    vec![Event::TouchpadRetouch, swipe(0.01), Event::TouchpadUp],
+                    1,
+                ),
+                (
+                    "a retouch that turns back",
+                    vec![
+                        Event::TouchpadRetouch,
+                        swipe(-0.4),
+                        swipe(-0.4),
+                        swipe(-0.4),
+                        Event::TouchpadUp,
+                    ],
+                    0,
+                ),
+            ] {
+                for one_batch in [false, true] {
+                    let label = format!(
+                        "{what} after {heard_after} ms, {animation_speed}, batch {one_batch}"
+                    );
+                    let config = Config::try_from(
+                        format!("[options]\n{animation_speed}\n[swipe.gesture]\nfingers_count = 3\nwindow_landing = true\nhaptics = false\n")
+                            .as_str(),
+                    )
+                    .expect("valid config");
+                    let mut harness = harness_with_config(&[700, 700, 700, 700], config);
+                    harness.mock_state.set_cursor_position(IVec2::new(1000, 5));
+                    send(&mut harness, Event::TouchpadDown);
+                    move_fingers(&mut harness, 0.06, 3);
+                    // They hold still for a moment before the trackpad loses them.
+                    short_frames(&mut harness, 48);
+                    send(&mut harness, Event::TouchpadUp);
+                    short_frames(&mut harness, heard_after);
+                    for event in events.clone() {
+                        send(&mut harness, event);
+                        if !one_batch {
+                            short_frames(&mut harness, 8);
+                        }
+                    }
+                    harness.advance(SETTLE);
+                    assert!(!is_scrolling(harness.world()), "{label}: it ends");
+                    let x = window_x(harness.world(), focused);
+                    let place = if focused == 0 {
+                        0
+                    } else {
+                        TEST_DISPLAY_WIDTH - 700
+                    };
+                    assert_eq!(x, place, "{label}");
+                    assert_focused!(harness.world(), focused);
+                }
+            }
+        }
+    }
+}
+
+/// Outcome 11. The last window closes during a swipe, a fourth finger takes
+/// the swipe back, and macOS shows another Space before the strip is there.
+#[test]
+fn a_cancelled_swipe_leaves_no_gap_in_a_space_that_macos_left() {
+    let other_space = EXT_WORKSPACE_ID + 1;
+    for frames_before in [0, 1, 3] {
+        let mut harness = two_displays(
+            swipe_target_config("pointer", Some(14.0)),
+            vec![EXT_WORKSPACE_ID, other_space],
+        );
+        harness.mock_state.set_cursor_position(POINTER_ON_EXT);
+        send(&mut harness, swipe(0.9));
+        harness.advance(SETTLE);
+        assert_eq!(window_x(harness.world(), 104), EXT_LAST_COLUMN_X);
+
+        send(&mut harness, Event::TouchpadDown);
+        move_fingers(&mut harness, -0.03, 3);
+        harness.mock_state.os_close_window(104);
+        harness.advance(Duration::from_millis(32));
+        send(&mut harness, Event::SwipeCancel);
+        harness.advance(ONE_FRAME * frames_before);
+        harness
+            .mock_state
+            .activate_workspace(EXT_DISPLAY_ID, other_space, false);
+        send(&mut harness, Event::SpaceChanged);
+        harness.advance(ONE_FRAME);
+        let world = harness.world();
+        let strip_x = world
+            .query::<(&crate::ecs::layout::LayoutStrip, &crate::ecs::Position)>()
+            .iter(world)
+            .find_map(|(strip, position)| (strip.id() == EXT_WORKSPACE_ID).then_some(position.x))
+            .expect("the swiped strip");
+        assert!(!is_scrolling(harness.world()));
+        // Window 103 sits 1800 points into its strip, and is the last one now.
+        assert_eq!(strip_x + 1800, EXT_LAST_COLUMN_X, "{frames_before} frames");
+    }
+}
+
+/// Outcome 13. A swipe on one display settles while a swipe on the other one,
+/// which moves no strip, is cancelled.
+#[test]
+fn a_cancelled_swipe_that_moved_no_strip_changes_no_other_display() {
+    let vertical = Event::VerticalSwipe {
+        delta: 0.05,
+        fingers: 3,
+    };
+    let run = |wait: u64, second: &[Event], one_batch: bool| {
+        let config = Config::try_from(
+            "[options]\nanimation_speed = 14\n[swipe.gesture]\nfingers_count = 3\nvertical = true\nwindow_landing = true\ntarget = \"pointer\"\nhaptics = false\n[bindings]\n",
+        )
+        .expect("valid config");
+        let mut harness = two_displays(config, vec![EXT_WORKSPACE_ID]);
+        harness.mock_state.set_cursor_position(POINTER_ON_EXT);
+        while window_x(harness.world(), 104) != EXT_LAST_COLUMN_X {
+            send(&mut harness, Event::TouchpadDown);
+            send(&mut harness, swipe(0.9));
+            send(&mut harness, Event::TouchpadUp);
+            harness.advance(SETTLE);
+        }
+        send(&mut harness, Event::TouchpadDown);
+        move_fingers(&mut harness, -0.1, 3);
+        send(&mut harness, Event::TouchpadUp);
+        short_frames(&mut harness, wait);
+        harness.mock_state.set_cursor_position(POINTER_ON_TEST);
+        for event in second {
+            send(&mut harness, event.clone());
+            if !one_batch {
+                short_frames(&mut harness, 8);
+            }
+        }
+        harness.advance(SETTLE);
+        assert!(!is_scrolling(harness.world()));
+        (window_x(harness.world(), 104), focused_id(&mut harness))
+    };
+    let alone = run(16, &[], true);
+    assert_ne!(
+        alone,
+        (EXT_LAST_COLUMN_X, 104),
+        "it lands on another column"
+    );
+    for one_batch in [false, true] {
+        for wait in [16, 80, 160] {
+            let second = [Event::TouchpadDown, vertical.clone(), Event::SwipeCancel];
+            let both = run(wait, &second, one_batch);
+            assert_eq!(both, alone, "{wait} ms, one batch {one_batch}");
+        }
+    }
+}
+
+/// The note of a swipe that landed follows its strip: a column that closes to
+/// the left of where the swipe began moves the place that it goes back to.
+#[test]
+fn a_landed_swipe_goes_back_to_its_window_after_a_column_closed() {
+    for animation_speed in ["animation_speed = 14", ""] {
+        for closes in [0, 1] {
+            let config = Config::try_from(
+                format!("[options]\n{animation_speed}\n[swipe.gesture]\nfingers_count = 3\nwindow_landing = true\nhaptics = false\n")
+                    .as_str(),
+            )
+            .expect("valid config");
+            let mut harness = harness_with_config(&[700, 700, 700, 700, 700], config);
+            harness.mock_state.set_cursor_position(IVec2::new(1000, 5));
+            send(&mut harness, focus(Direction::Last));
+            harness.advance(SETTLE);
+            send(&mut harness, focus(Direction::Nth(2)));
+            harness.advance(SETTLE);
+            let before = window_x(harness.world(), 2);
+            send(&mut harness, Event::TouchpadDown);
+            move_fingers(&mut harness, 0.06, 3);
+            send(&mut harness, Event::TouchpadUp);
+            harness.advance(SETTLE);
+            assert_focused!(harness.world(), 3);
+            harness.mock_state.os_close_window(closes);
+            harness.advance(SETTLE);
+            send(&mut harness, Event::SwipeCancel);
+            harness.advance(SETTLE);
+            assert!(!is_scrolling(harness.world()));
+            assert_eq!(window_x(harness.world(), 2), before, "{animation_speed}");
+            assert_focused!(harness.world(), 2);
+        }
+    }
+}
+
+/// Outcome 16. After a swipe landed, something else places the strip or its
+/// focus while three fingers still rest on the trackpad. Then the hand moves
+/// again, and the late cancel undoes nothing of that.
+#[test]
+fn a_late_cancel_undoes_nothing_that_came_after_the_swipe() {
+    type Then = (&'static str, bool, fn(&mut TestHarness));
+    let then: [Then; 7] = [
+        ("nothing", true, |_| {}),
+        ("a keyboard focus", false, |harness| {
+            send(harness, focus(Direction::Last));
+        }),
+        ("a keyboard focus on the same window", false, |harness| {
+            let id = focused_id(harness);
+            send(harness, focus(Direction::East));
+            harness.advance(SETTLE);
+            send(harness, focus(Direction::West));
+            harness.advance(SETTLE);
+            assert_eq!(focused_id(harness), id);
+        }),
+        ("a center command", false, |harness| {
+            send(harness, window_command(Operation::Center));
+        }),
+        ("a click or an app", false, |harness| {
+            harness.mock_state.focus_window(3);
+        }),
+        ("Mission Control", false, |harness| {
+            send(harness, Event::MissionControlShowAllWindows);
+            harness.advance(SETTLE);
+            send(harness, Event::MissionControlExit);
+        }),
+        ("the wheel", false, |harness| {
+            send(harness, Event::Scroll { delta: 0.4 });
+        }),
+    ];
+    for animation in ["animation_speed = 14.0", ""] {
+        for window_landing in [true, false] {
+            for (what, goes_back, then) in then {
+                let config = Config::try_from(
+                    format!("[options]\n{animation}\n[swipe.gesture]\nfingers_count = 3\nwindow_landing = {window_landing}\nhaptics = false\n[bindings]\n")
+                        .as_str(),
+                )
+                .expect("valid config");
+                let mut harness = harness_with_config(&[700, 700, 700, 700, 700], config);
+                harness.mock_state.set_cursor_position(IVec2::new(1000, 5));
+                harness.advance(SETTLE);
+                let before = (window_x(harness.world(), 0), focused_id(&mut harness));
+                send(&mut harness, Event::TouchpadDown);
+                move_fingers(&mut harness, 0.06, 3);
+                send(&mut harness, Event::TouchpadUp);
+                harness.advance(SETTLE);
+                assert_ne!(window_x(harness.world(), 0), before.0, "the swipe lands");
+                then(&mut harness);
+                harness.advance(SETTLE);
+                let expected = if goes_back {
+                    before
+                } else {
+                    (window_x(harness.world(), 0), focused_id(&mut harness))
+                };
+                send(&mut harness, Event::SwipeCancel);
+                harness.advance(SETTLE);
+                assert!(!is_scrolling(harness.world()));
+                assert_eq!(
+                    (window_x(harness.world(), 0), focused_id(&mut harness)),
+                    expected,
+                    "{what}, {animation}, landing {window_landing}"
+                );
+            }
+        }
+    }
+}
+
+/// The same once macOS has shown another Space in between.
+#[test]
+fn a_late_cancel_moves_no_strip_that_macos_hid_since() {
+    let other_space = EXT_WORKSPACE_ID + 1;
+    let mut harness = two_displays(
+        swipe_target_config("pointer", Some(14.0)),
+        vec![EXT_WORKSPACE_ID, other_space],
+    );
+    harness.mock_state.set_cursor_position(POINTER_ON_EXT);
+    send(&mut harness, Event::TouchpadDown);
+    move_fingers(&mut harness, 0.3, 3);
+    send(&mut harness, Event::TouchpadUp);
+    harness.advance(SETTLE);
+    let landed = window_x(harness.world(), 101);
+    assert_ne!(landed, TEST_DISPLAY_WIDTH + 600);
+    for space in [other_space, EXT_WORKSPACE_ID] {
+        harness
+            .mock_state
+            .activate_workspace(EXT_DISPLAY_ID, space, false);
+        send(&mut harness, Event::SpaceChanged);
+        harness.advance(SETTLE);
+    }
+    send(&mut harness, Event::SwipeCancel);
+    harness.advance(SETTLE);
+    assert_eq!(window_x(harness.world(), 101), landed);
 }

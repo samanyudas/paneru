@@ -24,6 +24,7 @@ use crate::ecs::ease;
 use crate::ecs::focus::{FocusHistory, PageHapticRequest};
 use crate::ecs::layout::{Column, LayoutStrip, strip_content_range};
 use crate::ecs::params::Windows;
+use crate::ecs::strip_cover::CoverSlide;
 use crate::ecs::systems::AnimationStep;
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, FocusedMarker, ManualStripOffset, MissionControlActive,
@@ -311,6 +312,7 @@ fn awaits_cover(entity: Entity, scroll: &Scrolling, moves: &CoverMoves) -> bool 
 impl Plugin for ScrollEventsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PageGestureState>();
+        app.init_resource::<LatestSwipe>();
         app.add_message::<PageFocusRequest>();
         let mission_control_inactive = |mission_control: Option<Res<MissionControlActive>>| {
             mission_control.is_none_or(|active| !active.0)
@@ -332,6 +334,7 @@ impl Plugin for ScrollEventsPlugin {
         );
 
         app.add_observer(reset_paging_on_workspace_switch);
+        app.add_observer(drop_note_on_focus);
 
         app.add_systems(
             Update,
@@ -368,6 +371,7 @@ impl Plugin for ScrollEventsPlugin {
                 // Before the settle, so a settle never focuses a window in a
                 // Space its display has just left.
                 land_unshown_strips.run_if(on_message::<Event>),
+                drop_note_of_unshown_strip.run_if(on_message::<Event>),
                 apply_inertia,
                 apply_snap_force,
                 settle_strip,
@@ -414,16 +418,23 @@ fn reset_paging_on_boundary_events(
     mut events: MessageReader<Event>,
     mission_control: Option<Res<MissionControlActive>>,
     mut state: ResMut<PageGestureState>,
+    mut latest: ResMut<LatestSwipe>,
     verifying: Query<(Entity, &VerifyFocus)>,
     mut commands: Commands,
 ) {
     // Drain the entire Event batch so a second boundary event in the same frame
     // cannot spill into the following frame and suppress a fresh swipe.
     let mut saw_boundary = false;
+    let mut commanded = false;
     for event in events.read() {
         saw_boundary |= is_paging_boundary_event(event);
+        commanded |= matches!(event, Event::Command { .. });
     }
     let in_mission_control = mission_control.is_some_and(|active| active.0);
+    if commanded || in_mission_control {
+        // These place the strip anew, so a late cancel must not undo that.
+        latest.0 = None;
+    }
     let boundary = saw_boundary || in_mission_control;
     if state.boundary_this_frame != boundary {
         state.boundary_this_frame = boundary;
@@ -628,6 +639,141 @@ fn clear_fresh_manual_offsets(mut offsets: Populated<&mut ManualStripOffset>) {
     }
 }
 
+/// Where the strip was headed when the latest swipe began to move it, so the
+/// swipe can go back or go on until the next one begins, also after it landed.
+struct SwipeNote {
+    strip: Entity,
+    place: f64,
+    focus_at_start: Option<Entity>,
+    /// The window that was to have focus, in the column the swipe began on,
+    /// and how far into the strip it was.
+    window: Option<Entity>,
+    slot: Option<i32>,
+    /// The window that a landing gave focus since.
+    landed_on: Option<Entity>,
+}
+
+/// The note of the latest swipe. It goes once anything else has placed its
+/// strip or moved its focus, so a late cancel never undoes that.
+#[derive(Default, Resource)]
+pub(crate) struct LatestSwipe(Option<SwipeNote>);
+
+impl SwipeNote {
+    /// For a swipe that begins on `strip`, which shows at `position`. It comes
+    /// before the cover hands a slide it catches over to the swipe, so it
+    /// asks the slide itself where the strip is headed.
+    fn new(
+        (entity, strip): (Entity, &LayoutStrip),
+        (position, reposition): (&Position, Option<&RepositionMarker>),
+        scrolling: Option<&Scrolling>,
+        env: &SwipeGestureEnv,
+    ) -> Self {
+        let slide = || env.slides.get(entity).ok()?.heading();
+        let headed = reposition.map(|target| target.0).or_else(slide);
+        let focused = env.focused.as_deref().copied();
+        let window = scrolling.and_then(|scroll| scroll.start).or(focused);
+        Self {
+            strip: entity,
+            place: scrolling.map_or(f64::from(headed.unwrap_or(position.0).x), |scroll| {
+                scroll.anchor
+            }),
+            focus_at_start: focused,
+            window,
+            slot: slot(window, strip, &env.windows),
+            landed_on: None,
+        }
+    }
+
+    /// Sends its strip back, whatever it does now.
+    fn take_back(&self, strips: &mut SwipedStrips, env: &SwipeGestureEnv, commands: &mut Commands) {
+        let Ok((_, strip, .., position, _, _, scrolling)) = strips.get_mut(self.strip) else {
+            return;
+        };
+        let back = self.way_back(strip, position.0.x, env);
+        if let Some(mut scrolling) = scrolling {
+            *scrolling = back;
+        } else if let Ok(mut entity_commands) = commands.get_entity(self.strip) {
+            entity_commands.try_insert(back);
+        }
+    }
+
+    /// The scroll state that sends its strip, which shows at `shown`, back
+    /// along the same curve as every other settle. The place follows the
+    /// window.
+    fn way_back(&self, strip: &LayoutStrip, shown: i32, env: &SwipeGestureEnv) -> Scrolling {
+        let moved = slot(self.window, strip, &env.windows)
+            .zip(self.slot)
+            .map_or(0, |(now, then)| now - then);
+        let place = self.place - f64::from(moved);
+        Scrolling {
+            velocity: 0.0,
+            position: f64::from(shown),
+            is_user_swiping: false,
+            last_event: env.time.elapsed(),
+            moved_at: env.time.elapsed(),
+            input: ScrollInput::Gesture,
+            anchor: place,
+            settle: Some(place),
+            ease: None,
+            detent: None,
+            origin: place,
+            landing_focus: self.window,
+            focus_at_start: self.focus_at_start,
+            start: self.window,
+            fingers_down: false,
+            lifted_at: None,
+            caught: None,
+            slope: 1.0,
+            excess: None,
+        }
+    }
+}
+
+/// How wide the columns before the one of `window` are. A [`LayoutPosition`]
+/// says the same a frame later, once a column has closed or changed its width.
+fn slot(window: Option<Entity>, strip: &LayoutStrip, windows: &Windows) -> Option<i32> {
+    let before = strip.columns().take(strip.index_of(window?).ok()?);
+    let widths = before.filter_map(|column| Some(live_column_anchor(column, windows)?.2));
+    Some(widths.sum())
+}
+
+fn drop_note_on_focus(
+    focused: On<Add<FocusedMarker>>,
+    mut latest: ResMut<LatestSwipe>,
+    strips: Query<(&LayoutStrip, Option<&Scrolling>)>,
+) {
+    latest.0.take_if(|note| {
+        // Another app that takes focus leaves a strip alone while the fingers
+        // hold it.
+        let held_beside = strips.get(note.strip).is_ok_and(|(strip, scroll)| {
+            scroll.is_some_and(|scroll| scroll.fingers_down) && !strip.contains(focused.entity)
+        });
+        note.landed_on != Some(focused.entity) && !held_beside
+    });
+}
+
+/// Drops the note once macOS hides its strip, as when the display switches to
+/// another Space. What it does after that is no longer what the swipe did.
+fn drop_note_of_unshown_strip(
+    mut messages: MessageReader<Event>,
+    strips: Query<(&LayoutStrip, Option<&ChildOf>)>,
+    displays: StripDisplays,
+    window_manager: Res<WindowManager>,
+    mut latest: ResMut<LatestSwipe>,
+) {
+    if !messages.read().any(is_paging_boundary_event) {
+        return;
+    }
+    latest.0.take_if(|note| {
+        let shows = |(strip, child): (&LayoutStrip, Option<&ChildOf>)| {
+            let (display, _) = displays.get(child?.parent()).ok()?;
+            let space = window_manager.active_display_space(display.id()).ok()?;
+            Some(space == strip.id())
+        };
+        strips.get(note.strip).ok().and_then(shows) != Some(true)
+    });
+}
+
 #[derive(SystemParam)]
 pub(crate) struct SwipeGestureEnv<'w, 's> {
     displays: StripDisplays<'w, 's>,
@@ -636,6 +782,7 @@ pub(crate) struct SwipeGestureEnv<'w, 's> {
     config: Res<'w, Config>,
     focused: Option<Single<'w, 's, Entity, With<FocusedMarker>>>,
     windows: Windows<'w, 's>,
+    slides: Query<'w, 's, &'static CoverSlide>,
     focus_history: Res<'w, FocusHistory>,
     fingers_down: Local<'s, bool>,
 }
@@ -650,21 +797,14 @@ enum Touch {
     Again,
 }
 
-/// Fingers that lift.
-#[derive(Clone, Copy)]
-enum Lift {
-    Reported,
-    /// macOS did not report when.
-    Lost,
-}
-
 struct SwipeBatch {
     total_delta: f64,
     gesture_delta: f64,
     touch: Option<Touch>,
-    lift: Option<Lift>,
-    /// The swipe that moved a strip before this batch is taken back.
-    taken_back: bool,
+    /// The fingers lifted now, or when they last moved if that was later.
+    lifted_at: Option<Duration>,
+    /// The swipe that is taken back.
+    taken_back: Option<SwipeNote>,
     scroll_input: Option<ScrollInput>,
 }
 
@@ -672,6 +812,8 @@ fn collect_swipe_batch(
     messages: &mut MessageReader<InputEvent>,
     config: &Config,
     fingers_down: &mut bool,
+    note: &mut Option<SwipeNote>,
+    now: Duration,
 ) -> SwipeBatch {
     // Normalization: Touchpad deltas are typically small fractions.
     // Scroll wheel deltas can be larger. We scale it down slightly
@@ -686,17 +828,15 @@ fn collect_swipe_batch(
     let mut total_delta = 0.0;
     let mut gesture_delta = 0.0;
     let mut touch = None;
-    let mut lift = None;
-    let mut taken_back = false;
-    // The latest swipe began in this batch, so no strip has moved under it.
-    let mut began_here = false;
+    let mut lifted_at = None;
+    let mut taken_back = None;
     let mut scroll_input = None;
 
     for InputEvent(event) in messages.read() {
         match event {
             Event::TouchpadDown => {
                 touch = Some(Touch::New);
-                began_here = true;
+                *note = None;
                 *fingers_down = true;
                 total_delta = 0.0;
             }
@@ -704,23 +844,25 @@ fn collect_swipe_batch(
                 touch = touch.or(Some(Touch::Again));
                 *fingers_down = true;
             }
-            Event::TouchpadUp | Event::TouchpadLost => {
+            Event::TouchpadUp => {
                 *fingers_down = false;
-                lift = Some(if matches!(event, Event::TouchpadLost) {
-                    Lift::Lost
-                } else {
-                    Lift::Reported
-                });
+                lifted_at = Some(now);
+            }
+            Event::TouchpadLost => {
+                *fingers_down = false;
+                lifted_at = Some(Duration::ZERO);
             }
             Event::SwipeCancel => {
                 *fingers_down = false;
-                taken_back |= !began_here;
+                lifted_at = Some(now);
+                taken_back = note.take().or(taken_back);
                 touch = None;
                 total_delta = 0.0;
                 gesture_delta = 0.0;
                 scroll_input = None;
             }
             Event::Scroll { delta } if delta.is_finite() => {
+                *note = None;
                 total_delta += *delta * scroll_scale;
                 if scroll_input.is_none() {
                     scroll_input = Some(ScrollInput::Wheel);
@@ -744,37 +886,10 @@ fn collect_swipe_batch(
         total_delta,
         gesture_delta,
         touch,
-        lift,
+        lifted_at,
         taken_back,
         scroll_input,
     }
-}
-
-/// Sends the strip that the latest swipe moved back to where it was before
-/// that swipe, along the same curve as every other settle.
-fn take_back_swipe(strips: &mut SwipedStrips) {
-    let latest = strips
-        .iter_mut()
-        .filter_map(|(.., position, _, _, scrolling)| {
-            let scrolling = scrolling.filter(|scroll| scroll.input == ScrollInput::Gesture)?;
-            Some((position.0.x, scrolling))
-        })
-        .max_by_key(|(_, scrolling)| scrolling.last_event);
-    let Some((shown, mut scroll)) = latest else {
-        return;
-    };
-    // The window that an earlier swipe was still on its way to, or the one
-    // that had focus when this swipe began.
-    scroll.landing_focus = scroll.start.or(scroll.focus_at_start);
-    scroll.settle = Some(scroll.anchor);
-    scroll.position = f64::from(shown);
-    scroll.velocity = 0.0;
-    scroll.is_user_swiping = false;
-    scroll.fingers_down = false;
-    scroll.ease = None;
-    scroll.lifted_at = None;
-    scroll.caught = None;
-    scroll.excess = None;
 }
 
 fn apply_scroll_event(
@@ -782,7 +897,7 @@ fn apply_scroll_event(
     (position, reposition, mut scrolling): (
         &Position,
         Option<&RepositionMarker>,
-        Option<bevy::ecs::world::Mut<'_, Scrolling>>,
+        Option<&mut Scrolling>,
     ),
     batch: &SwipeBatch,
     viewport_width: f64,
@@ -855,69 +970,80 @@ fn apply_scroll_event(
     }
 }
 
-/// Notes in the strip under the fingers when they lifted.
-fn lift_fingers(strips: &mut SwipedStrips, lift: Option<Lift>, env: &SwipeGestureEnv) {
-    let now = env.time.elapsed();
-    for (.., scrolling) in strips {
-        let Some(mut scrolling) =
-            scrolling.filter(|scrolling| scrolling.fingers_down || scrolling.is_user_swiping)
-        else {
-            continue;
-        };
-        // Every lift counts, even one whose fingers came back in the same
-        // frame, so the strip waits for a retouch after the latest one.
-        match lift {
-            Some(Lift::Reported) => scrolling.lifted_at = Some(now),
-            Some(Lift::Lost) => scrolling.lifted_at = Some(scrolling.last_event),
-            None => {}
-        }
-        if scrolling.fingers_down && !*env.fingers_down {
-            scrolling.fingers_down = false;
-            stop_flick_after_hold(&mut scrolling, now, &env.config);
-        }
-    }
-}
-
 /// Puts the fingers on a strip that already scrolls and shows at `shown`.
 fn touch_down(
     touch: Touch,
     scrolling: &mut Scrolling,
     strip: &LayoutStrip,
     shown: i32,
-    views: (IRect, IRect),
+    (bounds, viewport): (IRect, IRect),
     env: &SwipeGestureEnv,
 ) {
-    let now = env.time.elapsed();
+    let (windows, config) = (&env.windows, &env.config);
     scrolling.is_user_swiping = true;
-    if scrolling.settle.is_none() {
-        if touch == Touch::Again {
-            // The same swipe keeps where it began, its column and its speed.
-            scrolling.last_event = now;
-            return;
+    scrolling.last_event = env.time.elapsed();
+    scrolling.lifted_at = None;
+    if touch == Touch::Again {
+        // The trackpad lost a finger for a moment, so this is the same
+        // swipe: it keeps where it began, its column and its speed.
+        if scrolling.settle.take().is_some() {
+            scrolling.caught = Some(scrolling.position);
+            scrolling.ease = None;
+            scrolling.landing_focus = None;
         }
+        return;
+    }
+    if scrolling.settle.is_none() && !strip.is_fullscreen() {
         // It did not begin to settle yet, so find out where it was headed.
-        stop_flick_after_hold(scrolling, now, &env.config);
-        let place = settle_place(scrolling, strip, &env.windows, views, &env.config);
-        // A strip that only glides to a centered column changes no focus.
-        let focuses = settles(&env.config, scrolling, strip.is_fullscreen(), views.0);
+        let px_per_velocity = f64::from(bounds.width()) * direction_modifier(config);
+        let views = (bounds, viewport);
+        let place = settle_place(scrolling, strip, views, px_per_velocity, windows, config);
         scrolling.position = f64::from(shown);
+        scrolling.settle = place.map(|(_, target)| target);
+        // A strip that only glides to a centered column changes no focus.
+        let focuses = !config.auto_center_for(bounds) || lands_on_window(config, scrolling.input);
         scrolling.landing_focus = place
             .and_then(|(column, _)| column.filter(|_| focuses))
-            .and_then(|column| live_landing_focus(column, &env.windows, &env.focus_history));
-        scrolling.settle = place.map(|(_, target)| target);
+            .and_then(|column| live_landing_focus(column, windows, &env.focus_history));
     }
     // Fingers that catch a strip start a new swipe from where it was headed,
     // so a second quick swipe steps on from there.
-    scrolling.anchor = scrolling.settle.take().unwrap_or(scrolling.position);
-    scrolling.caught = Some(scrolling.position);
+    if let Some(target) = scrolling.settle {
+        scrolling.anchor = target;
+    }
+    scrolling.caught = scrolling.settle.map(|_| scrolling.position);
     scrolling.origin = scrolling.position;
     scrolling.detent = None;
     scrolling.start = scrolling.landing_focus.take();
     scrolling.focus_at_start = env.focused.as_deref().copied();
     scrolling.velocity = 0.0;
-    scrolling.last_event = now;
+    scrolling.settle = None;
     scrolling.ease = None;
-    scrolling.lifted_at = None;
+}
+
+/// `lifted_at` is as in [`SwipeBatch`].
+fn lift_fingers(lifted_at: Duration, strips: &mut SwipedStrips, config: &Config) {
+    // Every lift counts, even one whose fingers came back in the same frame.
+    for (.., scrolling) in &mut *strips {
+        if let Some(mut scrolling) =
+            scrolling.filter(|scrolling| scrolling.fingers_down || scrolling.is_user_swiping)
+        {
+            scrolling.lifted_at = Some(lifted_at.max(scrolling.last_event));
+        }
+    }
+    for (.., scrolling) in &mut *strips {
+        let Some(mut scrolling) = scrolling.filter(|scrolling| scrolling.fingers_down) else {
+            continue;
+        };
+        scrolling.fingers_down = false;
+        // Fingers that held still before they lifted made no flick,
+        // whatever speed they moved at before the hold.
+        if lands_on_window(config, scrolling.input)
+            && lifted_at.saturating_sub(scrolling.last_event) > scrolling.input.idle_threshold()
+        {
+            scrolling.velocity = 0.0;
+        }
+    }
 }
 
 /// Moves a strip with the fingers or the wheel. A swipe drives the strip it
@@ -926,28 +1052,45 @@ fn touch_down(
 pub(crate) fn swipe_gesture(
     mut messages: MessageReader<InputEvent>,
     mut strips: SwipedStrips,
+    mut latest: ResMut<LatestSwipe>,
     mut env: SwipeGestureEnv,
     mut commands: Commands,
 ) {
-    let batch = collect_swipe_batch(&mut messages, &env.config, &mut env.fingers_down);
+    let batch = collect_swipe_batch(
+        &mut messages,
+        &env.config,
+        &mut env.fingers_down,
+        &mut latest.0,
+        env.time.elapsed(),
+    );
 
-    if batch.taken_back {
-        take_back_swipe(&mut strips);
+    if let Some(lifted_at) = batch.lifted_at {
+        lift_fingers(lifted_at, &mut strips, &env.config);
     }
-    lift_fingers(&mut strips, batch.lift, &env);
+    if let Some(note) = &batch.taken_back {
+        note.take_back(&mut strips, &env, &mut commands);
+    }
     if batch.touch.is_none() && batch.scroll_input.is_none() {
         return;
     }
-    let Some(target) = swiped_strip(
-        batch.touch == Some(Touch::New),
-        &strips,
-        &env.displays,
-        &env.window_manager,
-        &env.config,
-    ) else {
+    let touches_new = batch.touch == Some(Touch::New);
+    // Fingers that are back go on with their own strip, also when it landed.
+    let again = latest
+        .0
+        .as_ref()
+        .filter(|_| batch.touch == Some(Touch::Again));
+    let Some(target) = again.map(|note| note.strip).or_else(|| {
+        swiped_strip(
+            touches_new,
+            &strips,
+            &env.displays,
+            &env.window_manager,
+            &env.config,
+        )
+    }) else {
         return;
     };
-    if batch.touch == Some(Touch::New) {
+    if touches_new {
         // Fingers that touch down for a new swipe on another strip leave the
         // strip the last swipe drove to `settle_strip`.
         for (entity, .., scrolling) in &mut strips {
@@ -958,7 +1101,7 @@ pub(crate) fn swipe_gesture(
             }
         }
     }
-    let Ok((entity, strip, _, _, child, position, reposition, manual_offset, mut scrolling)) =
+    let Ok((entity, strip, _, _, child, position, reposition, manual_offset, scrolling)) =
         strips.get_mut(target)
     else {
         return;
@@ -972,6 +1115,17 @@ pub(crate) fn swipe_gesture(
         // of stripping ManualStripOffset or fighting it with a same-frame delta.
         return;
     }
+    // No scroll state is left of a swipe that landed, but its note has it.
+    let mut landed = again
+        .or(batch
+            .taken_back
+            .as_ref()
+            .filter(|note| note.strip == entity))
+        .filter(|_| scrolling.is_none())
+        .map(|note| note.way_back(strip, position.0.x, &env));
+    let mut scrolling = scrolling
+        .map(bevy::ecs::world::Mut::into_inner)
+        .or(landed.as_mut());
     if *env.fingers_down
         && let Some(scrolling) = scrolling.as_mut()
         && !scrolling.fingers_down
@@ -991,6 +1145,11 @@ pub(crate) fn swipe_gesture(
         let views = (bounds, viewport);
         touch_down(touch, scrolling, strip, position.0.x, views, &env);
     }
+    if touches_new || scrolling.is_none() && batch.scroll_input == Some(ScrollInput::Gesture) {
+        let places = (position, reposition);
+        let note = SwipeNote::new((entity, strip), places, scrolling.as_deref(), &env);
+        latest.0 = Some(note);
+    }
 
     apply_scroll_event(
         entity,
@@ -1000,16 +1159,10 @@ pub(crate) fn swipe_gesture(
         &env,
         &mut commands,
     );
-}
-
-/// Fingers that held still before they lifted made no flick, whatever speed
-/// they moved at before the hold.
-fn stop_flick_after_hold(scrolling: &mut Scrolling, now: Duration, config: &Config) {
-    let lifted = scrolling.lifted_at.unwrap_or(now);
-    if lands_on_window(config, scrolling.input)
-        && lifted.saturating_sub(scrolling.last_event) > scrolling.input.idle_threshold()
+    if let Some(landed) = landed
+        && let Ok(mut entity_commands) = commands.get_entity(entity)
     {
-        scrolling.velocity = 0.0;
+        entity_commands.try_insert(landed);
     }
 }
 
@@ -1109,11 +1262,7 @@ pub(super) fn swiping_timeout(
         } else {
             scroll.input.idle_threshold()
         };
-        // Until then, a retouch can go on with the swipe or take it back.
-        let lifted = scroll
-            .lifted_at
-            .is_none_or(|lifted| time.elapsed().saturating_sub(lifted) >= RETOUCH_WINDOW);
-        if lifted && time.elapsed().abs_diff(scroll.last_event) > idle_threshold {
+        if time.elapsed().abs_diff(scroll.last_event) > idle_threshold {
             scroll.is_user_swiping = false;
             if held {
                 // Fingers held this long made no flick; also clear `fingers_down`
@@ -1188,7 +1337,10 @@ fn land_unshown_strips(
             let viewport = display.actual_display_bounds(dock, &config);
             if let Some(target) = scroll
                 .settle
-                .map(round_px)
+                .map(|place| {
+                    let views = (bounds, viewport);
+                    round_px(held_to_ends(place, strip, &windows, views, &config))
+                })
                 .or_else(|| resting_offset(&scroll, strip, &windows, (bounds, viewport), &config))
             {
                 position.x = target;
@@ -1665,6 +1817,7 @@ struct SettleStripEnv<'w, 's> {
     config: Res<'w, Config>,
     step: Res<'w, AnimationStep>,
     haptics: MessageWriter<'w, PageHapticRequest>,
+    latest: ResMut<'w, LatestSwipe>,
 }
 
 /// Where a strip comes to rest if the fingers lift as `scroll` is now: the
@@ -1673,35 +1826,38 @@ struct SettleStripEnv<'w, 's> {
 fn settle_place<'a>(
     scroll: &Scrolling,
     strip: &'a LayoutStrip,
-    windows: &Windows,
     (bounds, viewport): (IRect, IRect),
+    px_per_velocity: f64,
+    windows: &Windows,
     config: &Config,
 ) -> Option<(Option<&'a Column>, f64)> {
-    if strip.is_fullscreen() {
-        return None;
-    }
     let auto_center = config.auto_center_for(bounds);
     if !auto_center && let Some(fitted) = fitted_offsets(strip, windows, viewport) {
         return Some((None, scroll.anchor.clamp(fitted.0, fitted.1)));
     }
-    let speed = scroll.velocity * f64::from(bounds.width()) * direction_modifier(config);
+    let viewport_width = f64::from(viewport.width());
+    let deceleration = config.swipe_deceleration();
     let (natural, step) = if lands_on_window(config, scroll.input) {
-        let flick = (scroll.velocity.abs() > FLICK_SPEED).then_some(speed);
-        let viewport_width = f64::from(viewport.width());
+        let flick =
+            (scroll.velocity.abs() > FLICK_SPEED).then_some(scroll.velocity * px_per_velocity);
         (
             scroll.position,
             Some(Step::of(scroll, scroll.position, flick, viewport_width)),
         )
     } else {
-        (scroll.position + speed / config.swipe_deceleration(), None)
+        (
+            scroll.position + scroll.velocity * px_per_velocity / deceleration,
+            None,
+        )
     };
     let resting = clamp_viewport_offset(round_px(natural), strip, windows, &viewport, config)?;
     let views = (bounds, viewport);
-    landing(resting, step, strip, windows, views, auto_center)
-        .map(|(column, target)| (Some(column), f64::from(target)))
+    let (column, target) = landing(resting, step, strip, windows, views, auto_center)?;
+    Some((Some(column), f64::from(target)))
 }
 
-/// The place nearest to `offset` where the strip, as it is now, can rest.
+/// The place nearest to `offset` where the strip, as it is now, can rest. It
+/// can have changed since `offset` was one, as when a window closed.
 fn held_to_ends(
     offset: f64,
     strip: &LayoutStrip,
@@ -1728,21 +1884,18 @@ fn resolve_settle_target(
     strip: &LayoutStrip,
     position_x: i32,
     scroll: &mut Scrolling,
-    views: (IRect, IRect),
+    (bounds, viewport): (IRect, IRect),
+    px_per_velocity: f64,
     env: &mut SettleStripEnv,
     commands: &mut Commands,
 ) -> Option<f64> {
+    let views = (bounds, viewport);
+    let (windows, config) = (&env.windows, &env.config);
     if let Some(target) = scroll.settle {
-        // The strip can have changed since, as when a window closed.
-        return Some(held_to_ends(
-            target,
-            strip,
-            &env.windows,
-            views,
-            &env.config,
-        ));
+        return Some(held_to_ends(target, strip, windows, views, config));
     }
-    let (column, target) = settle_place(scroll, strip, &env.windows, views, &env.config)?;
+    let window_landing = lands_on_window(config, scroll.input);
+    let (column, target) = settle_place(scroll, strip, views, px_per_velocity, windows, config)?;
     scroll.settle = Some(target);
     let Some(column) = column else {
         // Start from where the resisting strip shows, not the raw fingers.
@@ -1757,7 +1910,6 @@ fn resolve_settle_target(
     scroll.position = f64::from(position_x);
     scroll.velocity *= scroll.slope;
     let column_anchor = live_column_anchor(column, &env.windows).map(|(entity, _, _)| entity);
-    let window_landing = lands_on_window(&env.config, scroll.input);
     if window_landing && env.config.swipe_gesture_haptics() && column_anchor != scroll.detent {
         env.haptics.write(PageHapticRequest);
     }
@@ -1768,7 +1920,7 @@ fn resolve_settle_target(
             // the end.
             scroll.landing_focus = Some(window);
         } else {
-            focus(window, strip, scroll, &env.windows, commands);
+            focus(window, strip, scroll, env, commands);
         }
     }
     Some(target)
@@ -1822,6 +1974,7 @@ fn settle_strip(
             position.x,
             &mut scroll,
             (bounds, viewport),
+            px_per_velocity,
             &mut env,
             &mut commands,
         ) else {
@@ -1834,7 +1987,7 @@ fn settle_strip(
         if !env.config.has_animation_speed() {
             position.x = round_px(target);
             if let Some(window) = scroll.landing_focus.take() {
-                focus(window, strip, &scroll, &env.windows, &mut commands);
+                focus(window, strip, &scroll, &mut env, &mut commands);
             }
             finish(&mut commands);
             continue;
@@ -1868,7 +2021,7 @@ fn settle_strip(
         let Some(shown) = settled_at(&ease, ease.elapsed, target, &env.config) else {
             position.x = round_px(target);
             if let Some(window) = scroll.landing_focus.take() {
-                focus(window, strip, &scroll, &env.windows, &mut commands);
+                focus(window, strip, &scroll, &mut env, &mut commands);
             }
             finish(&mut commands);
             continue;
@@ -2145,10 +2298,13 @@ fn focus(
     window: Entity,
     strip: &LayoutStrip,
     scroll: &Scrolling,
-    windows: &Windows,
+    env: &mut SettleStripEnv,
     commands: &mut Commands,
 ) {
-    let focused = windows.focused().map(|(_, focused)| focused);
+    if let Some(note) = &mut env.latest.0 {
+        note.landed_on = Some(window);
+    }
+    let focused = env.windows.focused().map(|(_, focused)| focused);
     let switched_away =
         focused != scroll.focus_at_start && !focused.is_some_and(|focused| strip.contains(focused));
     if focused != Some(window) && !switched_away {
@@ -2692,6 +2848,7 @@ mod paging_tests {
         let mut app = App::new();
         app.add_message::<Event>()
             .init_resource::<PageGestureState>()
+            .init_resource::<LatestSwipe>()
             .init_resource::<StateChanges>()
             .add_systems(
                 PreUpdate,
