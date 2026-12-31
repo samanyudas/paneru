@@ -1152,94 +1152,57 @@ fn place_extracted_strip(
     }
 }
 
-/// Removes emptied virtual workspace strips on `workspace_id` and compacts the
-/// remaining `virtual_index` sequence from `0` so that a workspace with
-/// remaining windows never ends up with an empty first workspace (`virtual_index = 0`).
+/// Keeps the desktops of `workspace_id`, empty ones too, numbered from `0`
+/// without a gap, and shows the first when the Space shows none. The desktops
+/// of a Space that has no display and no windows go.
 pub(crate) fn compact_workspace_strips(world: &mut World, workspace_id: WorkspaceId) {
-    let mut rows: Vec<(Entity, u32, usize, bool, bool, Option<Entity>)> = world
+    let mut rows = world
         .query::<(
             Entity,
             &LayoutStrip,
-            Has<ActiveWorkspaceMarker>,
             Has<SelectedVirtualMarker>,
             Option<&ChildOf>,
             Has<NativeFullscreenMarker>,
         )>()
         .iter(world)
-        .filter_map(|(entity, strip, active, selected, child, fullscreen)| {
-            (!fullscreen && strip.id() == workspace_id).then_some((
-                entity,
+        .filter(|(_, strip, _, _, fullscreen)| !fullscreen && strip.id() == workspace_id)
+        .map(|(entity, strip, selected, child, _)| {
+            let parent = child.map(ChildOf::parent);
+            (
                 strip.virtual_index,
-                strip.len(),
-                active,
+                entity,
+                strip.is_empty(),
                 selected,
-                child.map(ChildOf::parent),
-            ))
+                parent,
+            )
         })
-        .collect();
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
 
-    if rows.is_empty() {
+    let empty = rows.iter().all(|(_, _, empty, _, _)| *empty);
+    if empty && rows.iter().all(|(_, _, _, _, parent)| parent.is_none()) {
+        for (_, entity, ..) in rows {
+            world.despawn(entity);
+        }
         return;
     }
-    rows.sort_by_key(|(_, v_idx, _, _, _, _)| *v_idx);
-
-    let has_populated = rows.iter().any(|(_, _, len, _, _, _)| *len > 0);
-    let space_has_display = rows.iter().any(|(_, _, _, _, _, parent)| parent.is_some());
-
-    if has_populated {
-        let mut had_active = false;
-        let mut had_selected = false;
-        let mut populated_rows = Vec::new();
-
-        for (entity, _, len, active, selected, parent) in rows {
-            if len == 0 {
-                had_active |= active;
-                had_selected |= selected;
-                world.despawn(entity);
-            } else {
-                populated_rows.push((entity, active, selected, parent));
-            }
-        }
-
-        for (idx, (entity, _, _, _)) in populated_rows.iter().enumerate() {
-            if let Some(mut strip) = world.get_mut::<LayoutStrip>(*entity) {
-                strip.virtual_index = u32::try_from(idx).unwrap_or(0);
-            }
-        }
-
-        let any_selected = populated_rows.iter().any(|(_, _, selected, _)| *selected);
-        if (had_active || had_selected || !any_selected)
-            && let Some(&(first_entity, _, _, parent)) = populated_rows.first()
+    for (number, &(index, entity, ..)) in (0..).zip(&rows) {
+        if index != number
+            && let Some(mut strip) = world.get_mut::<LayoutStrip>(entity)
         {
-            promote_strip_to_first(world, first_entity, parent, true, had_active);
+            strip.virtual_index = number;
         }
-    } else if !space_has_display {
-        for (entity, _, _, _, _, _) in rows {
-            world.despawn(entity);
-        }
-    } else {
-        let (first_entity, _, _, _, _, parent) = rows[0];
-        let mut had_active = false;
-        let mut had_selected = false;
-        for &(entity, _, _, active, selected, _) in &rows[1..] {
-            had_active |= active;
-            had_selected |= selected;
-            world.despawn(entity);
-        }
-        if let Some(mut strip) = world.get_mut::<LayoutStrip>(first_entity) {
-            strip.virtual_index = 0;
-        }
-        promote_strip_to_first(world, first_entity, parent, had_selected, had_active);
+    }
+    if let Some(&(_, first, _, _, parent)) = rows.first()
+        && !rows.iter().any(|(_, _, _, selected, _)| *selected)
+    {
+        show_first_strip(world, first, parent, !empty);
     }
 }
 
-fn promote_strip_to_first(
-    world: &mut World,
-    strip_entity: Entity,
-    parent: Option<Entity>,
-    make_selected: bool,
-    make_active: bool,
-) {
+/// Brings strip `strip_entity` out of the corner. `select` makes it the strip
+/// that its Space shows.
+fn show_first_strip(world: &mut World, strip_entity: Entity, parent: Option<Entity>, select: bool) {
     if let Some(prev) = world
         .entity_mut(strip_entity)
         .take::<PreviousStripPosition>()
@@ -1257,11 +1220,8 @@ fn promote_strip_to_first(
             reset.0.insert(strip_entity);
         }
     }
-    if make_selected {
+    if select {
         world.entity_mut(strip_entity).insert(SelectedVirtualMarker);
-    }
-    if make_active {
-        world.entity_mut(strip_entity).insert(ActiveWorkspaceMarker);
     }
 }
 

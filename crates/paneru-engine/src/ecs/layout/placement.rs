@@ -151,6 +151,7 @@ type StripsForWindowPositioning<'w, 's> = Query<
         Option<&'static RepositionMarker>,
         Has<Scrolling>,
         &'static ChildOf,
+        Has<SelectedVirtualMarker>,
     ),
     // A strip swiped under the picture cover keeps its windows where they
     // are until the swipe lands.
@@ -1631,7 +1632,7 @@ pub(super) struct StripWindowContext {
     pub(super) stacked: bool,
     /// See [`crate::ecs::workspace::SnapStripMarker`]: forces this window to
     /// snap directly to its target in `position_layout_windows`, bypassing
-    /// the offscreen/parking magnitude heuristic.
+    /// the offscreen/parking magnitude heuristic. A parked strip always snaps.
     pub(super) snap_settling: bool,
 }
 
@@ -1708,13 +1709,21 @@ fn populate_position_scratch(
 ) {
     scratch.strip_contexts.clear();
     scratch.scrolls.clear();
-    for (strip_entity, layout_strip, Position(strip_position), reposition, swiping, child_of) in
-        workspaces
+    for (
+        strip_entity,
+        layout_strip,
+        Position(strip_position),
+        reposition,
+        swiping,
+        child_of,
+        selected,
+    ) in workspaces
     {
         if layout_strip.is_fullscreen() {
             continue;
         }
-        let snap_settling = snap_guards.iter().any(|guard| guard.strip == strip_entity);
+        let snap_settling =
+            !selected || snap_guards.iter().any(|guard| guard.strip == strip_entity);
         let strip_target = reposition.map_or(*strip_position, |target| target.0);
         let scroll_delta = strip_target.x - strip_position.x;
         for entity in layout_strip.columns().flat_map(Column::window_iter) {
@@ -1765,7 +1774,7 @@ fn held_drag_group(
         .map(|held| {
             workspaces
                 .iter()
-                .find_map(|(_, strip, _, _, _, _)| strip.tab_group(held))
+                .find_map(|(_, strip, ..)| strip.tab_group(held))
                 .unwrap_or_else(|| vec![held])
         })
         .unwrap_or_default()
@@ -1820,7 +1829,8 @@ pub(super) fn position_layout_windows(
             now: frame.min.x - scratch.scrolls.get(&entity).copied().unwrap_or_default(),
         };
         let mut frame = hidden_frame(frame, viewport, margins, &context, &params.config);
-        let park_row = viewport.max.y - PARKED_STRIP_SLIVER;
+        // A parked strip lies lower than the viewport ends when the Dock shows.
+        let park_row = (viewport.max.y - PARKED_STRIP_SLIVER).max(context.strip_position.y);
         if frame.min.y > park_row {
             let height = frame.height();
             frame.min.y = park_row;
