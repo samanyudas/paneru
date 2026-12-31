@@ -649,7 +649,7 @@ struct SwipeNote {
     /// and how far into the strip it was.
     window: Option<Entity>,
     slot: Option<i32>,
-    /// The window that a landing gave focus since.
+    /// The window that its landing is about to give focus.
     landed_on: Option<Entity>,
 }
 
@@ -737,18 +737,19 @@ fn slot(window: Option<Entity>, strip: &LayoutStrip, windows: &Windows) -> Optio
     Some(widths.sum())
 }
 
+/// Focus that moves within the strip of the note can place that strip. Focus
+/// anywhere else does not.
 fn drop_note_on_focus(
     focused: On<Add<FocusedMarker>>,
     mut latest: ResMut<LatestSwipe>,
-    strips: Query<(&LayoutStrip, Option<&Scrolling>)>,
+    strips: Query<&LayoutStrip>,
 ) {
     latest.0.take_if(|note| {
-        // Another app that takes focus leaves a strip alone while the fingers
-        // hold it.
-        let held_beside = strips.get(note.strip).is_ok_and(|(strip, scroll)| {
-            scroll.is_some_and(|scroll| scroll.fingers_down) && !strip.contains(focused.entity)
-        });
-        note.landed_on != Some(focused.entity) && !held_beside
+        // Its own landing gives focus once. After that, it is the user.
+        strips
+            .get(note.strip)
+            .is_ok_and(|strip| strip.contains(focused.entity))
+            && note.landed_on.take() != Some(focused.entity)
     });
 }
 
@@ -1881,7 +1882,7 @@ fn held_to_ends(
 }
 
 fn resolve_settle_target(
-    strip: &LayoutStrip,
+    (entity, strip): (Entity, &LayoutStrip),
     position_x: i32,
     scroll: &mut Scrolling,
     (bounds, viewport): (IRect, IRect),
@@ -1920,7 +1921,7 @@ fn resolve_settle_target(
             // the end.
             scroll.landing_focus = Some(window);
         } else {
-            focus(window, strip, scroll, env, commands);
+            focus(window, (entity, strip), scroll, env, commands);
         }
     }
     Some(target)
@@ -1970,7 +1971,7 @@ fn settle_strip(
             scroll.excess = None;
         }
         let Some(target) = resolve_settle_target(
-            strip,
+            (entity, strip),
             position.x,
             &mut scroll,
             (bounds, viewport),
@@ -1987,7 +1988,7 @@ fn settle_strip(
         if !env.config.has_animation_speed() {
             position.x = round_px(target);
             if let Some(window) = scroll.landing_focus.take() {
-                focus(window, strip, &scroll, &mut env, &mut commands);
+                focus(window, (entity, strip), &scroll, &mut env, &mut commands);
             }
             finish(&mut commands);
             continue;
@@ -2021,7 +2022,7 @@ fn settle_strip(
         let Some(shown) = settled_at(&ease, ease.elapsed, target, &env.config) else {
             position.x = round_px(target);
             if let Some(window) = scroll.landing_focus.take() {
-                focus(window, strip, &scroll, &mut env, &mut commands);
+                focus(window, (entity, strip), &scroll, &mut env, &mut commands);
             }
             finish(&mut commands);
             continue;
@@ -2296,18 +2297,18 @@ pub fn strip_speed(scroll: &Scrolling, display_width: f64, config: &Config) -> f
 /// focus, or focus has moved during the swipe to a window outside `strip`.
 fn focus(
     window: Entity,
-    strip: &LayoutStrip,
+    (entity, strip): (Entity, &LayoutStrip),
     scroll: &Scrolling,
     env: &mut SettleStripEnv,
     commands: &mut Commands,
 ) {
-    if let Some(note) = &mut env.latest.0 {
-        note.landed_on = Some(window);
-    }
     let focused = env.windows.focused().map(|(_, focused)| focused);
     let switched_away =
         focused != scroll.focus_at_start && !focused.is_some_and(|focused| strip.contains(focused));
     if focused != Some(window) && !switched_away {
+        if let Some(note) = env.latest.0.as_mut().filter(|note| note.strip == entity) {
+            note.landed_on = Some(window);
+        }
         focus_with_verification(window, focused, None, FocusSource::Other, commands);
     }
 }

@@ -2675,3 +2675,151 @@ fn a_late_cancel_moves_no_strip_that_macos_hid_since() {
     harness.advance(SETTLE);
     assert_eq!(window_x(harness.world(), 101), landed);
 }
+
+fn landing_config() -> Config {
+    Config::try_from(
+        "[options]\nanimation_speed = 14\n[swipe.gesture]\nfingers_count = 3\nwindow_landing = true\ntarget = \"pointer\"\nhaptics = false\n[bindings]\n",
+    )
+    .expect("valid config")
+}
+
+/// A swipe on the test display, and before it one on the external display,
+/// each toward the next window of its strip. Both strips settle. Returns where
+/// the test strip was.
+fn two_settles(harness: &mut TestHarness) -> i32 {
+    // From here, one column on moves the strip.
+    send(harness, focus(Direction::Nth(2)));
+    harness.advance(SETTLE);
+    let before = window_x(harness.world(), 0);
+    for pointer in [POINTER_ON_EXT, POINTER_ON_TEST] {
+        harness.mock_state.set_cursor_position(pointer);
+        send(harness, Event::TouchpadDown);
+        move_fingers(harness, 0.1, 3);
+        send(harness, Event::TouchpadUp);
+        harness.advance(ONE_FRAME);
+    }
+    harness.advance(ONE_FRAME * 3);
+    assert_focused!(harness.world(), 2);
+    before
+}
+
+/// Lets the strips in `spaces` land in the next frame.
+fn land_now(harness: &mut TestHarness, spaces: &[WorkspaceId]) {
+    let world = harness.world();
+    let mut landing = 0;
+    for (strip, mut scroll) in world
+        .query::<(&crate::ecs::layout::LayoutStrip, &mut Scrolling)>()
+        .iter_mut(world)
+        .filter(|(strip, _)| spaces.contains(&strip.id()))
+    {
+        let ease = scroll.ease.as_mut();
+        ease.unwrap_or_else(|| panic!("strip {} settles", strip.id()))
+            .elapsed = 100.0;
+        landing += 1;
+    }
+    assert_eq!(landing, spaces.len());
+    harness.advance(ONE_FRAME);
+}
+
+/// A strip on another display lands while the latest swipe can still be taken
+/// back. That places nothing on the strip of the latest swipe and moves no
+/// focus within it, so a late fourth finger still takes that swipe back.
+#[test]
+fn a_landing_on_another_strip_keeps_the_note_of_the_latest_swipe() {
+    let orders: [&[&[WorkspaceId]]; 5] = [
+        &[&[EXT_WORKSPACE_ID]],
+        &[&[TEST_WORKSPACE_ID]],
+        &[&[EXT_WORKSPACE_ID], &[TEST_WORKSPACE_ID]],
+        &[&[TEST_WORKSPACE_ID], &[EXT_WORKSPACE_ID]],
+        &[&[TEST_WORKSPACE_ID, EXT_WORKSPACE_ID]],
+    ];
+    for order in orders {
+        let mut harness = two_displays(landing_config(), vec![EXT_WORKSPACE_ID]);
+        let before = two_settles(&mut harness);
+        for spaces in order {
+            land_now(&mut harness, spaces);
+        }
+        // The focus of a landing takes one frame more to settle.
+        harness.advance(ONE_FRAME);
+        send(&mut harness, Event::SwipeCancel);
+        harness.advance(SETTLE);
+        assert!(!is_scrolling(harness.world()));
+        assert_eq!(window_x(harness.world(), 0), before, "{order:?}");
+    }
+}
+
+/// What the user does on the strip of the latest swipe drops its note, also
+/// when another strip had the focus in between.
+#[test]
+fn a_late_cancel_undoes_nothing_on_its_strip_after_another_strip_landed() {
+    type Then = (&'static str, bool, fn(&mut TestHarness));
+    let then: [Then; 6] = [
+        ("nothing", true, |_| {}),
+        ("a click on the other strip", true, |harness| {
+            harness.mock_state.focus_window(101);
+        }),
+        ("a click on another window of it", false, |harness| {
+            harness.mock_state.focus_window(4);
+        }),
+        ("a click on the window it landed on", false, |harness| {
+            harness.mock_state.focus_window(3);
+        }),
+        ("a new window in it", false, |harness| {
+            let frame = IRect::new(0, TEST_MENUBAR_HEIGHT, 400, TEST_DISPLAY_HEIGHT);
+            let window =
+                harness
+                    .mock_state
+                    .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 50, frame);
+            harness
+                .world()
+                .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
+            harness.mock_state.focus_window(50);
+        }),
+        ("a new window that macOS reports late", false, |harness| {
+            let frame = IRect::new(0, TEST_MENUBAR_HEIGHT, 400, TEST_DISPLAY_HEIGHT);
+            let window =
+                harness
+                    .mock_state
+                    .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 50, frame);
+            harness.mock_state.focus_window(50);
+            harness.advance(ONE_FRAME * 2);
+            harness
+                .world()
+                .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
+        }),
+    ];
+    for (what, goes_back, then) in then {
+        for other_first in [false, true] {
+            let mut harness = two_displays(landing_config(), vec![EXT_WORKSPACE_ID]);
+            let before = two_settles(&mut harness);
+            let mut order = [TEST_WORKSPACE_ID, EXT_WORKSPACE_ID];
+            if other_first {
+                order.reverse();
+            }
+            for space in order {
+                land_now(&mut harness, &[space]);
+            }
+            harness.advance(SETTLE);
+            harness.mock_state.focus_window(100);
+            harness.mock_state.os_activate_display(EXT_DISPLAY_ID);
+            harness.advance(SETTLE);
+            assert_focused!(harness.world(), 100);
+            then(&mut harness);
+            harness.advance(SETTLE);
+            let expected = if goes_back {
+                before
+            } else {
+                window_x(harness.world(), 0)
+            };
+            let focused = focused_id(&mut harness);
+            send(&mut harness, Event::SwipeCancel);
+            harness.advance(SETTLE);
+            assert!(!is_scrolling(harness.world()));
+            let label = format!("{what}, other first {other_first}");
+            assert_eq!(window_x(harness.world(), 0), expected, "{label}");
+            if !goes_back {
+                assert_eq!(focused_id(&mut harness), focused, "{label}");
+            }
+        }
+    }
+}
