@@ -668,7 +668,7 @@ fn adopt_window_move(
     env: &mut FrameUpdateEnv,
     commands: &mut Commands,
 ) {
-    let Ok((_, _, mut position, ..)) = windows.get_mut(obs.entity) else {
+    let Ok((_, mut window, mut position, ..)) = windows.get_mut(obs.entity) else {
         return;
     };
     if position.0 == obs.new_frame.min {
@@ -795,6 +795,7 @@ fn adopt_window_move(
         {
             env.native.request(NativeScope::EverySpace);
         }
+        window.adopt_origin();
         position.0 = obs.new_frame.min;
     }
 }
@@ -881,7 +882,7 @@ fn adopt_native_size(
     let (old_frame, width_changed, limits_cleared, active_entity_max) = {
         let Ok((
             _,
-            _,
+            mut window,
             position,
             mut bounds,
             ..,
@@ -916,6 +917,7 @@ fn adopt_native_size(
             }
         }
         if size_changed {
+            window.adopt_size();
             if tabbed {
                 bounds.bypass_change_detection().0 = new_frame.size();
             } else {
