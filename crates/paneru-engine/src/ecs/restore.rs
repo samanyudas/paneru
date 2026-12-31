@@ -290,51 +290,88 @@ impl<'a> RestorePlanner<'a> {
         let mut expanded_siblings = EntityHashSet::default();
 
         for workspace in &self.state.workspaces {
-            let surviving_strips =
-                self.plan_workspace(workspace, current, &mut plan, &mut expanded_siblings);
-            Self::record_active_virtual(workspace, &surviving_strips, &mut plan);
+            let space = self.space_of_saved(workspace, current, &plan, &expanded_siblings);
+            // A window that is in another Space now stays there.
+            let candidates: Vec<_> = current
+                .iter()
+                .filter(|window| window.workspace_id.is_none_or(|id| id == space))
+                .cloned()
+                .collect();
+            let surviving_strips = self.plan_workspace(
+                workspace,
+                space,
+                &candidates,
+                &mut plan,
+                &mut expanded_siblings,
+            );
+            Self::record_active_virtual(workspace, space, &surviving_strips, &mut plan);
             plan.strips.extend(surviving_strips);
         }
 
         plan
     }
 
+    /// The Space that `workspace` is restored to. macOS can give a Space a new
+    /// ID while its windows stay put, so a saved Space that none of `current`
+    /// is in becomes the Space that holds most of its windows.
+    fn space_of_saved(
+        &self,
+        workspace: &SavedWorkspace,
+        current: &[CurrentWindowIdentity],
+        plan: &RestorePlan,
+        expanded_siblings: &EntityHashSet,
+    ) -> WorkspaceId {
+        let saved = workspace.workspace_id;
+        if current
+            .iter()
+            .any(|window| window.workspace_id == Some(saved))
+        {
+            return saved;
+        }
+        let mut trial = plan.clone();
+        self.plan_workspace(
+            workspace,
+            saved,
+            current,
+            &mut trial,
+            &mut expanded_siblings.clone(),
+        );
+        let mut windows_in: HashMap<WorkspaceId, usize> = HashMap::new();
+        for window in current {
+            if let Some(space) = window.workspace_id
+                && trial.consumed_entities.contains(&window.entity)
+                && !plan.consumed_entities.contains(&window.entity)
+            {
+                *windows_in.entry(space).or_default() += 1;
+            }
+        }
+        windows_in
+            .into_iter()
+            .max_by_key(|&(space, count)| (count, space))
+            .map_or(saved, |(space, _)| space)
+    }
+
     fn plan_workspace(
         &self,
         workspace: &SavedWorkspace,
+        space: WorkspaceId,
         current: &[CurrentWindowIdentity],
         plan: &mut RestorePlan,
         expanded_siblings: &mut EntityHashSet,
     ) -> Vec<PlannedStrip> {
-        // When the saved Space still exists as a live Space, keep windows that
-        // currently live on another Space where they are. When the saved Space
-        // no longer exists (macOS renumbered Spaces across restarts), allow
-        // matching across Spaces so `follow_windows_to_their_spaces` can rebuild
-        // the strip on the new Space ID.
-        let saved_space_exists = current
-            .iter()
-            .any(|w| w.workspace_id == Some(workspace.workspace_id));
-        let candidates: Vec<CurrentWindowIdentity>;
-        let pool = if saved_space_exists {
-            candidates = current
-                .iter()
-                .filter(|w| w.workspace_id.is_none_or(|id| id == workspace.workspace_id))
-                .cloned()
-                .collect();
-            candidates.as_slice()
-        } else {
-            current
-        };
         workspace
             .strips
             .iter()
-            .filter_map(|strip| self.plan_strip(workspace, strip, pool, plan, expanded_siblings))
+            .filter_map(|strip| {
+                self.plan_strip(workspace, space, strip, current, plan, expanded_siblings)
+            })
             .collect()
     }
 
     fn plan_strip(
         &self,
         workspace: &SavedWorkspace,
+        space: WorkspaceId,
         strip: &SavedStrip,
         current: &[CurrentWindowIdentity],
         plan: &mut RestorePlan,
@@ -346,7 +383,7 @@ impl<'a> RestorePlanner<'a> {
         }
 
         (!columns.is_empty()).then_some(PlannedStrip {
-            workspace_id: workspace.workspace_id,
+            workspace_id: space,
             display_id: workspace.display_id,
             virtual_index: strip.virtual_index,
             columns,
@@ -572,6 +609,7 @@ impl<'a> RestorePlanner<'a> {
 
     fn record_active_virtual(
         workspace: &SavedWorkspace,
+        space: WorkspaceId,
         surviving_strips: &[PlannedStrip],
         plan: &mut RestorePlan,
     ) {
@@ -582,7 +620,7 @@ impl<'a> RestorePlanner<'a> {
                 .min()
             {
                 plan.active_virtual_by_workspace
-                    .insert(workspace.workspace_id, first_survivor);
+                    .insert(space, first_survivor);
             }
             return;
         };
@@ -595,7 +633,7 @@ impl<'a> RestorePlanner<'a> {
         };
 
         plan.active_virtual_by_workspace
-            .insert(workspace.workspace_id, nearest_active);
+            .insert(space, nearest_active);
     }
 }
 
@@ -1153,7 +1191,6 @@ pub(super) fn restore_window_state(
         &current_spaces,
     );
     let mut plan = planner.plan(&current);
-    follow_windows_to_their_spaces(&mut plan, &current_spaces);
     merge_strips_per_space(&mut plan);
 
     if plan.consumed_entities.is_empty() {
@@ -1228,49 +1265,15 @@ fn add_spaces_of_late_windows(
             .unwrap_or_default()
         {
             if let Some(&entity) = late.get(&window_id)
-                && current_spaces.insert(entity, space).is_some()
+                && current_spaces
+                    .insert(entity, space)
+                    .is_some_and(|other| other != space)
             {
                 on_several.insert(entity);
             }
         }
     }
     current_spaces.retain(|entity, _| !on_several.contains(entity));
-}
-
-/// macOS can give a Space a new ID while its windows stay put. A saved Space
-/// is restored as the Space that now holds most of its windows.
-fn follow_windows_to_their_spaces(
-    plan: &mut RestorePlan,
-    current_spaces: &HashMap<Entity, WorkspaceId>,
-) {
-    let mut votes: HashMap<WorkspaceId, HashMap<WorkspaceId, usize>> = HashMap::new();
-    for planned in &plan.strips {
-        let tally = votes.entry(planned.workspace_id).or_default();
-        for entity in layout_strip_from_plan(planned, &plan.matched).window_iter() {
-            if let Some(space) = current_spaces.get(&entity) {
-                *tally.entry(*space).or_default() += 1;
-            }
-        }
-    }
-    let renumbered: HashMap<WorkspaceId, WorkspaceId> = votes
-        .into_iter()
-        .filter_map(|(saved, tally)| {
-            let (current, _) = tally
-                .into_iter()
-                .max_by_key(|&(space, count)| (count, space == saved, space))?;
-            (current != saved).then_some((saved, current))
-        })
-        .collect();
-    for planned in &mut plan.strips {
-        if let Some(current) = renumbered.get(&planned.workspace_id) {
-            planned.workspace_id = *current;
-        }
-    }
-    plan.active_virtual_by_workspace = plan
-        .active_virtual_by_workspace
-        .drain()
-        .map(|(saved, index)| (renumbered.get(&saved).copied().unwrap_or(saved), index))
-        .collect();
 }
 
 /// Each native Space has one strip. A Space's virtual workspace rows from an
