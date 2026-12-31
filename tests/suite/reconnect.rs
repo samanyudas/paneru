@@ -2385,11 +2385,7 @@ fn display_rule_does_not_insert_into_a_native_fullscreen_strip() {
     harness
         .world()
         .entity_mut(strip)
-        .insert(crate::ecs::NativeFullscreenMarker {
-            layout_strip: strip,
-            workspace_id: BUILTIN_SPACE,
-            index: 0,
-        });
+        .insert(crate::ecs::NativeFullscreenMarker { origin: None });
 
     let rules = config(TO_BUILTIN);
     rules.mark_reloaded();

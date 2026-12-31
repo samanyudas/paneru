@@ -195,7 +195,6 @@ pub enum PlannedColumn {
     Single(Entity),
     Stack(Vec<PlannedStackItem>),
     Tabs(Vec<Entity>),
-    Fullscreen(Entity),
     /// A maximized window or native tab group, with what it returns to.
     Maximized(PlannedStackItem, SavedMaximize),
 }
@@ -400,19 +399,10 @@ impl<'a> RestorePlanner<'a> {
         out: &mut Vec<PlannedColumn>,
     ) {
         match column {
-            SavedColumn::Single(saved) => {
+            // Only windows that are not in full screen now are matched, so this
+            // one has left it.
+            SavedColumn::Single(saved) | SavedColumn::Fullscreen(saved) => {
                 self.push_live_group_column(saved, current, plan, expanded_siblings, out);
-            }
-            SavedColumn::Fullscreen(saved) => {
-                if let WindowMatch::Matched(entity) =
-                    self.match_window(saved, current, plan, expanded_siblings)
-                {
-                    let group = self.expand_tab_group(entity, plan, expanded_siblings);
-                    match group.as_slice() {
-                        [only] => out.push(PlannedColumn::Fullscreen(*only)),
-                        _ => out.push(PlannedColumn::Tabs(group)),
-                    }
-                }
             }
             SavedColumn::Tabs(tabs) if self.trust_saved_tabs => {
                 let entities = tabs
@@ -996,15 +986,12 @@ fn restore_into_activated_workspace(
     workspaces: &mut RestoreWorkspaces,
     commands: &mut Commands,
 ) {
-    if !strip.is_fullscreen()
-        && let Some((_, mut existing, _, _)) =
-            workspaces.iter_mut().find(|(entity, existing, _, _)| {
-                !state.emptied_existing_strips.contains(entity)
-                    && existing.id() == planned.workspace_id
-                    && existing.virtual_index == planned.virtual_index
-                    && !existing.is_fullscreen()
-            })
-    {
+    if let Some((_, mut existing, _, _)) = workspaces.iter_mut().find(|(entity, existing, _, _)| {
+        !state.emptied_existing_strips.contains(entity)
+            && existing.id() == planned.workspace_id
+            && existing.virtual_index == planned.virtual_index
+            && !existing.is_fullscreen()
+    }) {
         merge_strip_preserving_saved_order(&mut existing, &mut strip, &state.entity_ranks);
     } else {
         let previous = PreviousStripPosition {
@@ -1064,16 +1051,14 @@ fn restore_planned_strip(
         return true;
     }
 
-    // Keep unmatched startup windows on the same normal row. Fullscreen
-    // strips must remain single-column, so leave those rows separate.
-    if !strip.is_fullscreen()
-        && let Some((entity, mut existing, _, _)) =
-            workspaces.iter_mut().find(|(entity, existing, _, _)| {
-                !state.emptied_existing_strips.contains(entity)
-                    && existing.id() == planned.workspace_id
-                    && existing.virtual_index == planned.virtual_index
-                    && !existing.is_fullscreen()
-            })
+    // Keep unmatched startup windows on the same normal row.
+    if let Some((entity, mut existing, _, _)) =
+        workspaces.iter_mut().find(|(entity, existing, _, _)| {
+            !state.emptied_existing_strips.contains(entity)
+                && existing.id() == planned.workspace_id
+                && existing.virtual_index == planned.virtual_index
+                && !existing.is_fullscreen()
+        })
     {
         strip.append_strip(&mut existing);
         state.emptied_existing_strips.insert(entity);
@@ -1182,7 +1167,7 @@ pub(super) fn restore_window_state(
     );
     let live_tab_groups = collect_live_tab_groups(workspaces.iter().map(|(_, strip, _, _)| strip));
     let planner = RestorePlanner::new(&active_session.state).with_live_tabs(live_tab_groups, true);
-    let current = current_window_identities(
+    let mut current = current_window_identities(
         &ctx.windows,
         &env.apps,
         active_session,
@@ -1190,6 +1175,15 @@ pub(super) fn restore_window_state(
         &env.overrides,
         &current_spaces,
     );
+    // macOS, and not the session, says which windows are in full screen now.
+    let mut fullscreen = HashMap::new();
+    current.retain(|window| {
+        window.workspace_id.is_none_or(|space| {
+            !*fullscreen
+                .entry(space)
+                .or_insert_with(|| env.window_manager.space_is_fullscreen(space))
+        })
+    });
     let mut plan = planner.plan(&current);
     merge_strips_per_space(&mut plan);
 
@@ -1278,16 +1272,14 @@ fn add_spaces_of_late_windows(
 
 /// Each native Space has one strip. A Space's virtual workspace rows from an
 /// older session, and a saved Space that followed its windows onto another
-/// restored Space, join its first strip in saved order. Fullscreen strips stay
-/// on their own.
+/// restored Space, join its first strip in saved order.
 fn merge_strips_per_space(plan: &mut RestorePlan) {
     let mut merged: Vec<PlannedStrip> = Vec::new();
     for mut planned in plan.strips.drain(..) {
         planned.virtual_index = 0;
-        if !planned.is_fullscreen()
-            && let Some(first) = merged
-                .iter_mut()
-                .find(|first| first.workspace_id == planned.workspace_id && !first.is_fullscreen())
+        if let Some(first) = merged
+            .iter_mut()
+            .find(|first| first.workspace_id == planned.workspace_id)
         {
             first.columns.append(&mut planned.columns);
             first.view = first.view.or(planned.view);
@@ -1301,17 +1293,7 @@ fn merge_strips_per_space(plan: &mut RestorePlan) {
     }
 }
 
-impl PlannedStrip {
-    fn is_fullscreen(&self) -> bool {
-        matches!(self.columns.as_slice(), [PlannedColumn::Fullscreen(_)])
-    }
-}
-
 fn layout_strip_from_plan(planned: &PlannedStrip, matched: &HashMap<WinID, Entity>) -> LayoutStrip {
-    if let [PlannedColumn::Fullscreen(entity)] = planned.columns.as_slice() {
-        return LayoutStrip::fullscreen(planned.workspace_id, *entity);
-    }
-
     let mut strip = LayoutStrip::new(planned.workspace_id, planned.virtual_index);
     apply_planned_columns(&mut strip, &planned.columns, matched);
     // Rebuilding saved columns is not a stack membership change, so the
@@ -1444,7 +1426,7 @@ fn apply_planned_columns(
 ) {
     for column in columns {
         match column {
-            PlannedColumn::Single(entity) | PlannedColumn::Fullscreen(entity) => {
+            PlannedColumn::Single(entity) => {
                 strip.append(*entity);
             }
             PlannedColumn::Tabs(entities) => {

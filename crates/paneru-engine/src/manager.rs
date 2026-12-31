@@ -138,7 +138,10 @@ pub trait WindowManagerApi: Send + Sync {
     fn present_displays(&self) -> Vec<(Display, Vec<WorkspaceId>)>;
     fn active_display_id(&self) -> Result<u32>;
     fn active_display_space(&self, display_id: CGDirectDisplayID) -> Result<WorkspaceId>;
+    /// Whether `display_id` shows a full-screen Space.
     fn is_fullscreen_space(&self, display_id: CGDirectDisplayID) -> bool;
+    /// Whether macOS made `space_id` for a full-screen app.
+    fn space_is_fullscreen(&self, space_id: WorkspaceId) -> bool;
     fn warp_mouse(&self, origin: Origin);
     /// Focuses the desktop of the display with `bounds`, which makes that
     /// display the active one without moving the pointer.
@@ -539,12 +542,15 @@ impl WindowManagerApi for WindowManagerOS {
     }
 
     fn is_fullscreen_space(&self, display_id: CGDirectDisplayID) -> bool {
-        self.active_display_space(display_id).is_ok_and(|space_id| {
-            // SAFETY: `self.main_cid` is a valid SkyLight connection ID and `space_id` is a plain
-            // workspace identifier.
-            let space_type = unsafe { SLSSpaceGetType(self.main_cid, space_id) };
-            space_type == 4
-        })
+        self.active_display_space(display_id)
+            .is_ok_and(|space_id| self.space_is_fullscreen(space_id))
+    }
+
+    fn space_is_fullscreen(&self, space_id: WorkspaceId) -> bool {
+        // SAFETY: `self.main_cid` is a valid SkyLight connection ID and `space_id` is a plain
+        // workspace identifier.
+        let space_type = unsafe { SLSSpaceGetType(self.main_cid, space_id) };
+        space_type == 4
     }
 
     #[instrument(level = Level::DEBUG, skip_all, fields(?origin))]

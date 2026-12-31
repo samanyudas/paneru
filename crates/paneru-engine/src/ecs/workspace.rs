@@ -27,10 +27,10 @@ use crate::ecs::layout::{LayoutStrip, PARKED_STRIP_SLIVER, origin_exposing};
 use crate::ecs::native_membership::{NativeMembership, NativeScope};
 use crate::ecs::params::Windows;
 use crate::ecs::{
-    ActiveWorkspaceMarker, DockPosition, FocusedMarker, Initializing, ManualStripOffset,
-    NativeFullscreenMarker, PendingDestroyCheck, PointerFollowsFocus, Position, RaiseWindow,
-    RepositionMarker, Scrolling, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt,
-    Timeout, Unmanaged,
+    ActiveWorkspaceMarker, DockPosition, FocusedMarker, FullscreenOrigin, Initializing,
+    ManualStripOffset, NativeFullscreenMarker, PendingDestroyCheck, PointerFollowsFocus, Position,
+    RaiseWindow, RepositionMarker, Scrolling, SelectedVirtualMarker, SendMessageTrigger,
+    SpawnCommandsExt, Timeout, Unmanaged,
 };
 use crate::events::{DestroySource, Event};
 use crate::manager::{Display, Origin, Window, WindowManager};
@@ -289,9 +289,11 @@ fn spawn_fullscreen_strip(
 ) -> Option<Entity> {
     let original_index = old_strip.index_of(fullscreen_window).ok()?;
     let marker = NativeFullscreenMarker {
-        layout_strip: old_strip_entity,
-        workspace_id: old_strip.id(),
-        index: original_index,
+        origin: Some(FullscreenOrigin {
+            layout_strip: old_strip_entity,
+            workspace_id: old_strip.id(),
+            index: original_index,
+        }),
     };
     old_strip.remove(fullscreen_window);
     let mut spawned = commands.spawn((
@@ -304,6 +306,58 @@ fn spawn_fullscreen_strip(
         spawned.insert(SelectedVirtualMarker);
     }
     Some(spawned.id())
+}
+
+/// Makes the strip of a full-screen Space a full-screen strip once it has its
+/// window. `workspace_change_handler` does that when a window enters full
+/// screen. This covers a Space that was there before, as when the engine
+/// starts, where every Space first gets an ordinary strip.
+pub(crate) fn recognize_fullscreen_spaces(
+    mut strips: Query<
+        (Entity, &mut LayoutStrip, &mut Position, &ChildOf),
+        Without<NativeFullscreenMarker>,
+    >,
+    windows: Query<&Window>,
+    displays: Query<&Display>,
+    window_manager: Res<WindowManager>,
+    mut commands: Commands,
+) {
+    let found: Vec<_> = strips
+        .iter_mut()
+        .filter(|(_, strip, _, _)| strip.is_changed())
+        .filter_map(|(entity, strip, _, _)| {
+            // Two apps that share a full-screen Space stay on an ordinary strip.
+            let [window] = strip.all_windows()[..] else {
+                return None;
+            };
+            // Any new window can be put on the strip of the shown Space until
+            // the window server says where it is.
+            let id = windows.get(window).ok()?.id();
+            (window_manager.space_is_fullscreen(strip.id())
+                && window_manager
+                    .windows_in_workspace(strip.id())
+                    .is_ok_and(|members| members.contains(&id)))
+            .then_some((entity, strip.id(), window))
+        })
+        .collect();
+    if found.is_empty() {
+        return;
+    }
+
+    for (entity, space_id, window) in found {
+        let Ok((_, mut strip, mut position, parent)) = strips.get_mut(entity) else {
+            continue;
+        };
+        let Ok(display) = displays.get(parent.parent()) else {
+            continue;
+        };
+        debug!("space {space_id} is already full screen");
+        *strip = LayoutStrip::fullscreen(space_id, window);
+        position.0 = display.bounds().min;
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.try_insert(NativeFullscreenMarker { origin: None });
+        }
+    }
 }
 
 fn reconcile_secondary_displays(
@@ -679,7 +733,7 @@ fn restore_exited_fullscreen(
     let FullscreenReturn {
         was_active,
         window,
-        marker: NativeFullscreenMarker { index, .. },
+        marker: NativeFullscreenMarker { origin },
         ..
     } = ret;
     if let Some((target_entity, preserve_index, on_shown_space)) = target
@@ -689,7 +743,7 @@ fn restore_exited_fullscreen(
             "previously fullscreened window {window} returning to strip {target_entity} (space {}, preserve_index={preserve_index})",
             strip.id()
         );
-        if preserve_index {
+        if preserve_index && let Some(FullscreenOrigin { index, .. }) = origin {
             strip.insert_at(index, window);
         } else {
             strip.append(window);
@@ -715,8 +769,9 @@ fn restore_exited_fullscreen(
 }
 
 /// Picks a live, display-attached, non-fullscreen strip for a window leaving
-/// native fullscreen. Prefers the original strip and Space when still live on
-/// a present display, otherwise falls back to the fullscreen strip's display
+/// native fullscreen. Prefers the original strip and Space when known and still
+/// live on a present display, otherwise falls back to the Space that the
+/// fullscreen strip's display shows, which macOS returns the window to,
 /// or the active display so a display unplug/replug never leaves the window
 /// detached. Returns `(strip_entity, preserve_index, on_shown_space)`.
 fn find_fullscreen_return_strip(
@@ -728,8 +783,7 @@ fn find_fullscreen_return_strip(
 ) -> Option<(Entity, bool, bool)> {
     let destroyed = ret.destroyed;
     let fs_parent = ret.fs_parent;
-    let layout_strip = ret.marker.layout_strip;
-    let workspace_id = ret.marker.workspace_id;
+    let origin = ret.marker.origin.as_ref();
     let live_desktop = |entity: Entity,
                         parent: Option<&ChildOf>,
                         fullscreen: Option<&NativeFullscreenMarker>|
@@ -744,29 +798,32 @@ fn find_fullscreen_return_strip(
             .then_some((display_entity, display.id()))
     };
 
-    if let Some((strip_space, display_id)) =
+    if let Some((layout_strip, strip_space, display_id)) =
         workspaces
             .iter()
             .find_map(|(strip, entity, parent, fullscreen, _, _)| {
-                if entity != layout_strip {
+                if entity != origin?.layout_strip {
                     return None;
                 }
                 let (_, display_id) = live_desktop(entity, parent, fullscreen)?;
-                Some((strip.id(), display_id))
+                Some((entity, strip.id(), display_id))
             })
     {
         let on_shown = window_manager.active_display_space(display_id).ok() == Some(strip_space);
         return Some((layout_strip, true, on_shown));
     }
 
-    if let Some((entity, display_id)) = workspaces
+    if let Some((entity, workspace_id, display_id)) = workspaces
         .iter()
         .filter_map(|(strip, entity, parent, fullscreen, selected, _)| {
-            if strip.id() != workspace_id {
+            if strip.id() != origin?.workspace_id {
                 return None;
             }
             let (_, display_id) = live_desktop(entity, parent, fullscreen)?;
-            Some(((!selected, strip.virtual_index), (entity, display_id)))
+            Some((
+                (!selected, strip.virtual_index),
+                (entity, strip.id(), display_id),
+            ))
         })
         .min_by_key(|(rank, _)| *rank)
         .map(|(_, found)| found)

@@ -318,6 +318,9 @@ fn register_update_systems(app: &mut bevy::app::App) {
                 .after(triggers::apply_window_positions)
                 .run_if(resource_exists::<Initializing>)
                 .run_if(not_exiting),
+            workspace::recognize_fullscreen_spaces
+                .after(triggers::apply_window_positions)
+                .after(systems::finish_setup),
             triggers::recheck_window_level
                 .after(triggers::apply_window_positions)
                 .run_if(any_with_component::<AboveOrdinaryCheck>),
@@ -819,6 +822,13 @@ pub struct TopBarRetry(pub bevy::time::Timer);
 /// so they can be navigated left-to-right in that order after the tiled strip.
 #[derive(Clone, Component, Debug)]
 pub struct NativeFullscreenMarker {
+    /// Unknown when the window was in full screen before the engine started.
+    pub origin: Option<FullscreenOrigin>,
+}
+
+/// Where a window was before it went into full screen.
+#[derive(Clone, Debug)]
+pub struct FullscreenOrigin {
     pub layout_strip: Entity,
     pub workspace_id: WorkspaceId,
     pub index: usize,
