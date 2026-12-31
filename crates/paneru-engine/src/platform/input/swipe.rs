@@ -124,7 +124,9 @@ pub(super) enum SwipeSampleOutcome {
     /// Gesture was disqualified (vertical scroll when vertical is disabled, or
     /// non-coherent motion such as two scrolling fingers plus a resting thumb).
     Rejected,
-    /// Resumed an active swipe within `RETOUCH_WINDOW` without re-arming.
+    /// The fingers of the swipe that just ended were back within
+    /// `RETOUCH_WINDOW`, so it goes on. With another contact beside them, this
+    /// comes once they move.
     Resumed,
     /// An active swipe ended because one of its fingers lifted.
     Ended,
@@ -630,7 +632,8 @@ enum SwipeState {
 #[derive(Default)]
 pub(super) struct Swipe {
     state: SwipeState,
-    /// When the last one ended, so a retouch soon after goes on with it.
+    /// When the last one ended, so a retouch soon after goes on with it. It
+    /// stays until a contact lands or leaves later than that.
     ended: Option<(Instant, SwipeAxis)>,
 }
 
@@ -667,13 +670,12 @@ impl Swipe {
             _ => {}
         }
         // Whether the fingers of the swipe that just ended are back.
-        let back = change
-            .any
-            .then_some(self.ended)
-            .flatten()
-            .filter(|(at, _)| since(now, Some(*at)) <= RETOUCH_WINDOW);
-        if back.is_some() && hand.count() > fingers {
-            hand.tell(Sign::WentAlong, Contact::in_hand);
+        let back = |(at, _): &_| since(now, Some(*at)) <= RETOUCH_WINDOW;
+        self.ended = self.ended.filter(|ended| !change.any || back(ended));
+        if self.ended.is_some() && change.any && hand.count() > fingers {
+            // Which of them they are shows once they move, however far the
+            // swipe went before.
+            hand.travel = 0.0;
         }
         if hand.is_outnumbered(fingers) {
             // What is left of it is no swipe until a contact lands or leaves.
@@ -686,8 +688,8 @@ impl Swipe {
         if let SwipeState::Active { axis, .. } = self.state {
             return Self::go_on(hand, axis);
         }
-        if let Some((_, axis)) = back.filter(|_| hand.count() == fingers) {
-            self.activate(hand, axis, Contact::in_hand);
+        if let Some((_, axis)) = self.ended.filter(|_| change.any && hand.count() == fingers) {
+            self.activate(hand, axis);
             return SwipeSampleOutcome::Resumed;
         }
         if change.any {
@@ -699,15 +701,7 @@ impl Swipe {
         self.arm(hand, fingers, axes)
     }
 
-    fn activate<I>(
-        &mut self,
-        hand: &mut Contacts<I>,
-        axis: SwipeAxis,
-        is_finger: impl Fn(&Contact<I>) -> bool,
-    ) {
-        hand.tell(Sign::StayedBehind, |contact| {
-            contact.touches() && !is_finger(contact)
-        });
+    fn activate<I>(&mut self, hand: &mut Contacts<I>, axis: SwipeAxis) {
         hand.tell(Sign::WentAlong, Contact::in_hand);
         hand.note_sent();
         let fingers = hand.count();
@@ -753,7 +747,18 @@ impl Swipe {
     }
 
     fn commit<I>(&mut self, hand: &mut Contacts<I>, lead: Lead) -> SwipeSampleOutcome {
-        self.activate(hand, lead.axis, |contact| lead.holds(contact));
+        let goes_on = self.ended.is_some_and(|(_, axis)| axis == lead.axis);
+        hand.tell(Sign::StayedBehind, |contact| {
+            contact.touches() && !lead.holds(contact)
+        });
+        self.activate(hand, lead.axis);
+        if goes_on {
+            // The next frame sends the way of this one too.
+            for contact in &mut hand.list {
+                contact.sent = contact.recent;
+            }
+            return SwipeSampleOutcome::Resumed;
+        }
         SwipeSampleOutcome::Movement {
             movement: hand.movement(lead.axis, |contact| contact.recent, |contact| contact.start),
             just_committed: true,

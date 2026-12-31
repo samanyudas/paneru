@@ -39,6 +39,8 @@ struct Trackpad {
     now: Instant,
     fingers: Vec<Finger>,
     lifted: bool,
+    /// When each report came, and how many contacts it had.
+    reports: Vec<(Instant, usize)>,
     events: Vec<(Instant, Event)>,
 }
 
@@ -51,6 +53,7 @@ impl Trackpad {
             now: Instant::now(),
             fingers: Vec::new(),
             lifted: false,
+            reports: Vec::new(),
             events: Vec::new(),
         }
     }
@@ -115,6 +118,7 @@ impl Trackpad {
     /// Miri keeps the report from macOS and the apps.
     fn report(&mut self) -> bool {
         self.wait(8);
+        self.reports.push((self.now, self.fingers.len()));
         let frame = TouchFrame {
             touches: self
                 .fingers
@@ -180,8 +184,17 @@ impl Trackpad {
                 Event::TouchpadRetouch => {
                     assert!(!held, "a retouch inside a swipe: {:?}", self.events);
                     held = true;
-                    let gone = lifted_at.map(|lifted| *at - lifted);
-                    assert!(gone <= Some(RETOUCH_WINDOW), "{:?}", self.events);
+                    // It waits for the fingers to move if more contacts than
+                    // the swipe takes were back in time.
+                    let in_time = |at: Instant| {
+                        lifted_at.is_some_and(|lifted| {
+                            at >= lifted && at.duration_since(lifted) <= RETOUCH_WINDOW
+                        })
+                    };
+                    let more_back = self.reports.iter().any(|(at, contacts)| {
+                        in_time(*at) && Some(*contacts) > self.settings.strip
+                    });
+                    assert!(in_time(*at) || more_back, "{:?}", self.events);
                 }
                 Event::Swipe { delta, .. } | Event::VerticalSwipe { delta, .. } => {
                     assert!(held, "a swipe without a start: {:?}", self.events);
@@ -305,7 +318,7 @@ fn a_late_fourth_finger_gives_the_strip_back() {
 /// ended when the fourth finger showed.
 #[test]
 fn a_fourth_finger_after_a_flicker_gives_the_strip_back() {
-    for more in [0.0, 1.0, 10.0] {
+    for more in [1.0, 10.0] {
         let mut pad = Trackpad::new(STRIP_3);
         pad.land(0..3).report();
         pad.swipe(0..3, (6.0, 0.0), 3);
@@ -314,6 +327,68 @@ fn a_fourth_finger_after_a_flicker_gives_the_strip_back() {
         pad.swipe(0..4, (more, 0.0), 2);
         pad.leave();
         pad.assert_strip_did_not_move(&format!("{more} mm with four"));
+    }
+}
+
+/// The trackpad loses the hand for a moment and finds one contact more than the
+/// swipe takes. Movement decides whether that one is a finger, as it does for
+/// every other contact.
+#[test]
+fn one_contact_more_after_a_flicker_counts_only_if_it_moves() {
+    for (settings, fingers) in STRIPS {
+        for renamed in [false, true] {
+            for there_before in [false, true] {
+                for pause in [0, 500] {
+                    let back = || {
+                        let mut pad = Trackpad::new(settings);
+                        pad.land(0..fingers).report();
+                        pad.swipe(0..fingers, (30.0, 0.0), 8);
+                        if there_before {
+                            pad.land([fingers]).report();
+                        }
+                        pad.lose_all(false);
+                        if !there_before {
+                            pad.land([fingers]);
+                        }
+                        let first = if renamed {
+                            pad.rename();
+                            100
+                        } else {
+                            0
+                        };
+                        pad.report();
+                        pad.wait(pause);
+                        (pad, first)
+                    };
+                    let what = format!(
+                        "{fingers}, renamed {renamed}, there before {there_before}, {pause} ms"
+                    );
+                    let downs = |pad: &Trackpad| pad.count(|e| matches!(e, Event::TouchpadDown));
+
+                    let (mut pad, _) = back();
+                    let (before, events) = (pad.strip(), pad.events.len());
+                    assert!(before.0 > 0.0 && !before.1, "{what}: it stays");
+                    pad.report();
+                    pad.leave();
+                    assert_eq!(pad.strip(), before, "{what}: nobody moves");
+                    assert_eq!(pad.events.len(), events, "{what}: {:?}", pad.events);
+
+                    let (mut pad, first) = back();
+                    pad.swipe(first..first + fingers, (30.0, 0.0), 8);
+                    assert!(pad.strip().0 > 1.5 * before.0, "{what}: it goes on");
+                    assert_eq!(downs(&pad), 1, "{what}: the same swipe");
+                    let mut later = pad;
+                    later.swipe(first..first + fingers + 1, (20.0, 0.0), 8);
+                    later.leave();
+                    later.assert_strip_did_not_move(&format!("{what}: it moves later"));
+
+                    let (mut pad, first) = back();
+                    pad.swipe(first..first + fingers + 1, (2.0, 0.0), 2);
+                    pad.leave();
+                    pad.assert_strip_did_not_move(&format!("{what}: all move"));
+                }
+            }
+        }
     }
 }
 
@@ -975,7 +1050,7 @@ fn a_late_finger_does_not_take_the_place_of_one_that_lifts() {
 #[test]
 fn a_palm_before_a_flicker_does_not_hide_a_finger_after_it() {
     for (settings, fingers) in STRIPS {
-        for together in [0.0, 1.5, 10.0] {
+        for together in [1.5, 10.0] {
             let mut pad = Trackpad::new(settings);
             pad.land_palm(9).report();
             pad.wait(200);
@@ -987,10 +1062,8 @@ fn a_palm_before_a_flicker_does_not_hide_a_finger_after_it() {
             pad.wait(8);
             pad.land(10..11 + fingers).report();
             pad.swipe(10..11 + fingers, (together, 0.0), 2);
-            if together > 0.0 {
-                pad.lift([10 + fingers]).report();
-                pad.swipe(10..10 + fingers, (10.0, 0.0), 4);
-            }
+            pad.lift([10 + fingers]).report();
+            pad.swipe(10..10 + fingers, (10.0, 0.0), 4);
             pad.leave();
             pad.assert_strip_did_not_move(&format!("{fingers}, {together} mm"));
         }
@@ -1251,6 +1324,7 @@ const SCRIPTS: &[(&str, Sees, Script)] = &[
         pad.land(0..n).report();
         pad.swipe(0..n, (6.0, 0.0), 3);
         pad.wait(120).lose_all(true).land([n]).report();
+        pad.swipe(0..n + 1, (1.0, 0.0), 1);
     }),
     (
         "9: the same with a report of its own",
@@ -1259,6 +1333,7 @@ const SCRIPTS: &[(&str, Sees, Script)] = &[
             pad.land(0..n).report();
             pad.swipe(0..n, (6.0, 0.0), 3);
             pad.wait(120).lose_all(false).land([n]).report();
+            pad.swipe(0..n + 1, (1.0, 0.0), 1);
         },
     ),
     (
@@ -1645,11 +1720,16 @@ impl RandomHand<'_> {
         // strip are left.
         let mut left = ids;
         if self.beside == Beside::Thumb {
-            // One that lands while the trackpad has lost the fingers looks like
-            // one finger too many.
-            self.pad.report();
+            // One that lands while the trackpad has lost the fingers and then
+            // goes along looks like one finger too many. One that stays does
+            // not.
+            let still = self.below(2) == 0;
+            if !still {
+                self.pad.report();
+            }
             self.pad.land_palm(self.other).report();
-            let rolls = f64::from(u32::try_from(self.below(86)).unwrap_or(0)) / 100.0;
+            let most = if still { 1 } else { 86 };
+            let rolls = f64::from(u32::try_from(self.below(most)).unwrap_or(0)) / 100.0;
             self.pad.slide([self.other], rolls.copysign(self.left), 0.0);
             self.pad.slide(left.clone(), self.left * 2.0, 0.0).report();
         }

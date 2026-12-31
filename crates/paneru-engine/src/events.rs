@@ -234,7 +234,8 @@ pub enum Event {
     /// fingers of the swipe lifted. That was when they last moved.
     TouchpadLost,
     /// The trackpad lost the fingers of the swipe for a moment and has them
-    /// back, so the swipe goes on. Comes soon after [`Event::TouchpadUp`].
+    /// back, so the swipe goes on. Comes soon after [`Event::TouchpadUp`], or
+    /// once the fingers move if another contact lies beside them.
     TouchpadRetouch,
     /// The fingers that moved the strip were part of a gesture with more
     /// fingers. The strip goes back to where it was headed before they moved
