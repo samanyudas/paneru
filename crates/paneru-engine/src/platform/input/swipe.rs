@@ -6,6 +6,7 @@ use objc2_app_kit::{NSTouch, NSTouchPhase};
 use objc2_foundation::NSSet;
 
 use super::SWIPE_THRESHOLD;
+use super::gesture::{GestureInput, TouchFrame};
 
 /// How soon after an active swipe ends a retouch still continues that swipe
 /// without re-arming (matches `RETOUCH_WINDOW` in `ecs::scroll` for miri#494).
@@ -29,64 +30,42 @@ pub(super) const REJECT_DISAGREE_MM: f64 = 8.0;
 pub(super) const FALLBACK_MM_PER_NORM_X: f64 = 135.0;
 pub(super) const FALLBACK_MM_PER_NORM_Y: f64 = 85.0;
 
-/// One active, non-resting finger as a single gesture event saw it.
-pub(super) struct Touch {
-    pub(super) identity: Retained<AnyObject>,
-    pub(super) x: f64,
-    pub(super) y: f64,
-    pub(super) device_width_points: f64,
-    pub(super) device_height_points: f64,
-    /// Whether the finger landed this event.
-    pub(super) began: bool,
-}
-
-/// Result of sampling an `NSEvent`'s touches while separating empty raw events
-/// from events whose touches were all resting or lifted.
-pub(super) struct SampledTouches {
-    /// Total contacts in `allTouches()` before filtering.
-    pub(super) raw_count: usize,
-    /// Active (`Touching`) and non-resting contacts.
-    pub(super) active: Vec<Touch>,
-    /// Whether any non-resting contact ended or was cancelled on this event.
-    pub(super) any_lifted: bool,
-}
-
-impl Touch {
-    /// Samples active, non-resting touches in one pass while tracking lifts
-    /// and the raw touch count.
-    pub(super) fn sample(touches: &NSSet<NSTouch>) -> SampledTouches {
-        let raw_count = touches.count();
-        let mut active = Vec::with_capacity(raw_count);
-        let mut any_lifted = false;
-        for touch in touches {
-            if touch.isResting() {
-                continue;
-            }
-            let phase = touch.phase();
-            if phase.intersects(NSTouchPhase::Ended | NSTouchPhase::Cancelled) {
-                any_lifted = true;
-                continue;
-            }
-            if !phase.intersects(NSTouchPhase::Touching) {
-                continue;
-            }
-            let position = touch.normalizedPosition();
-            let size = touch.deviceSize();
-            active.push(Self {
-                identity: touch.identity(),
-                x: position.x,
-                y: position.y,
-                device_width_points: size.width,
-                device_height_points: size.height,
-                began: phase.contains(NSTouchPhase::Began),
-            });
-        }
-        SampledTouches {
-            raw_count,
-            active,
-            any_lifted,
-        }
+/// Reads the fingers of a gesture event. An event without any touch comes
+/// between two samples and says nothing about the fingers.
+pub(super) fn read_touches(touches: &NSSet<NSTouch>) -> GestureInput<Retained<AnyObject>> {
+    let count = touches.count();
+    if count == 0 {
+        return GestureInput::Empty;
     }
+    let mut frame = TouchFrame {
+        touches: Vec::with_capacity(count),
+        any_began: false,
+        any_lifted: false,
+    };
+    for touch in touches {
+        if touch.isResting() {
+            continue;
+        }
+        let phase = touch.phase();
+        if phase.intersects(NSTouchPhase::Ended | NSTouchPhase::Cancelled) {
+            frame.any_lifted = true;
+            continue;
+        }
+        if !phase.intersects(NSTouchPhase::Touching) {
+            continue;
+        }
+        frame.any_began |= phase.contains(NSTouchPhase::Began);
+        let position = touch.normalizedPosition();
+        let size = touch.deviceSize();
+        frame.touches.push(SwipeSample {
+            identity: touch.identity(),
+            x: position.x,
+            y: position.y,
+            device_width_points: size.width,
+            device_height_points: size.height,
+        });
+    }
+    GestureInput::Touches(frame)
 }
 
 /// An anchor for a finger's unconsumed travel. Touch identity matters because
@@ -98,18 +77,6 @@ pub(super) struct SwipeSample<I> {
     pub(super) y: f64,
     pub(super) device_width_points: f64,
     pub(super) device_height_points: f64,
-}
-
-impl From<Touch> for SwipeSample<Retained<AnyObject>> {
-    fn from(touch: Touch) -> Self {
-        Self {
-            identity: touch.identity,
-            x: touch.x,
-            y: touch.y,
-            device_width_points: touch.device_width_points,
-            device_height_points: touch.device_height_points,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
