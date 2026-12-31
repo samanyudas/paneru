@@ -877,27 +877,22 @@ impl Overview {
             }
             return;
         }
-        if snapshot.is_none() {
+        let fresh;
+        let contents = if let Some(contents) = snapshot {
+            if self.keeps_keyboard(screen, desk, contents)
+                && retitled
+                && let Some(session) = self.session.as_mut()
+            {
+                session.show(screen, desk, Motion::Instant);
+            }
+            contents
+        } else {
             self.sync_previews(screen, desk);
-        }
-        let Some(session) = self.session.as_mut() else {
-            return;
+            fresh = self.reconcile(screen, desk, retitled).unwrap_or_default();
+            &fresh
         };
-        let rests = |at| desk.time.elapsed().saturating_sub(at) >= SCROLL_PAUSE;
-        if session.scrolled.is_some_and(rests)
-            && let Some(selected) = session.scene.selected
-        {
-            session.select(selected, screen, desk);
-        }
-        let Some(snapshot) = snapshot else {
-            _ = self.reconcile(screen, desk, retitled);
-            return;
-        };
-        if self.keeps_keyboard(screen, desk, snapshot)
-            && retitled
-            && let Some(session) = self.session.as_mut()
-        {
-            session.show(screen, desk, Motion::Instant);
+        if let Some(session) = self.session.as_mut() {
+            session.settle_scroll(contents, screen, desk);
         }
     }
 
@@ -1064,6 +1059,24 @@ impl Session {
         let motion = motion(&desk.config, screen);
         self.show(screen, desk, motion);
         self.set_live(screen, &desk.config);
+    }
+
+    /// Moves the selected card to the middle once a scroll rests. The rows of
+    /// an outgoing desktop, or with a window that closed, differ from
+    /// `contents`, what the displays show now, and stay as they are.
+    fn settle_scroll(
+        &mut self,
+        contents: &[Content],
+        screen: &mut dyn OverviewScreen,
+        desk: &Desk,
+    ) {
+        let rests = |at| desk.time.elapsed().saturating_sub(at) >= SCROLL_PAUSE;
+        if self.scrolled.is_some_and(rests)
+            && self.contents == contents
+            && let Some(selected) = self.scene.selected
+        {
+            self.select(selected, screen, desk);
+        }
     }
 
     /// Asks for a picture of every window with a card that had none asked for,

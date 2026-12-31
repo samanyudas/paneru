@@ -1289,6 +1289,76 @@ fn revoking_permission_before_scroll_settles_queues_no_live_preview() {
     );
 }
 
+/// A scroll of `cards` cards in a row of 16, which has yet to settle.
+fn scrolled(harness: &mut TestHarness, log: &Log, cards: f64) {
+    let scene = shown(log);
+    let middle = |index: usize| scene.rows[0].cards[index].frame.center().x;
+    let delta = cards * (middle(1) - middle(0));
+    harness.world().write_message(Event::Overview(Input::Pan {
+        point: CGPoint::new(500.0, 400.0),
+        delta,
+        coasting: false,
+    }));
+    harness.advance(ONE_FRAME);
+    assert_eq!(log.borrow().shown.last().unwrap().1, Motion::Instant);
+}
+
+const SPRINGS: &str = "[options]\nanimation_speed = 14\n[overview]\npreviews = true\n";
+
+/// A scroll does not settle on the row of a desktop that the display left, and
+/// does settle once the display is back.
+#[test]
+fn a_scroll_settles_only_on_the_desktop_that_is_shown() {
+    let (mut harness, log) = harness(SPRINGS, 16);
+    let bounds = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    let desktops = vec![TEST_WORKSPACE_ID, OTHER_DESKTOP];
+    let state = &mut harness.mock_state;
+    state.add_display(TEST_DISPLAY_ID, bounds, desktops);
+    harness.run(vec![overview()]);
+    scrolled(&mut harness, &log, 5.4);
+    let before = (log.borrow().shown.len(), log.borrow().live_history.len());
+
+    go_to(&mut harness, OTHER_DESKTOP);
+    harness.advance(Duration::from_millis(160));
+    assert!(is_open(&mut harness), "its windows may still come");
+    let after = (log.borrow().shown.len(), log.borrow().live_history.len());
+    assert_eq!(after, before, "the outgoing row moves or goes live");
+
+    go_to(&mut harness, TEST_WORKSPACE_ID);
+    let chosen = selected(&mut harness).unwrap();
+    let (scene, motion) = log.borrow().shown.last().unwrap().clone();
+    let middle = card(&scene, chosen).frame.center().x - scene.rows[0].pan;
+    assert!((middle - f64::from(TEST_DISPLAY_WIDTH) / 2.0).abs() < 1e-6);
+    assert_ne!(motion, Motion::Instant);
+}
+
+/// Whenever the selected window closes, also in the update that settles a
+/// scroll, no scene marks it once its card is gone.
+#[test]
+fn a_scroll_never_settles_on_a_window_that_closed() {
+    for wait in 0..8 {
+        let (mut harness, log) = harness(SPRINGS, 16);
+        harness.run(vec![overview()]);
+        scrolled(&mut harness, &log, 5.4);
+        let closed = selected(&mut harness).unwrap();
+        for _ in 0..wait {
+            harness.advance(ONE_FRAME);
+        }
+        harness.mock_state.os_close_window(closed);
+        log.borrow_mut().shown.clear();
+        harness.advance(SETTLE);
+
+        let screen = log.borrow();
+        assert_ne!(screen.shown.len(), 0);
+        for (scene, _) in &screen.shown {
+            let mut cards = scene.rows[0].cards.iter();
+            let marked = cards.any(|card| Some(card.window) == scene.selected);
+            assert!(marked, "closed after {wait} frames: {:?}", scene.selected);
+        }
+        assert!(!screen.live.contains(&closed));
+    }
+}
+
 /// Pan updates reconcile once per tick rather than re-running off-desktop
 /// enumeration in `follow`, while still applying same-tick title changes.
 #[test]
