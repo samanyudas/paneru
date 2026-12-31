@@ -6,12 +6,17 @@ on:
   pull_request:
     branches: [ "main" ]
 
+concurrency:
+  group: rust-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ${{ vars.CI_RUNNER == 'groundbox' && 'groundbox-macos' || 'macos-latest' }}
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@v4
 
