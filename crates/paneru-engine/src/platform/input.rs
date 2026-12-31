@@ -64,18 +64,6 @@ pub fn focused_passthrough() -> Vec<(u8, Modifiers)> {
     TEST_FOCUSED_PASSTHROUGH.with(|cell| cell.borrow().clone())
 }
 
-/// How long to suppress momentum scroll wheel events after a swipe gesture,
-/// covering macOS momentum scroll that continues after finger lift.
-const VERTICAL_GESTURE_SCROLL_SUPPRESS: Duration = Duration::from_millis(1200);
-
-/// Hard upper bound for carrying an already-active momentum coast past
-/// `VERTICAL_GESTURE_SCROLL_SUPPRESS` in case macOS never sends `End`.
-const GESTURE_MOMENTUM_MAX_SUPPRESS: Duration = Duration::from_millis(2500);
-
-/// Short grace period after a swipe ends to absorb staggered finger-liftoff
-/// scroll events before allowing a fresh two-finger scroll through.
-const POST_SWIPE_SCROLL_GRACE: Duration = Duration::from_millis(120);
-
 mod cheat_sheet_hold;
 mod gesture;
 mod overview;
@@ -90,13 +78,17 @@ pub(crate) use self::overview::{key_input as overview_key_input, set_overview_op
 use self::swipe::read_touches;
 #[cfg(test)]
 use self::swipe::{
-    SwipeAccumulator, SwipeAxis, SwipeEnd, SwipeMovement, SwipeSample, SwipeSampleOutcome,
-    SwipeState, physical_swipe_distance_cm,
+    Contacts, Swipe, SwipeAxis, SwipeMovement, SwipeSample, SwipeSampleOutcome,
+    physical_swipe_distance_cm,
 };
-/// `kCGScrollPhaseBegan` and `kCGScrollPhaseMayBegin` from `CGEventTypes.h`.
+/// `CGScrollPhase` from `CGEventTypes.h`.
 const CG_SCROLL_PHASE_BEGAN: i64 = 1;
+const CG_SCROLL_PHASE_ENDED: i64 = 4;
+const CG_SCROLL_PHASE_CANCELLED: i64 = 8;
 const CG_SCROLL_PHASE_MAY_BEGIN: i64 = 128;
-/// `kCGMomentumScrollPhaseEnd`: the final event of a macOS momentum coast.
+/// `CGMomentumScrollPhase`: the first and the last event of a macOS momentum
+/// coast.
+const CG_MOMENTUM_PHASE_BEGIN: i64 = 1;
 const CG_MOMENTUM_PHASE_END: i64 = 3;
 
 /// Limit repeated wheel inputs while the next window moves into view.
@@ -413,8 +405,7 @@ impl InputHandler {
     fn reset_tap_state(&mut self) {
         self.slice_tap.reset();
         double_click_tap::reset();
-        self.gestures
-            .reset(Instant::now(), &mut sender(self.events.as_ref()));
+        self.gestures.reset(&mut sender(self.events.as_ref()));
         self.overview = OverviewTap::default();
         self.reset_cheat_sheet_hold();
     }
@@ -748,8 +739,11 @@ impl InputHandler {
         }
 
         let claim = self.claim_scroll(event_type, event);
-        if claim == Some(ScrollClaim::Nobody) {
-            return true;
+        if let Some(claim) = claim
+            && (claim == ScrollClaim::Nobody || overview::is_open())
+        {
+            // An app under the open overview can still wait for the end.
+            return claim == ScrollClaim::Nobody;
         }
 
         match self.overview.pointer(event_type, event) {
@@ -759,11 +753,7 @@ impl InputHandler {
             OverviewVerdict::Ignore | OverviewVerdict::Shortcut { .. } => {}
         }
 
-        if self.handle_other_mouse(event_type, event) {
-            return false;
-        }
-
-        if double_click_tap::is_replayed(event) {
+        if self.handle_other_mouse(event_type, event) || double_click_tap::is_replayed(event) {
             return false;
         }
 
@@ -856,13 +846,8 @@ impl InputHandler {
         if kind != CGEventType::ScrollWheel {
             return None;
         }
-        let claim = self.gestures.scroll(scroll_sample(event), Instant::now())?;
-        // The open overview covers the apps, and only a scroll pans it.
-        Some(if overview::is_open() {
-            ScrollClaim::Nobody
-        } else {
-            claim
-        })
+        self.gestures
+            .scroll(scroll_sample(event), overview::is_open(), Instant::now())
     }
 
     fn handle_other_mouse(&mut self, event_type: CGEventType, event: &CGEvent) -> bool {
@@ -955,7 +940,7 @@ impl InputHandler {
         let settings = GestureSettings::read(&self.config);
         if settings.strip.is_none() && settings.overview.is_none() {
             // Leaves native macOS gestures alone.
-            self.gestures.reset(now, &mut sender(self.events.as_ref()));
+            self.gestures.reset(&mut sender(self.events.as_ref()));
             return false;
         }
         let Some(input) = objc2::rc::autoreleasepool(|_| read_gesture(event)) else {
@@ -966,7 +951,7 @@ impl InputHandler {
         if let GestureInput::Touches(frame) = &input
             && settings
                 .strip_now()
-                .is_some_and(|fingers| frame.touches.len() >= fingers)
+                .is_some_and(|fingers| frame.count() >= fingers)
         {
             self.interrupt_cheat_sheet_hold(flags);
         }
@@ -1175,7 +1160,7 @@ fn get_modifiers(eventflags: CGEventFlags) -> Modifiers {
 }
 
 /// Converts macOS `CGEvent` scroll-wheel deltas into Paneru's horizontal
-/// gesture sign convention (matching [`SwipeAccumulator`]: positive = fingers
+/// gesture sign convention (matching [`Event::Swipe`]: positive = fingers
 /// moving left / advancing forward through the strip, negative = right).
 ///
 /// For continuous trackpad horizontal scrolls, macOS already applies its system

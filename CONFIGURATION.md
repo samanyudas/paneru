@@ -92,7 +92,7 @@ Configure trackpad gestures and scroll-wheel window sliding.
 
 When `fingers_count` is omitted or set below 3, Paneru does not intercept native macOS gestures. If macOS uses three-finger horizontal swipes for Spaces, prefer `[swipe.scroll]` with a modifier or configure a different finger count.
 
-A swipe with more fingers than `fingers_count` never moves the strip. If the extra finger lands after the others have already pulled the strip, the strip goes back to where it was.
+A swipe with more fingers than `fingers_count` never moves the strip. If the extra finger lands after the others have already pulled the strip, the strip goes back to where it was. A palm or a thumb that rests beside the fingers does not count.
 
 Paging estimates physical distance from the trackpad's reported device size. The centimeter threshold may feel slightly different across devices; adjust `page_distance_cm` to suit your trackpad. Haptics require compatible hardware and may be suppressed by macOS when fingers are no longer touching it.
 

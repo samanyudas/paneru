@@ -267,9 +267,9 @@ impl TryFrom<&Event> for LuaEvent {
             },
             E::VerticalScrollTick { delta } => L::VerticalScrollTick { delta: *delta },
             E::Scroll { delta } => L::Scroll { delta: *delta },
-            E::TouchpadDown => L::TouchpadDown,
+            E::TouchpadDown | E::TouchpadRetouch => L::TouchpadDown,
             // A script sees the fingers leave the strip either way.
-            E::TouchpadUp | E::SwipeCancel => L::TouchpadUp,
+            E::TouchpadUp | E::TouchpadLost | E::SwipeCancel => L::TouchpadUp,
 
             E::SpaceCreated { .. }
             | E::SpaceDestroyed { .. }

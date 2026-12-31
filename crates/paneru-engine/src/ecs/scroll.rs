@@ -486,12 +486,12 @@ fn paging_gesture(
 
     for InputEvent(event) in messages.read() {
         match event {
-            Event::TouchpadDown => {
+            Event::TouchpadDown | Event::TouchpadRetouch => {
                 state.reset();
                 state.last_event = Some(time.elapsed());
                 state.active = true;
             }
-            Event::TouchpadUp => {
+            Event::TouchpadUp | Event::TouchpadLost => {
                 state.accumulated_cm = 0.0;
                 state.last_event = None;
                 state.active = false;
@@ -682,12 +682,12 @@ fn collect_swipe_batch(
 
     for InputEvent(event) in messages.read() {
         match event {
-            Event::TouchpadDown => {
+            Event::TouchpadDown | Event::TouchpadRetouch => {
                 touchpad_down = true;
                 *fingers_down = true;
                 total_delta = 0.0;
             }
-            Event::TouchpadUp => {
+            Event::TouchpadUp | Event::TouchpadLost => {
                 *fingers_down = false;
                 lifted = true;
             }
@@ -977,7 +977,7 @@ pub(crate) fn swipe_gesture(
 /// its edge, the trackpad can report a finger lifted and touching down again
 /// 1 to 14 ms apart while the fingers keep moving (miri#494). A new swipe
 /// needs the fingers back on the trackpad, which takes far longer.
-const RETOUCH_WINDOW: Duration = Duration::from_millis(40);
+pub(crate) const RETOUCH_WINDOW: Duration = Duration::from_millis(40);
 
 /// Whether a touch-down at `now` continues `scrolling`'s swipe instead of
 /// starting a new one: the latest lift was no more than [`RETOUCH_WINDOW`]

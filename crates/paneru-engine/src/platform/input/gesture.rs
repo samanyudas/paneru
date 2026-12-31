@@ -8,26 +8,28 @@
 //! fingers for a while before and after it reports four. A [`Hand`] therefore
 //! has one [`Owner`] from the first touch to the last lift. Once it had too
 //! many fingers for the strip, nothing that is left of it moves the strip.
+//! [`Contacts`] alone knows which contacts are fingers and which ones rest.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tracing::warn;
 
 use super::overview::{self, OverviewTap};
-use super::swipe::{
-    SWIPE_RETOUCH_WINDOW, SwipeAccumulator, SwipeAxis, SwipeEnd, SwipeMovement, SwipeSample,
-    SwipeSampleOutcome,
-};
+use super::swipe::{Contacts, Swipe, SwipeAxis, SwipeMovement, SwipeSample, SwipeSampleOutcome};
 use super::{
-    CG_MOMENTUM_PHASE_END, CG_SCROLL_PHASE_BEGAN, CG_SCROLL_PHASE_MAY_BEGIN,
-    GESTURE_MINIMAL_FINGERS, GESTURE_MOMENTUM_MAX_SUPPRESS, POST_SWIPE_SCROLL_GRACE,
-    VERTICAL_GESTURE_SCROLL_SUPPRESS,
+    CG_MOMENTUM_PHASE_BEGIN, CG_MOMENTUM_PHASE_END, CG_SCROLL_PHASE_BEGAN,
+    CG_SCROLL_PHASE_CANCELLED, CG_SCROLL_PHASE_ENDED, CG_SCROLL_PHASE_MAY_BEGIN,
+    GESTURE_MINIMAL_FINGERS,
 };
 use crate::config::Config;
+use crate::ecs::scroll::RETOUCH_WINDOW;
 use crate::events::Event;
 
 #[cfg(test)]
 mod tests;
+
+/// How soon after its fingers touched a scroll of a swipe begins.
+const SCROLL_BEGINS_WITHIN: Duration = Duration::from_millis(120);
 
 /// One trackpad gesture event from macOS.
 pub(super) enum GestureInput<I> {
@@ -40,15 +42,19 @@ pub(super) enum GestureInput<I> {
     Touches(TouchFrame<I>),
 }
 
-/// The fingers on the trackpad, as one gesture event saw them.
+/// The contacts on the trackpad, as one gesture event saw them.
 pub(super) struct TouchFrame<I> {
-    /// The fingers that touch and do not rest.
+    /// Every contact, with those that rest.
     pub(super) touches: Vec<SwipeSample<I>>,
-    /// How many more touch, but only rest, as macOS says of a thumb or a palm.
-    pub(super) resting: usize,
-    pub(super) any_began: bool,
-    pub(super) all_began: bool,
     pub(super) any_lifted: bool,
+}
+
+impl<I> TouchFrame<I> {
+    /// How many contacts there are without those that rest, as macOS says of a
+    /// thumb or a palm.
+    pub(super) fn count(&self) -> usize {
+        self.touches.iter().filter(|touch| !touch.resting).count()
+    }
 }
 
 /// The settings that decide what a gesture does.
@@ -113,55 +119,56 @@ enum Owner {
 }
 
 /// Three or more fingers, from landing to lifting. A gap no longer than
-/// [`SWIPE_RETOUCH_WINDOW`] is the trackpad losing the fingers for a moment.
+/// [`RETOUCH_WINDOW`] is the trackpad losing the fingers for a moment.
 #[derive(Debug, Default)]
 struct Hand {
     owner: Owner,
-    /// Whether three or more fingers touch now.
-    down: bool,
     /// When three or more fingers last touched.
     last_down: Option<Instant>,
-    /// The most fingers it had, without those that turned out to rest.
-    most: usize,
-    /// How many contacts rested beside its strip swipe. They come back with it
-    /// when the trackpad loses it for a moment.
-    palms: usize,
-    /// How many fingers touched last, with those that rest.
-    contacts: usize,
-    scroll: Option<ScrollClaim>,
+    /// What becomes of the scrolls that macOS makes out of it.
+    scrolls: Option<ScrollClaim>,
+    invalid_device_size_warned: bool,
 }
 
-/// The scroll events that belong to the last swipe.
-#[derive(Debug)]
-struct ScrollTail {
-    claim: ScrollClaim,
-    /// When its fingers last touched.
-    since: Instant,
-    /// Its momentum has begun and not ended.
-    coasting: bool,
+impl Hand {
+    /// Whether three or more fingers touched at most `within` before `now`.
+    fn touched(&self, within: Duration, now: Instant) -> bool {
+        self.last_down
+            .is_some_and(|at| now.saturating_duration_since(at) <= within)
+    }
+}
+
+/// The latest scroll. It has one owner from its begin to the end of its
+/// momentum, unless a swipe takes it over on the way.
+#[derive(Debug, Default)]
+struct Scroll {
+    claim: Option<ScrollClaim>,
+    /// An app saw it begin and not end yet.
+    app_waits: bool,
 }
 
 pub(super) struct Gestures<I> {
+    contacts: Contacts<I>,
     hand: Hand,
-    strip: SwipeAccumulator<I>,
-    overview: SwipeAccumulator<I>,
-    scroll_tail: Option<ScrollTail>,
-    invalid_device_size_warned: bool,
+    /// At most one of the two swipes is active.
+    strip: Swipe,
+    overview: Swipe,
+    scroll: Scroll,
 }
 
 impl<I> Default for Gestures<I> {
     fn default() -> Self {
         Self {
+            contacts: Contacts::default(),
             hand: Hand::default(),
-            strip: SwipeAccumulator::default(),
-            overview: SwipeAccumulator::default(),
-            scroll_tail: None,
-            invalid_device_size_warned: false,
+            strip: Swipe::default(),
+            overview: Swipe::default(),
+            scroll: Scroll::default(),
         }
     }
 }
 
-impl<I: Clone> Gestures<I> {
+impl<I> Gestures<I> {
     /// Follows one gesture event and sends what it does to `emit`. Returns
     /// true to keep the event from macOS and the apps.
     pub(super) fn step(
@@ -175,174 +182,90 @@ impl<I: Clone> Gestures<I> {
     ) -> bool {
         if !settings
             .strip_now()
-            .is_some_and(|fingers| self.strip.is_active_compatible(fingers, settings.vertical))
+            .is_some_and(|fingers| self.strip.fits(fingers, settings.vertical))
         {
-            self.finish_strip_swipe(now, emit);
-            self.strip.clear_retouch();
-        }
-        let frame = match input {
-            GestureInput::Ended { cancelled } => {
-                self.lift_hand(now);
-                self.overview.end(now);
-                self.finish_strip_swipe(now, emit);
-                if cancelled {
-                    self.strip.clear_retouch();
-                }
-                self.invalid_device_size_warned = false;
-                return false;
+            // The swipe so far lands. What the hand does now is a new swipe.
+            self.finish_strip_swipe(Event::TouchpadUp, emit);
+            if self.hand.owner == Owner::Strip {
+                self.hand.owner = Owner::Undecided;
             }
+        }
+        let (gone, cancelled, frame) = match input {
             // Swallowed while a swipe is active, so macOS does not see stray
             // gesture phases mid-swipe.
             GestureInput::Empty => {
-                return self.overview.is_active_along(SwipeAxis::Vertical)
-                    || self.strip.is_active();
+                return self.overview.is_active() || self.strip.is_active();
             }
-            GestureInput::Touches(frame) => frame,
+            GestureInput::Ended { cancelled } => (
+                true,
+                cancelled,
+                TouchFrame {
+                    touches: Vec::new(),
+                    any_lifted: false,
+                },
+            ),
+            GestureInput::Touches(frame) => (false, false, frame),
         };
-        self.follow_hand(&frame, settings, now, emit);
-        let ours = self.step_overview(&frame, settings, tap, now, &same_identity, emit)
-            || self.step_strip(frame, settings, now, &same_identity, emit);
-        if self.strip.is_active()
-            && let Some(fingers) = settings.strip
-        {
-            // Any other contact beside a strip swipe rests, so far.
-            self.hand.most = fingers;
-            self.hand.palms = self.strip.resting();
-        }
-        self.claim_scroll(now);
-        ours
-    }
-
-    /// Forgets the fingers, because the event tap missed events or no gesture
-    /// is on.
-    pub(super) fn reset(&mut self, now: Instant, emit: &mut impl FnMut(Event)) {
-        self.finish_strip_swipe(now, emit);
-        *self = Self {
-            scroll_tail: self.scroll_tail.take(),
-            ..Self::default()
-        };
-    }
-
-    /// Keeps track of the hand: whether it is a new one, and how many fingers
-    /// it has.
-    fn follow_hand(
-        &mut self,
-        frame: &TouchFrame<I>,
-        settings: &GestureSettings,
-        now: Instant,
-        emit: &mut impl FnMut(Event),
-    ) {
-        // Touches that all just began are a new hand, also when macOS never
-        // reported that the last one lifted.
-        let landed = !self.hand.down || frame.all_began;
-        let away = self
-            .hand
-            .last_down
-            .is_none_or(|at| now.saturating_duration_since(at) > SWIPE_RETOUCH_WINDOW);
-        if landed && away {
-            self.finish_strip_swipe(now, emit);
-            self.strip.clear_retouch();
+        let known = self.contacts.knows_any(&frame.touches, &same_identity);
+        let was_down = self.contacts.count() >= GESTURE_MINIMAL_FINGERS;
+        let same_hand = known && was_down
+            || self.hand.touched(RETOUCH_WINDOW, now)
+            || self.strip.can_resume(now);
+        if !gone && !same_hand {
+            // Another hand, also when macOS never reported that the last one
+            // lifted.
+            self.finish_strip_swipe(Event::TouchpadLost, emit);
+            self.overview = Swipe::default();
+            self.contacts.forget(&frame.touches, &same_identity);
             self.hand = Hand::default();
         }
-        let fingers = frame.touches.len();
-        let contacts = fingers + frame.resting;
-        let lifted = frame.any_lifted || contacts < self.hand.contacts;
-        self.count_fingers(settings, fingers, lifted, now, emit);
-        if fingers < GESTURE_MINIMAL_FINGERS {
-            self.lift_hand(now);
-            return;
-        }
-        self.hand.down = true;
-        self.hand.last_down = Some(now);
-        self.hand.contacts = contacts;
-    }
-
-    /// Notes how many fingers touch now. A hand that had too many for the
-    /// strip never moves it with those that are left.
-    fn count_fingers(
-        &mut self,
-        settings: &GestureSettings,
-        fingers: usize,
-        lifted: bool,
-        now: Instant,
-        emit: &mut impl FnMut(Event),
-    ) {
-        let fingers = fingers.saturating_sub(self.hand.palms);
-        // Beside an active swipe, `SwipeAccumulator` tells a finger from a palm.
-        if let Some(strip) = settings.strip
-            && !self.strip.is_active()
-        {
-            let fewer = (1..=strip).contains(&fingers) && self.hand.most > strip;
-            if fewer && !lifted {
-                // The contact is still there. macOS now says that it rests.
-                self.hand.most = fingers;
-            } else if fewer || (self.hand.owner == Owner::Strip && fingers > strip) {
-                self.give_strip_back(Owner::TooMany, now, emit);
-            }
-        }
-        self.hand.most = self.hand.most.max(fingers);
-    }
-
-    fn lift_hand(&mut self, now: Instant) {
-        if self.hand.down {
-            self.claim_scroll(now);
-            self.hand.down = false;
+        self.contacts.follow(frame.touches, now, &same_identity);
+        let down = self.contacts.count() >= GESTURE_MINIMAL_FINGERS;
+        if down || known && was_down {
             self.hand.last_down = Some(now);
+        }
+        let strip = self.step_strip(frame.any_lifted, settings, now, emit);
+        let overview = self.step_overview(frame.any_lifted, settings, tap, now, emit);
+        if cancelled {
+            self.strip = Swipe::default();
+        }
+        if down {
+            self.claim_scrolls();
+        }
+        (strip || overview) && !gone
+    }
+
+    /// Forgets everything, because the event tap missed events or no gesture
+    /// is on.
+    pub(super) fn reset(&mut self, emit: &mut impl FnMut(Event)) {
+        self.finish_strip_swipe(Event::TouchpadUp, emit);
+        *self = Self::default();
+    }
+
+    /// Lets go of the strip where the swipe left it.
+    fn finish_strip_swipe(&mut self, lifted: Event, emit: &mut impl FnMut(Event)) {
+        if std::mem::take(&mut self.strip).is_active() {
+            emit(lifted);
         }
     }
 
     /// Gives the hand to `owner`, which is not the strip. If it has moved the
     /// strip, the strip goes back.
-    fn give_strip_back(&mut self, owner: Owner, now: Instant, emit: &mut impl FnMut(Event)) {
-        self.strip.end(now);
-        self.strip.clear_retouch();
+    fn give_strip_back(&mut self, owner: Owner, emit: &mut impl FnMut(Event)) {
+        self.strip = Swipe::default();
         if self.hand.owner == Owner::Strip {
             emit(Event::SwipeCancel);
         }
         self.hand.owner = owner;
     }
 
-    /// Follows the swipe that opens and closes the overview. Returns true once
-    /// the swipe is one.
-    fn step_overview(
-        &mut self,
-        frame: &TouchFrame<I>,
-        settings: &GestureSettings,
-        tap: &mut OverviewTap,
-        now: Instant,
-        same_identity: &impl Fn(&I, &I) -> bool,
-        emit: &mut impl FnMut(Event),
-    ) -> bool {
-        let Some(fingers) = settings.overview else {
-            self.overview = SwipeAccumulator::default();
-            return false;
-        };
-        if frame.touches.len() < fingers {
-            let ours = self.overview.is_active_along(SwipeAxis::Vertical);
-            self.overview.end(now);
-            return ours && frame.any_lifted;
-        }
-        let outcome =
-            self.overview
-                .sample(frame.touches.clone(), fingers, true, now, same_identity);
-        let ours = self.overview.is_active_along(SwipeAxis::Vertical);
-        if ours && self.hand.owner != Owner::Overview {
-            self.give_strip_back(Owner::Overview, now, emit);
-        }
-        if let Some(input) = tap.swiped(&outcome, fingers) {
-            emit(Event::Overview(input));
-        }
-        ours
-    }
-
     /// Follows the swipe that moves the strip. Returns true once the swipe is
     /// one.
     fn step_strip(
         &mut self,
-        frame: TouchFrame<I>,
+        any_lifted: bool,
         settings: &GestureSettings,
         now: Instant,
-        same_identity: &impl Fn(&I, &I) -> bool,
         emit: &mut impl FnMut(Event),
     ) -> bool {
         let Some(fingers) = settings.strip_now() else {
@@ -351,29 +274,15 @@ impl<I: Clone> Gestures<I> {
         if matches!(self.hand.owner, Owner::Overview | Owner::TooMany) {
             return false;
         }
-        if frame.touches.len() < fingers {
-            return self.finish_strip_swipe(now, emit) && frame.any_lifted;
-        }
-        let outcome = if !self.strip.is_active() && frame.any_began {
-            self.invalid_device_size_warned = false;
-            if self.strip.begin_or_retouch(frame.touches, fingers, now) {
-                SwipeSampleOutcome::Resumed
-            } else {
-                SwipeSampleOutcome::Pending
-            }
+        let was_active = self.strip.is_active();
+        let axes: &[_] = if settings.vertical {
+            &[SwipeAxis::Horizontal, SwipeAxis::Vertical]
         } else {
-            self.strip.sample(
-                frame.touches,
-                fingers,
-                settings.vertical,
-                now,
-                same_identity,
-            )
+            &[SwipeAxis::Horizontal]
         };
-        match outcome {
+        match self.strip.sample(&mut self.contacts, fingers, axes, now) {
             SwipeSampleOutcome::Resumed => {
-                self.hand.owner = Owner::Strip;
-                emit(Event::TouchpadDown);
+                emit(Event::TouchpadRetouch);
                 true
             }
             SwipeSampleOutcome::Movement {
@@ -389,23 +298,23 @@ impl<I: Clone> Gestures<I> {
             }
             SwipeSampleOutcome::Ended => {
                 emit(Event::TouchpadUp);
-                frame.any_lifted
+                any_lifted
             }
             SwipeSampleOutcome::Outnumbered => {
-                self.give_strip_back(Owner::TooMany, now, emit);
-                frame.any_lifted
+                self.give_strip_back(Owner::TooMany, emit);
+                was_active && any_lifted
             }
             SwipeSampleOutcome::Rejected => false,
-            SwipeSampleOutcome::Pending => self.strip.is_active(),
+            SwipeSampleOutcome::Pending => was_active,
         }
     }
 
     fn strip_event(&mut self, movement: SwipeMovement, fingers: usize) -> Event {
         match movement {
             SwipeMovement::Horizontal { delta, distance_cm } => {
-                if distance_cm.is_none() && !self.invalid_device_size_warned {
+                if distance_cm.is_none() && !self.hand.invalid_device_size_warned {
                     warn!("trackpad did not provide a valid device size for paging");
-                    self.invalid_device_size_warned = true;
+                    self.hand.invalid_device_size_warned = true;
                 }
                 Event::Swipe {
                     delta,
@@ -417,72 +326,88 @@ impl<I: Clone> Gestures<I> {
         }
     }
 
-    fn finish_strip_swipe(&mut self, now: Instant, emit: &mut impl FnMut(Event)) -> bool {
-        match self.strip.end(now) {
-            SwipeEnd::Nothing => return false,
-            SwipeEnd::Lifted => emit(Event::TouchpadUp),
-            SwipeEnd::Outnumbered => self.give_strip_back(Owner::TooMany, now, emit),
+    /// Follows the swipe that opens and closes the overview. Returns true once
+    /// the swipe is one.
+    fn step_overview(
+        &mut self,
+        any_lifted: bool,
+        settings: &GestureSettings,
+        tap: &mut OverviewTap,
+        now: Instant,
+        emit: &mut impl FnMut(Event),
+    ) -> bool {
+        let Some(fingers) = settings.overview.filter(|_| !self.strip.is_active()) else {
+            self.overview = Swipe::default();
+            return false;
+        };
+        let was_ours = self.overview.is_active();
+        let outcome =
+            self.overview
+                .sample(&mut self.contacts, fingers, &[SwipeAxis::Vertical], now);
+        let ours = self.overview.is_active();
+        if ours && self.hand.owner != Owner::Overview {
+            self.give_strip_back(Owner::Overview, emit);
         }
-        true
+        if let Some(input) = tap.swiped(&outcome, fingers) {
+            emit(Event::Overview(input));
+        }
+        ours || was_ours && any_lifted
     }
 
     /// Notes that the scroll events from here on belong to this hand, once it
     /// is more than a scroll with two fingers.
-    fn claim_scroll(&mut self, now: Instant) {
-        if !self.hand.down {
-            return;
-        }
+    fn claim_scrolls(&mut self) {
         let claim = match self.hand.owner {
             Owner::Strip | Owner::Overview => Some(ScrollClaim::Nobody),
-            Owner::Undecided | Owner::TooMany => {
-                (self.hand.most > GESTURE_MINIMAL_FINGERS).then_some(ScrollClaim::NotMiri)
+            Owner::TooMany => Some(ScrollClaim::NotMiri),
+            Owner::Undecided => {
+                (self.contacts.count() > GESTURE_MINIMAL_FINGERS).then_some(ScrollClaim::NotMiri)
             }
         };
-        self.hand.scroll = self.hand.scroll.max(claim);
-        if let Some(claim) = self.hand.scroll {
-            self.scroll_tail = Some(ScrollTail {
-                claim,
-                since: now,
-                coasting: false,
-            });
-        }
+        self.hand.scrolls = self.hand.scrolls.max(claim);
+        self.scroll.claim = self.scroll.claim.max(self.hand.scrolls);
     }
 
     /// Whether a `ScrollWheel` event belongs to a swipe, and what becomes of
     /// it then. macOS sends them during the swipe, and momentum after it.
     ///
-    /// Wheels with notches always pass. So does a scroll that begins
-    /// `POST_SWIPE_SCROLL_GRACE` after the fingers left, with its momentum.
-    pub(super) fn scroll(&mut self, scroll: ScrollSample, now: Instant) -> Option<ScrollClaim> {
-        if !scroll.continuous {
+    /// Wheels with notches always pass. So does a scroll that new fingers
+    /// begin, with its momentum.
+    pub(super) fn scroll(
+        &mut self,
+        sample: ScrollSample,
+        overview_open: bool,
+        now: Instant,
+    ) -> Option<ScrollClaim> {
+        if !sample.continuous {
             return None;
         }
-        let tail = self.scroll_tail.as_mut()?;
-        let claim = Some(tail.claim);
-        let elapsed = now.saturating_duration_since(tail.since);
-        if self.hand.down && self.hand.scroll.is_some() && elapsed < GESTURE_MOMENTUM_MAX_SUPPRESS {
-            return claim;
-        }
-        if scroll.momentum != 0 {
-            let limit = if tail.coasting {
-                GESTURE_MOMENTUM_MAX_SUPPRESS
-            } else {
-                VERTICAL_GESTURE_SCROLL_SUPPRESS
-            };
-            if elapsed < limit {
-                tail.coasting = scroll.momentum != CG_MOMENTUM_PHASE_END;
-                return claim;
-            }
-        } else if elapsed < POST_SWIPE_SCROLL_GRACE {
-            return claim;
-        }
-        let fresh = matches!(
-            scroll.phase,
+        let begins = matches!(
+            sample.phase,
             CG_SCROLL_PHASE_BEGAN | CG_SCROLL_PHASE_MAY_BEGIN
         );
-        if fresh || elapsed >= VERTICAL_GESTURE_SCROLL_SUPPRESS {
-            self.scroll_tail = None;
+        let ends = matches!(
+            sample.phase,
+            CG_SCROLL_PHASE_ENDED | CG_SCROLL_PHASE_CANCELLED
+        ) || sample.momentum == CG_MOMENTUM_PHASE_END;
+        if begins || sample.phase == 0 && sample.momentum == 0 {
+            let swipes = self.hand.touched(SCROLL_BEGINS_WITHIN, now)
+                && self.contacts.any_since(self.hand.last_down);
+            self.scroll.claim = self.hand.scrolls.filter(|_| swipes);
+            self.scroll.app_waits = false;
         }
-        None
+        if ends && std::mem::take(&mut self.scroll.app_waits) {
+            // The app that saw the scroll begin sees it end.
+            return (self.scroll.claim.is_some() || overview_open).then_some(ScrollClaim::NotMiri);
+        }
+        let claim = match self.scroll.claim {
+            // The open overview covers the apps, and only a scroll pans it.
+            Some(_) if overview_open => Some(ScrollClaim::Nobody),
+            claim => claim,
+        };
+        self.scroll.app_waits |= !overview_open
+            && claim != Some(ScrollClaim::Nobody)
+            && (begins || sample.momentum == CG_MOMENTUM_PHASE_BEGIN);
+        claim
     }
 }

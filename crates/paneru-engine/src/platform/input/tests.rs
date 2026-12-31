@@ -1,6 +1,41 @@
 use super::*;
 use crate::test_support::{prop_multiplier, prop_seed};
 
+/// One swipe and the contacts that it follows.
+struct SwipeAccumulator<I> {
+    contacts: Contacts<I>,
+    swipe: Swipe,
+}
+
+impl<I> Default for SwipeAccumulator<I> {
+    fn default() -> Self {
+        Self {
+            contacts: Contacts::default(),
+            swipe: Swipe::default(),
+        }
+    }
+}
+
+impl<I> SwipeAccumulator<I> {
+    fn sample(
+        &mut self,
+        touches: Vec<SwipeSample<I>>,
+        fingers: usize,
+        vertical: bool,
+        now: Instant,
+        same_identity: impl Fn(&I, &I) -> bool,
+    ) -> SwipeSampleOutcome {
+        self.contacts.follow(touches, now, &same_identity);
+        let axes = [SwipeAxis::Horizontal, SwipeAxis::Vertical];
+        let axes = &axes[..=usize::from(vertical)];
+        self.swipe.sample(&mut self.contacts, fingers, axes, now)
+    }
+
+    fn is_active(&self) -> bool {
+        self.swipe.is_active()
+    }
+}
+
 fn three_fingers(x: f64) -> Vec<SwipeSample<usize>> {
     // 360 pt wide (~127 mm), 240 pt tall (~84.7 mm): typical MacBook trackpad.
     (0..3)
@@ -10,6 +45,7 @@ fn three_fingers(x: f64) -> Vec<SwipeSample<usize>> {
             y: 0.0,
             device_width_points: 360.0,
             device_height_points: 240.0,
+            resting: false,
         })
         .collect()
 }
@@ -23,6 +59,7 @@ fn three_fingers_144(x: f64) -> Vec<SwipeSample<usize>> {
             y: 0.0,
             device_width_points: 144.0,
             device_height_points: 144.0,
+            resting: false,
         })
         .collect()
 }
@@ -149,7 +186,7 @@ fn new_gesture_discards_unconsumed_motion() {
         swipe.sample(three_fingers_144(0.04), 3, false, now, |a, b| a == b),
         SwipeSampleOutcome::Pending
     );
-    swipe.reset();
+    swipe = SwipeAccumulator::default();
     assert_eq!(
         swipe.sample(three_fingers_144(0.04), 3, false, now, |a, b| a == b),
         SwipeSampleOutcome::Pending
@@ -301,6 +338,7 @@ fn resting_palm_plus_three_moving_fingers_commits_and_ignores_palm() {
         y: 0.05,
         device_width_points: 360.0,
         device_height_points: 240.0,
+        resting: false,
     });
     assert_eq!(
         swipe.sample(start.clone(), 3, false, now, |a, b| a == b),
@@ -348,6 +386,7 @@ fn four_coherent_moving_fingers_do_not_trigger_three_finger_swipe() {
                 y: 0.5,
                 device_width_points: 360.0,
                 device_height_points: 240.0,
+                resting: false,
             })
             .collect::<Vec<_>>()
     };
@@ -369,11 +408,23 @@ fn edge_flicker_retouch_within_window_recommits_immediately() {
     let t0 = Instant::now();
     let mut swipe = SwipeAccumulator::default();
     commit_horizontal(&mut swipe, t0);
-    assert_eq!(swipe.end(t0 + Duration::from_millis(10)), SwipeEnd::Lifted);
+    assert_eq!(
+        swipe.sample(
+            Vec::new(),
+            3,
+            false,
+            t0 + Duration::from_millis(10),
+            |a, b| a == b
+        ),
+        SwipeSampleOutcome::Ended
+    );
 
-    // Fingers return 20 ms later (within 40 ms SWIPE_RETOUCH_WINDOW).
+    // Fingers return 20 ms later (within 40 ms RETOUCH_WINDOW).
     let t_retouch = t0 + Duration::from_millis(30);
-    assert!(swipe.begin_or_retouch(three_fingers_144(0.2), 3, t_retouch));
+    assert_eq!(
+        swipe.sample(three_fingers_144(0.2), 3, false, t_retouch, |a, b| a == b),
+        SwipeSampleOutcome::Resumed
+    );
     assert!(swipe.is_active());
     assert_horizontal(
         swipe.sample(three_fingers_144(0.201), 3, false, t_retouch, |a, b| a == b),
@@ -386,11 +437,17 @@ fn retouch_after_window_requires_arming_again() {
     let t0 = Instant::now();
     let mut swipe = SwipeAccumulator::default();
     commit_horizontal(&mut swipe, t0);
-    assert_eq!(swipe.end(t0), SwipeEnd::Lifted);
+    assert_eq!(
+        swipe.sample(Vec::new(), 3, false, t0, |a, b| a == b),
+        SwipeSampleOutcome::Ended
+    );
 
-    // Fingers return 100 ms later (past 40 ms SWIPE_RETOUCH_WINDOW).
+    // Fingers return 100 ms later (past 40 ms RETOUCH_WINDOW).
     let t_later = t0 + Duration::from_millis(100);
-    assert!(!swipe.begin_or_retouch(three_fingers_144(0.2), 3, t_later));
+    assert_eq!(
+        swipe.sample(three_fingers_144(0.2), 3, false, t_later, |a, b| a == b),
+        SwipeSampleOutcome::Pending
+    );
     assert!(!swipe.is_active());
 }
 
@@ -406,6 +463,7 @@ fn fast_vertical_motion_commits_when_vertical_enabled() {
                 y,
                 device_width_points: 144.0,
                 device_height_points: 144.0,
+                resting: false,
             })
             .collect()
     };
@@ -497,6 +555,7 @@ fn fourth_contact_moving_vertically_blocks_three_finger_horizontal_commit() {
         y: 0.5,
         device_width_points: 360.0,
         device_height_points: 240.0,
+        resting: false,
     });
     swipe.sample(start.clone(), 3, false, now, |a, b| a == b);
 
@@ -523,6 +582,7 @@ fn extra_contact_joining_mid_swipe_ends_active_swipe() {
         y: 0.05,
         device_width_points: 360.0,
         device_height_points: 240.0,
+        resting: false,
     });
     swipe.sample(start.clone(), 3, false, now, |a, b| a == b);
 
@@ -562,7 +622,16 @@ fn retouch_without_began_flag_emits_resumed() {
     let t0 = Instant::now();
     let mut swipe = SwipeAccumulator::default();
     commit_horizontal(&mut swipe, t0);
-    assert_eq!(swipe.end(t0 + Duration::from_millis(10)), SwipeEnd::Lifted);
+    assert_eq!(
+        swipe.sample(
+            Vec::new(),
+            3,
+            false,
+            t0 + Duration::from_millis(10),
+            |a, b| a == b
+        ),
+        SwipeSampleOutcome::Ended
+    );
 
     let t_retouch = t0 + Duration::from_millis(25);
     assert_eq!(
@@ -583,6 +652,7 @@ fn uneven_vertical_frame_stays_pending_and_commits_on_next_coherent_frame() {
         y: 0.05,
         device_width_points: 360.0,
         device_height_points: 240.0,
+        resting: false,
     });
     swipe.sample(start.clone(), 3, true, now, |a, b| a == b);
 
@@ -634,6 +704,7 @@ fn participating_fourth_contact_rejects_vertical_swipe_even_if_it_returns() {
         y: 0.5,
         device_width_points: 360.0,
         device_height_points: 240.0,
+        resting: false,
     });
     swipe.sample(start.clone(), 3, true, now, |a, b| a == b);
 
@@ -676,6 +747,7 @@ fn ambiguous_diagonal_vertical_candidate_stays_pending_then_commits() {
         y: 0.05,
         device_width_points: 360.0,
         device_height_points: 240.0,
+        resting: false,
     });
     swipe.sample(start.clone(), 3, true, now, |a, b| a == b);
 
@@ -716,6 +788,7 @@ fn participating_fourth_contact_rejects_horizontal_swipe_even_if_it_returns() {
         y: 0.5,
         device_width_points: 360.0,
         device_height_points: 240.0,
+        resting: false,
     });
     swipe.sample(start.clone(), 3, false, now, |a, b| a == b);
 
@@ -923,7 +996,7 @@ fn horizontal_scroll_delta_matches_swipe_sign_across_macos_direction_settings() 
     // Trackpad fingers moving left:
     // - macOS Natural scrolling ON (`inverted = true`): CGEvent reports h_delta < 0.
     // - macOS Natural scrolling OFF (`inverted = false`): CGEvent reports h_delta > 0.
-    // Both must normalize to positive, matching `SwipeAccumulator` (previous.x - current.x > 0).
+    // Both must normalize to positive, matching `Event::Swipe` (previous.x - current.x > 0).
     assert!((horizontal_scroll_delta(-2.5, 0.0, true, true) - 2.5).abs() < f64::EPSILON);
     assert!((horizontal_scroll_delta(2.5, 0.0, true, false) - 2.5).abs() < f64::EPSILON);
 
@@ -953,6 +1026,7 @@ fn horizontal_scroll_and_swipe_step_in_the_same_direction() {
                 y: 0.5,
                 device_width_points: 144.0,
                 device_height_points: 100.0,
+                resting: false,
             })
             .collect::<Vec<_>>()
     };
@@ -1296,7 +1370,10 @@ fn finger_count_change_ends_active_swipe() {
     let mut swipe = SwipeAccumulator::default();
     commit_horizontal(&mut swipe, now);
     assert!(swipe.is_active());
-    assert_eq!(swipe.end(now), SwipeEnd::Lifted);
+    assert_eq!(
+        swipe.sample(Vec::new(), 3, false, now, |a, b| a == b),
+        SwipeSampleOutcome::Ended
+    );
     assert!(!swipe.is_active());
 }
 
@@ -1421,6 +1498,7 @@ fn next_prop_swipe_samples(
                 y,
                 device_width_points: 360.0,
                 device_height_points: 240.0,
+                resting: false,
             })
             .collect()
     };
@@ -1485,6 +1563,7 @@ fn next_prop_swipe_samples(
                         360.0
                     },
                     device_height_points: 240.0,
+                    resting: false,
                 })
                 .collect()
         }
@@ -1506,7 +1585,7 @@ fn assert_prop_swipe_outcome(
             just_committed,
         } => {
             assert!(swipe.is_active());
-            assert!(swipe.is_active_compatible(configured_fingers, vertical_enabled));
+            assert!(swipe.swipe.fits(configured_fingers, vertical_enabled));
             let (axis, delta) = match movement {
                 SwipeMovement::Horizontal { delta, distance_cm } => {
                     if let Some(cm) = distance_cm {
@@ -1539,9 +1618,8 @@ fn assert_prop_swipe_outcome(
         }
         SwipeSampleOutcome::Resumed => {
             assert!(swipe.is_active());
-            if let SwipeState::Active { axis, .. } = &swipe.state {
-                *locked_axis = Some(*axis);
-            }
+            // It goes on along the axis from before the gap, whichever that was.
+            *locked_axis = None;
         }
         SwipeSampleOutcome::Ended
         | SwipeSampleOutcome::Outnumbered
@@ -2485,13 +2563,11 @@ mod overview_tests {
                 y: 0.5,
                 device_width_points: 360.0,
                 device_height_points: 240.0,
+                resting: false,
             })
             .collect();
         let frame = super::super::gesture::TouchFrame {
             touches,
-            resting: 0,
-            any_began: true,
-            all_began: true,
             any_lifted: false,
         };
         let settings = GestureSettings::read(&handler.config);
