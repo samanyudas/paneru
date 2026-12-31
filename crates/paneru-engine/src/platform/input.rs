@@ -84,17 +84,14 @@ mod swipe;
 mod tests;
 
 use self::cheat_sheet_hold::{CHEAT_SHEET_HOLD_DELAY, CheatSheetHoldTracker, HoldAction};
-use self::gesture::{GestureInput, GestureSettings, Gestures, ScrollSample};
+use self::gesture::{GestureInput, GestureSettings, Gestures, ScrollClaim, ScrollSample};
 use self::overview::{OverviewTap, Verdict as OverviewVerdict};
 pub(crate) use self::overview::{key_input as overview_key_input, set_overview_open};
 use self::swipe::read_touches;
 #[cfg(test)]
-use self::{
-    gesture::should_suppress_scroll_wheel,
-    swipe::{
-        SwipeAccumulator, SwipeAxis, SwipeMovement, SwipeSample, SwipeSampleOutcome, SwipeState,
-        physical_swipe_distance_cm,
-    },
+use self::swipe::{
+    SwipeAccumulator, SwipeAxis, SwipeEnd, SwipeMovement, SwipeSample, SwipeSampleOutcome,
+    SwipeState, physical_swipe_distance_cm,
 };
 /// `kCGScrollPhaseBegan` and `kCGScrollPhaseMayBegin` from `CGEventTypes.h`.
 const CG_SCROLL_PHASE_BEGAN: i64 = 1;
@@ -750,6 +747,11 @@ impl InputHandler {
             return false;
         }
 
+        let claim = self.claim_scroll(event_type, event);
+        if claim == Some(ScrollClaim::Nobody) {
+            return true;
+        }
+
         match self.overview.pointer(event_type, event) {
             OverviewVerdict::Swallow => return true,
             OverviewVerdict::Pass => return false,
@@ -834,7 +836,7 @@ impl InputHandler {
             }
             // KeyDown, ScrollWheel, and swipe return their own intercept flag directly.
             CGEventType::KeyDown => return self.handle_key_down(event, flags),
-            CGEventType::ScrollWheel => return self.handle_scroll_wheel(event),
+            CGEventType::ScrollWheel => return claim.is_none() && self.handle_scroll_wheel(event),
             _ => return self.handle_gesture(event, flags),
         };
         if let Err(err) = result {
@@ -847,6 +849,20 @@ impl InputHandler {
         // Intercept only when the title-bar double-click gate is holding this
         // press for `maximize::double_click_toggle`; otherwise fall through.
         hold.is_some()
+    }
+
+    /// What becomes of a scroll that macOS made out of a swipe.
+    fn claim_scroll(&mut self, kind: CGEventType, event: &CGEvent) -> Option<ScrollClaim> {
+        if kind != CGEventType::ScrollWheel {
+            return None;
+        }
+        let claim = self.gestures.scroll(scroll_sample(event), Instant::now())?;
+        // The open overview covers the apps, and only a scroll pans it.
+        Some(if overview::is_open() {
+            ScrollClaim::Nobody
+        } else {
+            claim
+        })
     }
 
     fn handle_other_mouse(&mut self, event_type: CGEventType, event: &CGEvent) -> bool {
@@ -862,21 +878,7 @@ impl InputHandler {
 
     /// Use the configured modifier to scroll the strip or select an adjacent window.
     fn handle_scroll_wheel(&mut self, event: &CGEvent) -> bool {
-        let now = Instant::now();
-        self.gestures.drop_unusable_strip_swipe(
-            &GestureSettings::read(&self.config),
-            now,
-            &mut sender(self.events.as_ref()),
-        );
-        let field = |field| CGEvent::integer_value_field(Some(event), field);
-        let scroll = ScrollSample {
-            continuous: field(CGEventField::ScrollWheelEventIsContinuous) != 0,
-            phase: field(CGEventField::ScrollWheelEventScrollPhase),
-            momentum: field(CGEventField::ScrollWheelEventMomentumPhase),
-        };
-        if self.gestures.takes_scroll(scroll, now) {
-            return true;
-        }
+        let scroll = scroll_sample(event);
         let is_continuous = scroll.continuous;
 
         let flags = CGEvent::flags(Some(event));
@@ -931,7 +933,7 @@ impl InputHandler {
                         &mut self.last_window_scroll,
                         &direction,
                         scroll.momentum != 0,
-                        now,
+                        Instant::now(),
                     ) {
                         _ = events.send(Event::Command {
                             command: Command::Window(Operation::Focus(direction)),
@@ -1076,6 +1078,15 @@ fn read_gesture(event: &CGEvent) -> Option<GestureInput<Retained<AnyObject>>> {
         });
     }
     Some(read_touches(&event.allTouches()))
+}
+
+fn scroll_sample(event: &CGEvent) -> ScrollSample {
+    let field = |field| CGEvent::integer_value_field(Some(event), field);
+    ScrollSample {
+        continuous: field(CGEventField::ScrollWheelEventIsContinuous) != 0,
+        phase: field(CGEventField::ScrollWheelEventScrollPhase),
+        momentum: field(CGEventField::ScrollWheelEventMomentumPhase),
+    }
 }
 
 /// Whether two touches are the same finger.
