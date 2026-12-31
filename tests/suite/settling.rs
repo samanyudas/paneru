@@ -2111,3 +2111,103 @@ fn wide_auto_center_applies_to_swipes_per_display() {
         "wide continuous swipe must match auto_center = true"
     );
 }
+
+/// A fourth finger that joins a swipe takes it back: the strip goes back to
+/// where it was and focus stays, whether the strip lands on windows, glides,
+/// or centers them. This also holds for fingers that the trackpad had just
+/// lost, so the swipe had already ended for the engine.
+#[test]
+fn a_cancelled_swipe_goes_back_to_where_it_began() {
+    for (options, gesture) in [
+        ("auto_center = false", "window_landing = true"),
+        ("auto_center = false", "window_landing = false"),
+        ("auto_center = true", "window_landing = true"),
+        ("auto_center = true", "window_landing = false"),
+    ] {
+        for animation in ["animation_speed = 14.0", ""] {
+            for lifted_for in [None, Some(20), Some(80)] {
+                let label = format!("{options}, {gesture}, {animation}, lifted {lifted_for:?} ms");
+                let config = Config::try_from(
+                    format!(
+                        "[options]\n{options}\n{animation}\n[swipe.gesture]\nfingers_count = 3\n{gesture}\nhaptics = false\n[bindings]\n"
+                    )
+                    .as_str(),
+                )
+                .expect("valid config");
+                let mut harness = harness_with_config(&[700, 700, 700, 700], config);
+                harness.run(vec![focus(Direction::Nth(1))]);
+                harness.advance(SETTLE);
+                assert_focused!(harness.world(), 1);
+                let before = window_x(harness.world(), 1);
+
+                send(&mut harness, Event::TouchpadDown);
+                move_fingers(&mut harness, 0.06, 3);
+                assert_ne!(window_x(harness.world(), 1), before, "{label}: it moved");
+                if let Some(ms) = lifted_for {
+                    send(&mut harness, Event::TouchpadUp);
+                    harness.advance(Duration::from_millis(ms));
+                }
+                send(&mut harness, Event::SwipeCancel);
+                harness.advance(SETTLE);
+
+                // Without animation, 80 ms is enough for the swipe to land.
+                // It is done then, and nothing is left to take back.
+                assert!(!is_scrolling(harness.world()), "{label}: it ends");
+                if animation.is_empty() && lifted_for == Some(80) {
+                    continue;
+                }
+                assert_eq!(window_x(harness.world(), 1), before, "{label}");
+                assert_focused!(harness.world(), 1);
+            }
+        }
+    }
+}
+
+/// A cancelled swipe that caught the settle of an earlier one goes on to where
+/// that earlier swipe was headed, and focuses its window.
+#[test]
+fn a_cancelled_swipe_keeps_the_swipe_before_it() {
+    for in_one_batch in [false, true] {
+        let mut harness = window_landing_harness(false);
+        drag(&mut harness, 0.03, 3);
+        harness.advance(ONE_FRAME * 4);
+        assert!(is_scrolling(harness.world()), "the first settle still runs");
+        if in_one_batch {
+            // A slow frame can hold the whole false start.
+            for event in [Event::TouchpadDown, swipe(0.03), Event::SwipeCancel] {
+                harness.world().write_message::<Event>(event);
+            }
+        } else {
+            send(&mut harness, Event::TouchpadDown);
+            move_fingers(&mut harness, 0.03, 3);
+            send(&mut harness, Event::SwipeCancel);
+        }
+        harness.advance(SETTLE);
+
+        assert!(!is_scrolling(harness.world()));
+        assert_focused!(harness.world(), 1);
+    }
+}
+
+/// Paging counts the distance of a cancelled swipe toward no page.
+#[test]
+fn a_cancelled_swipe_turns_no_page() {
+    let config = Config::try_from(
+        "[options]\nanimation_speed = 14.0\n[swipe.gesture]\nfingers_count = 3\npaging = true\npage_distance_cm = 2.0\nhaptics = false\n",
+    )
+    .expect("valid paging config");
+    let mut harness = harness_with_config(&[900, 900, 900], config);
+    harness.run(vec![focus(Direction::East)]);
+    assert_focused!(harness.world(), 1);
+    let page = |distance_cm| Event::Swipe {
+        delta: -0.04,
+        fingers: 3,
+        distance_cm,
+    };
+    send(&mut harness, Event::TouchpadDown);
+    send(&mut harness, page(-1.5));
+    send(&mut harness, Event::SwipeCancel);
+    send(&mut harness, page(-1.0));
+    harness.advance(SETTLE);
+    assert_focused!(harness.world(), 1);
+}

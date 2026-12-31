@@ -230,6 +230,10 @@ pub enum Event {
     TouchpadDown,
     /// All fingers are up from the touchpad.
     TouchpadUp,
+    /// The fingers that moved the strip were part of a gesture with more
+    /// fingers. The strip goes back to where it was before they moved it.
+    /// Comes in place of [`Event::TouchpadUp`], or soon after it.
+    SwipeCancel,
 
     /// A new space (virtual desktop) has been created.
     SpaceCreated { space_id: WorkspaceId },
@@ -400,6 +404,7 @@ impl Event {
                 | Event::Scroll { .. }
                 | Event::TouchpadDown
                 | Event::TouchpadUp
+                | Event::SwipeCancel
         )
     }
 }

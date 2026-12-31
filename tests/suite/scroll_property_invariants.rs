@@ -739,6 +739,7 @@ fn prime_swipe_cover_photos(harness: &mut TestHarness, log: &Rc<RefCell<SwipeCov
 enum SwipeSettleAction {
     TouchDown,
     TouchUp,
+    TouchCancel,
     GestureDelta(f64),
     WheelDelta(f64),
     RetouchFlicker,
@@ -924,6 +925,10 @@ fn run_swipe_settle_actions(
             }
             SwipeSettleAction::TouchUp => {
                 harness.world().write_message(PaneruEvent::TouchpadUp);
+                step_frame(&mut harness, Duration::from_millis(16), false);
+            }
+            SwipeSettleAction::TouchCancel => {
+                harness.world().write_message(PaneruEvent::SwipeCancel);
                 step_frame(&mut harness, Duration::from_millis(16), false);
             }
             SwipeSettleAction::GestureDelta(delta) => {
@@ -1144,7 +1149,8 @@ fn prop_swipe_settle_cover_and_manual_offset_invariants() {
     for seed in prop_seeds(20) {
         let mut rng = SplitMix64::new(0x5357_4950_4501 ^ seed);
         let actions: Vec<SwipeSettleAction> = (0..28)
-            .map(|step| match rng.usize(18) {
+            .map(|step| match rng.usize(19) {
+                18 => SwipeSettleAction::TouchCancel,
                 0 => SwipeSettleAction::TouchDown,
                 1 => SwipeSettleAction::TouchUp,
                 2..=4 => SwipeSettleAction::GestureDelta(*rng.pick(&[

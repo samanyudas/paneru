@@ -517,7 +517,7 @@ fn paging_gesture(
                     current_config.direction.clone(),
                 );
             }
-            Event::Swipe { .. } => state.reset(),
+            Event::Swipe { .. } | Event::SwipeCancel => state.reset(),
             _ => {}
         }
     }
@@ -638,11 +638,23 @@ pub(crate) struct SwipeGestureEnv<'w, 's> {
     fingers_down: Local<'s, bool>,
 }
 
+/// When the fingers of a cancelled swipe touched down.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cancelled {
+    /// In the same batch, so no strip has moved under them, unless they carry
+    /// on an earlier swipe.
+    AtOnce,
+    /// Before it, so the strip has moved.
+    Later,
+}
+
 struct SwipeBatch {
     total_delta: f64,
     gesture_delta: f64,
     touchpad_down: bool,
     lifted: bool,
+    /// The swipe so far is taken back. The rest of the batch came after that.
+    cancelled: Option<Cancelled>,
     scroll_input: Option<ScrollInput>,
 }
 
@@ -665,6 +677,7 @@ fn collect_swipe_batch(
     let mut gesture_delta = 0.0;
     let mut touchpad_down = false;
     let mut lifted = false;
+    let mut cancelled = None;
     let mut scroll_input = None;
 
     for InputEvent(event) in messages.read() {
@@ -677,6 +690,19 @@ fn collect_swipe_batch(
             Event::TouchpadUp => {
                 *fingers_down = false;
                 lifted = true;
+            }
+            Event::SwipeCancel => {
+                *fingers_down = false;
+                cancelled = Some(if touchpad_down && !lifted {
+                    Cancelled::AtOnce
+                } else {
+                    Cancelled::Later
+                });
+                touchpad_down = false;
+                lifted = false;
+                total_delta = 0.0;
+                gesture_delta = 0.0;
+                scroll_input = None;
             }
             Event::Scroll { delta } if delta.is_finite() => {
                 total_delta += *delta * scroll_scale;
@@ -703,8 +729,39 @@ fn collect_swipe_batch(
         gesture_delta,
         touchpad_down,
         lifted,
+        cancelled,
         scroll_input,
     }
+}
+
+/// Sends the strip that the latest swipe moved back to where it was before
+/// that swipe, along the same curve as every other settle.
+fn take_back_swipe(strips: &mut SwipedStrips, cancelled: Cancelled, now: Duration) {
+    let latest = strips
+        .iter_mut()
+        .filter_map(|(.., position, _, _, scrolling)| {
+            let scrolling = scrolling.filter(|scroll| scroll.input == ScrollInput::Gesture)?;
+            Some((position.0.x, scrolling))
+        })
+        .max_by_key(|(_, scrolling)| scrolling.last_event);
+    let Some((shown, mut scroll)) = latest else {
+        return;
+    };
+    if cancelled == Cancelled::AtOnce && !continues_swipe(&scroll, now) {
+        return;
+    }
+    // The window that an earlier swipe was still on its way to, or the one
+    // that had focus when this swipe began.
+    scroll.landing_focus = scroll.start.or(scroll.focus_at_start);
+    scroll.settle = Some(scroll.anchor);
+    scroll.position = f64::from(shown);
+    scroll.velocity = 0.0;
+    scroll.is_user_swiping = false;
+    scroll.fingers_down = false;
+    scroll.ease = None;
+    scroll.lifted_at = None;
+    scroll.caught = None;
+    scroll.excess = None;
 }
 
 fn apply_scroll_event(
@@ -796,6 +853,9 @@ pub(crate) fn swipe_gesture(
 ) {
     let batch = collect_swipe_batch(&mut messages, &env.config, &mut env.fingers_down);
 
+    if let Some(cancelled) = batch.cancelled {
+        take_back_swipe(&mut strips, cancelled, env.time.elapsed());
+    }
     if batch.lifted {
         // Every lift counts, even one whose fingers came back in the same
         // frame, so a touch-down soon after the latest one continues the
@@ -1032,7 +1092,7 @@ pub(super) fn swiping_timeout(
             // focus goes to the column it lands on, not to whatever slid
             // under the pointer.
             let view = viewports(child, &displays, &config);
-            if view.is_some_and(|(bounds, _)| settles(&config, scroll.input, fullscreen, bounds))
+            if view.is_some_and(|(bounds, _)| settles(&config, &scroll, fullscreen, bounds))
                 || awaits_cover(entity, &scroll, &moves)
             {
                 continue;
@@ -1155,7 +1215,7 @@ fn apply_snap_force(
         let Some((bounds, viewport)) = viewports(child, &displays, &config) else {
             continue;
         };
-        if !config.auto_center_for(bounds) || settles(&config, scroll.input, fullscreen, bounds) {
+        if !config.auto_center_for(bounds) || settles(&config, &scroll, fullscreen, bounds) {
             continue;
         }
         let viewport_center = viewport.center().x;
@@ -1194,13 +1254,16 @@ fn apply_snap_force(
     }
 }
 
-/// Whether `input` ends by settling on a column on `display_bounds`. With
+/// Whether `scroll` ends by settling on a column on `display_bounds`. With
 /// `auto_center` off for that display, every non-fullscreen swipe or wheel
 /// scroll settles. With `auto_center` active on that display, continuous swipes
 /// keep upstream's centering snap, while window-landing swipes still step and
-/// settle one column at a time.
-fn settles(config: &Config, input: ScrollInput, fullscreen: bool, display_bounds: IRect) -> bool {
-    !fullscreen && (!config.auto_center_for(display_bounds) || lands_on_window(config, input))
+/// settle one column at a time. A strip that already has a place to go to, as
+/// after a swipe that was taken back, always settles there.
+fn settles(config: &Config, scroll: &Scrolling, fullscreen: bool, display_bounds: IRect) -> bool {
+    scroll.settle.is_some()
+        || !fullscreen
+            && (!config.auto_center_for(display_bounds) || lands_on_window(config, scroll.input))
 }
 
 /// Where a strip comes to rest without momentum: back to where the swipe
@@ -1675,7 +1738,7 @@ fn settle_strip(
             }
             continue;
         };
-        if !settles(&env.config, scroll.input, fullscreen, bounds) {
+        if !settles(&env.config, &scroll, fullscreen, bounds) {
             continue;
         }
         if repositioning {
@@ -2050,7 +2113,7 @@ fn landing_detents(
         let Some((bounds, viewport)) = viewports(child, &displays, &config) else {
             continue;
         };
-        if !settles(&config, scroll.input, fullscreen, bounds) {
+        if !settles(&config, &scroll, fullscreen, bounds) {
             continue;
         }
         let auto_center = config.auto_center_for(bounds);
@@ -2121,7 +2184,7 @@ fn scrolling_integrator(
         // velocity only decides a flick, never adds travel of its own.
         if scroll.is_user_swiping
             && lands_on_window(&config, scroll.input)
-            && settles(&config, scroll.input, fullscreen, bounds)
+            && settles(&config, &scroll, fullscreen, bounds)
         {
             continue;
         }
@@ -2145,7 +2208,7 @@ fn apply_scrolling_constraints(
         let Some((bounds, viewport)) = viewports(child, &displays, &config) else {
             continue;
         };
-        let settling = settles(&config, scroll.input, fullscreen, bounds);
+        let settling = settles(&config, &scroll, fullscreen, bounds);
         constrain(
             strip,
             &mut position,
