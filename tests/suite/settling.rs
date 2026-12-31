@@ -2160,6 +2160,38 @@ fn a_cancelled_swipe_goes_back_to_where_it_began() {
     }
 }
 
+/// The strip lands under fingers that hold still, and then they go on. That is
+/// still one swipe, so taking it back undoes both parts.
+#[test]
+fn a_cancelled_swipe_goes_back_past_a_landing_under_resting_fingers() {
+    for window_landing in [false, true] {
+        for speed in ["", "animation_speed = 14.0"] {
+            let label = format!("window_landing {window_landing}, {speed}");
+            let config = Config::try_from(
+                format!("[options]\n{speed}\n[swipe.gesture]\nfingers_count = 3\nwindow_landing = {window_landing}\nhaptics = false\n[bindings]\n")
+                    .as_str(),
+            )
+            .expect("valid config");
+            let mut harness = harness_with_config(&[700, 700, 700, 700], config);
+            harness.run(vec![focus(Direction::Nth(1))]);
+            harness.advance(SETTLE);
+            let before = window_x(harness.world(), 1);
+
+            send(&mut harness, Event::TouchpadDown);
+            move_fingers(&mut harness, 0.06, 3);
+            harness.advance(SETTLE);
+            assert!(!is_scrolling(harness.world()), "{label}: it landed");
+            assert_ne!(window_x(harness.world(), 1), before, "{label}: it moved");
+            move_fingers(&mut harness, 0.06, 2);
+            send(&mut harness, Event::SwipeCancel);
+            harness.advance(SETTLE);
+
+            assert_eq!(window_x(harness.world(), 1), before, "{label}");
+            assert_focused!(harness.world(), 1);
+        }
+    }
+}
+
 /// A cancelled swipe that caught the settle of an earlier one goes on to where
 /// that earlier swipe was headed, and focuses its window.
 #[test]

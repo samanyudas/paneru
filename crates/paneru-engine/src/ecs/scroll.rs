@@ -1146,7 +1146,11 @@ pub(crate) fn swipe_gesture(
         let views = (bounds, viewport);
         touch_down(touch, scrolling, strip, position.0.x, views, &env);
     }
-    if touches_new || scrolling.is_none() && batch.scroll_input == Some(ScrollInput::Gesture) {
+    // Fingers that rest while the strip lands and then go on are still the hand
+    // of the same swipe.
+    let noted = latest.0.as_ref().is_some_and(|note| note.strip == entity);
+    let begins = || scrolling.is_none() && batch.scroll_input == Some(ScrollInput::Gesture);
+    if touches_new || !noted && begins() {
         let places = (position, reposition);
         let note = SwipeNote::new((entity, strip), places, scrolling.as_deref(), &env);
         latest.0 = Some(note);
