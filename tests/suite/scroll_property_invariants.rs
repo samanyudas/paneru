@@ -969,7 +969,7 @@ fn run_swipe_settle_actions(
                 local_stats.retouches += 1;
                 harness.world().write_message(PaneruEvent::TouchpadUp);
                 step_frame(&mut harness, Duration::from_millis(5), false);
-                harness.world().write_message(PaneruEvent::TouchpadDown);
+                harness.world().write_message(PaneruEvent::TouchpadRetouch);
                 step_frame(&mut harness, Duration::from_millis(5), false);
             }
             SwipeSettleAction::KeyboardFocus(ref dir) => {
