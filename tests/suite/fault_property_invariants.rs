@@ -1686,8 +1686,8 @@ fn prop_ecs_an_engine_crash_at_any_moment_leaves_every_window_in_reach() {
 /// after a change to it, turn the fix off again and look for a new sequence.
 const CAUGHT: &[(&str, Start, &[Step])] = {
     use Act::{
-        ChangeDock, Click, DelayMoves, EnterFullScreen, Hide, LandMoves, LeaveFullScreen, Lock,
-        Minimize, MoveItself, Open, Press, Recover, RefuseNarrow, Replug, ResizeItself, Show,
+        ChangeDock, Click, Crash, DelayMoves, EnterFullScreen, Hide, LandMoves, LeaveFullScreen,
+        Lock, Minimize, MoveItself, Open, Press, Recover, RefuseNarrow, Replug, ResizeItself, Show,
         StopAnswering, Unplug,
     };
     &[
@@ -2107,6 +2107,14 @@ const CAUGHT: &[(&str, Start, &[Step])] = {
                 (Lock, 0),
                 (Replug, 3000),
             ],
+        ),
+        (
+            "an engine that starts just before the screen locks never finds a window",
+            Start {
+                place: Place::Right,
+                second_app_busy: false,
+            },
+            &[(Crash, 0), (Lock, 3000)],
         ),
     ]
 };
