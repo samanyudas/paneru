@@ -228,7 +228,7 @@ impl Trackpad {
 #[test]
 fn the_last_three_of_four_fingers_do_not_move_the_strip() {
     // How far the four go together before one lifts, and how far the slowest.
-    for (four, slowest) in [(0.0, 0.0), (1.5, 1.5), (3.0, 3.0), (12.0, 12.0), (8.5, 1.5)] {
+    for (four, slowest) in [(0.3, 0.3), (1.5, 1.5), (3.0, 3.0), (12.0, 12.0), (8.5, 1.5)] {
         for overview in [Some(4), None] {
             let mut pad = Trackpad::new(GestureSettings {
                 overview,
@@ -734,7 +734,10 @@ fn assert_app_gets_a_whole_scroll(pad: &mut Trackpad, ids: [u32; 2], what: &str)
                 pad.slide(ids, 0.0, 2.0).report();
             }
             3 => {
-                pad.leave();
+                pad.lift(ids).report();
+                if pad.fingers.is_empty() {
+                    pad.leave();
+                }
             }
             _ => {}
         }
@@ -1065,6 +1068,8 @@ fn a_lost_lift_report_never_blocks_the_next_hand() {
                 "a late lift" => {
                     pad.lifted = true;
                     pad.report();
+                    // Sooner than this, the same fingers would be back.
+                    pad.now += RETOUCH_WINDOW;
                 }
                 "one finger" => {
                     pad.land([10]).report();
@@ -1119,6 +1124,349 @@ fn new_settings_do_not_take_a_swipe_back() {
     }
 }
 
+/// What the user must see of the strip after a hand.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sees {
+    /// It moved, in one swipe or in several, and none of them went back.
+    Moves,
+    /// It moved in one swipe that nothing cut in two.
+    OneSwipe,
+    /// It is where it was before the hand.
+    Back,
+}
+
+impl Trackpad {
+    fn count(&self, is: fn(&Event) -> bool) -> usize {
+        self.events.iter().filter(|(_, event)| is(event)).count()
+    }
+
+    fn rest(&mut self, id: u32, rests: bool) -> &mut Self {
+        let finger = self.fingers.iter_mut().find(|finger| finger.id == id);
+        finger.expect("a finger that touches").rests = rests;
+        self
+    }
+
+    /// The trackpad loses every contact for a moment. macOS says so with a
+    /// frame in which nobody touches, or with an event of its own.
+    fn lose_all(&mut self, with_a_frame: bool) -> &mut Self {
+        if with_a_frame {
+            let fingers = std::mem::take(&mut self.fingers);
+            self.lifted = true;
+            self.report();
+            self.fingers = fingers;
+        } else {
+            self.report_gone();
+        }
+        self
+    }
+
+    /// Every contact comes back with a new identity, 100 higher.
+    fn rename(&mut self) -> &mut Self {
+        for finger in &mut self.fingers {
+            finger.id += 100;
+        }
+        self
+    }
+
+    fn land_with_palm(&mut self, fingers: std::ops::Range<u32>) -> &mut Self {
+        self.land_palm(9).report();
+        self.wait(500).land(fingers).report();
+        self
+    }
+}
+
+/// What a hand does, given how many fingers move the strip.
+type Script = fn(&mut Trackpad, u32);
+
+/// Short scripts of what a hand does and what the user must see of the strip,
+/// for a strip swipe with three fingers and for one with four.
+const SCRIPTS: &[(&str, Sees, Script)] = &[
+    (
+        "1: a thumb brushes the trackpad first",
+        Sees::Moves,
+        |pad, n| {
+            pad.land(0..n).report();
+            pad.land_palm(9).report();
+            pad.wait(16).lift([9]).report();
+            pad.swipe(0..n, (30.0, 0.0), 8);
+        },
+    ),
+    (
+        "2: a finger bounces beside a palm",
+        Sees::OneSwipe,
+        |pad, n| {
+            pad.land_with_palm(0..n).lift([n - 1]).report();
+            pad.land([n - 1]).report();
+            pad.swipe(0..n, (30.0, 0.0), 8);
+        },
+    ),
+    (
+        "2: it comes back as another one",
+        Sees::OneSwipe,
+        |pad, n| {
+            pad.land_with_palm(0..n).lift([0]).report();
+            pad.land([n]).report();
+            pad.swipe(1..n + 1, (30.0, 0.0), 8);
+        },
+    ),
+    (
+        "3: a late finger replaces one, 2.4 mm",
+        Sees::Moves,
+        |pad, n| {
+            pad.land(0..n).report();
+            pad.swipe(0..n, (25.0, 0.0), 10);
+            pad.land([n]).report();
+            pad.lift([0]).report();
+            pad.swipe(1..n + 1, (2.4, 0.0), 2);
+            assert_eq!(pad.count(|e| matches!(e, Event::TouchpadDown)), 1);
+        },
+    ),
+    ("3: and it clearly goes along", Sees::Back, |pad, n| {
+        pad.land(0..n).report();
+        pad.swipe(0..n, (25.0, 0.0), 10);
+        pad.land([n]).report();
+        pad.lift([0]).report();
+        pad.swipe(1..n + 1, (2.4, 0.0), 2);
+        pad.swipe(1..n + 1, (20.0, 0.0), 8);
+        assert_eq!(pad.count(|e| matches!(e, Event::TouchpadDown)), 1);
+    }),
+    (
+        "6: macOS says that a finger rests",
+        Sees::OneSwipe,
+        |pad, n| {
+            pad.land(0..n).report();
+            pad.swipe(0..n, (6.0, 0.0), 3);
+            pad.rest(n - 1, true).swipe(0..n, (1.5, 0.0), 1);
+            pad.rest(n - 1, false).swipe(0..n, (15.0, 0.0), 6);
+        },
+    ),
+    ("7: a finger lands as resting", Sees::OneSwipe, |pad, n| {
+        pad.land(0..n).rest(n - 1, true).report();
+        pad.rest(n - 1, false).report();
+        pad.swipe(0..n, (6.0, 0.0), 3);
+        pad.lose_all(false).report();
+        pad.swipe(0..n, (15.0, 0.0), 10);
+    }),
+    ("9: one more is back after a pause", Sees::Back, |pad, n| {
+        pad.land(0..n).report();
+        pad.swipe(0..n, (6.0, 0.0), 3);
+        pad.wait(120).lose_all(true).land([n]).report();
+    }),
+    (
+        "9: the same with a report of its own",
+        Sees::Back,
+        |pad, n| {
+            pad.land(0..n).report();
+            pad.swipe(0..n, (6.0, 0.0), 3);
+            pad.wait(120).lose_all(false).land([n]).report();
+        },
+    ),
+    (
+        "12: the lift report beside a palm is lost",
+        Sees::Moves,
+        |pad, n| {
+            pad.land_with_palm(20..21 + n);
+            pad.swipe(20..21 + n, (12.0, 0.0), 4);
+            pad.fingers.retain(|finger| finger.id == 9);
+            pad.wait(5_000).land(0..n).report();
+            pad.swipe(0..n, (30.0, 0.0), 8);
+        },
+    ),
+    (
+        "14: one more lands just before a flicker",
+        Sees::Back,
+        |pad, n| {
+            pad.land(0..n).report();
+            pad.swipe(0..n, (30.0, 0.0), 8);
+            pad.land([n]).report();
+            pad.lose_all(false).slide([n], 1.5, 0.0).report();
+            pad.swipe(0..n + 1, (2.0, 0.0), 2);
+        },
+    ),
+    ("14: they come back as others", Sees::Back, |pad, n| {
+        pad.land(0..n).report();
+        pad.swipe(0..n, (30.0, 0.0), 8);
+        pad.land([n]).report();
+        pad.lose_all(true).rename().report();
+        pad.swipe(100..n + 101, (2.0, 0.0), 2);
+    }),
+    (
+        "15: a finger lands where a palm was",
+        Sees::Moves,
+        |pad, n| {
+            pad.land_with_palm(0..n);
+            pad.swipe(0..n, (10.0, 0.0), 4);
+            pad.lose_all(false).fingers.clear();
+            pad.wait(8).land(20..20 + n);
+            let last = pad.fingers.last_mut().expect("a finger");
+            (last.x, last.y) = (21.0, 10.0);
+            pad.report();
+            pad.swipe(20..20 + n, (2.5, 0.0), 2);
+            pad.swipe(20..20 + n, (12.0, 0.0), 4);
+        },
+    ),
+    ("15: with a pause before it moves", Sees::Moves, |pad, n| {
+        pad.land_with_palm(0..n);
+        pad.swipe(0..n, (10.0, 0.0), 4);
+        pad.lose_all(false).fingers.clear();
+        pad.wait(8).land(20..19 + n).land_palm(19 + n).report();
+        pad.wait(60);
+        pad.swipe(20..20 + n, (12.0, 0.0), 4);
+    }),
+    // Sam: a contact that never moved with the hand is no finger.
+    ("one of too many lifts unmoved", Sees::Moves, |pad, n| {
+        pad.land(0..=n).report();
+        pad.lift([n]).report();
+        pad.swipe(0..n, (30.0, 0.0), 8);
+    }),
+    ("too many are lost unmoved", Sees::Moves, |pad, n| {
+        pad.land(0..=n).report();
+        pad.lose_all(false).lift([n]);
+        pad.swipe(0..n, (30.0, 0.0), 8);
+    }),
+    // But one that did move with it is one, however soon it goes.
+    (
+        "one of too many lifts after 0.5 mm",
+        Sees::Back,
+        |pad, n| {
+            pad.land(0..=n).report();
+            pad.swipe(0..n + 1, (0.5, 0.0), 1);
+            pad.lift([n]).report();
+            pad.swipe(0..n, (30.0, 0.0), 8);
+        },
+    ),
+    (
+        "one of too many lifts after another seemed to rest",
+        Sees::Back,
+        |pad, n| {
+            pad.land(0..=n).report();
+            pad.swipe(0..n + 1, (0.7, 0.0), 1);
+            pad.rest(0, true).report();
+            pad.rest(0, false).report();
+            pad.lift([n]).report();
+            pad.swipe(0..n, (30.0, 0.0), 8);
+        },
+    ),
+    ("too many are lost after 0.5 mm", Sees::Back, |pad, n| {
+        pad.land(0..=n).report();
+        pad.swipe(0..n + 1, (0.5, 0.0), 1);
+        pad.lose_all(false).lift([n]).rename();
+        pad.swipe(100..100 + n, (30.0, 0.0), 8);
+    }),
+    (
+        "a palm lands during the swipe and stays",
+        Sees::OneSwipe,
+        |pad, n| {
+            pad.land(0..n).report();
+            pad.swipe(0..n, (6.0, 0.0), 3);
+            pad.land_palm(9).report();
+            pad.swipe(0..n, (10.0, 0.0), 4);
+            pad.lose_all(false).rename();
+            pad.swipe(100..100 + n, (10.0, 0.0), 4);
+        },
+    ),
+];
+
+#[test]
+fn a_hand_does_what_its_fingers_do() {
+    let mut wrong = Vec::new();
+    for (what, sees, script) in SCRIPTS {
+        for (settings, fingers) in STRIPS {
+            let run = || {
+                let mut pad = Trackpad::new(settings);
+                script(&mut pad, fingers);
+                if !pad.fingers.is_empty() {
+                    pad.lose_all(true).fingers.clear();
+                }
+                pad.leave();
+                let downs = pad.count(|event| matches!(event, Event::TouchpadDown));
+                let backs = pad.count(|event| matches!(event, Event::SwipeCancel));
+                let (moved, held) = pad.strip();
+                assert!(!held, "it ends: {:?}", pad.events);
+                let right = match sees {
+                    Sees::Moves => moved > 0.0 && backs == 0,
+                    Sees::OneSwipe => moved > 0.0 && backs == 0 && downs == 1,
+                    Sees::Back => moved == 0.0,
+                };
+                assert!(right, "{moved}: {:?}", pad.events);
+            };
+            if std::panic::catch_unwind(run).is_err() {
+                wrong.push(format!("{what}, {fingers} fingers"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "not right: {wrong:#?}");
+}
+
+/// Outcomes 4 and 5: a palm stays when the fingers of a swipe lift, and two
+/// fingers scroll 30 ms later. Then the strip swipe still works.
+#[test]
+fn a_palm_that_stays_after_a_swipe_takes_no_scroll() {
+    for (settings, fingers) in STRIPS {
+        for swiped in [fingers, fingers + 1] {
+            for way in [0.5, 1.0, 12.0] {
+                let what = format!("{swiped} of {fingers}, {way} mm");
+                let mut pad = Trackpad::new(settings);
+                pad.land_with_palm(20..20 + swiped);
+                pad.swipe(20..20 + swiped, (way, 0.0), 4);
+                pad.lift(20..20 + swiped).report();
+                pad.wait(22);
+                assert_app_gets_a_whole_scroll(&mut pad, [10, 11], &what);
+                assert_eq!(pad.fingers.len(), 1, "the palm stays");
+                let (before, _) = pad.strip();
+                pad.wait(60).land(0..fingers).report();
+                pad.swipe(0..fingers, (12.0, 0.0), 4);
+                pad.leave();
+                let (after, held) = pad.strip();
+                assert!(after > before && !held, "{what}: {:?}", pad.events);
+            }
+        }
+    }
+}
+
+/// Outcome 8: a quick swipe, and then the fingers hold still for 120 ms and
+/// lift in one frame. That is a lift like any other, and it made no flick.
+#[test]
+fn fingers_that_hold_still_and_lift_at_once_do_not_flick() {
+    use crate::tests::{TestHarness, window_x};
+
+    for (settings, fingers) in STRIPS {
+        let mut pad = Trackpad::new(settings);
+        pad.land(0..fingers).report();
+        pad.swipe(0..fingers, (3.0, 0.0), 1);
+        pad.wait(112).lift(0..fingers);
+        assert!(pad.report(), "Miri keeps the lift of its swipe");
+        assert!(
+            matches!(pad.events.last(), Some((_, Event::TouchpadUp))),
+            "{:?}",
+            pad.events
+        );
+
+        let config = Config::try_from(
+            format!("[options]\nanimation_speed = 14.0\n[swipe]\nsensitivity = 0.35\n[swipe.gesture]\nfingers_count = {fingers}\nwindow_landing = true\nhaptics = false\n[bindings]\n")
+                .as_str(),
+        )
+        .expect("valid config");
+        let mut harness = TestHarness::new().with_config(config).with_windows(4);
+        harness.settle();
+        let before = window_x(harness.world(), 0);
+        play(&mut harness, pad.events);
+        harness.advance(Duration::from_secs(2));
+        assert_eq!(window_x(harness.world(), 0), before, "no flick");
+        crate::assert_focused!(harness.world(), 0);
+    }
+}
+
+/// Sends what a trackpad made to the engine, at the time it made it.
+fn play(harness: &mut crate::tests::TestHarness, events: Vec<(Instant, Event)>) {
+    let mut last = events[0].0;
+    for (at, event) in events {
+        harness.advance(at.duration_since(last));
+        last = at;
+        harness.world().write_message(event);
+    }
+}
+
 /// What an app sees of the scrolls that macOS makes, and what is owed to it.
 #[derive(Default)]
 struct App {
@@ -1149,7 +1497,7 @@ impl App {
 enum Beside {
     Nothing,
     /// A palm from before the fingers, which drifts by this much in each
-    /// report.
+    /// report. It can stay when they lift.
     Palm(f64, f64),
     /// A thumb that touches near the end and rolls along by up to 0.85 mm.
     Thumb,
@@ -1172,6 +1520,11 @@ struct RandomHand<'a> {
     flickers: bool,
     /// How often macOS still changes its mind about whether a palm rests.
     flips: u32,
+    /// Whether macOS still says for one report that a finger rests.
+    blinks: bool,
+    /// Whether the number of fingers just changed for macOS, so that how far
+    /// each one goes counts from here.
+    afresh: bool,
 }
 
 impl RandomHand<'_> {
@@ -1196,10 +1549,18 @@ impl RandomHand<'_> {
             self.pad.slide([self.other], left, up);
             if self.flips > 0 && self.below(10) == 0 {
                 self.flips -= 1;
+                self.afresh = true;
                 let palm = self.pad.fingers.iter_mut().find(|f| f.id == self.other);
                 let palm = palm.expect("the palm touches");
                 palm.rests = !palm.rests;
             }
+        }
+        if self.blinks && !ids.is_empty() && self.below(15) == 0 {
+            (self.blinks, self.afresh) = (false, true);
+            let count = u64::from(ids.end - ids.start);
+            let id = ids.start + u32::try_from(self.below(count)).unwrap_or(0);
+            self.pad.rest(id, true).report();
+            self.pad.rest(id, false);
         }
         self.pad.report();
         if ids.len() > 1 {
@@ -1212,8 +1573,9 @@ impl RandomHand<'_> {
         }
         match self.below(12) {
             0 if std::mem::take(&mut self.flickers) => {
-                let gone = self.below(30);
-                self.pad.report_gone().wait(gone);
+                let (gone, with_a_frame) = (self.below(30), self.below(2) == 0);
+                let pause = self.below(2) * self.below(400);
+                self.pad.wait(pause).lose_all(with_a_frame).wait(gone);
                 return (own.abs(), true);
             }
             1 if ids.len() >= GESTURE_MINIMAL_FINGERS => {
@@ -1242,8 +1604,8 @@ impl RandomHand<'_> {
                 for _ in 0..self.below(12) {
                     let (_, lost) = self.slide(ids.start..landed);
                     whole += 1.1 * self.left.abs();
-                    if lost && too_many && self.beside != Beside::Nothing {
-                        // The palm is gone, and the other fingers are there.
+                    if lost && too_many {
+                        // A palm is gone, and the other fingers are there.
                         self.beside = Beside::Nothing;
                         self.pad.fingers.retain(|finger| finger.id != self.other);
                         self.pad.land(landed..ids.end);
@@ -1262,13 +1624,15 @@ impl RandomHand<'_> {
         while if too_many {
             own < 0.82 || own < 0.11 * whole
         } else {
-            reports < 20
+            reports < 30
         } {
             let (went, lost) = self.slide(ids.clone());
             whole += 1.1 * self.left.abs();
             own += went;
             if lost {
                 self.pad.report();
+            }
+            if std::mem::take(&mut self.afresh) || lost {
                 own = 0.0;
             }
             reports += 1;
@@ -1288,6 +1652,12 @@ impl RandomHand<'_> {
             let rolls = f64::from(u32::try_from(self.below(86)).unwrap_or(0)) / 100.0;
             self.pad.slide([self.other], rolls.copysign(self.left), 0.0);
             self.pad.slide(left.clone(), self.left * 2.0, 0.0).report();
+        }
+        if self.below(3) == 0 {
+            // It holds still, and all of it lifts at once.
+            let hold = self.below(400);
+            self.pad.wait(hold).lift(left.clone()).report();
+            left.start = left.end;
         }
         while !left.is_empty() {
             let fewer = 1 + u32::try_from(self.below(4)).unwrap_or(0);
@@ -1321,12 +1691,14 @@ fn prop_three_fingers_move_the_strip_and_four_never_do() {
         });
         let mut app = App::default();
         let mut next_id = 0;
+        let mut palm = None;
         for hand in 0..5 {
             let too_many = rng.next_u64() & 1 == 0;
             let share = |percent: u64| f64::from(u32::try_from(percent).unwrap_or(100)) / 100.0;
             let left: f64 = if rng.next_u64() & 1 == 0 { 0.6 } else { -0.6 };
             let slowest = share(20 + rng.next_u64() % 81);
-            let beside = match rng.next_u64() % 6 {
+            let kinds = if palm.is_some() { 3 } else { 6 };
+            let beside = match rng.next_u64() % kinds {
                 0 => Beside::Palm(0.0, 0.05),
                 1 => Beside::Palm(-0.05 * left.signum(), -0.03),
                 2 => Beside::Palm(0.02 * left.signum(), 0.0),
@@ -1334,12 +1706,12 @@ fn prop_three_fingers_move_the_strip_and_four_never_do() {
                 _ => Beside::Nothing,
             };
             let ids = next_id..next_id + fingers + u32::from(too_many);
-            let other = ids.end;
-            next_id = other + 1;
+            let other = palm.unwrap_or(ids.end);
+            next_id = ids.end + 1;
             let what = format!("case {case}, hand {hand}, {ids:?}, {beside:?}, {slowest}");
 
             let (before, _) = pad.strip();
-            if matches!(beside, Beside::Palm(..)) {
+            if matches!(beside, Beside::Palm(..)) && palm.is_none() {
                 pad.land_palm(other).report();
                 pad.wait(200);
             }
@@ -1354,26 +1726,35 @@ fn prop_three_fingers_move_the_strip_and_four_never_do() {
                 other,
                 flickers: true,
                 flips: 2,
+                blinks: true,
+                afresh: false,
             }
             .swipe(too_many);
 
-            // Sometimes macOS forgets to say that the last ones are gone.
+            // Sometimes macOS forgets to say that the last ones are gone, and
+            // a palm can stay for the next hand.
             let reported = !rng.next_u64().is_multiple_of(3);
-            pad.fingers.clear();
+            let stays = matches!(beside, Beside::Palm(..)) && rng.next_u64() & 1 == 0;
+            pad.fingers.retain(|finger| stays && finger.id == other);
+            palm = pad.fingers.first().map(|palm| palm.id);
             if reported {
                 pad.report();
-                pad.leave();
+                if palm.is_none() {
+                    pad.leave();
+                }
                 pad.wait(rng.next_u64() % 100);
             } else {
                 pad.lifted = false;
                 pad.wait(41 + rng.next_u64() % 1_000);
             }
             // What the hand did, and that the one before it has ended, also
-            // when macOS did not say so.
+            // when macOS did not say so. A lift that it did report is one.
             let (after, held) = pad.strip();
             let moved = after - before;
             let events = &pad.events;
             assert!(!held || !reported && !too_many, "{what}: {events:?}");
+            let up = matches!(events.last(), Some((_, Event::TouchpadUp)));
+            assert!(up || !reported || too_many, "{what}: {events:?}");
             if too_many {
                 assert!(moved.abs() < 1e-9, "{what}: {moved}: {events:?}");
             } else {

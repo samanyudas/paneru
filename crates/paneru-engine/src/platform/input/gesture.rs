@@ -49,14 +49,6 @@ pub(super) struct TouchFrame<I> {
     pub(super) any_lifted: bool,
 }
 
-impl<I> TouchFrame<I> {
-    /// How many contacts there are without those that rest, as macOS says of a
-    /// thumb or a palm.
-    pub(super) fn count(&self) -> usize {
-        self.touches.iter().filter(|touch| !touch.resting).count()
-    }
-}
-
 /// The settings that decide what a gesture does.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct GestureSettings {
@@ -123,7 +115,7 @@ enum Owner {
 #[derive(Debug, Default)]
 struct Hand {
     owner: Owner,
-    /// When three or more fingers last touched.
+    /// When three or more fingers were last down, or lifted.
     last_down: Option<Instant>,
     /// What becomes of the scrolls that macOS makes out of it.
     scrolls: Option<ScrollClaim>,
@@ -190,42 +182,33 @@ impl<I> Gestures<I> {
                 self.hand.owner = Owner::Undecided;
             }
         }
-        let (gone, cancelled, frame) = match input {
+        let (gone, cancelled, touches, any_lifted) = match input {
             // Swallowed while a swipe is active, so macOS does not see stray
             // gesture phases mid-swipe.
             GestureInput::Empty => {
                 return self.overview.is_active() || self.strip.is_active();
             }
-            GestureInput::Ended { cancelled } => (
-                true,
-                cancelled,
-                TouchFrame {
-                    touches: Vec::new(),
-                    any_lifted: false,
-                },
-            ),
-            GestureInput::Touches(frame) => (false, false, frame),
+            GestureInput::Ended { cancelled } => (true, cancelled, Vec::new(), false),
+            GestureInput::Touches(frame) => (false, false, frame.touches, frame.any_lifted),
         };
-        let known = self.contacts.knows_any(&frame.touches, &same_identity);
-        let was_down = self.contacts.count() >= GESTURE_MINIMAL_FINGERS;
-        let same_hand = known && was_down
-            || self.hand.touched(RETOUCH_WINDOW, now)
-            || self.strip.can_resume(now);
-        if !gone && !same_hand {
+        if !self.hand.touched(RETOUCH_WINDOW, now)
+            && self.contacts.are_replaced(&touches, &same_identity)
+        {
             // Another hand, also when macOS never reported that the last one
             // lifted.
             self.finish_strip_swipe(Event::TouchpadLost, emit);
             self.overview = Swipe::default();
-            self.contacts.forget(&frame.touches, &same_identity);
+            self.contacts.forget();
             self.hand = Hand::default();
         }
-        self.contacts.follow(frame.touches, now, &same_identity);
+        let was_down = self.contacts.count() >= GESTURE_MINIMAL_FINGERS;
+        self.contacts.follow(touches, now, &same_identity);
         let down = self.contacts.count() >= GESTURE_MINIMAL_FINGERS;
-        if down || known && was_down {
+        if down || was_down {
             self.hand.last_down = Some(now);
         }
-        let strip = self.step_strip(frame.any_lifted, settings, now, emit);
-        let overview = self.step_overview(frame.any_lifted, settings, tap, now, emit);
+        let strip = self.step_strip(any_lifted, settings, now, emit);
+        let overview = self.step_overview(any_lifted, settings, tap, now, emit);
         if cancelled {
             self.strip = Swipe::default();
         }
@@ -233,6 +216,13 @@ impl<I> Gestures<I> {
             self.claim_scrolls();
         }
         (strip || overview) && !gone
+    }
+
+    /// Whether as many fingers as move the strip are down.
+    pub(super) fn can_move_strip(&self, settings: &GestureSettings) -> bool {
+        settings
+            .strip_now()
+            .is_some_and(|fingers| self.contacts.count() >= fingers)
     }
 
     /// Forgets everything, because the event tap missed events or no gesture
@@ -360,12 +350,17 @@ impl<I> Gestures<I> {
         let claim = match self.hand.owner {
             Owner::Strip | Owner::Overview => Some(ScrollClaim::Nobody),
             Owner::TooMany => Some(ScrollClaim::NotMiri),
-            Owner::Undecided => {
-                (self.contacts.count() > GESTURE_MINIMAL_FINGERS).then_some(ScrollClaim::NotMiri)
-            }
+            Owner::Undecided => None,
         };
         self.hand.scrolls = self.hand.scrolls.max(claim);
-        self.scroll.claim = self.scroll.claim.max(self.hand.scrolls);
+        let claim = self.hand.scrolls.max(self.claim_of_many());
+        self.scroll.claim = self.scroll.claim.max(claim);
+    }
+
+    /// A scroll with more than three contacts is not one with two fingers,
+    /// also before the hand has an owner.
+    fn claim_of_many(&self) -> Option<ScrollClaim> {
+        (self.contacts.count() > GESTURE_MINIMAL_FINGERS).then_some(ScrollClaim::NotMiri)
     }
 
     /// Whether a `ScrollWheel` event belongs to a swipe, and what becomes of
@@ -391,9 +386,11 @@ impl<I> Gestures<I> {
             CG_SCROLL_PHASE_ENDED | CG_SCROLL_PHASE_CANCELLED
         ) || sample.momentum == CG_MOMENTUM_PHASE_END;
         if begins || sample.phase == 0 && sample.momentum == 0 {
-            let swipes = self.hand.touched(SCROLL_BEGINS_WITHIN, now)
-                && self.contacts.any_since(self.hand.last_down);
-            self.scroll.claim = self.hand.scrolls.filter(|_| swipes);
+            let swipes = self.contacts.any_since(self.hand.last_down);
+            let claim = self.hand.scrolls.filter(|_| swipes);
+            self.scroll.claim = claim
+                .max(self.claim_of_many())
+                .filter(|_| self.hand.touched(SCROLL_BEGINS_WITHIN, now));
             self.scroll.app_waits = false;
         }
         if ends && std::mem::take(&mut self.scroll.app_waits) {

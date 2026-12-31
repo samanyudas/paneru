@@ -1618,8 +1618,11 @@ fn assert_prop_swipe_outcome(
         }
         SwipeSampleOutcome::Resumed => {
             assert!(swipe.is_active());
-            // It goes on along the axis from before the gap, whichever that was.
-            *locked_axis = None;
+            *locked_axis = Some(if swipe.swipe.fits(configured_fingers, false) {
+                SwipeAxis::Horizontal
+            } else {
+                SwipeAxis::Vertical
+            });
         }
         SwipeSampleOutcome::Ended
         | SwipeSampleOutcome::Outnumbered
@@ -1670,12 +1673,11 @@ fn prop_swipe_accumulator_invariants() {
                     !swipe.is_active(),
                     "seed={seed} step={step}: empty touches must leave accumulator inactive"
                 );
-                let expected = if was_active {
-                    SwipeSampleOutcome::Ended
-                } else {
-                    SwipeSampleOutcome::Pending
-                };
-                assert_eq!(outcome, expected);
+                assert_eq!(
+                    outcome == SwipeSampleOutcome::Ended,
+                    was_active,
+                    "seed={seed} step={step}: it ends an active swipe, and only that"
+                );
                 locked_axis = None;
                 continue;
             }

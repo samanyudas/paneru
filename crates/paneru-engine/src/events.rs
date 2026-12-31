@@ -230,15 +230,15 @@ pub enum Event {
     TouchpadDown,
     /// All fingers are up from the touchpad.
     TouchpadUp,
-    /// All fingers are up, and macOS did not report when they lifted. That was
-    /// when they last moved.
+    /// Another hand is on the touchpad, and macOS did not report when the
+    /// fingers of the swipe lifted. That was when they last moved.
     TouchpadLost,
     /// The trackpad lost the fingers of the swipe for a moment and has them
     /// back, so the swipe goes on. Comes soon after [`Event::TouchpadUp`].
     TouchpadRetouch,
     /// The fingers that moved the strip were part of a gesture with more
-    /// fingers. The strip goes back to where it was before they moved it.
-    /// Comes in place of [`Event::TouchpadUp`], or soon after it.
+    /// fingers. The strip goes back to where it was headed before they moved
+    /// it. Comes in place of [`Event::TouchpadUp`], or after it.
     SwipeCancel,
 
     /// A new space (virtual desktop) has been created.

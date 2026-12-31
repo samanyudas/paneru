@@ -739,11 +739,9 @@ impl InputHandler {
         }
 
         let claim = self.claim_scroll(event_type, event);
-        if let Some(claim) = claim
-            && (claim == ScrollClaim::Nobody || overview::is_open())
-        {
+        if claim.is_some_and(|claim| claim == ScrollClaim::Nobody || overview::is_open()) {
             // An app under the open overview can still wait for the end.
-            return claim == ScrollClaim::Nobody;
+            return claim == Some(ScrollClaim::Nobody);
         }
 
         match self.overview.pointer(event_type, event) {
@@ -753,7 +751,11 @@ impl InputHandler {
             OverviewVerdict::Ignore | OverviewVerdict::Shortcut { .. } => {}
         }
 
-        if self.handle_other_mouse(event_type, event) || double_click_tap::is_replayed(event) {
+        if self.handle_other_mouse(event_type, event) {
+            return false;
+        }
+
+        if double_click_tap::is_replayed(event) {
             return false;
         }
 
@@ -863,8 +865,9 @@ impl InputHandler {
 
     /// Use the configured modifier to scroll the strip or select an adjacent window.
     fn handle_scroll_wheel(&mut self, event: &CGEvent) -> bool {
-        let scroll = scroll_sample(event);
-        let is_continuous = scroll.continuous;
+        let is_continuous =
+            CGEvent::integer_value_field(Some(event), CGEventField::ScrollWheelEventIsContinuous)
+                != 0;
 
         let flags = CGEvent::flags(Some(event));
         let modifiers = get_binding_modifiers(flags);
@@ -914,10 +917,14 @@ impl InputHandler {
             if delta.abs() > 0.001 {
                 if self.config.swipe_scroll_window_step() {
                     let direction = scroll_step_direction(&self.config, delta);
+                    let momentum = CGEvent::integer_value_field(
+                        Some(event),
+                        CGEventField::ScrollWheelEventMomentumPhase,
+                    );
                     if accept_window_scroll(
                         &mut self.last_window_scroll,
                         &direction,
-                        scroll.momentum != 0,
+                        momentum != 0,
                         Instant::now(),
                     ) {
                         _ = events.send(Event::Command {
@@ -946,23 +953,20 @@ impl InputHandler {
         let Some(input) = objc2::rc::autoreleasepool(|_| read_gesture(event)) else {
             return false;
         };
-        // Only for a multi-finger gesture: a single resting or moving finger
-        // must not cancel a Control+Option hold.
-        if let GestureInput::Touches(frame) = &input
-            && settings
-                .strip_now()
-                .is_some_and(|fingers| frame.count() >= fingers)
-        {
-            self.interrupt_cheat_sheet_hold(flags);
-        }
-        self.gestures.step(
+        let keep = self.gestures.step(
             input,
             &settings,
             &mut self.overview,
             now,
             same_touch,
             &mut sender(self.events.as_ref()),
-        )
+        );
+        // Only for a multi-finger gesture: a single resting or moving finger
+        // must not cancel a Control+Option hold.
+        if self.gestures.can_move_strip(&settings) {
+            self.interrupt_cheat_sheet_hold(flags);
+        }
+        keep
     }
 
     /// Handles key press events. It determines the modifier mask and attempts to find a matching keybinding in the configuration.
