@@ -2116,6 +2116,26 @@ const CAUGHT: &[(&str, Start, &[Step])] = {
             },
             &[(Crash, 0), (Lock, 3000)],
         ),
+        (
+            "a window that a restarted engine finds late is restored to a Space that is gone",
+            Start {
+                place: Place::Left,
+                second_app_busy: false,
+            },
+            &[
+                (Press(Operation::Maximize), 0),
+                (StopAnswering(0), 40),
+                (
+                    Unplug {
+                        merge: Merge::DropsExternal,
+                        early_space_change: true,
+                    },
+                    0,
+                ),
+                (Crash, 0),
+                (LandMoves(0), 160),
+            ],
+        ),
     ]
 };
 
@@ -2126,4 +2146,35 @@ fn sequences_that_once_broke_the_layout_stay_fixed() {
         assert_eq!(failure, None, "{what}");
         assert!(!counts.contains_key(CAUGHT_UP), "{what}");
     }
+}
+
+/// The session can be minutes old when the engine crashes. A window that has
+/// changed desktop since then stays where it is, also when its app is slow and
+/// the new engine finds it only after the others are restored.
+#[test]
+fn a_late_window_is_not_restored_to_the_desktop_it_has_left() {
+    let mut mac = Mac::start(Start {
+        place: Place::Right,
+        second_app_busy: false,
+    });
+    mac.act(&Act::Click(0));
+    mac.wait(SETTLED);
+    mac.act(&Act::SaveSession);
+    mac.wait(SETTLED);
+    let id = mac.windows[0];
+    let saved_in = mac.harness.mock_state.space_of(id);
+    mac.act(&Act::Press(Operation::ToNextDisplay(MoveFocus::Follow)));
+    mac.wait(SETTLED);
+    let moved_to = mac.harness.mock_state.space_of(id);
+    assert_ne!(moved_to, saved_in, "the window changed desktop");
+
+    mac.act(&Act::StopAnswering(0));
+    mac.crash();
+    mac.wait(600);
+    mac.act(&Act::Recover(0));
+    mac.wait(SETTLED);
+    mac.calm();
+
+    assert_eq!(mac.harness.mock_state.space_of(id), moved_to);
+    assert_eq!(mac.check_end(), Ok(()));
 }

@@ -28,7 +28,7 @@ use crate::ecs::{
     RestoreWindowState, SelectedVirtualMarker, SpawnCommandsExt, Unmanaged, WidthLimits,
     WindowProperties,
 };
-use crate::manager::{Application, Display, Size, Window};
+use crate::manager::{Application, Display, Size, Window, WindowManager};
 use crate::platform::{Pid, WinID, WorkspaceId};
 use crate::types::commands::Side;
 
@@ -709,19 +709,16 @@ pub fn matches_startup_restore_state(
         return false;
     }
 
-    if session.is_some_and(|session| session.restored_entities.contains(&entity)) {
-        return true;
+    // Once a session is being restored, a window goes through a restore pass as
+    // it spawns, so one that no pass took is placed like any new window.
+    if let Some(session) = session {
+        return session.restored_entities.contains(&entity);
     }
 
     let Ok(pid) = window.pid() else {
         return false;
     };
     let bundle_id = app.bundle_id().unwrap_or_default();
-
-    if let Some(session) = session {
-        let key = WindowHardMatchKey::new(window.id(), pid, bundle_id);
-        return session.saved_hard_keys.contains(&key);
-    }
 
     let Some(state) = restoration else {
         return false;
@@ -748,6 +745,7 @@ pub(super) struct RestoreEnv<'w, 's> {
     session: Option<ResMut<'w, SessionRestore>>,
     restoration: Option<Res<'w, PaneruState>>,
     overrides: Res<'w, TileOverrides>,
+    window_manager: Res<'w, WindowManager>,
 }
 
 type RestoreWorkspaces<'w, 's> = Query<
@@ -1131,13 +1129,19 @@ pub(super) fn restore_window_state(
         ))
     };
 
-    let current_spaces = workspaces
+    let mut current_spaces = workspaces
         .iter()
         .flat_map(|(_, strip, _, _)| {
             let id = strip.id();
             strip.window_iter().map(move |entity| (entity, id))
         })
         .collect::<HashMap<_, _>>();
+    add_spaces_of_late_windows(
+        &mut current_spaces,
+        &workspaces,
+        &ctx.windows,
+        &env.window_manager,
+    );
     let live_tab_groups = collect_live_tab_groups(workspaces.iter().map(|(_, strip, _, _)| strip));
     let planner = RestorePlanner::new(&active_session.state).with_live_tabs(live_tab_groups, true);
     let current = current_window_identities(
@@ -1193,6 +1197,44 @@ pub(super) fn restore_window_state(
         plan.ignored_missing_windows,
         plan.skipped_ambiguous_matches
     );
+}
+
+/// Adds the Space of each window that is in no strip yet, as the window server
+/// has it. A window of an app that answered late is restored before it is
+/// placed, and without this its saved Space would pass for the one it is in.
+/// A window that shows on several Spaces is in no particular one.
+fn add_spaces_of_late_windows(
+    current_spaces: &mut HashMap<Entity, WorkspaceId>,
+    workspaces: &RestoreWorkspaces,
+    windows: &Windows,
+    window_manager: &WindowManager,
+) {
+    let late: HashMap<WinID, Entity> = windows
+        .managed_iter()
+        .filter(|(_, entity, _)| !current_spaces.contains_key(entity))
+        .map(|(window, entity, _)| (window.id(), entity))
+        .collect();
+    if late.is_empty() {
+        return;
+    }
+    let live: HashSet<WorkspaceId> = workspaces
+        .iter()
+        .map(|(_, strip, _, _)| strip.id())
+        .collect();
+    let mut on_several = HashSet::new();
+    for space in live {
+        for window_id in window_manager
+            .windows_in_workspace(space)
+            .unwrap_or_default()
+        {
+            if let Some(&entity) = late.get(&window_id)
+                && current_spaces.insert(entity, space).is_some()
+            {
+                on_several.insert(entity);
+            }
+        }
+    }
+    current_spaces.retain(|entity, _| !on_several.contains(entity));
 }
 
 /// macOS can give a Space a new ID while its windows stay put. A saved Space
