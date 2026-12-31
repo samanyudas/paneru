@@ -5,8 +5,15 @@ use std::sync::Arc;
 use libfuzzer_sys::fuzz_target;
 use paneru_types::types::state::{Frame, WindowPresence};
 use paneru_types::types::windowset::{
-    ColumnSet, DisplaySet, LayoutOp, RelativeRect, WindowRec, WindowSet, WorkspaceSet,
+    ColumnSet, DisplaySet, LayoutOp, RelativeRect, WinID, WindowRec, WindowSet, WorkspaceSet,
 };
+
+/// Every window id in the set, sorted, with repeats kept.
+fn window_ids(set: &WindowSet) -> Vec<WinID> {
+    let mut ids: Vec<WinID> = set.windows().map(|window| window.id).collect();
+    ids.sort_unstable();
+    ids
+}
 
 fn base_window_set() -> WindowSet {
     let make_win = |id: i32| WindowRec {
@@ -68,10 +75,10 @@ fuzz_target!(|data: &[u8]| {
     let _ = rmp_serde::from_slice::<WindowSet>(data);
     let _ = rmp_serde::from_slice::<LayoutOp>(data);
 
-    // Byte-driven transform sequence over a live WindowSet must preserve window count
-    // and never panic regardless of operation ordering or invalid ids/ratios.
+    // Byte-driven transform sequence over a live WindowSet must keep exactly the
+    // same windows and never panic regardless of operation ordering or invalid ids/ratios.
     let mut set = base_window_set();
-    let initial_count = set.windows().count();
+    let initial_ids = window_ids(&set);
 
     for chunk in data.chunks(4) {
         let op = chunk[0] % 11;
@@ -108,8 +115,8 @@ fuzz_target!(|data: &[u8]| {
         };
 
         assert_eq!(
-            set.windows().count(),
-            initial_count,
+            window_ids(&set),
+            initial_ids,
             "WindowSet transform must never drop or duplicate windows"
         );
         let _ = set.east(a);
@@ -119,9 +126,8 @@ fuzz_target!(|data: &[u8]| {
         let _ = set.current();
     }
 
-    if let Ok(encoded) = serde_json::to_vec(&set)
-        && let Ok(decoded) = serde_json::from_slice::<WindowSet>(&encoded)
-    {
-        assert_eq!(decoded, set);
-    }
+    let encoded = serde_json::to_vec(&set).expect("a WindowSet must always encode");
+    let decoded: WindowSet =
+        serde_json::from_slice(&encoded).expect("an encoded WindowSet must always decode");
+    assert_eq!(decoded, set);
 });
