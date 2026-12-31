@@ -24,7 +24,7 @@ use crate::ecs::{
     SkipReshuffle, SpawnWindowTrigger, register_systems, register_triggers,
 };
 use crate::events::Event;
-use crate::manager::{Window, WindowManager};
+use crate::manager::{Window, WindowManager, WindowManagerApi};
 use crate::platform::{Pid, WinID, WorkspaceId};
 
 use super::*;
@@ -58,7 +58,6 @@ impl TestHarness {
 
     pub fn with_writer_timing(idle: Duration, settle: Duration) -> Self {
         let pid = TEST_PROCESS_ID;
-        let mut app = setup_world();
         let mut mock_state = MockState::new_with_writer_timing(idle, settle);
 
         // Setup default display
@@ -68,27 +67,40 @@ impl TestHarness {
             vec![TEST_WORKSPACE_ID],
         );
 
-        // Initialize Bevy with the mocked process and WM
-        let world = app.world_mut();
-
         mock_state.spawn_app(pid, "test", "TestApp");
+        Self::start_engine(mock_state, &[pid])
+    }
 
-        let mock_process = mock_state.create_process(pid);
-        let process_entity = world.spawn(BProcess(Box::new(mock_process))).id();
-
-        let application = mock_state.create_application(pid);
-        world.spawn((ExistingMarker, ChildOf(process_entity), application));
-
-        let wm = mock_state.create_window_manager();
-        world.insert_resource(WindowManager(Box::new(wm)));
+    /// An engine that starts while the apps `pids` already run on `mock_state`.
+    fn start_engine(mock_state: MockState, pids: &[Pid]) -> Self {
+        let mut app = setup_world();
+        let world = app.world_mut();
+        for &pid in pids {
+            spawn_existing_app(world, &mock_state, pid);
+        }
+        world.insert_resource(WindowManager(Box::new(mock_state.create_window_manager())));
         world.insert_resource(ShownFrames::inline(mock_state.shown_frames()));
-
-        let activity = SystemState::new(app.world_mut());
+        let activity = SystemState::new(world);
 
         Self {
             app,
             mock_state,
             activity,
+        }
+    }
+
+    /// Ends the engine without any cleanup, as a crash does, and starts a new
+    /// one on the same apps `pids` and the windows as they are now. Nothing
+    /// that the old engine knew carries over, including its config.
+    pub fn restart_engine(&mut self, pids: &[Pid], config: Config, session: Option<PaneruState>) {
+        let mock_state = self.mock_state.clone();
+        // The new engine never hears what macOS told the old one.
+        mock_state.drain_events();
+        *self = Self::start_engine(mock_state, pids).with_config(config);
+        let open = WindowManagerApi::all_window_ids(&self.mock_state.create_window_manager());
+        self.existed_at_launch(open);
+        if let Some(session) = session {
+            self.app.world_mut().insert_resource(session);
         }
     }
 
@@ -182,13 +194,7 @@ impl TestHarness {
         self.mock_state.spawn_app(pid, bundle_id, name);
         self.mock_state.update_app(pid, f);
 
-        let world = self.app.world_mut();
-        let mock_process = self.mock_state.create_process(pid);
-        let process_entity = world.spawn(BProcess(Box::new(mock_process))).id();
-
-        let application = self.mock_state.create_application(pid);
-        world.spawn((ExistingMarker, ChildOf(process_entity), application));
-
+        spawn_existing_app(self.app.world_mut(), &self.mock_state, pid);
         self
     }
 
@@ -324,6 +330,13 @@ impl TestHarness {
             self.advance(COMMAND_WINDOW);
         }
     }
+}
+
+fn spawn_existing_app(world: &mut World, mock_state: &MockState, pid: Pid) {
+    let process = mock_state.create_process(pid);
+    let process_entity = world.spawn(BProcess(Box::new(process))).id();
+    let application = mock_state.create_application(pid);
+    world.spawn((ExistingMarker, ChildOf(process_entity), application));
 }
 
 fn setup_world() -> App {
