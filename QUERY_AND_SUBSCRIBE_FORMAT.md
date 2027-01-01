@@ -241,6 +241,12 @@ paneru send-cmd window virtualmovenum 3
 paneru send-cmd window virtualsendnum 3
 ```
 
+A script can send any window by its ID, also one without the focus or on a hidden row:
+
+```shell
+paneru send-cmd window virtualsendid 4242 3
+```
+
 The matching config binding names are:
 
 ```toml

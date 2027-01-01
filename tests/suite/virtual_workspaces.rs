@@ -110,6 +110,43 @@ fn commands_without_a_desktop_to_go_to_change_nothing() {
     }
 }
 
+/// A window goes to a desktop by its ID, whether it has the focus or not, and
+/// whether its desktop or the other one is in view. The view stays, and the focus
+/// leaves only a window that goes.
+#[test]
+fn a_window_goes_to_a_desktop_by_its_id() {
+    let mut harness = windows(4);
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtual first");
+    focus_window(&mut harness, 1);
+    for (argv, expected, focus) in [
+        // One of the desktop in view without the focus.
+        ("2 2", [vec![0, 1, 3], vec![2], vec![]], 1),
+        // From one hidden desktop to another.
+        ("2 3", [vec![0, 1, 3], vec![], vec![2]], 1),
+        // From a hidden one into view.
+        ("2 1", [vec![0, 1, 3, 2], vec![], vec![]], 1),
+        // The one with the focus. The window on its left takes over.
+        ("1 2", [vec![0, 3, 2], vec![1], vec![]], 0),
+        // It is there, no window has the ID, and there is no such desktop.
+        ("1 2", [vec![0, 3, 2], vec![1], vec![]], 0),
+        ("99 2", [vec![0, 3, 2], vec![1], vec![]], 0),
+        ("3 4", [vec![0, 3, 2], vec![1], vec![]], 0),
+    ] {
+        run(&mut harness, &format!("virtualsendid {argv}"));
+        let all = desktops(&mut harness);
+        let (windows, shown): (Vec<_>, Vec<_>) = all.into_iter().unzip();
+        assert_eq!(windows, expected, "`{argv}`");
+        assert_eq!(shown, [true, false, false], "`{argv}`");
+        assert_eq!(focused(&mut harness), Some(focus), "`{argv}`");
+        assert!(!all_parked(&harness, expected[0].iter().copied()));
+        for hidden in &expected[1..] {
+            assert!(all_parked(&harness, hidden.iter().copied()), "`{argv}`");
+        }
+    }
+}
+
 /// Adding a desktop shows it. Next and previous stop at the ends, and empty
 /// desktops stay.
 #[test]

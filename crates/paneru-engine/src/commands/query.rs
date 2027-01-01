@@ -162,6 +162,7 @@ impl StateBroadcastIntent {
                         Command::Window(
                             Operation::VirtualMove(_, _)
                             | Operation::VirtualMoveNumber(_, _)
+                            | Operation::VirtualSendId(..)
                             | Operation::ToNextDisplay(_)
                             | Operation::ToDisplay(..)
                             | Operation::MoveToDisplay(_)

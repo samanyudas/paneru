@@ -343,6 +343,7 @@ Virtual workspaces can also be navigated using trackpad gestures. If `[swipe.ges
 | `window_virtualsend_north` / `_south` / `_first` / `_last` | Move currently focused window to the previous/next or first/last virtual workspace but stay on the current one. `_east` or `_west` are aliases for `_north` and `_south`. |
 | `window_virtualmovenum_<number>` | Move currently focused window to the numbered virtual workspace and follow it. |
 | `window_virtualsendnum_<number>` | Move currently focused window to the numbered virtual workspace but stay on the current one. |
+| `window_virtualsendid_<id>_<number>` | Move the window with this ID to the numbered virtual workspace of its own display. What the display shows and the focus stay. |
 
 
 **Example:**

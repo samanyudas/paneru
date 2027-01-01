@@ -304,6 +304,7 @@ $ paneru send-cmd <command> [args...]
 | `window virtualmovenum <n>` | Move the window to numbered virtual workspace and follow it |
 | `window virtualsend <dir>` | Send the window to a virtual workspace but stay  |
 | `window virtualsendnum <n>` | Send the window to numbered virtual workspace but stay |
+| `window virtualsendid <id> <n>` | Send the window with this ID to numbered virtual workspace |
 | `window snap`              | Snap the focused window into the visible viewport |
 | `mouse nextdisplay`        | Warp the mouse pointer to the next display       |
 | `mouse display <id>`       | Warp the mouse pointer to display `<id>`         |

@@ -29,8 +29,8 @@ use crate::ecs::{
     PointerFollowsFocus, Position, PreviousManagedStrip, SelectedVirtualMarker, SpawnCommandsExt,
 };
 use crate::events::Event;
-use crate::manager::{Display, WindowManager};
-use crate::platform::WorkspaceId;
+use crate::manager::{Display, Window, WindowManager};
+use crate::platform::{WinID, WorkspaceId};
 
 /// Which window has the focus of a desktop, and which ones have it next when
 /// that one leaves: the rest of its column, then the columns on its left,
@@ -120,6 +120,7 @@ pub(crate) fn is_desktop_operation(operation: &Operation) -> bool {
             | Operation::VirtualClose
             | Operation::VirtualMove(..)
             | Operation::VirtualMoveNumber(..)
+            | Operation::VirtualSendId(..)
     )
 }
 
@@ -130,6 +131,10 @@ pub(super) fn change_desktops(mut messages: MessageReader<Event>, mut commands: 
     }) {
         let operation = operation.clone();
         commands.queue(move |world: &mut World| {
+            if let Operation::VirtualSendId(id, number) = operation {
+                send_by_id(world, id, number);
+                return;
+            }
             let Some(desktops) = Desktops::in_view(world) else {
                 debug!("{operation:?} does nothing: no desktop is in view");
                 return;
@@ -484,6 +489,33 @@ impl Desktops {
             }
         }
         world.flush();
+    }
+}
+
+/// Sends the window with this ID to a desktop of its own display. What the
+/// display shows stays, and so does the focus unless the window had it.
+fn send_by_id(world: &mut World, id: WinID, number: u32) {
+    let window = world
+        .query::<(Entity, &Window)>()
+        .iter(world)
+        .find(|(_, window)| window.id() == id)
+        .map(|(entity, _)| entity);
+    let strip = window.and_then(|window| {
+        world
+            .query_filtered::<(Entity, &LayoutStrip), Without<NativeFullscreenMarker>>()
+            .iter(world)
+            .find(|(_, strip)| strip.contains(window))
+            .map(|(strip, _)| (window, strip))
+    });
+    let Some((window, strip)) = strip else {
+        debug!("window {id} is on no desktop, so it stays");
+        return;
+    };
+    let Some(desktops) = Desktops::with_shown(world, strip) else {
+        return;
+    };
+    if let Some(target) = desktops.other(desktops.numbered(number)) {
+        desktops.send_window(world, window, target, MoveFocus::Stay);
     }
 }
 
