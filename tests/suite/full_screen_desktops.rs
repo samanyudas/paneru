@@ -672,6 +672,32 @@ fn a_window_that_closed_in_full_screen_does_not_count_for_the_others() {
     }
 }
 
+/// The same when the window on the left of one in full screen closes on the
+/// desktop.
+#[test]
+fn a_window_that_closed_on_the_desktop_does_not_count_for_one_in_full_screen() {
+    for steps in ORDERS {
+        println!("{steps:?}");
+        let mut harness = TestHarness::new().with_windows(3).with_finder();
+        harness.settle();
+        harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+        harness.mock_state.set_spaces_follow_focus(true);
+        focus_window(&mut harness, 1);
+        enter(&mut harness, 1);
+        swipe_to_the_desktops(&mut harness);
+        harness.mock_state.os_close_window(0);
+        harness.mock_state.os_settle_window_list();
+        harness.advance(Duration::from_secs(2));
+        assert_eq!(desktops(&mut harness), [(vec![2], true)], "test setup");
+
+        harness.mock_state.focus_window(1);
+        harness.advance(Duration::from_secs(2));
+        assert_view(&mut harness, Video(1));
+        leave(&mut harness, 1, false, steps);
+        assert_eq!(desktops(&mut harness), [(vec![1, 2], true)]);
+    }
+}
+
 /// The user picks another window with Command-Tab, and the video ends right
 /// after. They stay there, and the window goes to its desktop. Mutant
 /// `late_exit_beats_the_user`.
