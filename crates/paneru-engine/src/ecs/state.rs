@@ -1,21 +1,23 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bevy::app::AppExit;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::{Message, MessageReader};
-use bevy::ecs::query::Has;
+use bevy::ecs::query::{Added, Changed, Has, Or, With};
 use bevy::ecs::resource::Resource;
-use bevy::ecs::system::{Query, Res, SystemParam};
+use bevy::ecs::system::{Local, Query, Res, SystemParam};
 use bevy::math::IRect;
+use bevy::time::{Time, Virtual};
 use objc2_core_graphics::CGDirectDisplayID;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
+use crate::ecs::display::DisplayReconcileState;
 use crate::ecs::layout::{Before, Column, LayoutStrip, StackItem, ViewportAnchor, ViewportShare};
 use crate::ecs::params::Windows;
 use crate::ecs::workspace::PreviousStripPosition;
@@ -374,25 +376,52 @@ impl SavedView {
     }
 }
 
+/// Where the names and roles of the windows come from.
+enum Names {
+    /// From the apps, which can take long to answer.
+    Apps,
+    /// From the last save, so that no app has to answer. A window that it does
+    /// not have is saved without them, and only its ID tells it.
+    LastSave(HashMap<WinID, SavedWindow>),
+}
+
 impl SavedWindow {
-    pub fn from_entity(
+    fn from_entity(
         entity: Entity,
         windows: &Windows,
         apps: &Query<&Application>,
+        names: &Names,
     ) -> Option<Self> {
         let window = windows.get(entity)?;
         let app_entity = windows.parent_of(entity)?;
         let app = apps.get(app_entity).ok()?;
 
+        let (window_id, pid) = (window.id(), window.pid().ok()?);
+        let bundle_id = app.bundle_id().unwrap_or_default();
+        let [title, identifier, role, subrole] = match names {
+            Names::Apps => [
+                window.title(),
+                window.identifier(),
+                window.role(),
+                window.subrole(),
+            ]
+            .map(Result::unwrap_or_default),
+            Names::LastSave(last) => last
+                .get(&window_id)
+                .filter(|last| last.hard_match(window_id, pid, &bundle_id))
+                .map_or_else(Default::default, |last| {
+                    [&last.title, &last.identifier, &last.role, &last.subrole].map(String::clone)
+                }),
+        };
         Some(Self {
-            window_id: window.id(),
-            pid: window.pid().ok()?,
+            window_id,
+            pid,
             psn: app.psn(),
-            bundle_id: app.bundle_id().unwrap_or_default(),
-            title: window.title().unwrap_or_default(),
-            identifier: window.identifier().unwrap_or_default(),
-            role: window.role().unwrap_or_default(),
-            subrole: window.subrole().unwrap_or_default(),
+            bundle_id,
+            title,
+            identifier,
+            role,
+            subrole,
             maximized: None,
             width: None,
         })
@@ -409,9 +438,10 @@ fn extract_saved_column(
     viewport_width: Option<i32>,
     windows: &Windows,
     apps: &Query<&Application>,
+    names: &Names,
 ) -> Option<SavedColumn> {
     let tiled = |entity: Entity| {
-        SavedWindow::from_entity(entity, windows, apps).map(|saved| SavedWindow {
+        SavedWindow::from_entity(entity, windows, apps, names).map(|saved| SavedWindow {
             width: viewport_width
                 .zip(windows.frame(entity))
                 .map(|(viewport, frame)| ViewportShare::of(frame.width(), viewport)),
@@ -438,12 +468,12 @@ fn extract_saved_column(
             (!saved_tabs.is_empty()).then_some(SavedColumn::Tabs(saved_tabs))
         }
         Column::Fullscreen(entity) => {
-            SavedWindow::from_entity(*entity, windows, apps).map(SavedColumn::Fullscreen)
+            SavedWindow::from_entity(*entity, windows, apps, names).map(SavedColumn::Fullscreen)
         }
         Column::Maximized(maximized) => {
             let mut saved: Vec<_> = col
                 .window_iter()
-                .filter_map(|e| SavedWindow::from_entity(e, windows, apps))
+                .filter_map(|e| SavedWindow::from_entity(e, windows, apps, names))
                 .collect();
             if let Some(top) = saved.first_mut() {
                 top.maximized = Some(SavedMaximize::of(maximized.before(), windows));
@@ -466,6 +496,26 @@ impl PaneruState {
         config: &Config,
         windows: &Windows,
         apps: &Query<&Application>,
+    ) -> Self {
+        Self::extract_with(
+            workspaces,
+            displays,
+            docks,
+            config,
+            windows,
+            apps,
+            &Names::Apps,
+        )
+    }
+
+    fn extract_with(
+        workspaces: &SessionStrips,
+        displays: &SessionDisplays,
+        docks: &Query<&DockPosition>,
+        config: &Config,
+        windows: &Windows,
+        apps: &Query<&Application>,
+        names: &Names,
     ) -> Self {
         let mut display_entity_ids = HashMap::new();
         let mut display_workspace_ids: HashMap<Entity, Vec<WorkspaceId>> = HashMap::new();
@@ -500,7 +550,7 @@ impl PaneruState {
                 });
             let saved_columns = strip
                 .columns()
-                .filter_map(|col| extract_saved_column(col, viewport_width, windows, apps))
+                .filter_map(|col| extract_saved_column(col, viewport_width, windows, apps, names))
                 .collect();
 
             let workspace =
@@ -533,7 +583,7 @@ impl PaneruState {
             });
         }
 
-        let saved_spaces = workspace_map
+        let mut saved_spaces = workspace_map
             .into_iter()
             .map(|(workspace_id, mut workspace)| {
                 workspace.strips.sort_by_key(|s| s.virtual_index);
@@ -544,7 +594,8 @@ impl PaneruState {
                     strips: workspace.strips,
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        saved_spaces.sort_by_key(|space| space.workspace_id);
         let displays = displays
             .iter()
             .map(|(display, entity, active, row)| SavedDisplay {
@@ -571,6 +622,16 @@ impl PaneruState {
             displays,
             workspaces: saved_spaces,
         }
+    }
+
+    /// Whether `other` differs only in when it was saved.
+    fn has_same_desktops(&self, other: &Self) -> bool {
+        let timestamp = self.timestamp;
+        let other = Self {
+            timestamp,
+            ..other.clone()
+        };
+        *self == other
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), std::io::Error> {
@@ -1161,14 +1222,15 @@ pub struct SessionSaveEnv<'w, 's> {
 }
 
 impl SessionSaveEnv<'_, '_> {
-    fn extract(&self) -> PaneruState {
-        PaneruState::extract(
+    fn extract(&self, names: &Names) -> PaneruState {
+        PaneruState::extract_with(
             &self.workspaces,
             &self.displays,
             &self.docks,
             &self.config,
             &self.windows,
             &self.apps,
+            names,
         )
     }
 }
@@ -1177,11 +1239,84 @@ pub fn periodic_state_save(env: SessionSaveEnv) {
     let Some(StateFile(path)) = env.file.as_deref() else {
         return;
     };
-    let state = env.extract();
+    let state = env.extract(&Names::Apps);
     if let Err(e) = state.save_to_file(path) {
         warn!("Failed to save state: {e}");
     } else {
         debug!("State saved to {}", path.display());
+    }
+}
+
+/// How long the desktops stay the same before they are saved.
+const QUIET: Duration = Duration::from_secs(1);
+/// How long a change waits at most, such as while the user scrolls.
+const LONGEST_WAIT: Duration = Duration::from_secs(5);
+
+/// What the user can change in the desktops: their windows, their places in the
+/// row, which one is in view, and the focus and the scroll place of each.
+type ChangedDesktops<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    Or<(
+        Changed<Row>,
+        Changed<LayoutStrip>,
+        Changed<DesktopFocus>,
+        Added<SelectedVirtualMarker>,
+        (Changed<Position>, With<LayoutStrip>),
+    )>,
+>;
+
+/// When to save a change, and how long it has waited.
+#[derive(Default)]
+pub(super) struct Unsaved {
+    since: Option<Duration>,
+    quiet_from: Duration,
+}
+
+/// Saves the desktops soon after they change, so that the next start has them
+/// after a crash or a yield, too. It asks no app, see [`Names::LastSave`].
+///
+/// A file from before a display change or before a start stays as it is until
+/// the engine has put the windows in their places.
+pub(super) fn save_soon(
+    changed: ChangedDesktops,
+    time: Res<Time<Virtual>>,
+    reconciling: Option<Res<DisplayReconcileState>>,
+    env: SessionSaveEnv,
+    mut unsaved: Local<Unsaved>,
+) {
+    let now = time.elapsed();
+    if !changed.is_empty() {
+        unsaved.since.get_or_insert(now);
+        unsaved.quiet_from = now;
+    }
+    let Some(since) = unsaved.since else {
+        return;
+    };
+    let due = now >= unsaved.quiet_from + QUIET || now >= since + LONGEST_WAIT;
+    let Some(StateFile(path)) = env.file.as_deref().filter(|_| due) else {
+        return;
+    };
+    if reconciling.is_some_and(|displays| displays.is_reconciling()) {
+        return;
+    }
+    unsaved.since = None;
+    let last = PaneruState::load_from_file(path);
+    let names = last
+        .iter()
+        .flat_map(|last| &last.workspaces)
+        .flat_map(|space| &space.strips)
+        .flat_map(|strip| &strip.columns)
+        .flat_map(SavedColumn::windows)
+        .map(|window| (window.window_id, window.clone()))
+        .collect();
+    let state = env.extract(&Names::LastSave(names));
+    if last.is_some_and(|last| last.has_same_desktops(&state)) {
+        return;
+    }
+    if let Err(e) = state.save_to_file(path) {
+        warn!("Failed to save the desktops: {e}");
     }
 }
 
@@ -1220,7 +1355,7 @@ pub fn cleanup_on_exit(
     }
     if let Some(StateFile(path)) = env.file.as_deref() {
         info!("Exiting, saving state...");
-        let state = env.extract();
+        let state = env.extract(&Names::Apps);
         if let Err(e) = state.save_to_file(path) {
             error!("Failed to save state on exit: {e}");
         }

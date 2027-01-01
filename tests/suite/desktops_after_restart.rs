@@ -3,12 +3,16 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use bevy::ecs::system::RunSystemOnce as _;
+use bevy::app::AppExit;
+use bevy::ecs::message::MessageWriter;
+use bevy::ecs::system::{ResMut, RunSystemOnce as _};
 use bevy::math::IRect;
 
 use crate::config::Config;
-use crate::ecs::state::{PaneruState, StateFile, periodic_state_save};
-use crate::platform::Pid;
+use crate::ecs::conflict::WindowConflictGuard;
+use crate::ecs::state::{PaneruState, SavedColumn, StateFile, periodic_state_save};
+use crate::manager::WINDOW_CONFLICT_EXIT_CODE;
+use crate::platform::{Pid, WinID};
 
 use super::virtual_workspaces::{desktops, focus_window, focused, frames, run};
 use super::*;
@@ -39,6 +43,42 @@ impl Session {
             .expect("saving the session");
         world.remove_resource::<StateFile>();
         PaneruState::load_from_file(&self.0).expect("a saved session")
+    }
+}
+
+/// The ways in which the engine can stop.
+#[derive(Clone, Copy, Debug)]
+enum Stop {
+    Crash,
+    Quit,
+    Clash,
+    Yield,
+}
+
+impl Stop {
+    const ALL: [Self; 4] = [Self::Crash, Self::Quit, Self::Clash, Self::Yield];
+
+    /// Runs the engine to its end.
+    fn run(self, harness: &mut TestHarness) {
+        let code = match self {
+            Self::Crash => return,
+            Self::Quit => AppExit::Success,
+            Self::Clash => AppExit::from_code(WINDOW_CONFLICT_EXIT_CODE),
+            Self::Yield => {
+                let stop = |mut guard: ResMut<WindowConflictGuard>,
+                            mut exit: MessageWriter<AppExit>| {
+                    guard.stop_now(&mut exit)
+                };
+                harness
+                    .world()
+                    .run_system_once(stop)
+                    .expect("asking the engine to yield");
+                harness.app.update();
+                return;
+            }
+        };
+        harness.world().write_message(code);
+        harness.app.update();
     }
 }
 
@@ -187,4 +227,96 @@ fn one_desktop_stays_one() {
         assert_eq!(desktops(&mut harness), [(vec![0, 1, 2], true)]);
         assert_eq!(frames(&harness, 0..3), before);
     }
+}
+
+/// Each change reaches the file while the engine runs. However the engine
+/// stops, the next start has the desktops from before that, and not the places
+/// where the hidden windows came back into view.
+#[test]
+fn the_desktops_come_back_however_the_engine_stops() {
+    for stop in Stop::ALL {
+        let mut harness = four_desktops();
+        let session = Session::new(&format!("stop-{stop:?}"));
+        harness
+            .world()
+            .insert_resource(StateFile(session.0.clone()));
+        let steps = [
+            "virtualnum 3",
+            "virtualsendnum 2",
+            "virtualadd",
+            "virtualnum 3",
+        ];
+        for step in steps {
+            run(&mut harness, step);
+            harness.advance(Duration::from_secs(2));
+            let saved = PaneruState::load_from_file(&session.0).expect("a saved session");
+            assert_eq!(
+                saved_desktops(&saved),
+                desktops(&mut harness),
+                "{stop:?} after {step}"
+            );
+        }
+        let before = desktops(&mut harness);
+
+        stop.run(&mut harness);
+        let saved = PaneruState::load_from_file(&session.0).expect("a saved session");
+        restart(&mut harness, saved);
+
+        assert_eq!(desktops(&mut harness), before, "{stop:?}");
+    }
+}
+
+/// The desktops that a file holds, as [`desktops`] gives those of an engine.
+fn saved_desktops(session: &PaneruState) -> Vec<(Vec<WinID>, bool)> {
+    let [space] = &session.workspaces[..] else {
+        panic!("one Space: {session:?}");
+    };
+    let windows = |column: &SavedColumn| column.windows().map(|window| window.window_id).collect();
+    space
+        .strips
+        .iter()
+        .map(|strip| {
+            let windows = strip
+                .columns
+                .iter()
+                .flat_map(|column| -> Vec<_> { windows(column) });
+            let shown = space.active_virtual_index == Some(strip.virtual_index);
+            (windows.collect(), shown)
+        })
+        .collect()
+}
+
+/// Saving soon after a change asks no app for the names of its windows, as that
+/// can take long. They stay as the last full save had them.
+#[test]
+fn a_change_is_saved_without_asking_the_apps() {
+    let titles = |session: &Session| {
+        let saved = PaneruState::load_from_file(&session.0).expect("a saved session");
+        let columns = saved.workspaces[0].strips[0].columns.iter();
+        columns
+            .flat_map(SavedColumn::windows)
+            .map(|window| (window.window_id, window.title.clone()))
+            .collect::<Vec<_>>()
+    };
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.settle();
+    let session = Session::new("names");
+    session.save(&mut harness);
+    harness
+        .world()
+        .insert_resource(StateFile(session.0.clone()));
+    let before = titles(&session);
+    assert!(before.iter().all(|(_, title)| !title.is_empty()));
+
+    for id in 0..2 {
+        let renamed = |window: &mut MockWindowData| window.title = "renamed".into();
+        harness.mock_state.update_window(id, renamed);
+    }
+    run(&mut harness, "focus first");
+    run(&mut harness, "swap last");
+    harness.advance(Duration::from_secs(2));
+
+    let after = titles(&session);
+    assert_ne!(after, before, "the change is saved");
+    assert_eq!(after, before.into_iter().rev().collect::<Vec<_>>());
 }
