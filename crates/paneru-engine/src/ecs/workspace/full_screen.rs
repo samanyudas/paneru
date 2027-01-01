@@ -336,6 +336,10 @@ fn return_home(world: &mut World, display: Entity, visit: &Visit, space: Workspa
             entity,
             raise: true,
         });
+        // The engine can hear only now that the window closed.
+        if let Some(heir) = heir {
+            world.resource_mut::<FocusHold>().falls_to(window, heir);
+        }
     }
 }
 
