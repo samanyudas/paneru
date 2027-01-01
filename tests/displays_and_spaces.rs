@@ -14,6 +14,7 @@ mod tests {
 
     mod desktop_focus;
     mod display;
+    mod full_screen_desktops;
     mod mission_control;
     mod next_display;
     mod parking;

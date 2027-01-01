@@ -22,6 +22,7 @@ use tracing::{Level, debug, info, instrument, warn};
 pub(crate) mod desktops;
 pub(crate) mod focus_hold;
 pub(crate) mod parking;
+pub mod row;
 
 use self::desktops::DesktopFocus;
 use self::focus_hold::{FocusHold, focus_nothing};
@@ -132,6 +133,7 @@ impl Plugin for WorkspaceEventsPlugin {
                 .in_set(super::PreUpdateSet::Dispatch),
         );
         app.init_resource::<FocusHold>();
+        app.register_required_components::<Display, row::Row>();
         app.add_systems(
             Update,
             desktops::reap_empty_desktops
@@ -183,6 +185,7 @@ impl Plugin for WorkspaceEventsPlugin {
             Update,
             (
                 recognize_fullscreen_spaces,
+                row::keep_rows.run_if(row::has_changed),
                 desktops::keep_desktop_focus,
                 show_active_workspace,
                 parking::note_parked_windows,

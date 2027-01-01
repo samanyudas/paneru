@@ -16,6 +16,7 @@ use tracing::{debug, warn};
 
 use super::focus_hold::{FocusHold, focus_nothing};
 use super::parking::Parked;
+use super::row::{Row, keep_rows};
 use crate::commands::{Direction, MoveFocus, Operation, filter_window_operations};
 use crate::config::Config;
 use crate::ecs::focus::FocusHistory;
@@ -257,17 +258,14 @@ impl Desktops {
     fn with_shown(world: &mut World, shown: Entity) -> Option<Self> {
         let space = world.get::<LayoutStrip>(shown)?.id();
         let display = world.get::<ChildOf>(shown)?.parent();
-        let mut strips = world
-            .query::<(Entity, &LayoutStrip, Has<NativeFullscreenMarker>)>()
-            .iter(world)
-            .filter(|(_, strip, fullscreen)| strip.id() == space && !fullscreen)
-            .map(|(entity, strip, _)| (strip.virtual_index, entity))
-            .collect::<Vec<_>>();
-        strips.sort_unstable();
-        let strips = strips
-            .into_iter()
-            .map(|(_, entity)| entity)
-            .collect::<Vec<_>>();
+        keep_rows(world);
+        let of_space = |&strip: &Entity| {
+            world
+                .get::<LayoutStrip>(strip)
+                .is_some_and(|strip| strip.id() == space)
+        };
+        let row = world.get::<Row>(display)?.strips().iter().copied();
+        let strips = row.filter(of_space).collect::<Vec<_>>();
         Some(Self {
             space,
             display,
@@ -367,6 +365,9 @@ impl Desktops {
             (self.shown, heir)
         };
         self.forget(world, gone_index, kept_index, moved_by);
+        if keeps_view && let Some(mut row) = world.get_mut::<Row>(self.display) {
+            row.swap(kept, gone);
+        }
         if !keeps_view {
             // The heir has a window of its own to focus.
             let focused = world

@@ -1,0 +1,108 @@
+//! The row of a display: its desktops and its full-screen windows, in the one
+//! order in which the user goes through them. A full-screen window opens
+//! directly right of the desktop that it came from. After that, its place is its
+//! own, whatever becomes of that desktop.
+
+use bevy::ecs::component::Component;
+use bevy::ecs::entity::Entity;
+use bevy::ecs::hierarchy::ChildOf;
+use bevy::ecs::lifecycle::RemovedComponents;
+use bevy::ecs::query::{Added, Or};
+use bevy::ecs::system::Query;
+use bevy::ecs::world::World;
+use std::mem;
+
+use crate::ecs::NativeFullscreenMarker;
+use crate::ecs::layout::LayoutStrip;
+use crate::manager::WindowManager;
+
+/// The strips of a display in the order of its row.
+#[derive(Component, Clone, Debug, Default)]
+pub struct Row(Vec<Entity>);
+
+impl Row {
+    pub fn strips(&self) -> &[Entity] {
+        &self.0
+    }
+
+    /// Puts each of the two in the place of the other.
+    pub(super) fn swap(&mut self, one: Entity, other: Entity) {
+        for strip in &mut self.0 {
+            if *strip == one {
+                *strip = other;
+            } else if *strip == other {
+                *strip = one;
+            }
+        }
+    }
+}
+
+type NewStrips<'w, 's> = Query<'w, 's, (), Or<(Added<LayoutStrip>, Added<NativeFullscreenMarker>)>>;
+
+/// Whether a strip has come or gone.
+pub(super) fn has_changed(new: NewStrips, mut gone: RemovedComponents<LayoutStrip>) -> bool {
+    gone.read().count() > 0 || !new.is_empty()
+}
+
+/// Gives each strip that has no place in the row of its display one, and takes
+/// out those that are gone. The others stay where they are. Desktops of the same
+/// native Space are in the order of their numbers.
+///
+/// Two apps that share a full-screen Space are on an ordinary strip, which has
+/// no place. Nor has a full-screen window that the engine does not know yet.
+pub(super) fn keep_rows(world: &mut World) {
+    let mut strips = world.query::<(
+        Entity,
+        &LayoutStrip,
+        &ChildOf,
+        Option<&NativeFullscreenMarker>,
+    )>();
+    let window_manager = world.resource::<WindowManager>();
+    let (mut desktops, mut full_screen) = (Vec::new(), Vec::new());
+    for (entity, strip, display, marker) in strips.iter(world) {
+        let display = display.parent();
+        if let Some(marker) = marker {
+            let home = marker.origin.as_ref().map(|origin| origin.layout_strip);
+            full_screen.push((entity, display, home));
+        } else if !window_manager.space_is_fullscreen(strip.id()) {
+            desktops.push((strip.id(), strip.virtual_index, entity, display));
+        }
+    }
+    desktops.sort_unstable();
+
+    for (display, mut row) in world.query::<(Entity, &mut Row)>().iter_mut(world) {
+        let mut order = mem::take(&mut row.0);
+        let here = desktops.iter().filter(|(.., parent)| *parent == display);
+        order.retain(|&strip| {
+            here.clone().any(|&(_, _, desktop, _)| desktop == strip)
+                || full_screen
+                    .iter()
+                    .any(|&(window, parent, _)| window == strip && parent == display)
+        });
+        for &(space, number, desktop, _) in here.clone() {
+            if order.contains(&desktop) {
+                continue;
+            }
+            let next = order.iter().position(|&strip| {
+                here.clone()
+                    .any(|&(of, higher, other, _)| other == strip && of == space && higher > number)
+            });
+            order.insert(next.unwrap_or(order.len()), desktop);
+        }
+        for &(window, parent, home) in &full_screen {
+            if parent != display || order.contains(&window) {
+                continue;
+            }
+            // One that was in full screen before the engine started belongs to
+            // the first desktop.
+            let is_desktop = |strip| here.clone().any(|&(_, _, desktop, _)| desktop == strip);
+            let home = home
+                .and_then(|home| order.iter().position(|&strip| strip == home))
+                .or_else(|| order.iter().position(|&strip| is_desktop(strip)));
+            if let Some(home) = home {
+                order.insert(home + 1, window);
+            }
+        }
+        row.0 = order;
+    }
+}
