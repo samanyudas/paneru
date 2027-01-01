@@ -1996,6 +1996,7 @@ pub(super) fn window_managed_trigger(
         if let Ok((_, _, mut position, ..)) = env.workspaces.get_mut(strip_entity) {
             position.set_changed();
         }
+        show_hidden_desktop_of(entity, strip_entity, &env, &mut ctx);
         return;
     }
 
@@ -2010,6 +2011,35 @@ pub(super) fn window_managed_trigger(
     // takes focus.
     if !landed_in.is_some_and(|(_, _, has_other_focused)| has_other_focused) {
         ctx.commands.reshuffle_around(entity);
+    }
+}
+
+/// Shows the desktop `strip_entity`, which `entity` came back to, if it is a
+/// hidden one and the window has the focus. macOS gives that to every window
+/// that comes out of the Dock, and can report it before the window is back.
+fn show_hidden_desktop_of(
+    entity: Entity,
+    strip_entity: Entity,
+    env: &ManagedTriggerEnv,
+    ctx: &mut WindowCtx,
+) {
+    let Ok((_, desktop, ..)) = env.workspaces.get(strip_entity) else {
+        return;
+    };
+    let of_several = env
+        .workspaces
+        .iter()
+        .any(|(other, strip, ..)| other != strip_entity && strip.id() == desktop.id());
+    let from_the_dock = matches!(env.unmanaged.get(entity), Ok(Unmanaged::Minimized));
+    let focused = ctx
+        .windows
+        .focused()
+        .is_some_and(|(_, focused)| focused == entity);
+    if of_several && (from_the_dock || focused) {
+        if let Ok(mut entity_commands) = ctx.commands.get_entity(strip_entity) {
+            entity_commands.try_insert(ActiveWorkspaceMarker);
+        }
+        ctx.commands.focus_entity(entity, true);
     }
 }
 

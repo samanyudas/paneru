@@ -2374,9 +2374,17 @@ impl User {
                 let id = self.desktops[display][number].minimized.pop()?;
                 self.count("restore a window");
                 self.desktops[display][number].windows.push(id);
-                self.mac.harness.mock_state.os_minimize_window(id, false);
-                self.mac.wait(ANIMATED);
-                self.pick(id);
+                let state = self.mac.harness.mock_state.clone();
+                // macOS reports the focus first, or the window.
+                if pick.is_multiple_of(2) {
+                    self.pick(id);
+                    self.mac.wait(ANIMATED);
+                    state.os_minimize_window(id, false);
+                } else {
+                    state.os_minimize_window(id, false);
+                    self.mac.wait(ANIMATED);
+                    self.pick(id);
+                }
                 Some(format!("restore {id}"))
             }
             5 => Some(self.go_to_the_other_display()),
