@@ -21,6 +21,7 @@ use tracing::{Level, debug, info, instrument, warn};
 
 pub(crate) mod desktops;
 pub(crate) mod focus_hold;
+pub(crate) mod parking;
 
 use self::desktops::focus_order;
 use self::focus_hold::{FocusHold, focus_nothing};
@@ -138,6 +139,14 @@ impl Plugin for WorkspaceEventsPlugin {
                 })
                 .run_if(not(resource_exists::<super::Initializing>))
                 .run_if(not(resource_exists::<super::restore::SessionRestore>))
+                .in_set(super::UpdateSet::Housekeeping),
+        );
+        app.add_systems(
+            Update,
+            parking::return_windows_to_their_places
+                .run_if(on_timer(parking::LOOK_INTERVAL))
+                .run_if(not(resource_exists::<super::Initializing>))
+                .run_if(not(super::conflict::conflict_tripped))
                 .in_set(super::UpdateSet::Housekeeping),
         );
         // After the reports of this frame, which can be as old as the hold.

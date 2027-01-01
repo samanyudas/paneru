@@ -418,6 +418,9 @@ struct MockStateInner {
     /// Every write that changes a frame is followed by the app's own report
     /// of the change, as Accessibility sends it. Off, writes are silent.
     writes_are_reported: bool,
+    /// macOS lifts a window that is moved below this many points above the
+    /// bottom edge of its display back up to there, and its app reports the move.
+    bottom_keep: Option<i32>,
     /// Windows the window server still shows at these frames, whatever their
     /// apps have taken since.
     shown_late: HashMap<WinID, IRect>,
@@ -451,6 +454,18 @@ impl MockStateInner {
             })
             .min_by_key(|kept| kept.distance_squared(origin))
             .unwrap_or(origin)
+    }
+
+    /// Where macOS lifts window `id` when it is moved to `origin`.
+    /// See [`Self::bottom_keep`].
+    fn lifted(&self, id: WinID, origin: Origin) -> Origin {
+        let lowest = self.bottom_keep.and_then(|keep| {
+            let size = self.windows.get(&id)?.frame.size();
+            let frame = IRect::from_corners(origin, origin + size);
+            let display = self.display_showing_most_of(frame)?;
+            Some(self.displays.get(&display)?.bounds.max.y - keep)
+        });
+        origin.with_y(lowest.map_or(origin.y, |lowest| origin.y.min(lowest)))
     }
 
     /// The display that shows the largest part of `frame`, which is the one
@@ -715,7 +730,8 @@ fn mock_resize(inner: &RwLock<MockStateInner>, id: WinID, ax_generation: u32, si
 /// Applies a position write to window `id`, as its app would.
 fn mock_reposition(inner: &RwLock<MockStateInner>, id: WinID, ax_generation: u32, origin: Origin) {
     let mut inner = inner.force_write();
-    let origin = inner.kept_on_a_display(id, origin);
+    let asked = inner.kept_on_a_display(id, origin);
+    let origin = inner.lifted(id, asked);
     if let Some(w) = inner
         .windows
         .get_mut(&id)
@@ -737,7 +753,7 @@ fn mock_reposition(inner: &RwLock<MockStateInner>, id: WinID, ax_generation: u32
         let (before, size) = (w.frame, w.frame.size());
         w.frame.min = origin;
         w.frame.max = origin + size;
-        if w.frame != before && inner.writes_are_reported {
+        if origin != asked || (w.frame != before && inner.writes_are_reported) {
             inner
                 .event_queue
                 .push_back(Event::WindowMoved { window_id: id });
@@ -855,6 +871,7 @@ impl MockState {
             spaces_follow_frames: false,
             spaces_follow_focus: false,
             writes_are_reported: false,
+            bottom_keep: None,
             shown_late: HashMap::new(),
             sink_finishes: HashMap::new(),
             wm_calls: MockWmCalls::default(),
@@ -1080,6 +1097,12 @@ impl MockState {
     /// See [`MockStateInner::writes_are_reported`].
     pub fn set_writes_are_reported(&self, reported: bool) {
         self.inner.force_write().writes_are_reported = reported;
+    }
+
+    /// Makes macOS keep `points` of every window above the bottom edge of its
+    /// display. See [`MockStateInner::bottom_keep`].
+    pub fn set_bottom_keep(&self, points: i32) {
+        self.inner.force_write().bottom_keep = Some(points);
     }
 
     fn show_latest_raise(&self) {

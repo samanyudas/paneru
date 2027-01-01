@@ -1,0 +1,150 @@
+//! Windows of a hidden desktop stay out of sight, and a window that is not
+//! where Miri put it goes there later.
+
+use std::time::Duration;
+
+use bevy::math::IRect;
+
+use crate::ecs::conflict::WindowConflictGuard;
+use crate::events::Event;
+use crate::manager::{Origin, Size};
+use crate::platform::WinID;
+
+use super::virtual_workspaces::{all_parked, desktops, focused, frames, run, scrolled_desktop};
+use super::*;
+
+/// How much of a window macOS keeps above the bottom edge of its display.
+const BOTTOM_KEEP: i32 = 32;
+
+/// Whether the windows show no more than what macOS makes them show.
+fn hidden(harness: &TestHarness, windows: impl IntoIterator<Item = WinID>) -> bool {
+    frames(harness, windows).iter().all(|frame| {
+        frame.min.y >= TEST_DISPLAY_HEIGHT - BOTTOM_KEEP && frame.min.x >= TEST_DISPLAY_WIDTH - 10
+    })
+}
+
+fn stopped_by_a_clash(harness: &mut TestHarness) -> bool {
+    harness
+        .world()
+        .resource::<WindowConflictGuard>()
+        .is_tripped()
+}
+
+/// Five windows on desktop 1, which is scrolled, with desktop 2 in view for so
+/// long that the clash guard counts again. Returns the frames of desktop 1.
+fn parked() -> (TestHarness, Vec<IRect>) {
+    let mut harness = scrolled_desktop();
+    harness.mock_state.set_bottom_keep(BOTTOM_KEEP);
+    harness.mock_state.set_writes_are_reported(true);
+    let before = frames(&harness, 0..5);
+    run(&mut harness, "virtual last");
+    harness.advance(Duration::from_secs(3));
+    assert!(hidden(&harness, 0..5), "{:?}", frames(&harness, 0..5));
+    (harness, before)
+}
+
+fn assert_back(harness: &mut TestHarness, before: &[IRect]) {
+    run(harness, "virtual first");
+    assert_eq!(frames(harness, 0..5), before, "every window is back");
+    assert_eq!(focused(harness), Some(2));
+}
+
+/// macOS holds a parked window a little higher than Miri asked. That is no
+/// escape, so nothing writes to it again.
+#[test]
+fn a_parked_window_that_macos_holds_higher_is_left_alone() {
+    let (mut harness, before) = parked();
+    assert!(!all_parked(&harness, 0..5), "macOS lifted them");
+
+    let writes = harness.mock_state.position_writes();
+    for id in 0..5 {
+        harness.run(vec![Event::WindowMoved { window_id: id }]);
+    }
+    harness.advance(Duration::from_secs(5));
+    assert_eq!(harness.mock_state.position_writes(), writes);
+    assert!(!stopped_by_a_clash(&mut harness));
+    assert_back(&mut harness, &before);
+}
+
+/// An app can put its parked window back on screen, also with another size.
+/// The window is parked again, and that is no fight with another window
+/// manager.
+#[test]
+fn a_parked_window_that_its_app_shows_is_parked_again() {
+    let (mut harness, before) = parked();
+    for round in 0..8 {
+        for id in [0, 1, 3] {
+            harness.mock_state.os_move_window(id, Origin::new(300, 200));
+            if id == 1 {
+                let width = before[1].width() - 40 * (round % 2);
+                let size = Size::new(width, before[1].height());
+                harness.mock_state.os_resize_window(id, size);
+            }
+        }
+        harness.advance(Duration::from_millis(300));
+        assert!(hidden(&harness, 0..5), "round {round}");
+        harness.advance(Duration::from_secs(1));
+    }
+    assert!(!stopped_by_a_clash(&mut harness));
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 2, 3, 4], false), (vec![], true)]
+    );
+
+    harness.mock_state.os_resize_window(1, before[1].size());
+    harness.advance(Duration::from_secs(1));
+    assert_back(&mut harness, &before);
+}
+
+/// An app that always shows its window again does not get an answer in every
+/// frame, and does not stop the engine. Once it gives up, the window hides.
+#[test]
+fn an_app_that_keeps_showing_its_window_starts_no_endless_fight() {
+    let (mut harness, before) = parked();
+    let writes = harness.mock_state.position_writes();
+    for _ in 0..600 {
+        if hidden(&harness, [0]) {
+            harness.mock_state.os_move_window(0, Origin::new(300, 200));
+        }
+        harness.advance(Duration::from_millis(16));
+    }
+    let writes = harness.mock_state.position_writes() - writes;
+    assert!(writes <= 50, "{writes} writes in 10 seconds");
+    assert!(!stopped_by_a_clash(&mut harness));
+
+    harness.advance(Duration::from_secs(3));
+    assert!(hidden(&harness, 0..5));
+    assert_back(&mut harness, &before);
+}
+
+/// An app that was too busy to move its window gets the move later, in both
+/// directions. A window of the shown desktop goes to its place in the scrolled
+/// strip.
+#[test]
+fn a_window_that_missed_its_move_gets_it_later() {
+    let mut harness = scrolled_desktop();
+    let before = frames(&harness, 0..5);
+    let busy = |harness: &TestHarness, writes| {
+        for id in [1, 2] {
+            harness
+                .mock_state
+                .update_window(id, |window| window.dropped_positions = writes);
+        }
+    };
+
+    busy(&harness, u16::MAX);
+    run(&mut harness, "virtual last");
+    harness.advance(Duration::from_secs(5));
+    assert_eq!(frames(&harness, [1, 2]), before[1..3], "test setup");
+    busy(&harness, 0);
+    harness.advance(Duration::from_secs(2));
+    assert!(hidden(&harness, 0..5), "{:?}", frames(&harness, 0..5));
+
+    busy(&harness, u16::MAX);
+    run(&mut harness, "virtual first");
+    harness.advance(Duration::from_secs(5));
+    assert!(hidden(&harness, [1, 2]), "test setup");
+    busy(&harness, 0);
+    harness.advance(Duration::from_secs(2));
+    assert_eq!(frames(&harness, 0..5), before);
+}

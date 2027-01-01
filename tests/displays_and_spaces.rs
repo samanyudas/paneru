@@ -16,6 +16,7 @@ mod tests {
     mod display;
     mod mission_control;
     mod next_display;
+    mod parking;
     mod reconnect;
     mod state;
     mod tabbed_display;

@@ -50,15 +50,16 @@ use crate::ecs::maximize::FloatingMaximized;
 use crate::ecs::params::{FrameActivity, WindowCtx, Windows};
 use crate::ecs::state::{PaneruState, StateFile};
 use crate::ecs::workspace::desktops::is_desktop_operation;
+use crate::ecs::workspace::parking::is_near;
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, BruteforceWindows, FlashMessage, FocusedMarker, Initializing,
     LowPowerMode, MissionControlActive, Position, ReadDisplayProperties, RepositionMarker,
-    RestoreWindowState, Scrolling, SpawnCommandsExt, SystemTheme, Unmanaged, ViewportMoved,
-    WindowProperties,
+    RestoreWindowState, Scrolling, SelectedVirtualMarker, SpawnCommandsExt, SystemTheme, Unmanaged,
+    ViewportMoved, WindowProperties,
 };
 use crate::events::{Event, InputEvent};
 use crate::manager::{
-    Application, Display, Process, Window, WindowManager, WindowOS, bruteforce_windows,
+    Application, Display, Origin, Process, Window, WindowManager, WindowOS, bruteforce_windows,
 };
 use crate::overlay::{FlashMessageManager, OverlayManager};
 use crate::platform::input::TapHealth;
@@ -1070,7 +1071,6 @@ pub struct PumpOutputs<'w> {
 }
 
 impl PumpOutputs<'_> {
-    /// Hands the engine a batch of events, with window commands going to the
     fn write_exit(&mut self, permission_revoked: bool) {
         self.exit.write(if permission_revoked {
             AppExit::from_code(crate::manager::PERMISSION_REVOKED_EXIT_CODE)
@@ -1079,6 +1079,7 @@ impl PumpOutputs<'_> {
         });
     }
 
+    /// Hands the engine a batch of events, with window commands going to the
     /// overview while it is open.
     fn write_events(&mut self, events: Vec<Event>) {
         let open = self
@@ -1100,7 +1101,6 @@ pub struct PumpTimers<'s> {
     last_tap_check: Local<'s, Option<Instant>>,
 }
 
-fn active_wait_timeout_ms(
 impl PumpTimers<'_> {
     /// The command that waited for this frame, or else the next event.
     fn next_event(&mut self, events: &Receiver<Event>) -> Result<Event, TryRecvError> {
@@ -1108,6 +1108,7 @@ impl PumpTimers<'_> {
     }
 }
 
+fn active_wait_timeout_ms(
     frame_active: bool,
     animation_step: Option<&AnimationStep>,
     fallback_ms: u32,
@@ -1210,8 +1211,8 @@ pub fn pump_events(
             }
             Ok(event) => {
                 woke |= matches!(event, Event::SystemWoke { .. } | Event::ScreenUnlocked);
-                let empty = received_events.is_empty() && pending_mouse.is_none();
                 *timers.timeout = LOOP_TIMEOUT_STEP;
+                let empty = received_events.is_empty() && pending_mouse.is_none();
                 let (event, ends) = split_batch(event, empty, &mut timers.held);
                 if let Some(event) = event {
                     push_pumped_event(
@@ -1640,6 +1641,7 @@ pub(super) fn verify_window_position(
     mut windows: VerifiableWindows,
     drag: Option<Res<DragState>>,
     scrolling_strips: Query<&LayoutStrip, With<Scrolling>>,
+    hidden_strips: Query<&LayoutStrip, Without<SelectedVirtualMarker>>,
     window_manager: Res<WindowManager>,
     mut conflict: Option<ResMut<crate::ecs::conflict::WindowConflictGuard>>,
     mut commands: Commands,
@@ -1652,6 +1654,13 @@ pub(super) fn verify_window_position(
         .iter()
         .flat_map(LayoutStrip::all_windows)
         .collect();
+    let parked_windows: EntityHashSet = hidden_strips
+        .iter()
+        .flat_map(LayoutStrip::all_windows)
+        .collect();
+    let in_place = |entity: Entity, origin: Origin, place: Origin| {
+        origin == place || (parked_windows.contains(&entity) && is_near(origin, place))
+    };
     let done = std::sync::Mutex::new(Vec::new());
     let written = std::sync::Mutex::new(Vec::new());
     let mark_done = |entity: Entity| {
@@ -1676,7 +1685,7 @@ pub(super) fn verify_window_position(
                 return;
             }
             crate::platform::with_autoreleasepool(|| match window.update_frame() {
-                Ok(frame) if frame.min == position.0 => {
+                Ok(frame) if in_place(entity, frame.min, position.0) => {
                     mark_done(entity);
                 }
                 // An app that cannot answer (frozen, or the window is gone)
