@@ -22,10 +22,11 @@ use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{Column, LayoutStrip};
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, FocusedMarker, NativeFullscreenMarker,
-    PointerFollowsFocus, Position, PreviousManagedStrip, SelectedVirtualMarker, SpawnCommandsExt,
+    PointerFollowsFocus, Position, PreviousManagedStrip, RefreshWindowSizeOnFocus,
+    SelectedVirtualMarker, SpawnCommandsExt,
 };
 use crate::events::Event;
-use crate::manager::{Display, WindowManager};
+use crate::manager::{Display, Window, WindowManager};
 use crate::platform::WorkspaceId;
 
 /// Which window has the focus of a desktop, and which ones have it next when
@@ -160,6 +161,55 @@ type HiddenDesktops<'w, 's> = Populated<
         Without<NativeFullscreenMarker>,
     ),
 >;
+
+/// Shows the desktop of a window that leaves full screen while the user looks at
+/// it, when that desktop is hidden. The window is back there at once, so that it
+/// keeps the focus. Until macOS says that the full-screen Space is gone, its
+/// strip stays, without a window.
+pub(super) fn return_from_fullscreen(
+    mut messages: MessageReader<Event>,
+    left: Query<(Entity, &NativeFullscreenMarker, &ChildOf), With<ActiveWorkspaceMarker>>,
+    mut strips: Query<(&mut LayoutStrip, Has<SelectedVirtualMarker>)>,
+    windows: Query<&Window>,
+    displays: Query<&Display>,
+    window_manager: Res<WindowManager>,
+    mut commands: Commands,
+) {
+    let changes = messages.read().filter(|event| {
+        matches!(
+            event,
+            Event::SpaceChanged | Event::SpaceCurrentChanged { .. }
+        )
+    });
+    if changes.count() > 0
+        && let Some((fullscreen, marker, display)) = left.iter().next()
+        && let Some(origin) = &marker.origin
+        && let Ok((strip, _)) = strips.get(fullscreen)
+        && let Some(window) = strip.first().ok().and_then(Column::top)
+        && let Ok((mut desktop, false)) = strips.get_mut(origin.layout_strip)
+        && let Ok(display) = displays.get(display.parent())
+        && window_manager
+            .active_display_space(display.id())
+            .is_ok_and(|space| space == desktop.id())
+        && let Ok(id) = windows.get(window).map(|window| window.id())
+        && window_manager
+            .windows_in_workspace(desktop.id())
+            .is_ok_and(|listed| listed.contains(&id))
+    {
+        debug!("window {id} leaves full screen for a hidden desktop");
+        desktop.insert_at(origin.index, window);
+        if let Ok((mut strip, _)) = strips.get_mut(fullscreen) {
+            strip.remove(window);
+        }
+        if let Ok(mut entity_commands) = commands.get_entity(window) {
+            entity_commands.try_insert(RefreshWindowSizeOnFocus);
+        }
+        if let Ok(mut entity_commands) = commands.get_entity(origin.layout_strip) {
+            entity_commands.try_insert(ActiveWorkspaceMarker);
+        }
+        commands.reshuffle_around(window);
+    }
+}
 
 /// Removes the empty desktops that are out of view, for users who chose that.
 pub(super) fn reap_empty_desktops(

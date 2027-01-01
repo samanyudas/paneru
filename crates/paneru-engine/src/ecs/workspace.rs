@@ -168,7 +168,9 @@ impl Plugin for WorkspaceEventsPlugin {
             Update,
             (
                 merge_strips_of_one_desktop,
-                workspace_change_handler.run_if(on_message::<Event>),
+                (desktops::return_from_fullscreen, workspace_change_handler)
+                    .chain()
+                    .run_if(on_message::<Event>),
                 workspace_created_handler.run_if(on_message::<Event>),
             )
                 .in_set(super::UpdateSet::Events),
