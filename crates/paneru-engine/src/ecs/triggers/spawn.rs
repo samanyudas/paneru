@@ -524,7 +524,7 @@ pub(in crate::ecs) fn size_windows_restore_did_not_match(
     env: TitleMatchEnv,
     mut commands: Commands,
 ) {
-    if env.restore.is_some() {
+    if env.restore.is_some_and(|restore| restore.in_grace()) {
         return;
     }
     for (entity, awaits) in &waiting {

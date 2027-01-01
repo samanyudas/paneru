@@ -161,6 +161,11 @@ impl SavedDesktops {
         }
     }
 
+    /// Whether a Space has more than one.
+    pub(super) fn has_several(&self) -> bool {
+        self.spaces.iter().any(|space| space.numbers.len() > 1)
+    }
+
     /// Records the strip that `planned` became.
     pub(super) fn record(&mut self, planned: &PlannedStrip, strip: Entity) {
         for key in &planned.saved {

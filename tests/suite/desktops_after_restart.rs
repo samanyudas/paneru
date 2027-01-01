@@ -9,12 +9,13 @@ use bevy::ecs::system::{ResMut, RunSystemOnce as _};
 use bevy::math::IRect;
 
 use crate::config::Config;
+use crate::ecs::SpawnWindowTrigger;
 use crate::ecs::conflict::WindowConflictGuard;
 use crate::ecs::state::{PaneruState, SavedColumn, StateFile, periodic_state_save};
 use crate::manager::WINDOW_CONFLICT_EXIT_CODE;
 use crate::platform::{Pid, WinID};
 
-use super::virtual_workspaces::{desktops, focus_window, focused, frames, run};
+use super::virtual_workspaces::{all_parked, desktops, focus_window, focused, frames, run};
 use super::*;
 
 const APPS: [Pid; 1] = [TEST_PROCESS_ID];
@@ -319,4 +320,74 @@ fn a_change_is_saved_without_asking_the_apps() {
     let after = titles(&session);
     assert_ne!(after, before, "the change is saved");
     assert_eq!(after, before.into_iter().rev().collect::<Vec<_>>());
+}
+
+/// Window `id` of an app that opens it only now, as macOS opens the apps one
+/// after the other when the Mac starts. Its window IDs are new then.
+fn open_late(harness: &mut TestHarness, pid: Pid, id: WinID, title: &str) {
+    harness.add_app(pid, "late.app", "Late", |app| app.is_frontmost = false);
+    let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let window = harness
+        .mock_state
+        .spawn_window(pid, TEST_WORKSPACE_ID, id, frame);
+    harness
+        .mock_state
+        .update_window(id, |window| window.title = title.into());
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.advance(Duration::from_secs(2));
+}
+
+/// The windows of an app that starts after the engine go to their desktops, also
+/// to hidden ones, and the user stays where they are. That ends after a while,
+/// and a window that the user opens goes to the desktop in view.
+#[test]
+fn the_windows_of_a_late_app_find_their_desktops() {
+    const LATE: Pid = 77;
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.settle();
+    for id in [20, 21] {
+        open_late(&mut harness, LATE, id, &format!("Late {id}"));
+    }
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtualadd");
+    focus_window(&mut harness, 21);
+    run(&mut harness, "virtualsendnum 3");
+    focus_window(&mut harness, 20);
+    run(&mut harness, "virtualsendnum 2");
+    let before = [(vec![0], true), (vec![20], false), (vec![21], false)];
+    assert_eq!(desktops(&mut harness), before);
+    let session = Session::new("late").save(&mut harness);
+    for id in [20, 21] {
+        harness.mock_state.os_close_window(id);
+    }
+
+    for (wait, finds) in [(1, true), (60, true), (200, false)] {
+        restart(&mut harness, session.clone());
+        harness.advance(Duration::from_secs(wait));
+        open_late(&mut harness, LATE + 1, 31, "Late 21");
+        let found = desktops(&mut harness);
+        if finds {
+            let late = [(vec![0], true), (vec![], false), (vec![31], false)];
+            assert_eq!(found, late, "after {wait} s");
+            assert!(all_parked(&harness, [31]), "after {wait} s");
+            assert_eq!(focused(&mut harness), Some(0));
+
+            // A new window of an app that has one is not a saved one.
+            let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+            let window =
+                harness
+                    .mock_state
+                    .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 32, frame);
+            harness
+                .mock_state
+                .update_window(32, |window| window.title = "Late 20".into());
+            harness.world().trigger(SpawnWindowTrigger(vec![window]));
+            harness.advance(Duration::from_secs(2));
+            assert!(desktops(&mut harness)[0].0.contains(&32));
+            harness.mock_state.os_close_window(32);
+        } else {
+            assert!(found[0].0.contains(&31), "after {wait} s: {found:?}");
+        }
+        harness.mock_state.os_close_window(31);
+    }
 }

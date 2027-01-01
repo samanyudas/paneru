@@ -191,11 +191,18 @@ impl TestHarness {
     where
         F: FnOnce(&mut MockAppData),
     {
+        self.add_app(pid, bundle_id, name, f);
+        self
+    }
+
+    pub fn add_app<F>(&mut self, pid: Pid, bundle_id: &str, name: &str, f: F)
+    where
+        F: FnOnce(&mut MockAppData),
+    {
         self.mock_state.spawn_app(pid, bundle_id, name);
         self.mock_state.update_app(pid, f);
 
         spawn_existing_app(self.app.world_mut(), &self.mock_state, pid);
-        self
     }
 
     /// Runs Finder, and the process of macOS that shows the input language. See

@@ -6,7 +6,7 @@ use std::time::Duration;
 use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::observer::On;
-use bevy::ecs::query::Has;
+use bevy::ecs::query::{Has, With};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{Commands, Query, Res, ResMut, SystemParam};
 use bevy::math::IRect;
@@ -36,10 +36,18 @@ use crate::manager::{Application, Display, Size, Window, WindowManager};
 use crate::platform::{Pid, WinID, WorkspaceId};
 use crate::types::commands::Side;
 
+/// How long after the start the windows of an app that had none still find
+/// their desktop. After a restart of the Mac, macOS opens the apps again one
+/// after the other.
+const LATE_APPS: Duration = Duration::from_mins(2);
+
 #[derive(Debug, Resource)]
 pub struct SessionRestore {
     state: PaneruState,
     timer: Timer,
+    /// The apps that had a window when the grace period ended. From then on, a
+    /// new window of theirs is the user's. `None` during the grace period.
+    settled_apps: Option<EntityHashSet>,
     saved_hard_keys: HashSet<WindowHardMatchKey>,
     /// Original `(saved_workspace_id, column_index)` of each saved window so
     /// late grace-period passes insert recovering windows at their saved
@@ -75,12 +83,18 @@ impl SessionRestore {
             desktops: SavedDesktops::of(&state),
             state,
             timer: Timer::new(grace, TimerMode::Once),
+            settled_apps: None,
             saved_hard_keys,
             saved_column_rank,
             entity_saved_rank: EntityHashMap::default(),
             restored_entities: EntityHashSet::default(),
             activated_workspaces: HashSet::new(),
         }
+    }
+
+    /// Whether the grace period goes on, in which any window can be a saved one.
+    pub(crate) fn in_grace(&self) -> bool {
+        self.settled_apps.is_none()
     }
 
     pub(crate) fn has_pending_windows(&self) -> bool {
@@ -119,9 +133,13 @@ impl SessionRestore {
     }
 }
 
+/// Ends the grace period. With several desktops, the session stays for the apps
+/// that are still to open their windows, or these would all land on the desktop
+/// in view.
 pub(super) fn tick_restore_grace(
     time: Res<Time<Virtual>>,
     mut session: Option<ResMut<SessionRestore>>,
+    windows: Query<&ChildOf, With<Window>>,
     mut commands: Commands,
 ) {
     let Some(session) = session.as_mut() else {
@@ -129,11 +147,25 @@ pub(super) fn tick_restore_grace(
     };
 
     session.timer.tick(time.delta());
-    if session.timer.is_finished() {
-        info!("Session restore grace period ended");
-        commands.remove_resource::<SessionRestore>();
-        commands.remove_resource::<PaneruState>();
+    if !session.timer.is_finished() {
+        return;
     }
+    let goes_on =
+        session.in_grace() && session.desktops.has_several() && session.has_pending_windows();
+    if goes_on {
+        info!("Session restore goes on for apps without a window");
+        session.settled_apps = Some(windows.iter().map(ChildOf::parent).collect());
+        session.timer = Timer::new(LATE_APPS, TimerMode::Once);
+    } else {
+        info!("Session restore ended");
+        commands.remove_resource::<SessionRestore>();
+    }
+    commands.remove_resource::<PaneruState>();
+}
+
+/// Whether the session is being restored to windows of any app.
+pub(super) fn is_restoring(session: Option<Res<SessionRestore>>) -> bool {
+    session.is_some_and(|session| session.in_grace())
 }
 
 #[derive(Clone, Debug)]
@@ -740,7 +772,7 @@ pub fn may_match_by_title_later(
     app: &Application,
     session: Option<&SessionRestore>,
 ) -> bool {
-    let Some(session) = session else {
+    let Some(session) = session.filter(|session| session.in_grace()) else {
         return false;
     };
     if !window.title().unwrap_or_default().is_empty() {
@@ -1323,7 +1355,11 @@ fn current_window_identities(
 ) -> Vec<CurrentWindowIdentity> {
     let mut current = windows
         .managed_iter()
-        .filter(|(_, entity, _)| !session.restored_entities.contains(entity))
+        .filter(|(_, entity, app)| {
+            let settled = &session.settled_apps;
+            !session.restored_entities.contains(entity)
+                && !(settled.as_ref()).is_some_and(|settled| settled.contains(&app.parent()))
+        })
         .filter_map(|(window, entity, child)| {
             let app = apps.get(child.parent()).ok()?;
             // Windows that float by rule or manual override are never restored
