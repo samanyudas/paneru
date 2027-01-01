@@ -817,3 +817,102 @@ fn a_new_display_takes_the_windows_when_the_lid_closes() {
         assert_no_strays(&mut harness);
     }
 }
+
+/// The display with the windows `[10 11 12]` and one without any. macOS keeps both
+/// Spaces when `gone` goes away, and shows the empty one.
+fn left_with_an_empty_space(gone: u32) -> TestHarness {
+    const WINDOWS: [WinID; 3] = [10, 11, 12];
+    let mut harness = TestHarness::new();
+    let alone = builtin_alone_bounds();
+    let mut state = harness.mock_state.clone();
+    state.add_display(BUILTIN, alone, vec![BUILTIN_SPACE]);
+    identify_displays(&harness);
+    state.activate_display(BUILTIN);
+    state.set_spaces_follow_frames(true);
+    spawn_row(&harness, BUILTIN_SPACE, &WINDOWS, alone);
+    harness.advance(SETTLE);
+    state.set_spaces_follow_focus(true);
+    focus_window(&mut harness, 11);
+    plug_monitor_b(&mut harness, vec![BUILTIN_SPACE], &WINDOWS);
+    assert_eq!(only_desktop(&mut harness, BUILTIN), WINDOWS, "test setup");
+
+    harness
+        .world()
+        .write_message(Event::DisplayConfigured { display_id: gone });
+    harness.advance(Duration::from_millis(20));
+    state.remove_display(gone);
+    let (stays, bounds) = if gone == BUILTIN {
+        (MONITOR_B, monitor_b_bounds())
+    } else {
+        (BUILTIN, alone)
+    };
+    state.add_display(stays, bounds, vec![B_SPACE, BUILTIN_SPACE]);
+    carry(&harness, &WINDOWS, builtin_below_b(), bounds);
+    harness
+        .world()
+        .write_message(Event::DisplayRemoved { display_id: gone });
+    harness
+}
+
+/// No display looks empty while all windows are in a Space out of view, whichever
+/// of the two displays goes away. Mutant `an_empty_space_stays_in_view`.
+#[test]
+fn the_display_that_stays_shows_the_windows() {
+    for (gone, stays) in [(BUILTIN, MONITOR_B), (MONITOR_B, BUILTIN)] {
+        println!("{gone} goes away");
+        let mut harness = left_with_an_empty_space(gone);
+        harness.advance(SETTLE);
+        assert_eq!(harness.mock_state.shown_space(stays), BUILTIN_SPACE);
+        assert_eq!(focused(&mut harness), Some(11));
+        let (desktops, shown) = row(&mut harness, stays);
+        assert_eq!(desktops[shown], [10, 11, 12]);
+        assert_no_strays(&mut harness);
+    }
+}
+
+/// A user who goes to another window meanwhile decides what is in view. Mutant
+/// `the_check_ignores_the_user`.
+#[test]
+fn the_user_decides_what_the_display_that_stays_shows() {
+    let mut harness = left_with_an_empty_space(BUILTIN);
+    harness.advance(Duration::from_millis(1500));
+    harness.mock_state.set_spaces_follow_focus(false);
+    focus_window(&mut harness, 12);
+    harness.mock_state.set_spaces_follow_focus(true);
+    harness.advance(SETTLE);
+    assert_eq!(harness.mock_state.shown_space(MONITOR_B), B_SPACE);
+    assert_eq!(focused(&mut harness), Some(12));
+}
+
+/// Windows in both Spaces stay where macOS has them, and the display keeps the
+/// Space that it shows.
+#[test]
+fn two_spaces_with_windows_stay_as_they_are() {
+    let mut harness = two_displays();
+    harness.mock_state.set_spaces_follow_focus(true);
+    focus_window(&mut harness, 51);
+    unplug(&mut harness, Merge::Keeps);
+    assert_eq!(harness.mock_state.shown_space(BUILTIN), EXT_SPACE);
+    assert_eq!(focused(&mut harness), Some(51));
+    assert_eq!(windows_in(&harness, BUILTIN_SPACE), [10, 11, 12]);
+    assert_eq!(windows_in(&harness, EXT_SPACE), [50, 51, 52, 53]);
+}
+
+/// A window in full screen stays in view when its display goes away, also when the
+/// other windows are together out of view. Mutant `a_video_counts_as_empty`.
+#[test]
+fn a_full_screen_window_stays_in_view_when_its_display_goes_away() {
+    for merge in JOINS {
+        println!("{merge:?}");
+        let mut harness = two_displays();
+        harness.mock_state.set_spaces_follow_focus(true);
+        watch_video(&mut harness);
+        unplug(&mut harness, merge);
+        harness.advance(SETTLE);
+        let expected = match merge {
+            Merge::DropsBuiltin => VIDEO_SPACE,
+            _ => BUILTIN_SPACE,
+        };
+        assert_eq!(harness.mock_state.shown_space(BUILTIN), expected);
+    }
+}

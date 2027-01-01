@@ -75,6 +75,8 @@ pub(crate) struct DisplayHomes {
     /// final pass so a mid-burst orphaning freeze cannot mark a newly arrived
     /// replacement monitor as pre-existing.
     present_at_freeze: Option<Vec<DisplayIdentity>>,
+    /// Each strip with the display it was on when the current burst began.
+    strips_at_freeze: Vec<(Entity, DisplayIdentity)>,
     /// Native Spaces macOS destroyed while their strips may still be retained
     /// as orphans. Kept until no remembered home references them.
     destroyed_spaces: HashSet<WorkspaceId>,
@@ -282,9 +284,20 @@ impl DisplayHomes {
             .iter(world)
             .map(|(entity, display)| (entity, DisplayIdentity::of(display)))
             .collect::<Vec<_>>();
+        let strips = world
+            .query_filtered::<(Entity, &ChildOf), With<LayoutStrip>>()
+            .iter(world)
+            .filter_map(|(strip, child)| {
+                let (_, on) = present
+                    .iter()
+                    .find(|(entity, _)| *entity == child.parent())?;
+                Some((strip, on.clone()))
+            })
+            .collect();
         {
             let mut resource = world.resource_mut::<Self>();
             if resource.present_at_freeze.is_none() {
+                resource.strips_at_freeze = strips;
                 resource.present_at_freeze = Some(
                     present
                         .iter()
@@ -359,6 +372,7 @@ impl DisplayHomes {
     fn forget(&mut self) {
         self.homes.clear();
         self.present_at_freeze = None;
+        self.strips_at_freeze.clear();
         self.destroyed_spaces.clear();
     }
 
@@ -408,7 +422,10 @@ impl DisplayHomes {
         let mut waiting = Vec::new();
         let mut claimed = HashSet::new();
         let mut emptied = HashSet::new();
-        let mut check = Vec::new();
+        let mut check = match pass {
+            Pass::First => Vec::new(),
+            Pass::Final => Self::took_a_space(world, &now),
+        };
         for mut home in homes {
             let Some(id) = now.present(&home.identity) else {
                 if pass == Pass::Final {
@@ -471,6 +488,16 @@ impl DisplayHomes {
             .next();
         world.resource_mut::<ShownSpaceCheck>().arm(check, focused);
         world.flush();
+    }
+
+    /// The displays that have a strip now of a display that went away in the burst
+    /// that ends. They can show its Space without any window.
+    fn took_a_space(world: &mut World, now: &Topology) -> Vec<CGDirectDisplayID> {
+        std::mem::take(&mut world.resource_mut::<Self>().strips_at_freeze)
+            .into_iter()
+            .filter(|(_, was_on)| now.present(was_on).is_none())
+            .filter_map(|(strip, _)| now.strips.get(&strip)?.display)
+            .collect()
     }
 
     /// Puts each row of desktops on its display, or after the row of another one
