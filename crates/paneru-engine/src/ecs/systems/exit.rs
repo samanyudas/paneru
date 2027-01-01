@@ -249,8 +249,8 @@ fn place_exit_windows(
                 .iter()
                 .find(|(strip, ..)| left.is_some_and(|left| left.left(strip)))
         });
-        let stays = hidden.as_ref().map_or_else(
-            || !parked && matches!(unmanaged, Some(Unmanaged::Floating | Unmanaged::Minimized)),
+        let stays = hidden.as_ref().map_or(
+            !parked && matches!(unmanaged, Some(Unmanaged::Floating | Unmanaged::Minimized)),
             |hidden| !hidden.contains(&entity),
         );
         if opened_hidden || stays {
