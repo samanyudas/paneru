@@ -530,14 +530,13 @@ fn workspace_change_handler(
     mut native: ResMut<NativeMembership>,
     mut commands: Commands,
 ) {
-    let mut space_changed = false;
-    for event in messages.read() {
-        space_changed |= matches!(
+    let changes = messages.read().filter(|event| {
+        matches!(
             event,
             Event::SpaceChanged | Event::SpaceCurrentChanged { .. }
-        );
-    }
-    if !space_changed {
+        )
+    });
+    if changes.count() == 0 {
         return;
     }
 
@@ -582,6 +581,7 @@ fn workspace_change_handler(
     for (strip, entity, active, selected, _) in &workspaces {
         if active && strip.id() == workspace_id {
             debug!("Workspace id {} already active", strip.id());
+            commands.queue(crate::ecs::display_homes::DisplayHomes::settle_deferred);
             return;
         }
         if active && strip.id() != workspace_id {
@@ -1119,7 +1119,7 @@ fn find_orphaned_workspaces(
         if let Ok(mut cmd) = commands.get_entity(orphan_entity) {
             cmd.try_remove::<Timeout>().insert(ChildOf(target_entity));
             commands.queue(move |world: &mut World| {
-                crate::ecs::display::refresh_reparented_strip(world, orphan_entity);
+                crate::ecs::display::refresh_moved_strip(world, orphan_entity, None);
             });
             rehomed = true;
         }

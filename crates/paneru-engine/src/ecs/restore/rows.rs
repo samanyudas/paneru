@@ -133,11 +133,7 @@ pub(crate) fn load_rows(world: &mut World) {
         }
         keep_rows(world);
 
-        let homes = rows
-            .displays
-            .iter()
-            .map(|saved| SavedHome::of(saved, |stop| desktops.strip(stop.strip)))
-            .collect();
+        let homes = SavedHome::all(&rows.displays, |stop| desktops.strip(stop.strip));
         if std::mem::replace(&mut rows.resumed, true) {
             world.resource_mut::<DisplayHomes>().complete(homes);
         } else {

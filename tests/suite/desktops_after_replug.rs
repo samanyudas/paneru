@@ -3,9 +3,11 @@
 use std::time::Duration;
 
 use bevy::ecs::entity::Entity;
+use bevy::math::IRect;
 
 use crate::config::Config;
 use crate::ecs::layout::LayoutStrip;
+use crate::ecs::state::SaveSession;
 use crate::ecs::workspace::row::Row;
 use crate::events::Event;
 use crate::manager::{Display, Window};
@@ -325,9 +327,29 @@ fn the_desktops_follow_a_display_that_changes_while_no_engine_runs() {
     }
 }
 
-/// The display goes away and comes back while no engine runs.
+/// The user sees each of `windows` on the display with `bounds`.
+#[track_caller]
+fn assert_in_sight(harness: &TestHarness, windows: &[WinID], bounds: IRect) {
+    for &id in windows {
+        let frame = harness.mock_state.ax_frame(id);
+        let shown = frame.intersect(bounds).size();
+        assert!(
+            shown.min_element() > 100,
+            "window {id} is at {frame:?}, not on {bounds:?}"
+        );
+    }
+}
+
+/// The user goes to desktop `number` of the display with window `from`.
+fn go_from(harness: &mut TestHarness, from: WinID, number: usize) {
+    focus_window(harness, from);
+    run(harness, &format!("virtualnum {number}"));
+}
+
+/// The display goes away and comes back while no engine runs. Each window is on
+/// its display then, also those of a desktop that the user goes to.
 #[test]
-fn the_desktops_come_back_when_macos_mixed_the_spaces_while_no_engine_ran() {
+fn the_windows_are_on_their_display_when_macos_mixed_the_spaces_while_no_engine_ran() {
     for merge in MERGES {
         println!("{merge:?}");
         let mut harness = several_desktops(1);
@@ -338,6 +360,13 @@ fn the_desktops_come_back_when_macos_mixed_the_spaces_while_no_engine_ran() {
         assert_eq!(row(&mut harness, BUILTIN), (builtin_row(), 2));
         assert_eq!(row(&mut harness, EXT), (ext_row(), 1));
         assert_no_strays(&mut harness);
+        assert_in_sight(&harness, &[11, 12], builtin_bounds());
+        assert_in_sight(&harness, &[51, 52], ext_bounds());
+
+        go_from(&mut harness, 51, 1);
+        assert_in_sight(&harness, &[50], ext_bounds());
+        go_from(&mut harness, 11, 1);
+        assert_in_sight(&harness, &[10], builtin_bounds());
     }
 }
 
@@ -399,6 +428,36 @@ fn a_crash_during_a_display_change_keeps_every_desktop() {
             assert_eq!(row(&mut harness, EXT).0, ext_row());
             assert_no_strays(&mut harness);
         }
+    }
+}
+
+/// The engine saves every five minutes, and when it quits. While displays change,
+/// the file from before stays.
+#[test]
+fn nothing_is_saved_while_displays_change() {
+    for quits in [false, true] {
+        println!("quits: {quits}");
+        let mut harness = several_desktops(1);
+        let session = Session::new("change");
+        session.save(&mut harness);
+        let before = session.text();
+        harness
+            .world()
+            .write_message(Event::DisplayConfigured { display_id: EXT });
+        harness.advance(Duration::from_millis(20));
+        macos_unplugs(&mut harness, Merge::DropsExternal);
+        harness
+            .world()
+            .write_message(Event::DisplayRemoved { display_id: EXT });
+        harness.advance(Duration::from_millis(20));
+        harness.world().insert_resource(session.file());
+        if quits {
+            harness.world().write_message(bevy::app::AppExit::Success);
+        } else {
+            harness.world().write_message(SaveSession);
+        }
+        harness.app.update();
+        assert!(session.text() == before, "the file is another one");
     }
 }
 
@@ -485,6 +544,132 @@ fn a_full_screen_window_follows_its_display() {
     }
 }
 
+/// The display comes back with its full-screen window in view, whether or not it
+/// gets the keyboard. Its desktops come once the user leaves that window.
+#[test]
+fn the_desktops_come_back_behind_a_full_screen_window() {
+    for gets_keyboard in [false, true] {
+        println!("the display gets the keyboard: {gets_keyboard}");
+        let mut harness = several_desktops(1);
+        watch_video(&mut harness);
+        swipe_from_video(&mut harness, EXT);
+        unplug(&mut harness, Merge::DropsExternal);
+
+        harness
+            .world()
+            .write_message(Event::DisplayConfigured { display_id: EXT });
+        harness.advance(Duration::from_millis(20));
+        macos_replugs(&mut harness, Merge::DropsExternal, NEW_SPACE);
+        harness.mock_state.show_space(EXT, VIDEO_SPACE);
+        harness.world().write_message(Event::SpaceCreated {
+            space_id: NEW_SPACE,
+        });
+        harness
+            .world()
+            .write_message(Event::DisplayAdded { display_id: EXT });
+        if gets_keyboard {
+            harness.mock_state.os_activate_display(EXT);
+        }
+        harness.advance(SETTLE);
+
+        swipe_from_video(&mut harness, EXT);
+        let mut ext = ext_row();
+        ext[1] = vec![51];
+        assert_eq!(row(&mut harness, BUILTIN), (builtin_row(), 2));
+        assert_eq!(row(&mut harness, EXT), (ext, 1));
+        assert_in_sight(&harness, &[51], ext_bounds());
+        go_from(&mut harness, 51, 1);
+        assert_in_sight(&harness, &[50], ext_bounds());
+    }
+}
+
+/// The lid closes. macOS keeps the Space of the built-in display on the other
+/// one, or destroys it.
+fn close_lid(harness: &mut TestHarness, keeps_space: bool) {
+    let builtin = harness.mock_state.shown_space(BUILTIN);
+    harness.world().write_message(Event::DisplayConfigured {
+        display_id: BUILTIN,
+    });
+    harness.advance(Duration::from_millis(20));
+    let moved = windows_in(harness, builtin);
+    harness.mock_state.remove_display(BUILTIN);
+    let mut spaces = vec![EXT_SPACE];
+    if keeps_space {
+        spaces.push(builtin);
+    } else {
+        move_windows(harness, builtin, EXT_SPACE);
+        harness
+            .world()
+            .write_message(Event::SpaceDestroyed { space_id: builtin });
+    }
+    harness.mock_state.add_display(EXT, ext_bounds(), spaces);
+    carry(harness, &moved, builtin_bounds(), ext_bounds());
+    harness.world().write_message(Event::SpaceDestroyed {
+        space_id: BUILTIN_EMPTY_SPACE,
+    });
+    harness.world().write_message(Event::DisplayRemoved {
+        display_id: BUILTIN,
+    });
+    harness.advance(SETTLE);
+}
+
+/// The user closes the lid, takes the Mac away from the external display, and
+/// opens it. Back at the desk, each display has its own desktops.
+#[test]
+fn each_display_has_its_desktops_after_a_way_with_the_lid_closed() {
+    for keeps_space in [true, false] {
+        println!("macOS keeps the Space: {keeps_space}");
+        let mut harness = several_desktops(1);
+        close_lid(&mut harness, keeps_space);
+        let both = [ext_row(), builtin_row()].concat();
+        assert_eq!(row(&mut harness, EXT), (both, 1));
+
+        harness
+            .world()
+            .write_message(Event::DisplayConfigured { display_id: EXT });
+        harness.advance(Duration::from_millis(20));
+        let mut spaces = harness.mock_state.spaces_on(EXT);
+        for &space in &spaces {
+            let windows = windows_in(&harness, space);
+            carry(&harness, &windows, ext_bounds(), builtin_alone_bounds());
+        }
+        harness.mock_state.remove_display(EXT);
+        if !keeps_space {
+            move_windows(&harness, EXT_SPACE, NEW_BUILTIN_SPACE);
+            spaces = vec![NEW_BUILTIN_SPACE];
+            for event in [
+                Event::SpaceDestroyed {
+                    space_id: EXT_SPACE,
+                },
+                Event::SpaceCreated {
+                    space_id: NEW_BUILTIN_SPACE,
+                },
+            ] {
+                harness.world().write_message(event);
+            }
+        }
+        let bounds = builtin_alone_bounds();
+        harness.mock_state.add_display(BUILTIN, bounds, spaces);
+        harness.mock_state.activate_display(BUILTIN);
+        for event in [
+            Event::DisplayRemoved { display_id: EXT },
+            Event::DisplayAdded {
+                display_id: BUILTIN,
+            },
+        ] {
+            harness.world().write_message(event);
+        }
+        harness.advance(SETTLE);
+        let both = [builtin_row(), ext_row()].concat();
+        assert_eq!(row(&mut harness, BUILTIN), (both, 2));
+
+        replug(&mut harness, Merge::DropsExternal, NEW_SPACE);
+        assert_eq!(row(&mut harness, BUILTIN), (builtin_row(), 2));
+        assert_eq!(row(&mut harness, EXT), (ext_row(), 1));
+        assert_no_strays(&mut harness);
+    }
+}
+
 /// With the lid closed, the built-in display is the one that is away.
 #[test]
 fn the_desktops_follow_the_lid() {
@@ -492,31 +677,7 @@ fn the_desktops_follow_the_lid() {
         println!("macOS keeps the Space: {keeps_space}");
         let mut harness = several_desktops(3);
         for round in 0..2 {
-            let builtin = harness.mock_state.shown_space(BUILTIN);
-            harness.world().write_message(Event::DisplayConfigured {
-                display_id: BUILTIN,
-            });
-            harness.advance(Duration::from_millis(20));
-            let moved = windows_in(&harness, builtin);
-            harness.mock_state.remove_display(BUILTIN);
-            let mut spaces = vec![EXT_SPACE];
-            if keeps_space {
-                spaces.push(builtin);
-            } else {
-                move_windows(&harness, builtin, EXT_SPACE);
-                harness
-                    .world()
-                    .write_message(Event::SpaceDestroyed { space_id: builtin });
-            }
-            harness.mock_state.add_display(EXT, ext_bounds(), spaces);
-            carry(&harness, &moved, builtin_bounds(), ext_bounds());
-            harness.world().write_message(Event::SpaceDestroyed {
-                space_id: BUILTIN_EMPTY_SPACE,
-            });
-            harness.world().write_message(Event::DisplayRemoved {
-                display_id: BUILTIN,
-            });
-            harness.advance(SETTLE);
+            close_lid(&mut harness, keeps_space);
             let both = [ext_row(), builtin_row()].concat();
             assert_eq!(row(&mut harness, EXT), (both, 3), "round {round}");
             assert_no_strays(&mut harness);
