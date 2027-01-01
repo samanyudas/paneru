@@ -1331,10 +1331,33 @@ pub(crate) struct ShowWorkspaceEnv<'w, 's> {
     scrollings: Query<'w, 's, &'static Scrolling>,
     slides: Query<'w, 's, &'static CoverSlide>,
     pointer_follows: Query<'w, 's, (), With<PointerFollowsFocus>>,
+    window_manager: Res<'w, WindowManager>,
     config: Res<'w, Config>,
 }
 
 impl ShowWorkspaceEnv<'_, '_> {
+    /// Whether `window`, which is on no strip, is in view on `display` while
+    /// that shows native Space `space`. The frame alone does not tell: a window
+    /// of another Space keeps its own.
+    fn floats_in_view(
+        &self,
+        window: Entity,
+        space: WorkspaceId,
+        display: Entity,
+        windows: &Windows,
+    ) -> bool {
+        let here = self.displays.get(display).is_ok_and(|(display, _)| {
+            windows
+                .frame(window)
+                .is_some_and(|frame| display.bounds().contains(frame.center()))
+        });
+        here && windows.get(window).is_some_and(|window| {
+            self.window_manager
+                .windows_in_workspace(space)
+                .is_ok_and(|listed| listed.contains(&window.id()))
+        })
+    }
+
     /// Where strip `entity` at `position` would have come to rest, so that it
     /// comes back there: a swiped strip as [`scroll::headed_for`] has it, else
     /// the end of the move or slide it was in.
@@ -1490,6 +1513,11 @@ pub(crate) fn show_active_workspace(
     let several = workspaces
         .iter()
         .any(|(entity, _, strip, ..)| entity != *activated && strip.id() == workspace_id);
+    let tiled = focused.is_some_and(|focused| {
+        workspaces
+            .iter()
+            .any(|(_, _, strip, ..)| strip.contains(focused))
+    });
     let Ok((_, mut position, strip, child, previous_position, _, desktop_focus)) =
         workspaces.get_mut(*activated)
     else {
@@ -1502,10 +1530,7 @@ pub(crate) fn show_active_workspace(
     } else if several
         && strip.is_empty()
         && let Some(focused) = focused
-        && let Ok((display, _)) = env.displays.get(child.parent())
-        && windows
-            .frame(focused)
-            .is_some_and(|frame| !display.bounds().contains(frame.center()))
+        && (tiled || !env.floats_in_view(focused, workspace_id, child.parent(), &windows))
         && let Ok(mut entity_commands) = commands.get_entity(focused)
     {
         // The user came from another display or Space. macOS takes the keyboard
