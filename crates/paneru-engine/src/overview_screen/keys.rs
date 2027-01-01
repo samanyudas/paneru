@@ -8,12 +8,15 @@
 use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::{
+    AnyThread as _, DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    sel,
+};
 use objc2_app_kit::{
-    NSAccessibility as _, NSAccessibilityButtonRole, NSAccessibilityElement,
-    NSAccessibilityFocusedUIElementChangedNotification, NSAccessibilityListRole,
-    NSAccessibilityPostNotification, NSAccessibilityRadioButtonRole,
+    NSAccessibility as _, NSAccessibilityButtonRole, NSAccessibilityCustomAction,
+    NSAccessibilityElement, NSAccessibilityFocusedUIElementChangedNotification,
+    NSAccessibilityListRole, NSAccessibilityPostNotification, NSAccessibilityRadioButtonRole,
     NSAccessibilityTabButtonSubrole, NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags,
     NSPanel, NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
@@ -43,7 +46,17 @@ define_class!(
     #[ivars = PartIvars]
     struct PartElement;
 
+    // SAFETY: the protocol has no further conditions.
+    unsafe impl NSObjectProtocol for PartElement {}
+
     impl PartElement {
+        #[unsafe(method(closeDesktop))]
+        fn close_desktop(&self) -> bool {
+            let ivars = self.ivars();
+            let close = ivars.part.close();
+            close.map(|close| send(&ivars.events, close)).is_some()
+        }
+
         #[unsafe(method(accessibilityPerformPress))]
         fn press(&self) -> bool {
             let ivars = self.ivars();
@@ -91,6 +104,30 @@ impl PartElement {
         // which goes when `Keys` does.
         unsafe { this.setAccessibilityParent(Some(view)) };
         this
+    }
+
+    /// Offers the action `name`, which closes this desktop, or none.
+    fn offer_to_close(&self, name: Option<&str>) {
+        let offers = self
+            .accessibilityCustomActions()
+            .is_some_and(|actions| !actions.is_empty());
+        if offers == name.is_some() {
+            return;
+        }
+        let actions = name.map(|name| {
+            // SAFETY: `closeDesktop` takes nothing and returns a `BOOL`, and the
+            // action does not keep its target.
+            let action = unsafe {
+                NSAccessibilityCustomAction::initWithName_target_selector(
+                    NSAccessibilityCustomAction::alloc(),
+                    &NSString::from_str(name),
+                    ProtocolObject::from_ref(self),
+                    sel!(closeDesktop),
+                )
+            };
+            NSArray::from_retained_slice(&[action])
+        });
+        self.setAccessibilityCustomActions(actions.as_deref());
     }
 }
 
@@ -270,6 +307,7 @@ impl Keys {
         for (element, spoken) in self.parts.iter().zip(parts) {
             element.setAccessibilityLabel(Some(&NSString::from_str(&spoken.label)));
             element.setAccessibilityFrame(cocoa_frame(self.mtm, spoken.frame));
+            element.offer_to_close(spoken.close.as_deref());
             if matches!(spoken.part, Part::Stop(..)) {
                 let value = NSNumber::new_bool(spoken.in_view);
                 // SAFETY: the value of a tab is a number.

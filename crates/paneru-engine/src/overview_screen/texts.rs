@@ -18,6 +18,8 @@ pub(super) enum Text {
     FullScreen,
     /// What `VoiceOver` calls the `+`.
     AddDesktop,
+    /// What `VoiceOver` calls the `x`.
+    CloseDesktop,
     /// In place of the cards, and the text below it.
     EmptyDesktop,
     EmptyDesktopHint,
@@ -27,9 +29,10 @@ impl Text {
     fn english(self) -> &'static NSString {
         match self {
             Self::Desktop(_) => ns_string!("Desktop %lld"),
-            Self::FullScreen => ns_string!("Full Screen"),
-            Self::AddDesktop => ns_string!("Add Desktop"),
-            Self::EmptyDesktop => ns_string!("Empty Desktop"),
+            Self::FullScreen => ns_string!("Full-screen window"),
+            Self::AddDesktop => ns_string!("Add desktop"),
+            Self::CloseDesktop => ns_string!("Close desktop"),
+            Self::EmptyDesktop => ns_string!("Empty desktop"),
             Self::EmptyDesktopHint => ns_string!("Click to use this desktop"),
         }
     }
@@ -88,7 +91,7 @@ mod tests {
     fn a_program_outside_of_miri_has_the_english_texts() {
         let texts = Texts::new();
         assert_eq!(texts.get(Text::Desktop(3)), "Desktop 3");
-        assert_eq!(texts.get(Text::FullScreen), "Full Screen");
+        assert_eq!(texts.get(Text::FullScreen), "Full-screen window");
     }
 
     /// A text that Miri has no translation of yet is in English, too.
@@ -108,6 +111,9 @@ mod tests {
         };
         let (name, other) = (texts.get(Text::Desktop(2)), texts.get(Text::FullScreen));
         std::fs::remove_dir_all(&folder).expect("removing the folder");
-        assert_eq!((name.as_str(), other.as_str()), ("Bureau 2", "Full Screen"));
+        assert_eq!(
+            (name.as_str(), other.as_str()),
+            ("Bureau 2", "Full-screen window")
+        );
     }
 }

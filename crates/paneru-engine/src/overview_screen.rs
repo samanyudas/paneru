@@ -185,10 +185,11 @@ impl OverviewScreenOS {
         }
     }
 
-    /// Takes no more of the pictures asked for so far.
+    /// Takes no more of the pictures asked for so far, and keeps only those of
+    /// the wallpapers for the next opening.
     fn cancel_photos(&mut self) {
         self.filters.forget(None);
-        self.photos = Photos::default();
+        self.photos.windows.clear();
         std::mem::take(&mut self.unwanted).store(true, Ordering::Relaxed);
     }
 
@@ -766,6 +767,8 @@ impl OverviewScreen for OverviewScreenOS {
             self.motion = motion;
             // Icons that came after the last closing are used from the start.
             self.icons.arrived();
+            let wallpapers = &mut self.photos.wallpapers;
+            wallpapers.retain(|display, _| scene.rows.iter().any(|row| row.display == *display));
         }
         let shown = scene.rows.iter().map(|row| (row, false));
         let beside = scene.beside.iter().map(|row| (row, true));
@@ -991,6 +994,7 @@ impl OverviewScreen for OverviewScreenOS {
 
     fn clear_photos(&mut self) {
         self.cancel_photos();
+        self.photos.wallpapers.clear();
         transact(
             || {
                 for card in self.panels.values().flat_map(|panel| panel.cards.values()) {

@@ -29,6 +29,7 @@ const LABEL_RADIUS: f64 = 6.0;
 #[derive(Default)]
 pub(super) struct Photos {
     pub(super) windows: HashMap<WinID, Picture>,
+    /// Also those of the last time, until the new ones are there.
     pub(super) wallpapers: HashMap<CGDirectDisplayID, Picture>,
 }
 

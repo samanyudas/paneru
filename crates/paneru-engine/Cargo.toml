@@ -52,6 +52,7 @@ notify = { version = "9.0", features = ["macos_fsevent"] }
 objc2 = { version = "0.6", features = ["catch-all", "exception"] }
 objc2-app-kit = { version = "0.3", features = [
   "NSAccessibility",
+  "NSAccessibilityCustomAction",
   "NSAlert",
   "NSAnimation",
   "NSAnimationContext",

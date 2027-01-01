@@ -28,6 +28,14 @@ impl Part {
             Self::Card(window) => Input::Press(window),
         }
     }
+
+    /// What its action does, if it has one: a desktop closes.
+    pub(super) fn close(self) -> Option<Input> {
+        match self {
+            Self::Stop(display, stop) => Some(Input::Bar(display, BarHit::Close(stop.strip))),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -38,6 +46,8 @@ pub(super) struct Spoken {
     pub(super) frame: IRect,
     /// The display shows this stop.
     pub(super) in_view: bool,
+    /// The name of the action that closes this desktop, if it can close.
+    pub(super) close: Option<String>,
 }
 
 /// Everything in `scene`, in the order in which `VoiceOver` goes through it.
@@ -52,18 +62,21 @@ pub(super) fn parts(scene: &Scene, texts: &Texts) -> Vec<Spoken> {
             label: name(&tab.picture.name, texts),
             frame: place(tab.frame, 0.0),
             in_view: tab.in_view,
+            close: (tab.picture.closes).then(|| texts.get(Text::CloseDesktop)),
         });
         let add = Spoken {
             part: Part::Add(row.display),
             label: texts.get(Text::AddDesktop),
             frame: place(row.bar.add, 0.0),
             in_view: false,
+            close: None,
         };
         let cards = row.cards.iter().map(|card| Spoken {
             part: Part::Card(card.window),
             label: label(&card.title, &card.app),
             frame: place(card.frame, if card.floating { 0.0 } else { row.pan }),
             in_view: false,
+            close: None,
         });
         stops.chain([add]).chain(cards).collect::<Vec<_>>()
     };
@@ -111,7 +124,7 @@ mod tests {
                 stop: StopId { strip, full_screen },
                 name,
                 windows: Vec::new(),
-                closes: false,
+                closes: full_screen.is_none(),
             },
             in_view: strip == desktop,
             frame: rect(x, 40.0, 100.0, 80.0),
@@ -162,7 +175,7 @@ mod tests {
         };
         let parts = parts(&scene, &Texts::new());
         let read = parts.iter().map(|part| (part.label.as_str(), part.in_view));
-        let bar = [("Desktop 1", true), ("TV", false), ("Add Desktop", false)];
+        let bar = [("Desktop 1", true), ("TV", false), ("Add desktop", false)];
         let all = [&bar[..], &[("Inbox, Mail", false)], &bar[..]].concat();
         assert_eq!(read.collect::<Vec<_>>(), all);
 
@@ -174,6 +187,11 @@ mod tests {
         assert_eq!(parts[1].part.press(), Input::Bar(1, BarHit::Stop(video)));
         assert_eq!(parts[6].part.press(), Input::Bar(2, BarHit::Add));
         assert_eq!(parts[3].part.press(), Input::Press(5));
+
+        let closes = parts.iter().filter_map(|part| part.close.as_deref());
+        assert_eq!(closes.collect::<Vec<_>>(), ["Close desktop"; 2]);
+        let close = Input::Bar(1, BarHit::Close(scene.rows[0].stop));
+        assert_eq!(parts[0].part.close(), Some(close));
     }
 
     #[test]
