@@ -1854,6 +1854,9 @@ fn prop_ecs_hidden_desktops_survive_misbehaving_apps_displays_and_a_crash() {
 #[derive(Clone, Debug, Default)]
 struct Left {
     focus: Option<WinID>,
+    /// That window has the focus because another one left, and has not had the
+    /// keyboard since.
+    inherited: bool,
     frames: Vec<(WinID, IRect)>,
 }
 
@@ -1960,12 +1963,49 @@ impl User {
         self.keyboard = None;
     }
 
-    /// A new engine puts the full-screen windows that it finds in any order.
-    fn learn_rows(&mut self) {
-        for (display, row) in self.rows.iter_mut().enumerate() {
-            let found = row_of(self.mac.harness.world(), [BUILTIN, EXTERNAL][display]);
-            let order = |stop: &Option<WinID>| found.iter().position(|other| other == stop);
-            row.sort_by_key(order);
+    /// The engine crashes. The next one has every desktop as it was. The floating
+    /// windows are not in the session, so they come to the first desktop.
+    fn crash(&mut self) {
+        self.count(if self.watching[self.display].is_some() {
+            "crash in full screen"
+        } else {
+            "crash"
+        });
+        // The engine saves one quiet second after a change. In this driver a
+        // wait is only a few frames long.
+        for _ in 0..3 {
+            self.mac.wait(600);
+        }
+        // A window in view that only inherited the focus is not in the session. Nor
+        // is the order of the last focus changes, which decides on the way to the
+        // other display.
+        let front = self.front();
+        for display in 0..2 {
+            let left = &mut self.desktops[display][self.shown[display]].left;
+            let counts = display == self.display && !left.inherited;
+            left.focus.take_if(|id| !counts && front != Some(*id));
+        }
+        self.mac.crash();
+        for id in std::mem::take(&mut self.floating) {
+            let display = usize::from(self.mac.harness.mock_state.space_of(id) == EXT_WORKSPACE_ID);
+            let first = &mut self.desktops[display][0];
+            first.windows.push(id);
+            first.left.frames.clear();
+            if first.windows.len() == 1 || (self.keyboard == Some(id) && self.shown[display] == 0) {
+                first.left.focus = Some(id);
+            }
+        }
+        self.keyboard = None;
+        self.emptied = false;
+        self.mac.wait(SETTLED);
+        // No window had the keyboard, and none gets it. The user clicks one.
+        let arrived = self.in_view().windows.first().copied();
+        if self.front().is_none()
+            && let Some(id) = arrived.filter(|id| self.is_in_sight(*id))
+        {
+            let state = self.mac.harness.mock_state.clone();
+            state.simulate_click(state.ax_frame(id).center());
+            self.pick(id);
         }
     }
 
@@ -2041,6 +2081,7 @@ impl User {
             // macOS and the engine pick a window in view on a display without
             // the keyboard, once it gets that.
             desktop.left.focus = heir.filter(|_| display == here || shown[display] != number);
+            desktop.left.inherited = true;
         }
         self.emptied |= display == here && shown[display] == number && desktop.windows.is_empty();
     }
@@ -2205,6 +2246,10 @@ impl User {
             .iter()
             .flatten()
             .any(|d| !d.minimized.is_empty());
+        if self.settled && !minimized && rng.usize(8) == 0 {
+            self.crash();
+            return "crash".into();
+        }
         let what = if minimized && rng.usize(6) == 0 {
             4
         } else if videos && rng.bool() {
@@ -2243,19 +2288,10 @@ impl User {
                     desktop.windows.push(id);
                     desktop.left = Left {
                         focus: Some(id),
-                        frames: vec![],
+                        ..Left::default()
                     };
                 }
                 return format!("open {:?}", self.mac.windows.last());
-            }
-            3 if self.settled && !minimized => {
-                self.mac.crash();
-                self.know_one_desktop_each();
-                self.mac.wait(SETTLED);
-                self.learn_rows();
-                let id = self.mac.windows[pick % self.mac.windows.len()];
-                self.pick(id);
-                return format!("crash, then click {id}");
             }
             4 => Act::StopAnswering(pick),
             5 | 6 => {
@@ -2817,6 +2853,7 @@ impl User {
             desktop.left.frames = windows.map(|&id| (id, state.ax_frame(id))).collect();
             if display == self.display && front.is_some_and(|id| desktop.windows.contains(&id)) {
                 desktop.left.focus = front;
+                desktop.left.inherited = false;
             }
         }
     }
@@ -2906,7 +2943,7 @@ fn prop_ecs_desktops_stay_as_the_user_left_them() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     println!("steps: {counts:#?}");
-    assert!(counts.len() == 23, "a step is missing: {counts:#?}");
+    assert!(counts.len() == 25, "a step is missing: {counts:#?}");
 }
 
 fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
@@ -2933,6 +2970,7 @@ fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
         }
         // The engine handles a command in the frame after it arrives.
         let pause = *rng.pick(&[40, 160, SETTLED, SETTLED]);
+        let pause = if act == "crash" { SETTLED } else { pause };
         user.mac.wait(pause);
         trace.push((act, pause));
         for &id in &user.mac.windows {

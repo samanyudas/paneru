@@ -8,6 +8,7 @@ use std::mem;
 use bevy::ecs::entity::Entity;
 use objc2_core_graphics::CGDirectDisplayID;
 
+use super::rows::SavedRows;
 use super::{PlannedStrip, RestoreDisplays, RestorePlan, RestoreWorkspaces, was_fullscreen};
 use crate::ecs::state::{PaneruState, SavedDisplay, SavedStripKey};
 use crate::manager::{Display, WindowManager};
@@ -17,7 +18,7 @@ use crate::platform::WorkspaceId;
 #[derive(Debug, Default)]
 pub(super) struct SavedDesktops {
     spaces: Vec<SavedSpace>,
-    strips: HashMap<SavedStripKey, Entity>,
+    pub(super) strips: HashMap<SavedStripKey, Entity>,
 }
 
 #[derive(Debug)]
@@ -125,7 +126,7 @@ impl LiveSpaces {
 
 /// Whether `saved` is the display `now`: the same UUID, when both have one, and
 /// otherwise the same ID.
-fn is_same(saved: &SavedDisplay, now: &Display) -> bool {
+pub(super) fn is_same(saved: &SavedDisplay, now: &Display) -> bool {
     match (&saved.display_uuid, now.uuid()) {
         (Some(saved), Some(now)) => saved.eq_ignore_ascii_case(now),
         _ => saved.display_id == now.id(),
@@ -166,6 +167,18 @@ impl SavedDesktops {
         self.spaces.iter().any(|space| space.numbers.len() > 1)
     }
 
+    /// Whether saved strip `key` is the only desktop of its Space.
+    pub(super) fn is_lone(&self, key: SavedStripKey) -> bool {
+        let mut spaces = self.spaces.iter();
+        let space = spaces.find(|space| space.id == key.workspace_id);
+        space.is_some_and(|space| space.numbers == [key.virtual_index])
+    }
+
+    /// The strip that saved strip `key` is now.
+    pub(super) fn strip(&self, key: SavedStripKey) -> Option<Entity> {
+        self.strips.get(&key).copied()
+    }
+
     /// Records the strip that `planned` became.
     pub(super) fn record(&mut self, planned: &PlannedStrip, strip: Entity) {
         for key in &planned.saved {
@@ -185,6 +198,7 @@ impl SavedDesktops {
         &self,
         plan: &mut RestorePlan,
         live: &LiveSpaces,
+        rows: &SavedRows,
         restored: &HashSet<WorkspaceId>,
     ) {
         let (left_full_screen, mut found): (Vec<_>, Vec<_>) = mem::take(&mut plan.strips)
@@ -253,8 +267,21 @@ impl SavedDesktops {
         }
         for strip in left_full_screen {
             shown.entry(strip.workspace_id).or_insert(0);
-            let first = first_now(strip.workspace_id);
-            join_first(&mut placed, strip, first);
+            let home = strip.saved.iter().find_map(|key| rows.desktop_of(*key));
+            if let Some(home) = home
+                && let Some(desktop) = placed.iter_mut().find(|desktop| {
+                    desktop.workspace_id == strip.workspace_id && desktop.saved.contains(&home)
+                })
+            {
+                desktop.take_windows(strip);
+                continue;
+            }
+            let restored = home.and_then(|home| self.strip(home)).filter(|home| {
+                live.strips_of(strip.workspace_id)
+                    .any(|strip| strip == *home)
+            });
+            let now = restored.or_else(|| first_now(strip.workspace_id));
+            join_first(&mut placed, strip, now);
         }
         plan.strips = placed;
         plan.active_virtual_by_workspace = shown;
@@ -315,15 +342,25 @@ impl SavedSpace {
     }
 }
 
+impl PlannedStrip {
+    /// Puts the windows of `other` at its end.
+    fn take_windows(&mut self, mut other: Self) {
+        self.columns.append(&mut other.columns);
+        self.view = self.view.or(other.view);
+        // The place that a full-screen window had in the row is gone.
+        if !other.left_full_screen {
+            self.saved.append(&mut other.saved);
+        }
+    }
+}
+
 /// Puts the windows of `strip` at the end of the first desktop of its Space,
 /// which is `now` if an earlier pass restored it.
 fn join_first(placed: &mut Vec<PlannedStrip>, mut strip: PlannedStrip, now: Option<Entity>) {
     if let Some(first) = placed.iter_mut().find(|first| {
         first.workspace_id == strip.workspace_id && first.virtual_index == 0 && first.into.is_none()
     }) {
-        first.columns.append(&mut strip.columns);
-        first.view = first.view.or(strip.view);
-        first.saved.append(&mut strip.saved);
+        first.take_windows(strip);
         return;
     }
     strip.virtual_index = 0;

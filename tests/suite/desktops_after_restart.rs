@@ -12,13 +12,16 @@ use crate::config::Config;
 use crate::ecs::SpawnWindowTrigger;
 use crate::ecs::conflict::WindowConflictGuard;
 use crate::ecs::state::{PaneruState, SavedColumn, StateFile, periodic_state_save};
+use crate::ecs::workspace::row::Row;
 use crate::manager::WINDOW_CONFLICT_EXIT_CODE;
 use crate::platform::{Pid, WinID};
 
+use super::full_screen_desktops::{
+    APPS, Steps, View, assert_view, enter, leave, row, swipe_to_the_desktops, three_desktops,
+    three_videos,
+};
 use super::virtual_workspaces::{all_parked, desktops, focus_window, focused, frames, run};
 use super::*;
-
-const APPS: [Pid; 1] = [TEST_PROCESS_ID];
 
 /// The file that an engine saves its session to.
 struct Session(PathBuf);
@@ -85,7 +88,11 @@ impl Stop {
 
 /// Starts a new engine with `session`, and lets it settle.
 fn restart(harness: &mut TestHarness, session: PaneruState) {
-    harness.restart_engine(&APPS, Config::default(), Some(session));
+    restart_with(&[TEST_PROCESS_ID], harness, session);
+}
+
+fn restart_with(apps: &[Pid], harness: &mut TestHarness, session: PaneruState) {
+    harness.restart_engine(apps, Config::default(), Some(session));
     harness.advance(Duration::from_secs(4));
 }
 
@@ -390,4 +397,79 @@ fn the_windows_of_a_late_app_find_their_desktops() {
         }
         harness.mock_state.os_close_window(31);
     }
+}
+
+/// Each full-screen window keeps its place in the row, also one that is no
+/// longer beside its desktop, and stays in view if it was. When it leaves full
+/// screen, it goes back to its column.
+#[test]
+fn full_screen_windows_keep_their_places() {
+    for shown in [Some(10), None] {
+        let mut harness = three_videos();
+        let world = harness.world();
+        let mut rows = world.query::<&mut Row>();
+        let mut order = rows.single_mut(world).expect("one display");
+        let [_, video, .., last] = order.strips()[..] else {
+            panic!("a row: {order:?}");
+        };
+        order.swap(video, last);
+        assert_eq!(row(&mut harness), "1 3 f1 2 f10 f0", "test setup");
+        if shown.is_some() {
+            run(&mut harness, "virtual last");
+            run(&mut harness, "virtual west");
+            assert_view(&mut harness, View::FullScreen(10));
+        }
+        let session = Session::new(&format!("videos-{shown:?}")).save(&mut harness);
+
+        restart_with(&APPS, &mut harness, session);
+
+        assert_eq!(row(&mut harness), "1 3 f1 2 f10 f0", "{shown:?} in view");
+        if shown.is_some() {
+            assert_view(&mut harness, View::FullScreen(10));
+            leave(&mut harness, 10, false, Steps::Together);
+            assert_view(&mut harness, View::Desktop(2, Some(10)));
+            assert_eq!(desktops(&mut harness)[1].0, [3, 10]);
+        } else {
+            assert_view(&mut harness, View::Desktop(1, Some(2)));
+            run(&mut harness, "virtual last");
+            leave(&mut harness, 0, false, Steps::Together);
+            assert_eq!(desktops(&mut harness)[0], (vec![0, 2], true));
+        }
+    }
+}
+
+/// The user can change what is in full screen while no engine runs. A window
+/// that enters it then goes right of its desktop, and one that the session does
+/// not have goes right of the first one. One that has left it is on its desktop,
+/// and its place is gone.
+#[test]
+fn full_screen_windows_that_changed_while_no_engine_ran() {
+    let mut harness = three_desktops();
+    run(&mut harness, "virtualnum 2");
+    enter(&mut harness, 10);
+    swipe_to_the_desktops(&mut harness);
+    assert_eq!(row(&mut harness), "1 2 f10 3", "test setup");
+    let session = Session::new("changed").save(&mut harness);
+
+    let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    harness.mock_state.update_window(10, |window| {
+        window.workspace_id = TEST_WORKSPACE_ID;
+        window.is_full_screen = false;
+        window.frame = frame;
+    });
+    harness
+        .mock_state
+        .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 5, frame);
+    for id in [3, 5] {
+        enter(&mut harness, id);
+    }
+    swipe_to_the_desktops(&mut harness);
+    harness.mock_state.focus_window(10);
+    restart_with(&APPS, &mut harness, session);
+
+    assert_eq!(row(&mut harness), "1 f5 2 f3 3");
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 2], false), (vec![10], true), (vec![], false)]
+    );
 }

@@ -13,6 +13,7 @@ use bevy::ecs::system::{
     Commands, In, Local, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
 };
 use bevy::ecs::world::World;
+use bevy::math::IRect;
 use bevy::time::Time;
 use bevy::time::common_conditions::on_timer;
 use std::collections::HashSet;
@@ -196,6 +197,7 @@ impl Plugin for WorkspaceEventsPlugin {
             Update,
             (
                 recognize_fullscreen_spaces,
+                super::restore::load_rows.run_if(resource_exists::<super::restore::SessionRestore>),
                 row::keep_rows.run_if(row::has_changed),
                 desktops::keep_desktop_focus,
                 show_active_workspace,
@@ -230,6 +232,35 @@ pub struct PreviousStripPosition {
     /// strip comes back at `origin` even if the user had scrolled this window
     /// out of view. It moves for another one, or when this one is elsewhere now.
     pub focus: Option<(Entity, i32)>,
+}
+
+impl PreviousStripPosition {
+    /// `window`, which has the focus of the strip, if the strip has to move to
+    /// show it.
+    pub(crate) fn has_to_show(&self, window: Entity, windows: &Windows) -> Option<Entity> {
+        let place = windows.layout_position(window)?.0.x;
+        (self.focus != Some((window, place))).then_some(window)
+    }
+
+    /// Where the strip comes back on `viewport`. It moves from its origin only to
+    /// show `exposed`.
+    pub(crate) fn shown(
+        &self,
+        exposed: Option<Entity>,
+        viewport: IRect,
+        windows: &Windows,
+    ) -> Origin {
+        let moved = exposed.and_then(|window| {
+            let layout = windows.layout_position(window)?.0;
+            Some(origin_exposing(
+                layout,
+                windows.size(window)?,
+                self.origin,
+                viewport,
+            ))
+        });
+        moved.unwrap_or(self.origin)
+    }
 }
 
 /// Guard spawned alongside the re-focus of a restored strip's remembered
@@ -1429,8 +1460,7 @@ fn park_other_strips(
     parked
 }
 
-/// Where a strip that was parked with `previous` comes back. It moves from there
-/// only to show `exposed`.
+/// Where a strip that was parked with `previous` comes back on its display.
 fn shown_origin(
     previous: &PreviousStripPosition,
     exposed: Option<Entity>,
@@ -1438,15 +1468,11 @@ fn shown_origin(
     windows: &Windows,
     env: &ShowWorkspaceEnv,
 ) -> Origin {
-    exposed
-        .and_then(|window| {
-            let layout = windows.layout_position(window)?.0;
-            let size = windows.size(window)?;
-            let (display, dock) = env.displays.get(child.parent()).ok()?;
-            let viewport = display.actual_display_bounds(dock, &env.config);
-            Some(origin_exposing(layout, size, previous.origin, viewport))
-        })
-        .unwrap_or(previous.origin)
+    let Ok((display, dock)) = env.displays.get(child.parent()) else {
+        return previous.origin;
+    };
+    let viewport = display.actual_display_bounds(dock, &env.config);
+    previous.shown(exposed, viewport, windows)
 }
 
 /// Shows strip `shown` on a display that does not have the keyboard, and leaves
@@ -1564,8 +1590,7 @@ pub(crate) fn show_active_workspace(
         // hidden, or that has another place in it now.
         let exposed = arriving_focus.or_else(|| {
             let window = focused.or_else(|| desktop_focus.window(strip))?;
-            let place = windows.layout_position(window)?.0.x;
-            (previous.focus != Some((window, place))).then_some(window)
+            previous.has_to_show(window, &windows)
         });
 
         // The saved origin describes where the strip sat when it was parked,

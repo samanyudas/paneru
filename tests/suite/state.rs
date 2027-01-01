@@ -292,6 +292,7 @@ fn test_state_serializes_display_and_active_virtual_workspace() {
                     workspace_id: TEST_WORKSPACE_ID,
                     virtual_index: 0,
                 },
+                came_from: None,
             }],
         }]
     );

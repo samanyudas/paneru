@@ -24,8 +24,8 @@ use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::workspace::desktops::DesktopFocus;
 use crate::ecs::workspace::row::Row;
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, Initializing, Position,
-    SelectedVirtualMarker, Unmanaged,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, Initializing, NativeFullscreenMarker,
+    Position, SelectedVirtualMarker, Unmanaged,
 };
 use crate::manager::{Application, Display, Origin, WindowManager};
 use crate::platform::{Pid, ProcessSerialNumber, WinID, WorkspaceId};
@@ -65,6 +65,16 @@ pub struct SavedStop {
     /// The strip of this desktop or window in the same file.
     #[serde(flatten)]
     pub strip: SavedStripKey,
+    /// Where a full-screen window goes when it leaves full screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub came_from: Option<SavedPlace>,
+}
+
+/// A column of a desktop.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedPlace {
+    pub desktop: SavedStripKey,
+    pub column: usize,
 }
 
 /// Which strip of the file is meant.
@@ -215,6 +225,7 @@ pub type SessionStrips<'w, 's> = Query<
         Option<&'static Position>,
         Option<&'static PreviousStripPosition>,
         &'static DesktopFocus,
+        Option<&'static NativeFullscreenMarker>,
     ),
 >;
 
@@ -336,6 +347,24 @@ impl SavedMaximize {
             ),
             None => before,
         }
+    }
+}
+
+impl SavedStop {
+    fn of(stop: Entity, strips: &SessionStrips) -> Option<Self> {
+        let (_, strip, .., marker) = strips.get(stop).ok()?;
+        let origin = marker.and_then(|marker| marker.origin.as_ref());
+        let came_from = origin.and_then(|origin| {
+            let (_, desktop, ..) = strips.get(origin.layout_strip).ok()?;
+            Some(SavedPlace {
+                desktop: SavedStripKey::of(desktop),
+                column: origin.index,
+            })
+        });
+        Some(Self {
+            strip: SavedStripKey::of(strip),
+            came_from,
+        })
     }
 }
 
@@ -530,7 +559,7 @@ impl PaneruState {
             display_workspace_ids.insert(entity, Vec::new());
         }
 
-        for (child, strip, selected, position, parked, focus) in workspaces {
+        for (child, strip, selected, position, parked, focus, _) in workspaces {
             let display_entity = child.map(ChildOf::parent);
             let display_id =
                 display_entity.and_then(|entity| display_entity_ids.get(&entity).copied());
@@ -541,13 +570,12 @@ impl PaneruState {
                 workspace_ids.push(strip.id());
             }
 
-            let viewport_width = display_entity
+            let viewport = display_entity
                 .and_then(|entity| displays.get(entity).ok())
                 .map(|(display, entity, ..)| {
-                    display
-                        .actual_display_bounds(docks.get(entity).ok(), config)
-                        .width()
+                    display.actual_display_bounds(docks.get(entity).ok(), config)
                 });
+            let viewport_width = viewport.map(|viewport| viewport.width());
             let saved_columns = strip
                 .columns()
                 .filter_map(|col| extract_saved_column(col, viewport_width, windows, apps, names))
@@ -571,7 +599,11 @@ impl PaneruState {
                 .and_then(|entity| displays.get(entity).ok())
                 .and_then(|(display, ..)| {
                     let (origin, remembered) = match parked {
-                        Some(previous) => (previous.origin, focus.window(strip)),
+                        Some(previous) => {
+                            let window = focus.window(strip);
+                            let exposed = window.and_then(|it| previous.has_to_show(it, windows));
+                            (previous.shown(exposed, viewport?, windows), window)
+                        }
                         None => (position?.0, focus.seen(strip)),
                     };
                     SavedView::of(strip, origin, remembered, display.bounds(), windows)
@@ -607,10 +639,7 @@ impl PaneruState {
                 row: row
                     .strips()
                     .iter()
-                    .filter_map(|&stop| workspaces.get(stop).ok())
-                    .map(|(_, strip, ..)| SavedStop {
-                        strip: SavedStripKey::of(strip),
-                    })
+                    .filter_map(|&stop| SavedStop::of(stop, workspaces))
                     .collect(),
             })
             .collect();

@@ -1,4 +1,5 @@
 mod desktops;
+mod rows;
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -15,6 +16,8 @@ use objc2_core_graphics::CGDirectDisplayID;
 use tracing::{Level, info, instrument, warn};
 
 use self::desktops::{LiveSpaces, SavedDesktops};
+use self::rows::SavedRows;
+pub(crate) use self::rows::load_rows;
 use crate::config::{Config, MissingWindowBehavior};
 use crate::ecs::layout::{
     Column, ColumnWidthSource, LayoutStrip, PARKED_STRIP_SLIVER, StackItem, ViewportShare,
@@ -62,6 +65,7 @@ pub struct SessionRestore {
     /// so late windows merge into their strip without clobbering user edits.
     activated_workspaces: HashSet<WorkspaceId>,
     desktops: SavedDesktops,
+    rows: SavedRows,
 }
 
 impl SessionRestore {
@@ -81,6 +85,7 @@ impl SessionRestore {
         }
         Self {
             desktops: SavedDesktops::of(&state),
+            rows: SavedRows::of(&state),
             state,
             timer: Timer::new(grace, TimerMode::Once),
             settled_apps: None,
@@ -115,6 +120,7 @@ impl SessionRestore {
     fn record_applied(&mut self, plan: &RestorePlan, strips: &[(&PlannedStrip, Entity)]) {
         for (planned, strip) in strips {
             self.desktops.record(planned, *strip);
+            self.rows.incomplete = true;
         }
         self.restored_entities
             .extend(plan.consumed_entities.iter().copied());
@@ -1242,8 +1248,12 @@ pub(super) fn restore_window_state(
         &env.displays,
         &env.window_manager,
     );
-    let restored = &active_session.activated_workspaces;
-    active_session.desktops.place(&mut plan, &live, restored);
+    active_session.desktops.place(
+        &mut plan,
+        &live,
+        &active_session.rows,
+        &active_session.activated_workspaces,
+    );
 
     if plan.strips.is_empty() {
         info!(
