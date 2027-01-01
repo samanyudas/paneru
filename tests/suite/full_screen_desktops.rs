@@ -808,6 +808,35 @@ fn a_click_while_a_window_leaves_full_screen_counts() {
     }
 }
 
+/// While a window leaves full screen, macOS can name another window of its app
+/// for a moment. That is no choice of the user, also when macOS does not report
+/// that the first one has the keyboard again.
+#[test]
+fn a_moment_of_another_window_while_one_leaves_full_screen_does_not_count() {
+    for after in [50, 150, 300] {
+        for reports_return in [true, false] {
+            println!("after {after} ms, macOS reports the return: {reports_return}");
+            let mut harness = three_desktops();
+            enter(&mut harness, 1);
+            harness
+                .mock_state
+                .show_space(TEST_DISPLAY_ID, TEST_WORKSPACE_ID);
+            harness.world().write_message(Event::SpaceChanged);
+            harness.mock_state.focus_window(2);
+            harness.advance(Duration::from_millis(after));
+            harness.mock_state.focus_window_unreported(1);
+            if reports_return {
+                harness
+                    .world()
+                    .write_message(Event::WindowFocused { window_id: 1 });
+            }
+            leave(&mut harness, 1, false, Steps::Together);
+            assert_view(&mut harness, On(1, Some(1)));
+            assert_eq!(desktops(&mut harness)[0].0, [0, 1, 2]);
+        }
+    }
+}
+
 /// The user is on the way to a video and clicks a window instead. Then the video
 /// ends. They stay at that window.
 #[test]
