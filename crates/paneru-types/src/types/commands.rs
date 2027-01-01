@@ -375,6 +375,9 @@ pub enum Operation {
     /// Creates a new empty virtual strip after the highest existing one for
     /// the current workspace, and switches to it.
     VirtualAdd,
+    /// Closes the shown virtual strip. Its windows go to the one before it, or
+    /// to the one after it when it is the first. The only one stays.
+    VirtualClose,
     /// Moves the focused window to the virtual strip.
     VirtualMove(Direction, MoveFocus),
     /// Moves the focused window to a virtual strip by its zero-based index.

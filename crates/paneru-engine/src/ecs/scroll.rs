@@ -2,7 +2,7 @@ use bevy::app::{App, Plugin, PreUpdate, Update};
 use bevy::ecs::change_detection::{DetectChanges as _, DetectChangesMut as _};
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
-use bevy::ecs::lifecycle::Add;
+use bevy::ecs::lifecycle::{Add, Remove};
 use bevy::ecs::message::{Message, MessageReader, MessageWriter};
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Changed, Has, Or, With, Without};
@@ -335,6 +335,7 @@ impl Plugin for ScrollEventsPlugin {
 
         app.add_observer(reset_paging_on_workspace_switch);
         app.add_observer(drop_note_on_focus);
+        app.add_observer(drop_note_of_parked_strip);
 
         app.add_systems(
             Update,
@@ -773,6 +774,14 @@ fn drop_note_of_unshown_strip(
         };
         strips.get(note.strip).ok().and_then(shows) != Some(true)
     });
+}
+
+/// Drops the note once another desktop replaces its strip.
+fn drop_note_of_parked_strip(
+    parked: On<Remove<SelectedVirtualMarker>>,
+    mut latest: ResMut<LatestSwipe>,
+) {
+    latest.0.take_if(|note| note.strip == parked.entity);
 }
 
 #[derive(SystemParam)]
@@ -1340,14 +1349,8 @@ fn land_unshown_strips(
             }
             let bounds = display.bounds();
             let viewport = display.actual_display_bounds(dock, &config);
-            if let Some(target) = scroll
-                .settle
-                .map(|place| {
-                    let views = (bounds, viewport);
-                    round_px(held_to_ends(place, strip, &windows, views, &config))
-                })
-                .or_else(|| resting_offset(&scroll, strip, &windows, (bounds, viewport), &config))
-            {
+            let views = (bounds, viewport);
+            if let Some(target) = headed_for(&scroll, strip, &windows, views, &config) {
                 position.x = target;
             }
         }
@@ -1455,6 +1458,21 @@ fn settles(config: &Config, scroll: &Scrolling, fullscreen: bool, display_bounds
     scroll.settle.is_some()
         || !fullscreen
             && (!config.auto_center_for(display_bounds) || lands_on_window(config, scroll.input))
+}
+
+/// Where a swiped strip would come to rest if it stopped being shown now: the
+/// place it settles on, or else where it rests without momentum.
+pub(super) fn headed_for(
+    scroll: &Scrolling,
+    strip: &LayoutStrip,
+    windows: &Windows,
+    views: (IRect, IRect),
+    config: &Config,
+) -> Option<i32> {
+    scroll
+        .settle
+        .map(|place| round_px(held_to_ends(place, strip, windows, views, config)))
+        .or_else(|| resting_offset(scroll, strip, windows, views, config))
 }
 
 /// Where a strip comes to rest without momentum: back to where the swipe

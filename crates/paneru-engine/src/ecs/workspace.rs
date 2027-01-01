@@ -6,7 +6,7 @@ use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::Add;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::observer::On;
-use bevy::ecs::query::{Added, Changed, Has, With, Without};
+use bevy::ecs::query::{Added, Has, With, Without};
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::{not, on_message, resource_exists};
 use bevy::ecs::system::{
@@ -19,23 +19,29 @@ use std::collections::HashSet;
 use std::time::Duration;
 use tracing::{Level, debug, info, instrument, warn};
 
+pub(crate) mod desktops;
+pub(crate) mod focus_hold;
+pub(crate) mod parking;
+
+use self::desktops::DesktopFocus;
+use self::focus_hold::{FocusHold, focus_nothing};
 use super::ActiveDisplayMarker;
-use crate::commands::{Operation, filter_window_operations};
 use crate::config::Config;
 use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{LayoutStrip, PARKED_STRIP_SLIVER, origin_exposing};
 use crate::ecs::native_membership::{NativeMembership, NativeScope};
 use crate::ecs::params::Windows;
+use crate::ecs::scroll;
+use crate::ecs::strip_cover::CoverSlide;
 use crate::ecs::{
-    ActiveWorkspaceMarker, DockPosition, FocusedMarker, FullscreenOrigin, Initializing,
-    ManualStripOffset, NativeFullscreenMarker, PendingDestroyCheck, PointerFollowsFocus, Position,
-    RaiseWindow, RepositionMarker, Scrolling, SelectedVirtualMarker, SendMessageTrigger,
-    SpawnCommandsExt, Timeout, Unmanaged,
+    ActiveWorkspaceMarker, DockPosition, FocusedMarker, FullscreenOrigin, ManualStripOffset,
+    NativeFullscreenMarker, PendingDestroyCheck, PointerFollowsFocus, Position, RaiseWindow,
+    RepositionMarker, Scrolling, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt,
+    Timeout, Unmanaged,
 };
 use crate::events::{DestroySource, Event};
 use crate::manager::{Display, Origin, Window, WindowManager};
 use crate::platform::{WinID, WorkspaceId};
-use crate::util::round_px;
 
 pub struct WorkspaceEventsPlugin;
 
@@ -56,6 +62,7 @@ type RestorableStrips<'w, 's> = Query<
         &'static ChildOf,
         Option<&'static PreviousStripPosition>,
         Option<&'static RepositionMarker>,
+        &'static DesktopFocus,
     ),
     Without<Window>,
 >;
@@ -95,19 +102,6 @@ type PopupStrips<'w, 's> = Query<
     ),
 >;
 
-/// Strips whose layout changed this tick, along with whether they are shown.
-type ChangedStrips<'w, 's> = Populated<
-    'w,
-    's,
-    (
-        Entity,
-        &'static LayoutStrip,
-        Has<ActiveWorkspaceMarker>,
-        Has<SelectedVirtualMarker>,
-    ),
-    Changed<LayoutStrip>,
->;
-
 type DestroyableStrips<'w, 's> = Populated<
     'w,
     's,
@@ -125,9 +119,6 @@ impl Plugin for WorkspaceEventsPlugin {
     fn build(&self, app: &mut App) {
         const DISPLAY_CHANGE_CHECK_FREQ: Duration = Duration::from_secs(1);
 
-        let reap_workspaces = |config: Option<Res<Config>>| {
-            config.is_some_and(|config| config.reap_empty_workspaces())
-        };
         let workspace_or_display_activated =
             |workspace_activated: Query<(), Added<ActiveWorkspaceMarker>>,
              display_activated: Query<(), Added<ActiveDisplayMarker>>| {
@@ -136,9 +127,39 @@ impl Plugin for WorkspaceEventsPlugin {
 
         app.add_systems(
             PreUpdate,
-            refuse_virtual_workspace_commands
+            desktops::change_desktops
                 .run_if(on_message::<Event>)
                 .in_set(super::PreUpdateSet::Dispatch),
+        );
+        app.init_resource::<FocusHold>();
+        app.add_systems(
+            Update,
+            desktops::reap_empty_desktops
+                .run_if(|config: Option<Res<Config>>| {
+                    config.is_some_and(|config| config.reap_empty_workspaces())
+                })
+                .run_if(not(resource_exists::<super::Initializing>))
+                .run_if(not(resource_exists::<super::restore::SessionRestore>))
+                .in_set(super::UpdateSet::Housekeeping),
+        );
+        app.add_systems(
+            Update,
+            parking::return_windows_to_their_places
+                .run_if(on_timer(parking::LOOK_INTERVAL))
+                .run_if(not(resource_exists::<super::Initializing>))
+                .run_if(not(super::conflict::conflict_tripped))
+                .in_set(super::UpdateSet::Housekeeping),
+        );
+        // After the reports of this frame, which can be as old as the hold.
+        app.add_systems(
+            Update,
+            (
+                focus_hold::end_hold_at_finder,
+                focus_hold::end_unanswered_hold,
+            )
+                .chain()
+                .after(super::triggers::window_focused_trigger)
+                .in_set(super::UpdateSet::Focus),
         );
         app.add_systems(
             PreUpdate,
@@ -150,20 +171,22 @@ impl Plugin for WorkspaceEventsPlugin {
         app.add_systems(
             Update,
             (
-                merge_strips_per_space,
-                reap_empty_virtual_workspaces.run_if(reap_workspaces),
-                reap_emptied_virtual_workspaces
-                    .run_if(reap_workspaces)
-                    .run_if(not(resource_exists::<Initializing>))
-                    .run_if(not(resource_exists::<super::restore::SessionRestore>)),
-                workspace_change_handler.run_if(on_message::<Event>),
+                merge_strips_of_one_desktop,
+                (desktops::return_from_fullscreen, workspace_change_handler)
+                    .chain()
+                    .run_if(on_message::<Event>),
                 workspace_created_handler.run_if(on_message::<Event>),
             )
                 .in_set(super::UpdateSet::Events),
         );
         app.add_systems(
             Update,
-            (recognize_fullscreen_spaces, show_active_workspace)
+            (
+                recognize_fullscreen_spaces,
+                desktops::keep_desktop_focus,
+                show_active_workspace,
+                parking::note_parked_windows,
+            )
                 .chain()
                 .in_set(super::UpdateSet::Workspace),
         );
@@ -180,14 +203,19 @@ impl Plugin for WorkspaceEventsPlugin {
             ),
         );
         app.add_observer(cleanup_active_workspace_marker)
-            .add_observer(cleanup_selected_space_marker);
+            .add_observer(cleanup_selected_space_marker)
+            .add_observer(focus_hold::follow_own_focus);
     }
 }
 
+/// What a hidden strip had when it was parked, for when it shows again.
 #[derive(Component, Debug)]
 pub struct PreviousStripPosition {
     pub origin: Origin,
-    pub focus: Option<Entity>,
+    /// The window with its focus, and how far right that was in the strip. The
+    /// strip comes back at `origin` even if the user had scrolled this window
+    /// out of view. It moves for another one, or when this one is elsewhere now.
+    pub focus: Option<(Entity, i32)>,
 }
 
 /// Guard spawned alongside the re-focus of a restored strip's remembered
@@ -213,7 +241,7 @@ pub(crate) fn spawn_restore_focus_guard(entity: Entity, commands: &mut Commands)
 }
 
 /// Guard spawned when `show_active_workspace` writes a restored strip's
-/// `Position` directly (`virtual_workspace_animations = false`). That write
+/// `Position` directly. That write
 /// only fixes the strip's own aggregate offset instantly; individual member
 /// windows still get re-evaluated by `position_layout_windows` on a
 /// following tick (via `position_layout_strips` reacting to the strip's now
@@ -1266,54 +1294,72 @@ fn cleanup_selected_space_marker(
     }
 }
 
-/// Each native Space has one strip, so the virtual workspace commands do
-/// nothing. They still parse, so a configuration that binds them loads.
-fn refuse_virtual_workspace_commands(mut messages: MessageReader<Event>) {
-    let virtual_workspace = |operation: &Operation| {
-        matches!(
-            operation,
-            Operation::Virtual(_)
-                | Operation::VirtualNumber(_)
-                | Operation::VirtualAdd
-                | Operation::FocusOrVirtual(_)
-                | Operation::VirtualMove(..)
-                | Operation::VirtualMoveNumber(..)
-        )
-    };
-    for operation in filter_window_operations(&mut messages, virtual_workspace) {
-        warn!("Virtual workspaces are disabled, so {operation:?} does nothing");
-    }
-}
-
-/// The column of `strip` whose window sits nearest the display's horizontal
-/// centre. Stands in for the focus a strip never had when it is parked, so
-/// that returning to it lands on whatever the user was looking at.
-fn column_closest_to_center(
-    strip: &LayoutStrip,
-    display: &Display,
-    windows: &Windows,
-) -> Option<Entity> {
-    let display_center = display.bounds().center().x;
-    strip
-        .all_columns()
-        .into_iter()
-        .filter_map(|candidate| {
-            let center = windows.moving_frame(candidate)?.center().x;
-            Some((candidate, (center - display_center).abs()))
-        })
-        .min_by_key(|(_, distance)| *distance)
-        .map(|(candidate, _)| candidate)
-}
-
 #[derive(SystemParam)]
 pub(crate) struct ShowWorkspaceEnv<'w, 's> {
     displays: Query<'w, 's, (&'static Display, Option<&'static DockPosition>)>,
     focus_markers: Query<'w, 's, Ref<'static, FocusedMarker>>,
     scrollings: Query<'w, 's, &'static Scrolling>,
+    slides: Query<'w, 's, &'static CoverSlide>,
     pointer_follows: Query<'w, 's, (), With<PointerFollowsFocus>>,
+    window_manager: Res<'w, WindowManager>,
     config: Res<'w, Config>,
 }
 
+impl ShowWorkspaceEnv<'_, '_> {
+    /// Whether `window`, which is on no strip, is in view on `display` while
+    /// that shows native Space `space`. The frame alone does not tell: a window
+    /// of another Space keeps its own.
+    fn floats_in_view(
+        &self,
+        window: Entity,
+        space: WorkspaceId,
+        display: Entity,
+        windows: &Windows,
+    ) -> bool {
+        let here = self.displays.get(display).is_ok_and(|(display, _)| {
+            windows
+                .frame(window)
+                .is_some_and(|frame| display.bounds().contains(frame.center()))
+        });
+        here && windows.get(window).is_some_and(|window| {
+            self.window_manager
+                .windows_in_workspace(space)
+                .is_ok_and(|listed| listed.contains(&window.id()))
+        })
+    }
+
+    /// Where strip `entity` at `position` would have come to rest, so that it
+    /// comes back there: a swiped strip as [`scroll::headed_for`] has it, else
+    /// the end of the move or slide it was in.
+    fn headed_for(
+        &self,
+        entity: Entity,
+        strip: &LayoutStrip,
+        child: &ChildOf,
+        position: Origin,
+        moving: Option<&RepositionMarker>,
+        windows: &Windows,
+    ) -> Origin {
+        let swiped = || {
+            let scroll = self.scrollings.get(entity).ok()?;
+            let (display, dock) = self.displays.get(child.parent()).ok()?;
+            let views = (
+                display.bounds(),
+                display.actual_display_bounds(dock, &self.config),
+            );
+            scroll::headed_for(scroll, strip, windows, views, &self.config)
+        };
+        let slide = || self.slides.get(entity).ok()?.heading();
+        swiped()
+            .map(|x| position.with_x(x))
+            .or_else(|| moving.map(|target| target.0))
+            .or_else(slide)
+            .unwrap_or(position)
+    }
+}
+
+/// Parks the other strips of the Space, and returns whether one of them was
+/// shown until now.
 fn park_other_strips(
     workspace_id: WorkspaceId,
     activated: Entity,
@@ -1321,41 +1367,26 @@ fn park_other_strips(
     workspaces: &mut RestorableStrips,
     env: &ShowWorkspaceEnv,
     commands: &mut Commands,
-) {
-    let current_focus = windows.focused();
+) -> bool {
+    let mut parked = false;
     let current_workspace = workspaces
         .iter_mut()
-        .filter(|(entity, _, strip, _, _, _)| strip.id() == workspace_id && *entity != activated);
+        .filter(|(entity, _, strip, ..)| strip.id() == workspace_id && *entity != activated);
 
-    for (entity, mut position, strip, child, previous, moving) in current_workspace {
+    for (entity, mut position, strip, child, previous, moving, focus) in current_workspace {
         let Ok((active_display, _)) = env.displays.get(child.parent()) else {
             continue;
         };
         if previous.is_none() {
-            let mut focus =
-                current_focus.and_then(|(_, entity)| strip.contains(entity).then_some(entity));
-            if focus.is_none() {
-                focus = column_closest_to_center(strip, active_display, windows);
-                debug!("No previous focus, taking centered one {focus:?}.");
-            }
-
-            // An unfinished settle is where the strip was headed.
-            let settle = env
-                .scrollings
-                .get(entity)
-                .ok()
-                .and_then(|scroll| scroll.settle);
-            let origin = match (settle, &moving) {
-                (Some(target), _) => Origin::new(round_px(target), position.0.y),
-                (None, Some(RepositionMarker(destination))) => *destination,
-                (None, None) => position.0,
-            };
+            parked = true;
+            let focus = focus
+                .seen(strip)
+                .and_then(|window| Some((window, windows.layout_position(window)?.0.x)));
+            let origin = env.headed_for(entity, strip, child, position.0, moving, windows);
             if let Ok(mut entity_commands) = commands.get_entity(entity) {
                 entity_commands.try_insert(PreviousStripPosition { origin, focus });
             }
         }
-
-        let bounds = active_display.bounds();
 
         if let Ok(mut cmd) = commands.get_entity(entity) {
             cmd.try_remove::<Scrolling>()
@@ -1363,12 +1394,9 @@ fn park_other_strips(
                 .try_remove::<ManualStripOffset>();
         }
 
-        if env.config.virtual_workspace_animations() {
-            commands.reposition_entity(entity, bounds.max - PARKED_STRIP_SLIVER);
-        } else {
-            position.0 = bounds.max - PARKED_STRIP_SLIVER;
-        }
+        position.0 = active_display.bounds().max - PARKED_STRIP_SLIVER;
     }
+    parked
 }
 
 #[instrument(level = Level::DEBUG, skip_all)]
@@ -1385,13 +1413,13 @@ pub(crate) fn show_active_workspace(
 
     let Some(workspace_id) = workspaces
         .iter()
-        .find_map(|(entity, _, strip, _, _, _)| (entity == *activated).then_some(strip.id()))
+        .find_map(|(entity, _, strip, ..)| (entity == *activated).then_some(strip.id()))
     else {
         return;
     };
 
     // Hide other strips on the current workspace
-    park_other_strips(
+    let switched = park_other_strips(
         workspace_id,
         *activated,
         &windows,
@@ -1400,14 +1428,37 @@ pub(crate) fn show_active_workspace(
         &mut commands,
     );
 
-    let Ok((_, mut position, strip, child, previous_position, _)) = workspaces.get_mut(*activated)
+    let focused = windows.focused().map(|(_, entity)| entity);
+    let several = workspaces
+        .iter()
+        .any(|(entity, _, strip, ..)| entity != *activated && strip.id() == workspace_id);
+    let tiled = focused.is_some_and(|focused| {
+        workspaces
+            .iter()
+            .any(|(_, _, strip, ..)| strip.contains(focused))
+    });
+    let Ok((_, mut position, strip, child, previous_position, _, desktop_focus)) =
+        workspaces.get_mut(*activated)
     else {
         return;
     };
     debug!("showing virtual workspace {} ({})", strip.id(), *activated);
 
+    if switched && strip.is_empty() {
+        commands.queue(focus_nothing);
+    } else if several
+        && strip.is_empty()
+        && let Some(focused) = focused
+        && (tiled || !env.floats_in_view(focused, workspace_id, child.parent(), &windows))
+        && let Ok(mut entity_commands) = commands.get_entity(focused)
+    {
+        // The user came from another display or Space. macOS takes the keyboard
+        // from that window by itself. A floating window in view can keep it.
+        entity_commands.try_remove::<FocusedMarker>();
+    }
+
     // If no previous strip position exists, then the workspace was not hidden.
-    if let Some(PreviousStripPosition { origin, focus }) = previous_position {
+    if let Some(previous) = previous_position {
         if let Ok(mut entity_commands) = commands.get_entity(*activated) {
             entity_commands.try_remove::<PreviousStripPosition>();
         }
@@ -1416,11 +1467,7 @@ pub(crate) fn show_active_workspace(
         // the first place - a Cmd-Tab straight into one of its windows. The
         // remembered focus is a fallback for a plain workspace switch, so it
         // must not pull focus away from that window.
-        let focused = windows
-            .focused()
-            .map(|(_, entity)| entity)
-            .filter(|entity| strip.contains(*entity));
-        let keeps_focus = focused.is_some();
+        let focused = focused.filter(|entity| strip.contains(*entity));
 
         // Only a focus that arrived with this activation gets the strip moved
         // for it. A window that held focus all along - switching back from an
@@ -1432,60 +1479,59 @@ pub(crate) fn show_active_workspace(
                 .is_ok_and(|marker| marker.is_added())
         });
 
+        // The same goes for a window that got the focus while the strip was
+        // hidden, or that has another place in it now.
+        let exposed = arriving_focus.or_else(|| {
+            let window = focused.or_else(|| desktop_focus.window(strip))?;
+            let place = windows.layout_position(window)?.0.x;
+            (previous.focus != Some((window, place))).then_some(window)
+        });
+
         // The saved origin describes where the strip sat when it was parked,
-        // which says nothing about the window that just took focus: it can
-        // easily land mostly off-screen. Scroll the strip the minimum amount
-        // needed to expose it, the same correction `ensure_visible_in_strip`
-        // makes - it cannot do it here, because it skips a strip on the frame
-        // its `ActiveWorkspaceMarker` is added.
-        let origin = arriving_focus
+        // which says nothing about such a window: it can easily land mostly
+        // off-screen. Scroll the strip the minimum amount needed to expose it,
+        // the same correction `ensure_visible_in_strip` makes - it cannot do it
+        // here, because it skips a strip on the frame its
+        // `ActiveWorkspaceMarker` is added.
+        let origin = exposed
             .and_then(|focus_entity| {
                 let layout = windows.layout_position(focus_entity)?.0;
                 let size = windows.size(focus_entity)?;
                 let (display, dock) = env.displays.get(child.parent()).ok()?;
                 let viewport = display.actual_display_bounds(dock, &env.config);
-                Some(origin_exposing(layout, size, *origin, viewport))
+                Some(origin_exposing(layout, size, previous.origin, viewport))
             })
-            .unwrap_or(*origin);
+            .unwrap_or(previous.origin);
 
-        if env.config.virtual_workspace_animations() {
-            commands.reposition_entity(*activated, origin);
-        } else {
-            position.0 = origin;
-            // The strip's own offset is fixed instantly, but member windows
-            // (a lower stack member especially) can still need a correction
-            // on a following tick that the ordinary offscreen/parking
-            // heuristic in `position_layout_windows` won't recognize as
-            // restore-driven — see `SnapStripMarker`.
-            spawn_snap_strip_guard(*activated, &mut commands);
+        position.0 = origin;
+        // The strip's own offset is fixed instantly, but member windows
+        // (a lower stack member especially) can still need a correction
+        // on a following tick that the ordinary offscreen/parking
+        // heuristic in `position_layout_windows` won't recognize as
+        // restore-driven, see `SnapStripMarker`.
+        spawn_snap_strip_guard(*activated, &mut commands);
+
+        // The layout of a strip that has just been unparked can still settle
+        // over the next frames (widths recomputed, windows the workspace picked
+        // up while it was hidden). Re-check the exposed window then:
+        // `ensure_visible_in_strip` only scrolls if the slot it ends up in
+        // really falls off an edge. That correction fires a tick after this one
+        // (its own `is_added` guard skips the activation tick), so it must
+        // snap: otherwise the strip (and everything in it) visibly slides on
+        // top of the restore this function just did instantly.
+        if let Some(focus_entity) = exposed {
+            commands.ensure_visible_snap(focus_entity, true);
         }
-
-        if keeps_focus {
-            // The layout of a strip that has just been unparked can still
-            // settle over the next frames (widths recomputed, windows the
-            // workspace picked up while it was hidden). Re-check the arriving
-            // window then: `ensure_visible_in_strip` only scrolls if the slot
-            // it ends up in really falls off an edge. That correction fires a
-            // tick after this one (its own `is_added` guard skips the
-            // activation tick), so it must snap rather than animate when
-            // `virtual_workspace_animations` is off — otherwise the strip
-            // (and everything in it) visibly slides on top of the restore
-            // this function just did instantly.
-            if let Some(focus_entity) = arriving_focus {
-                commands
-                    .ensure_visible_snap(focus_entity, !env.config.virtual_workspace_animations());
-            }
+        if focused.is_some() {
             return;
         }
 
         // Focus on the previous window
-        if let Some(focus) = *focus
-            && strip.contains(focus)
-        {
+        if let Some(focus) = desktop_focus.window(strip) {
             spawn_restore_focus_guard(focus, &mut commands);
 
             if from_command {
-                commands.focus_entity_for_command(focus, false);
+                commands.focus_entity_for_command(focus, true);
             } else {
                 commands.focus_entity(focus, false);
             }
@@ -1497,38 +1543,37 @@ pub(crate) fn show_active_workspace(
     }
 }
 
-/// Keeps one strip per native Space. A strip added for a Space that already
-/// has one merges with it, the active or selected strip first, instead of
-/// becoming a hidden row. Fullscreen strips stay on their own.
-fn merge_strips_per_space(mut set: MergeStrips, mut commands: Commands) {
-    let added: HashSet<WorkspaceId> = set
+/// Keeps one strip per desktop. A strip added with the Space and number of
+/// another one merges with it, the active or selected strip first. Fullscreen
+/// strips stay on their own.
+fn merge_strips_of_one_desktop(mut set: MergeStrips, mut commands: Commands) {
+    let added: HashSet<(WorkspaceId, u32)> = set
         .p0()
         .iter()
         .filter(|strip| !strip.is_fullscreen())
-        .map(LayoutStrip::id)
+        .map(|strip| (strip.id(), strip.virtual_index))
         .collect();
     if added.is_empty() {
         return;
     }
 
     let mut strips = set.p1();
-    for workspace_id in added {
+    for desktop in added {
         let mut rows = strips
             .iter_mut()
-            .filter(|(_, strip, _, _, _)| strip.id() == workspace_id && !strip.is_fullscreen())
+            .filter(|(_, strip, _, _, _)| {
+                (strip.id(), strip.virtual_index) == desktop && !strip.is_fullscreen()
+            })
             .collect::<Vec<_>>();
-        rows.sort_by_key(|(entity, strip, _, active, selected)| {
-            (!*active, !*selected, strip.virtual_index, *entity)
-        });
+        rows.sort_by_key(|(entity, _, _, active, selected)| (!*active, !*selected, *entity));
         let Some(((_, kept, kept_position, _, _), others)) = rows.split_first_mut() else {
             continue;
         };
-        if others.is_empty() && kept.virtual_index == 0 {
+        if others.is_empty() {
             continue;
         }
-        kept.virtual_index = 0;
         for (entity, strip, _, _, _) in others {
-            warn!("Merging a second strip of workspace {workspace_id} into its first");
+            warn!("Merging a second strip of desktop {desktop:?} into its first");
             kept.append_strip(strip);
             if let Ok(mut entity_commands) = commands.get_entity(*entity) {
                 entity_commands.try_despawn();
@@ -1538,76 +1583,6 @@ fn merge_strips_per_space(mut set: MergeStrips, mut commands: Commands) {
         // that the merge leaves the same, so lay the whole strip out again.
         if let Some(position) = kept_position {
             position.set_changed();
-        }
-    }
-}
-
-/// Removes a workspace as its last window leaves it, while another is shown:
-/// otherwise it lingers, empty, until the active workspace next changes, and
-/// next/previous step into it. Only one that has had windows goes: one made
-/// empty (`default_workspaces`, a restore's place, a switch to a new number)
-/// is somewhere to go, and stays until it's left, as `reap_empty_virtual_workspaces`
-/// has it. Neither the first, nor one a display shows.
-fn reap_emptied_virtual_workspaces(
-    changed_strips: ChangedStrips,
-    all_strips: Query<Entity, With<LayoutStrip>>,
-    mut lengths: Local<EntityHashMap<usize>>,
-    mut commands: Commands,
-) {
-    lengths.retain(|&entity, _| all_strips.contains(entity));
-    for (entity, strip, active, selected) in &changed_strips {
-        let len = strip.len();
-        let had = lengths.get(&entity).copied().unwrap_or(0);
-        if had > 0
-            && len == 0
-            && !active
-            && !selected
-            && strip.virtual_index > 0
-            && let Ok(mut entity_commands) = commands.get_entity(entity)
-        {
-            debug!(
-                "reaping virtual workspace {} of space {}, emptied",
-                strip.virtual_index,
-                strip.id()
-            );
-            lengths.remove(&entity);
-            entity_commands.try_despawn();
-            continue;
-        }
-        lengths.insert(entity, len);
-    }
-}
-
-fn reap_empty_virtual_workspaces(
-    changed: Single<Entity, Added<ActiveWorkspaceMarker>>,
-    strips: Populated<(Entity, &LayoutStrip)>,
-    mut commands: Commands,
-) {
-    let changed_entity = *changed;
-    let Some(workspace_id) = strips.get(changed_entity).ok().map(|(_, strip)| strip.id()) else {
-        return;
-    };
-    debug!("cleaning up virtual workspaces on space {workspace_id}");
-    let mut rows = strips
-        .iter()
-        .filter(|(_, strip)| strip.id() == workspace_id)
-        .collect::<Vec<_>>();
-    rows.sort_by_key(|(_, strip)| strip.virtual_index);
-
-    if rows.is_empty() {
-        return;
-    }
-
-    // Do not reap the strip that just became active. Switching/creating onto an
-    // empty virtual workspace is intentional (e.g. South auto-create); only
-    // empty rows left behind should be removed.
-    for (entity, strip) in rows {
-        if entity != changed_entity
-            && strip.virtual_index > 0
-            && strip.is_empty()
-            && let Ok(mut entity_commands) = commands.get_entity(entity)
-        {
-            entity_commands.try_despawn();
         }
     }
 }

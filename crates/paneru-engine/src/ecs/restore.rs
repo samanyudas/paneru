@@ -22,6 +22,7 @@ use crate::ecs::state::{
     SavedWorkspace,
 };
 use crate::ecs::tile_overrides::TileOverrides;
+use crate::ecs::workspace::desktops::DesktopFocus;
 use crate::ecs::workspace::{PreviousStripPosition, RestoredActivation};
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, AwaitsTitleMatch, DockPosition, Position,
@@ -896,7 +897,7 @@ fn park_competing_strips(
         {
             let existing_previous = PreviousStripPosition {
                 origin: viewport.min,
-                focus: strip.window_iter().next(),
+                focus: None,
             };
             entity_commands
                 .try_remove::<ActiveWorkspaceMarker>()
@@ -914,7 +915,7 @@ fn restore_view_anchor(
     viewport: IRect,
     env: &RestoreEnv,
     windows: &Windows,
-) -> Option<(Entity, i32)> {
+) -> Option<(Entity, i32, i32)> {
     let view = planned.view?;
     let anchor = *plan.matched.get(&view.window_id)?;
     let sizing = RestoreColumnSizing {
@@ -926,7 +927,7 @@ fn restore_view_anchor(
     let (_, x) = strip
         .column_positions(viewport.width(), &sizing)
         .find(|(column, _)| column.position_of(anchor).is_some())?;
-    Some((anchor, display.bounds().min.x + view.x - x))
+    Some((anchor, x, display.bounds().min.x + view.x - x))
 }
 
 /// Merges late-arriving columns from `incoming` into `existing`, placing each
@@ -1000,7 +1001,7 @@ fn restore_into_activated_workspace(
     } else {
         let previous = PreviousStripPosition {
             origin: viewport.min,
-            focus: strip.window_iter().next(),
+            focus: None,
         };
         let mut spawned = commands.spawn_parked_strip(
             strip,
@@ -1077,7 +1078,7 @@ fn restore_planned_strip(
         .is_some_and(|active| *active == planned.virtual_index);
     let is_global_active = is_active && state.active_workspace_ids.contains(&planned.workspace_id);
     let view = restore_view_anchor(planned, plan, &strip, display, viewport, env, &ctx.windows);
-    let shown = view.map_or(viewport.min, |(_, x)| viewport.min.with_x(x));
+    let shown = view.map_or(viewport.min, |(.., x)| viewport.min.with_x(x));
     let origin = if is_active {
         park_competing_strips(
             planned.workspace_id,
@@ -1093,10 +1094,9 @@ fn restore_planned_strip(
     };
     let previous = PreviousStripPosition {
         origin: shown,
-        focus: view
-            .map(|(anchor, _)| anchor)
-            .or_else(|| strip.window_iter().next()),
+        focus: view.map(|(anchor, x, _)| (anchor, x)),
     };
+    let desktop_focus = view.map(|(anchor, ..)| DesktopFocus::on(anchor));
     let focused = ctx
         .windows
         .focused()
@@ -1120,7 +1120,7 @@ fn restore_planned_strip(
         let mut spawned = ctx
             .commands
             .spawn_parked_strip(strip, origin, display_entity);
-        spawned.insert(previous);
+        spawned.insert((previous, desktop_focus.unwrap_or_default()));
     }
     true
 }

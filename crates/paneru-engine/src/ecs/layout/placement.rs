@@ -151,6 +151,7 @@ type StripsForWindowPositioning<'w, 's> = Query<
         Option<&'static RepositionMarker>,
         Has<Scrolling>,
         &'static ChildOf,
+        Has<SelectedVirtualMarker>,
     ),
     // A strip swiped under the picture cover keeps its windows where they
     // are until the swipe lands.
@@ -1631,7 +1632,7 @@ pub(super) struct StripWindowContext {
     pub(super) stacked: bool,
     /// See [`crate::ecs::workspace::SnapStripMarker`]: forces this window to
     /// snap directly to its target in `position_layout_windows`, bypassing
-    /// the offscreen/parking magnitude heuristic.
+    /// the offscreen/parking magnitude heuristic. A parked strip always snaps.
     pub(super) snap_settling: bool,
 }
 
@@ -1708,13 +1709,21 @@ fn populate_position_scratch(
 ) {
     scratch.strip_contexts.clear();
     scratch.scrolls.clear();
-    for (strip_entity, layout_strip, Position(strip_position), reposition, swiping, child_of) in
-        workspaces
+    for (
+        strip_entity,
+        layout_strip,
+        Position(strip_position),
+        reposition,
+        swiping,
+        child_of,
+        selected,
+    ) in workspaces
     {
         if layout_strip.is_fullscreen() {
             continue;
         }
-        let snap_settling = snap_guards.iter().any(|guard| guard.strip == strip_entity);
+        let snap_settling =
+            !selected || snap_guards.iter().any(|guard| guard.strip == strip_entity);
         let strip_target = reposition.map_or(*strip_position, |target| target.0);
         let scroll_delta = strip_target.x - strip_position.x;
         for entity in layout_strip.columns().flat_map(Column::window_iter) {
@@ -1765,7 +1774,7 @@ fn held_drag_group(
         .map(|held| {
             workspaces
                 .iter()
-                .find_map(|(_, strip, _, _, _, _)| strip.tab_group(held))
+                .find_map(|(_, strip, ..)| strip.tab_group(held))
                 .unwrap_or_else(|| vec![held])
         })
         .unwrap_or_default()
@@ -1820,7 +1829,8 @@ pub(super) fn position_layout_windows(
             now: frame.min.x - scratch.scrolls.get(&entity).copied().unwrap_or_default(),
         };
         let mut frame = hidden_frame(frame, viewport, margins, &context, &params.config);
-        let park_row = viewport.max.y - PARKED_STRIP_SLIVER;
+        // A parked strip lies lower than the viewport ends when the Dock shows.
+        let park_row = (viewport.max.y - PARKED_STRIP_SLIVER).max(context.strip_position.y);
         if frame.min.y > park_row {
             let height = frame.height();
             frame.min.y = park_row;
@@ -2208,8 +2218,35 @@ pub(super) fn keep_on_own_display(
     }
     match bottom_tuck(frame, own, own_footprint, sliver, margins, &others) {
         Some(tucked) => (tucked, EdgeSlice::new(shown, own, display_entity)),
+        // Only the windows of a hidden desktop lie this low.
+        None if frame.min.y >= own.max.y - PARKED_STRIP_SLIVER => (
+            park_beside(frame, own, own_footprint, margins, &others),
+            None,
+        ),
         None => (frame, None),
     }
+}
+
+/// Where a window of a hidden desktop goes when a display below takes both
+/// bottom corners of `own`: past the first side edge that has no display. With
+/// displays on both sides too, no place is left, and `frame` stays.
+fn park_beside(
+    frame: IRect,
+    own: IRect,
+    own_footprint: DisplayFootprint,
+    margins: Margins,
+    others: &[DisplayFootprint],
+) -> IRect {
+    let size = frame.size();
+    let y = own.min.y - margins.min.y;
+    [
+        own.max.x - PARKED_STRIP_SLIVER - margins.min.x,
+        own.min.x + PARKED_STRIP_SLIVER - size.x + margins.max.x,
+    ]
+    .into_iter()
+    .map(|x| IRect::from_corners(IVec2::new(x, y), IVec2::new(x, y) + size))
+    .find(|beside| !lies_mostly_elsewhere(margins.shown(*beside), own_footprint, others))
+    .unwrap_or(frame)
 }
 
 /// Points of a window that macOS keeps above the bottom edge of its display.

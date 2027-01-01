@@ -10,6 +10,7 @@ use tracing::{Level, instrument};
 
 use crate::config::{Config, StackLayout, StackLimit};
 use crate::ecs::params::Windows;
+use crate::ecs::workspace::desktops::DesktopFocus;
 use crate::ecs::{OversizedWidth, WidthLimits};
 use crate::errors::{Error, Result};
 use crate::manager::Size;
@@ -224,6 +225,7 @@ pub fn effective_stack_limit(config: &Config, column_height: i32) -> usize {
 /// `LayoutStrip` manages a horizontal strip of `Panel`s, where each panel can contain a single window or a stack of windows.
 /// It provides methods for manipulating the arrangement and access to windows within the pane.
 #[derive(Clone, Component, Debug, Default)]
+#[require(DesktopFocus)]
 pub struct LayoutStrip {
     id: WorkspaceId,
     pub virtual_index: u32,

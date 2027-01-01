@@ -12,11 +12,14 @@ pub(crate) use paneru_engine::{
 mod tests {
     pub(crate) use paneru_engine::test_support::*;
 
+    mod desktop_focus;
     mod display;
     mod mission_control;
     mod next_display;
+    mod parking;
     mod reconnect;
     mod state;
     mod tabbed_display;
     mod virtual_workspaces;
+    mod ways_out;
 }

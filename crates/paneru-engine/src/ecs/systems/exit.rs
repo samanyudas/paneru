@@ -14,7 +14,9 @@ use tracing::{info, warn};
 use crate::ecs::drag::DragOverlayHandle;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::overview::{Motion, Overview, OverviewScreenHandle};
-use crate::ecs::{OpenedHidden, PreLaunchFrame, Unmanaged};
+use crate::ecs::workspace::PreviousStripPosition;
+use crate::ecs::workspace::parking::Parked;
+use crate::ecs::{LayoutPosition, OpenedHidden, PreLaunchFrame, PreviousManagedStrip, Unmanaged};
 use crate::manager::{Display, WINDOW_CONFLICT_EXIT_CODE, Window, WindowManager};
 use crate::overlay::OverlayManager;
 use crate::platform::{Pid, PlatformCallbacks, WinID};
@@ -25,7 +27,20 @@ type ExitWindow = (
     Option<&'static Unmanaged>,
     Option<&'static PreLaunchFrame>,
     Has<OpenedHidden>,
+    Option<&'static LayoutPosition>,
+    Option<&'static PreviousManagedStrip>,
+    Has<Parked>,
 );
+
+type ExitStrips<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static LayoutStrip,
+        &'static ChildOf,
+        Option<&'static PreviousStripPosition>,
+    ),
+>;
 
 #[derive(SystemParam)]
 pub struct ExitOverlays<'w> {
@@ -60,11 +75,13 @@ const CONFLICT_FINISH_GRACE: Duration =
 /// and puts every tiled window where [`exit_frame`] says, so none is left
 /// parked off-screen. A window in a strip stays on that strip's display.
 /// Hidden apps' windows still hold tiled frames, so they are restored too;
-/// floating and minimized windows stay where they are.
+/// floating windows stay where they are, and so do minimized ones that were not
+/// parked. After a clash with another window manager, only the windows of
+/// hidden desktops move.
 pub fn cleanup_on_exit(
     mut exit_events: MessageReader<AppExit>,
     mut all_windows: Query<ExitWindow>,
-    strips: Query<(&LayoutStrip, &ChildOf)>,
+    strips: ExitStrips,
     displays: Query<&Display>,
     window_manager: Res<WindowManager>,
     mut overlays: ExitOverlays,
@@ -108,7 +125,7 @@ pub fn cleanup_on_exit(
     }
     let mut ids = all_windows
         .iter()
-        .map(|(_, w, _, _, _)| w.id())
+        .map(|(_, w, ..)| w.id())
         .collect::<Vec<_>>();
     if let Some(ref mut dim_state) = dim_state {
         for id in dim_state.extra_dimmed_ids() {
@@ -126,38 +143,66 @@ pub fn cleanup_on_exit(
         overlay_mgr.remove_all();
     }
 
-    if is_conflict {
-        info!("exit cleanup: external window conflict; skipping window placement");
+    let trusted = window_manager.accessibility_trusted();
+    let targets = if trusted {
+        place_exit_windows(&mut all_windows, &strips, &displays, is_conflict)
+    } else {
+        info!("exit cleanup: Accessibility permission revoked; skipping window placement");
+        Vec::new()
+    };
+    if is_conflict && targets.is_empty() {
+        info!("exit cleanup: external window conflict; no hidden window to bring back");
         if !window_manager.abort_window_writes(CONFLICT_FINISH_GRACE) {
             warn!("exit cleanup: window writer cleanup timed out after conflict");
         }
-        return;
+    } else if trusted {
+        settle_exit_frames(&mut all_windows, &window_manager, targets);
     }
+}
 
-    if !window_manager.accessibility_trusted() {
-        info!("exit cleanup: Accessibility permission revoked; skipping window placement");
-        return;
-    }
-
+/// Asks each window to go where [`exit_frame`] says, and returns what was asked.
+/// A window of a hidden desktop goes where it would be if that desktop showed.
+/// With `only_hidden`, only the windows in the corner move.
+fn place_exit_windows(
+    all_windows: &mut Query<ExitWindow>,
+    strips: &ExitStrips,
+    displays: &Query<&Display>,
+    only_hidden: bool,
+) -> Vec<(WinID, Option<Pid>, IRect)> {
     let display_bounds = displays.iter().map(Display::bounds).collect::<Vec<_>>();
-    let strip_display = |entity: Entity| {
-        strips
-            .iter()
-            .find(|(strip, _)| strip.contains(entity))
-            .and_then(|(_, child)| displays.get(child.parent()).ok())
-            .map(Display::bounds)
-    };
     let mut targets = Vec::new();
-    for (entity, mut window, unmanaged, pre_launch, opened_hidden) in &mut all_windows {
-        if opened_hidden || matches!(unmanaged, Some(Unmanaged::Floating | Unmanaged::Minimized)) {
+    for (entity, mut window, unmanaged, pre_launch, opened_hidden, slot, left, parked) in
+        all_windows
+    {
+        let own = strips.iter().find(|(strip, ..)| strip.contains(entity));
+        // A minimized window comes back to the desktop that it left.
+        let home = own.or_else(|| {
+            strips
+                .iter()
+                .find(|(strip, ..)| left.is_some_and(|left| left.left(strip)))
+        });
+        let stays = matches!(unmanaged, Some(Unmanaged::Floating | Unmanaged::Minimized));
+        if opened_hidden || (!parked && (only_hidden || stays)) {
             continue;
         }
-        let home = strip_display(entity);
-        let candidates = home
+        let current = own
+            .and_then(|(.., previous)| previous)
+            .zip(slot)
+            .map_or_else(
+                || window.shown_frame(),
+                |(previous, slot)| {
+                    let origin = previous.origin + slot.0;
+                    let frame = IRect::from_corners(origin, origin + window.frame().size());
+                    window.margins().shown(frame)
+                },
+            );
+        let bounds = home
+            .and_then(|(_, child, ..)| displays.get(child.parent()).ok())
+            .map(Display::bounds);
+        let candidates = bounds
             .as_ref()
             .map_or(display_bounds.as_slice(), std::slice::from_ref);
-        let Some(target) = exit_frame(window.shown_frame(), pre_launch.map(|f| f.0), candidates)
-        else {
+        let Some(target) = exit_frame(current, pre_launch.map(|f| f.0), candidates) else {
             break;
         };
         info!(
@@ -170,7 +215,7 @@ pub fn cleanup_on_exit(
         window.place(target);
         targets.push((window.id(), window.pid().ok(), target));
     }
-    settle_exit_frames(&mut all_windows, &window_manager, targets);
+    targets
 }
 
 /// Some apps, Chromium browsers among them, apply a frame only after the
@@ -249,8 +294,7 @@ fn settle_exit_frames(
             if Instant::now() > retry_deadline {
                 return true;
             }
-            let Some((_, mut window, _, _, _)) =
-                all_windows.iter_mut().find(|(_, w, _, _, _)| w.id() == *id)
+            let Some((_, mut window, ..)) = all_windows.iter_mut().find(|(_, w, ..)| w.id() == *id)
             else {
                 return drop_target(*pid);
             };

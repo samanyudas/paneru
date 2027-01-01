@@ -49,15 +49,17 @@ use crate::ecs::layout::{DisplayViewports, LayoutStrip};
 use crate::ecs::maximize::FloatingMaximized;
 use crate::ecs::params::{FrameActivity, WindowCtx, Windows};
 use crate::ecs::state::{PaneruState, StateFile};
+use crate::ecs::workspace::desktops::is_desktop_operation;
+use crate::ecs::workspace::parking::is_near;
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, BruteforceWindows, FlashMessage, FocusedMarker, Initializing,
     LowPowerMode, MissionControlActive, Position, ReadDisplayProperties, RepositionMarker,
-    RestoreWindowState, Scrolling, SpawnCommandsExt, SystemTheme, Unmanaged, ViewportMoved,
-    WindowProperties,
+    RestoreWindowState, Scrolling, SelectedVirtualMarker, SpawnCommandsExt, SystemTheme, Unmanaged,
+    ViewportMoved, WindowProperties,
 };
 use crate::events::{Event, InputEvent};
 use crate::manager::{
-    Application, Display, Process, Window, WindowManager, WindowOS, bruteforce_windows,
+    Application, Display, Origin, Process, Window, WindowManager, WindowOS, bruteforce_windows,
 };
 use crate::overlay::{FlashMessageManager, OverlayManager};
 use crate::platform::input::TapHealth;
@@ -1007,6 +1009,26 @@ pub fn push_pumped_event(
     }
 }
 
+/// A command that changes the desktop in view gets a frame of its own. Then what
+/// macOS reported before it still counts for the desktop that the user leaves,
+/// and what comes after it finds the new one. Returns the event to take now, and
+/// whether the batch ends. A command that has to wait goes to `held`.
+fn split_batch(
+    event: Event,
+    batch_is_empty: bool,
+    held: &mut Option<Event>,
+) -> (Option<Event>, bool) {
+    let alone = matches!(
+        &event,
+        Event::Command { command: Command::Window(operation) } if is_desktop_operation(operation)
+    );
+    if alone && !batch_is_empty {
+        *held = Some(event);
+        return (None, true);
+    }
+    (Some(event), alone)
+}
+
 /// Records when the active work of the current frame began (immediately after
 /// `pump_cocoa_event_loop` returns), so [`report_slow_frame`] excludes idle OS sleep.
 #[derive(Resource, Default)]
@@ -1049,6 +1071,14 @@ pub struct PumpOutputs<'w> {
 }
 
 impl PumpOutputs<'_> {
+    fn write_exit(&mut self, permission_revoked: bool) {
+        self.exit.write(if permission_revoked {
+            AppExit::from_code(crate::manager::PERMISSION_REVOKED_EXIT_CODE)
+        } else {
+            AppExit::Success
+        });
+    }
+
     /// Hands the engine a batch of events, with window commands going to the
     /// overview while it is open.
     fn write_events(&mut self, events: Vec<Event>) {
@@ -1065,8 +1095,17 @@ impl PumpOutputs<'_> {
 pub struct PumpTimers<'s> {
     timeout: Local<'s, u32>,
     backlog: Local<'s, bool>,
+    /// A command that waits for the next frame. See [`split_batch`].
+    held: Local<'s, Option<Event>>,
     last_trust_check: Local<'s, Option<Instant>>,
     last_tap_check: Local<'s, Option<Instant>>,
+}
+
+impl PumpTimers<'_> {
+    /// The command that waited for this frame, or else the next event.
+    fn next_event(&mut self, events: &Receiver<Event>) -> Result<Event, TryRecvError> {
+        self.held.take().map_or_else(|| events.try_recv(), Ok)
+    }
 }
 
 fn active_wait_timeout_ms(
@@ -1121,9 +1160,7 @@ pub fn pump_events(
     if platform.accessibility_api_disabled() {
         warn!("Accessibility API disabled; releasing input taps and exiting");
         platform.disable_input_tap();
-        out.exit.write(AppExit::from_code(
-            crate::manager::PERMISSION_REVOKED_EXIT_CODE,
-        ));
+        out.write_exit(true);
         return;
     }
 
@@ -1166,26 +1203,28 @@ pub fn pump_events(
         // Non-blocking drain: the Cocoa pump above already did this frame's
         // sleeping, so an empty channel means we can proceed immediately
         // without paying an extra millisecond of wait latency.
-        match incoming_events.try_recv() {
+        match timers.next_event(&incoming_events) {
             Ok(Event::Exit) | Err(TryRecvError::Disconnected) => {
                 platform.disable_input_tap();
-                let code = if platform.accessibility_revoked() {
-                    AppExit::from_code(crate::manager::PERMISSION_REVOKED_EXIT_CODE)
-                } else {
-                    AppExit::Success
-                };
-                out.exit.write(code);
+                out.write_exit(platform.accessibility_revoked());
                 return;
             }
             Ok(event) => {
                 woke |= matches!(event, Event::SystemWoke { .. } | Event::ScreenUnlocked);
-                push_pumped_event(
-                    event,
-                    &mut pending_mouse,
-                    &mut received_events,
-                    &mut motion_samples,
-                );
                 *timers.timeout = LOOP_TIMEOUT_STEP;
+                let empty = received_events.is_empty() && pending_mouse.is_none();
+                let (event, ends) = split_batch(event, empty, &mut timers.held);
+                if let Some(event) = event {
+                    push_pumped_event(
+                        event,
+                        &mut pending_mouse,
+                        &mut received_events,
+                        &mut motion_samples,
+                    );
+                }
+                if ends {
+                    break false;
+                }
             }
             Err(TryRecvError::Empty) => break true,
         }
@@ -1214,9 +1253,7 @@ pub fn pump_events(
         if platform.accessibility_revoked() {
             warn!("Accessibility permission revoked; releasing input taps and exiting");
             platform.disable_input_tap();
-            out.exit.write(AppExit::from_code(
-                crate::manager::PERMISSION_REVOKED_EXIT_CODE,
-            ));
+            out.write_exit(true);
             return;
         }
     }
@@ -1604,6 +1641,7 @@ pub(super) fn verify_window_position(
     mut windows: VerifiableWindows,
     drag: Option<Res<DragState>>,
     scrolling_strips: Query<&LayoutStrip, With<Scrolling>>,
+    hidden_strips: Query<&LayoutStrip, Without<SelectedVirtualMarker>>,
     window_manager: Res<WindowManager>,
     mut conflict: Option<ResMut<crate::ecs::conflict::WindowConflictGuard>>,
     mut commands: Commands,
@@ -1616,6 +1654,13 @@ pub(super) fn verify_window_position(
         .iter()
         .flat_map(LayoutStrip::all_windows)
         .collect();
+    let parked_windows: EntityHashSet = hidden_strips
+        .iter()
+        .flat_map(LayoutStrip::all_windows)
+        .collect();
+    let in_place = |entity: Entity, origin: Origin, place: Origin| {
+        origin == place || (parked_windows.contains(&entity) && is_near(origin, place))
+    };
     let done = std::sync::Mutex::new(Vec::new());
     let written = std::sync::Mutex::new(Vec::new());
     let mark_done = |entity: Entity| {
@@ -1640,7 +1685,7 @@ pub(super) fn verify_window_position(
                 return;
             }
             crate::platform::with_autoreleasepool(|| match window.update_frame() {
-                Ok(frame) if frame.min == position.0 => {
+                Ok(frame) if in_place(entity, frame.min, position.0) => {
                     mark_done(entity);
                 }
                 // An app that cannot answer (frozen, or the window is gone)

@@ -25,10 +25,11 @@ use crate::ecs::native_membership::{NativeMembership, NativeScope, stranded};
 use crate::ecs::refusal::{MemberSizing, RefusalAccess, RefusalBatch, RefusalContext};
 use crate::ecs::shared_edge::Slide;
 use crate::ecs::state::SaveSession;
+use crate::ecs::workspace::parking::{Parked, is_near};
 use crate::ecs::{
     Bounds, DockPosition, MaximumHeight, MinimumHeight, Position, PresentedOrigin,
-    RepositionMarker, ResizeMarker, Scrolling, SpawnCommandsExt, Unmanaged, VerifyWindowPosition,
-    VerifyWindowSize, WidthLimits,
+    RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt, Unmanaged,
+    VerifyWindowPosition, VerifyWindowSize, WidthLimits,
 };
 use crate::events::Event;
 use crate::manager::{Display, Origin, Window, WindowManager};
@@ -149,7 +150,7 @@ type NativeWorkspaces<'w, 's> = Query<
         Entity,
         &'static mut LayoutStrip,
         &'static mut Position,
-        Option<&'static ChildOf>,
+        (Option<&'static ChildOf>, Has<SelectedVirtualMarker>),
     ),
 >;
 
@@ -166,6 +167,7 @@ pub struct FrameUpdateEnv<'w, 's> {
     presented: Query<'w, 's, (&'static PresentedOrigin, Has<Slide>)>,
     conflict: Option<ResMut<'w, WindowConflictGuard>>,
     exit: MessageWriter<'w, AppExit>,
+    parked: Query<'w, 's, (), With<Parked>>,
     time: Res<'w, Time>,
 }
 
@@ -191,6 +193,8 @@ struct FrameObservation {
     engine: bool,
     repositioning: bool,
     strip_space: Option<WorkspaceId>,
+    /// The window is on a desktop that is hidden.
+    parked: bool,
 }
 
 #[instrument(level = Level::TRACE, skip_all)]
@@ -292,7 +296,8 @@ fn recheck_state(
                 )
             });
     // A tiled window whose Space just went away is in no strip until macOS
-    // says where it is now. It keeps its resize.
+    // says where it is now. It keeps its resize. A window of a hidden desktop
+    // does not: it left the slot that the resize would put it back in.
     if !tiled
         && (in_strip || unmanaged.is_some())
         && native_resize
@@ -353,13 +358,14 @@ fn process_notified_window(
         .iter()
         .find(|(_, strip, _, _)| strip.contains(entity));
     let strip_space = strip.map(|(_, strip, _, _)| strip.id());
+    let parked = strip.is_some_and(|(.., (_, shown))| !shown);
     let tiled =
         unmanaged.is_none() && strip.is_some_and(|(_, strip, _, _)| tiled_in(strip, entity));
     let hidden = matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden));
     let placement = placement_of(tiled, unmanaged);
     let (change, deferred, asked) = recheck_state(
         entity,
-        (tiled, strip.is_some()),
+        (tiled && !parked, strip.is_some()),
         unmanaged,
         change,
         rechecks,
@@ -408,14 +414,14 @@ fn process_notified_window(
         window.id(),
         new_frame,
         window.margins(),
-        tiled && !swiping && !repositioning && resize.is_none(),
+        tiled && !parked && !swiping && !repositioning && resize.is_none(),
         env,
     ) {
         return;
     }
     let engine = resize.is_some() || verifying || queued_resize.is_some();
     let managed = IRect::from_corners(position.0, position.0 + bounds.0);
-    let outcome = if !tiled {
+    let outcome = if !tiled || parked {
         NativeFrame::Ordinary
     } else if queued_resize.is_some() {
         env.tiling.observe_superseded_refusal(
@@ -444,6 +450,7 @@ fn process_notified_window(
         engine,
         repositioning,
         strip_space,
+        parked,
     };
     apply_frame_outcome(outcome, obs, (windows, workspaces, refusals), env, commands);
 }
@@ -506,7 +513,11 @@ fn check_window_conflict(
             macos_tile_hold,
         )
     {
-        env.window_manager.abort_window_writes(Duration::ZERO);
+        // The exit still has to bring the parked windows back, and an abort is
+        // final.
+        if env.parked.is_empty() {
+            env.window_manager.abort_window_writes(Duration::ZERO);
+        }
         write_conflict_exit(&mut env.exit);
         return true;
     }
@@ -642,7 +653,9 @@ fn apply_frame_outcome(
         NativeFrame::Moved => obs.change.moved && !obs.repositioning,
     };
 
-    if adopts_move {
+    if adopts_move && obs.parked {
+        park_again(obs, windows, env, commands);
+    } else if adopts_move {
         adopt_window_move(obs, only_moved, windows, env, commands);
     }
 }
@@ -659,6 +672,32 @@ fn showing_most_of(
         .filter(|(_, area)| *area > 0)
         .max_by_key(|(_, area)| *area)
         .map(|(id, _)| id)
+}
+
+/// Puts the window of a hidden desktop back in the corner when its app showed
+/// it. macOS can hold it a little higher there, which is no reason to write.
+fn park_again(
+    obs: FrameObservation,
+    windows: &mut NativeFrameWindows,
+    env: &mut FrameUpdateEnv,
+    commands: &mut Commands,
+) {
+    let Ok((_, mut window, position, ..)) = windows.get_mut(obs.entity) else {
+        return;
+    };
+    if !is_near(obs.new_frame.min, position.0)
+        && *env.drag == DragState::Idle
+        && !env.window_manager.left_button_down()
+        && answer_foreign_move(
+            &mut env.answers,
+            commands,
+            obs.entity,
+            position.0,
+            env.time.elapsed(),
+        )
+    {
+        window.reposition(position.0);
+    }
 }
 
 fn adopt_window_move(
@@ -931,7 +970,7 @@ fn adopt_native_size(
     };
 
     // If the window was resized, shift LayoutStrip slightly to avoid moving right corner.
-    let Some((_, strip, mut strip_position, strip_child)) = workspaces
+    let Some((_, strip, mut strip_position, (strip_child, shown))) = workspaces
         .iter_mut()
         .find(|(_, strip, _, _)| strip.contains(entity))
     else {
@@ -957,7 +996,7 @@ fn adopt_native_size(
         return;
     }
 
-    if old_frame.min.x != new_frame.min.x && width_changed {
+    if shown && old_frame.min.x != new_frame.min.x && width_changed {
         let viewport_width = strip_child
             .and_then(|child| displays.get(child.parent()).ok())
             .map_or(0, |(d, dock)| d.actual_display_bounds(dock, config).width());

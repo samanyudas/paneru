@@ -845,6 +845,12 @@ pub enum Unmanaged {
 #[derive(Component, Debug)]
 pub struct FloatsWhenRestored;
 
+/// Marks a floating window that was not on screen when it opened. macOS opens
+/// one that never is, to show the input language, each time the keyboard goes
+/// to Finder.
+#[derive(Component, Debug)]
+pub struct OpenedOffScreen;
+
 /// Attached to a window whose `Event::WindowDestroyed` was deferred while the
 /// screen was locked or displays were unsettled. Once unlocked and settled,
 /// `verify_pending_destroys` checks liveness with a bounded attempt budget so
@@ -994,12 +1000,14 @@ pub struct StrayFocusEvent(pub WinID);
 /// front, and waits for its answer. The answer focuses that window. A failed
 /// answer (e.g. transient `kAXErrorCannotComplete` while the app switches)
 /// is asked again until the entity's [`Timeout`] ends, if `retry`, and
-/// otherwise starts such a retry.
+/// otherwise starts such a retry. `no_window` tells that the app did answer, and
+/// that it has no focused window, as Finder on an empty desktop.
 #[derive(Component)]
 pub struct FrontSwitchQuestion {
     pub app: Entity,
     pub answer: Option<Answer<Result<WinID>>>,
     pub retry: bool,
+    pub no_window: bool,
 }
 
 /// Asks `app` which window it currently considers focused, after a

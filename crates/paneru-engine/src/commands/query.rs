@@ -145,7 +145,10 @@ impl StateBroadcastIntent {
                             | Operation::VirtualAdd,
                         ),
                 } => intent.signals.virtual_workspace_changed = true,
-                Event::SpaceDestroyed { .. } => {
+                Event::SpaceDestroyed { .. }
+                | Event::Command {
+                    command: Command::Window(Operation::VirtualClose),
+                } => {
                     intent.signals.virtual_workspace_changed = true;
                     intent.signals.windows_changed = true;
                 }
@@ -882,6 +885,17 @@ mod tests {
         assert!(destroyed.signals.virtual_workspace_changed);
         assert!(destroyed.signals.windows_changed);
         assert!(destroyed.on_screen_changed);
+
+        // Closing a desktop renumbers those after it and moves its windows.
+        let closed = StateBroadcastIntent::from_events(
+            [PaneruEvent::Command {
+                command: Command::Window(Operation::VirtualClose),
+            }]
+            .iter(),
+            StateBroadcastSignals::default(),
+        );
+        assert!(closed.signals.virtual_workspace_changed);
+        assert!(closed.signals.windows_changed);
 
         for op in [
             Operation::Stack(crate::commands::Side::West),

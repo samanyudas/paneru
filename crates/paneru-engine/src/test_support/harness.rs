@@ -198,6 +198,23 @@ impl TestHarness {
         self
     }
 
+    /// Runs Finder, and the process of macOS that shows the input language. See
+    /// [`MockState::set_finder`].
+    pub fn with_finder(self) -> Self {
+        let harness = self
+            .with_app(FINDER, "com.apple.finder", "Finder", |app| {
+                app.is_frontmost = false;
+            })
+            .with_app(
+                INPUT_HELPER,
+                "com.apple.TextInputUI.xpc.CursorUIViewService",
+                "CursorUIViewService",
+                |app| app.is_frontmost = false,
+            );
+        harness.mock_state.set_finder(FINDER, INPUT_HELPER);
+        harness
+    }
+
     pub fn with_config(mut self, config: Config) -> Self {
         self.app.world_mut().insert_resource(config);
         self
@@ -220,6 +237,22 @@ impl TestHarness {
             .get(self.app.world())
             .expect("frame activity")
             .mid_frame()
+    }
+
+    /// Tells the engine what the mock platform did. Returns whether it did
+    /// anything.
+    fn deliver_events(&mut self) -> bool {
+        let opened = self.mock_state.open_input_helper();
+        let events = self.mock_state.drain_events();
+        let any = opened.is_some() || !events.is_empty();
+        let world = self.app.world_mut();
+        for event in events {
+            world.write_message::<Event>(event);
+        }
+        if let Some(window) = opened {
+            world.trigger(SpawnWindowTrigger(vec![window]));
+        }
+        any
     }
 
     /// Runs the app for `duration` of simulated time, draining the mock
@@ -248,9 +281,7 @@ impl TestHarness {
         if base_step != Some(FRAME) {
             for _ in 0..frames {
                 self.app.update();
-                for event in self.mock_state.drain_events() {
-                    self.app.world_mut().write_message::<Event>(event);
-                }
+                self.deliver_events();
             }
             return;
         }
@@ -278,11 +309,7 @@ impl TestHarness {
 
             self.app.update();
 
-            let events = self.mock_state.drain_events();
-            let had_events = !events.is_empty();
-            for event in events {
-                self.app.world_mut().write_message::<Event>(event);
-            }
+            let had_events = self.deliver_events();
 
             remaining = remaining.saturating_sub(step);
             if had_events || self.is_mid_frame() {

@@ -26,6 +26,7 @@ use tracing::{error, info, warn};
 use crate::commands::{Command, Direction, Operation};
 use crate::config::Config;
 use crate::config::swipe::focus_direction;
+use crate::ecs::workspace::desktops::is_desktop_operation;
 use crate::errors::{Error, Result};
 use crate::events::{Event, EventSender, MouseButton};
 use crate::platform::slice_tap::{self, Mouse, Pointer, SliceTap, Verdict};
@@ -1027,6 +1028,14 @@ impl InputHandler {
                             )
                     )
                 {
+                    return Some(());
+                }
+                // Miri has no shortcuts for desktops yet, so a binding from an
+                // older configuration must not begin to work (miri#852).
+                if let Command::Window(operation) = &command
+                    && is_desktop_operation(operation)
+                {
+                    warn!("{operation:?} has no shortcut yet, so its binding does nothing");
                     return Some(());
                 }
                 events

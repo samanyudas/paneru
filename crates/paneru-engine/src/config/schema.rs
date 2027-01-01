@@ -370,8 +370,9 @@ pub struct MainOptions {
     /// at the end of a strip. Default: left.
     pub focus_on_close: Option<FocusOnClose>,
 
-    /// If enabled, an empty virtual workspace will be removed.
-    /// Default: true.
+    /// If enabled, an empty virtual workspace is removed once it is out of
+    /// view. The last one stays.
+    /// Default: false.
     pub reap_empty_workspaces: Option<bool>,
 
     /// Disable detection of native macOS tabs. When set, newly-spawned windows are

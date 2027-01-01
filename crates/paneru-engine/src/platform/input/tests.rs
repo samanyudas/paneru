@@ -850,6 +850,33 @@ fn horizontal_key(verb: &str, side: crate::commands::Side, repeat: bool) -> Even
     receiver.try_recv().expect("keyboard command")
 }
 
+/// A configuration that binds desktop commands keeps those keys, and they do
+/// nothing (miri#852).
+#[test]
+fn keys_bound_to_desktop_commands_do_nothing() {
+    for verb in [
+        "virtual_south",
+        "virtualnum_2",
+        "virtualadd",
+        "virtualclose",
+        "virtualmove_2",
+        "virtualsend_south",
+    ] {
+        let config = Config::try_from(
+            format!("[options]\n[bindings]\nwindow_{verb} = 'ctrl+alt-rightarrow'\n").as_str(),
+        )
+        .expect("valid keyboard config");
+        let (sender, receiver) = EventSender::new();
+        let trust = crate::manager::AccessibilityTrust::for_test(
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            || true,
+        );
+        let handler = InputHandler::new(sender, config, trust);
+        assert!(handler.handle_keypress(124, CGEventFlags(0x00ac_0021), false));
+        assert!(receiver.try_recv().is_err(), "`{verb}` sends no command");
+    }
+}
+
 #[test]
 fn plain_focus_key_crosses_a_touching_display_at_the_strip_end() {
     use crate::commands::Side;
