@@ -36,7 +36,8 @@ pub(crate) struct ShownSpaceCheck {
 }
 
 struct Check {
-    /// Displays that showed windows when the burst began.
+    /// Displays whose Spaces macOS moved, or that took one from a display that
+    /// went away.
     displays: Vec<CGDirectDisplayID>,
     /// The window focused when the burst ended. It gets focus back.
     focused: Option<Entity>,
@@ -94,13 +95,16 @@ impl Desktops<'_, '_> {
 
     /// When `display_id` shows a Space without windows while every strip of
     /// it that holds windows is in one other Space, that Space and a window
-    /// in it.
+    /// in it. A Space in full screen is never without its window.
     fn stranded(&self, display_id: CGDirectDisplayID) -> Option<(WorkspaceId, Entity)> {
         let (entity, _) = self
             .displays
             .iter()
             .find(|(_, display)| display.id() == display_id)?;
         let shown = self.shown(display_id)?;
+        if self.window_manager.space_is_fullscreen(shown) {
+            return None;
+        }
         let with_windows = self
             .strips
             .iter()

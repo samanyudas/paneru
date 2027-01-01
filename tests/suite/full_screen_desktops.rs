@@ -605,6 +605,36 @@ fn a_window_that_closes_in_full_screen_gives_its_focus_to_its_neighbour() {
     }
 }
 
+/// The user was on the desktop after the window went to full screen, and used
+/// another one than its neighbour. That one has the keyboard when the full-screen
+/// window closes, also if the engine hears only later that it closed. Mutant
+/// `a_closed_video_gives_its_focus_to_its_neighbour`.
+#[test]
+fn a_window_that_closes_in_full_screen_leaves_the_keyboard_where_it_was() {
+    for space_gone_after in [0, 10, 20, 300] {
+        println!("the full-screen Space is gone after {space_gone_after} ms");
+        let mut harness = three_desktops();
+        enter(&mut harness, 1);
+        run(&mut harness, "virtualnum 1");
+        focus_window(&mut harness, 2);
+        run(&mut harness, "virtualnum 2");
+        run(&mut harness, "virtual west");
+        assert_view(&mut harness, Video(1));
+        harness.mock_state.os_close_window(1);
+        harness
+            .mock_state
+            .show_space(TEST_DISPLAY_ID, TEST_WORKSPACE_ID);
+        harness.world().write_message(Event::SpaceChanged);
+        harness.advance(Duration::from_millis(space_gone_after));
+        harness.world().write_message(Event::SpaceDestroyed {
+            space_id: full_screen_space(1),
+        });
+        harness.advance(Duration::from_secs(2));
+        assert_eq!(desktops(&mut harness)[0], (vec![0, 2], true));
+        assert_view(&mut harness, On(1, Some(2)));
+    }
+}
+
 /// A video ends where nobody looks. The user stays, and the window hides with
 /// its desktop. Mutant `background_exit_not_parked`.
 #[test]

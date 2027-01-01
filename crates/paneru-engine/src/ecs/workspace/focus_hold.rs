@@ -51,6 +51,9 @@ pub(crate) struct FocusHold(Option<Held>);
 struct Held {
     /// The window that gets the focus, or `None` on an empty desktop.
     focus: Option<Entity>,
+    /// A window that can turn out to have closed, and the one that has the focus
+    /// then.
+    heir: Option<(Entity, Entity)>,
     /// The windows that were there. A new one takes the focus as ever.
     known: EntityHashSet,
     /// The native Space that was in view.
@@ -77,11 +80,20 @@ impl FocusHold {
         let since = world.resource::<Time>().elapsed();
         world.insert_resource(Self(Some(Held {
             focus,
+            heir: None,
             known,
             space,
             since,
             waits_for_space: false,
         })));
+    }
+
+    /// Gives the focus to `heir` if it turns out during the hold that `window` has
+    /// closed.
+    pub(super) fn falls_to(&mut self, window: Entity, heir: Entity) {
+        if let Some(held) = &mut self.0 {
+            held.heir = Some((window, heir));
+        }
     }
 
     /// Lets no report count until the switch to another Space has ended.
@@ -169,6 +181,17 @@ impl FocusHold {
         else {
             return;
         };
+        let named = world.resource::<Self>().0.as_ref();
+        if let Some((_, heir)) = named
+            .and_then(|held| held.heir)
+            .filter(|(window, _)| departing.contains(window))
+            && !departing.contains(&heir)
+            && world
+                .get::<LayoutStrip>(shown)
+                .is_some_and(|strip| strip.contains(heir))
+        {
+            focus_or_nothing(world, Some(heir));
+        }
         let heir = world
             .query_filtered::<Entity, With<FocusedMarker>>()
             .iter(world)
