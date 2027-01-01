@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use bevy::app::AppExit;
+use bevy::ecs::system::RunSystemOnce as _;
 use bevy::prelude::*;
 
 use crate::config::Config;
@@ -9,7 +11,7 @@ use crate::ecs::NativeFullscreenMarker;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::workspace::row::Row;
 use crate::events::Event;
-use crate::manager::{Display, Window};
+use crate::manager::{Display, WINDOW_CONFLICT_EXIT_CODE, Window};
 use crate::platform::{Pid, WinID, WorkspaceId};
 
 use super::virtual_workspaces::{all_parked, desktops, focus_window, focused, frames, run};
@@ -814,6 +816,79 @@ fn hidden_windows_that_apps_put_back_hide_again_after_a_full_screen_window() {
             harness.advance(Duration::from_millis(100));
             println!("{argv:?}, {phase} ms");
             assert_view(&mut harness, view);
+        }
+    }
+}
+
+/// Each of these windows is inside the display.
+#[track_caller]
+fn assert_all_in_sight(harness: &TestHarness, ids: &[WinID]) {
+    let display = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    for &id in ids {
+        let frame = harness.mock_state.ax_frame(id);
+        assert!(
+            display.contains(frame.min) && display.contains(frame.max),
+            "window {id} is at {frame:?}"
+        );
+    }
+}
+
+/// The user watches a video while the engine stops, quits, or ends a clash. The
+/// windows of the desktops, which macOS does not show then, come back.
+#[test]
+fn every_way_out_during_a_full_screen_window_brings_the_hidden_windows_back() {
+    for code in [
+        AppExit::Success,
+        AppExit::from_code(WINDOW_CONFLICT_EXIT_CODE),
+    ] {
+        for during_a_switch in [false, true] {
+            let mut harness = three_videos();
+            run(&mut harness, "virtual last");
+            run(&mut harness, "virtual west");
+            assert_view(&mut harness, Video(10));
+            assert!(all_parked(&harness, [2, 3]), "test setup");
+            if during_a_switch {
+                harness.mock_state.hold_space_switches(true);
+                start(&mut harness, "virtual first");
+            }
+            let world = harness.world();
+            world.write_message(code.clone());
+            world
+                .run_system_once(crate::ecs::systems::cleanup_on_exit)
+                .expect("running cleanup_on_exit");
+            assert_all_in_sight(&harness, &[2, 3]);
+        }
+    }
+}
+
+/// The engine dies while the user watches a video, and starts again. The
+/// windows come back from the corner, and the video goes on.
+#[test]
+fn a_crash_during_a_full_screen_window_brings_the_hidden_windows_back() {
+    for closes in [false, true] {
+        let mut harness = three_videos();
+        run(&mut harness, "virtual last");
+        run(&mut harness, "virtual west");
+        assert_view(&mut harness, Video(10));
+        assert!(all_parked(&harness, [2, 3]), "test setup");
+        harness.restart_engine(&APPS, Config::default(), None);
+        harness.advance(Duration::from_secs(3));
+        assert_view(&mut harness, Video(10));
+        if closes {
+            leave(&mut harness, 10, true, Steps::Together);
+        } else {
+            run(&mut harness, "virtual first");
+        }
+        assert_eq!(
+            harness.mock_state.shown_space(TEST_DISPLAY_ID),
+            TEST_WORKSPACE_ID
+        );
+        let mut windows = desktops(&mut harness).remove(0).0;
+        windows.sort_unstable();
+        assert_eq!(windows, [2, 3]);
+        for id in [2, 3] {
+            focus_window(&mut harness, id);
+            assert_all_in_sight(&harness, &[id]);
         }
     }
 }
