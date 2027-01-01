@@ -1,5 +1,5 @@
 //! Draws the desktop bar: a small picture of each stop with its name below it,
-//! and the `+`.
+//! an `x` that closes it, and the `+`.
 
 use objc2::rc::Retained;
 use objc2_app_kit::{NSFontWeight, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold};
@@ -52,6 +52,9 @@ impl BarLayers {
         let mut windows = Vec::new();
         for tab in &bar.tabs {
             layer.addSublayer(&picture(tab, parts, height, &mut windows));
+            if let Some(close) = tab.close {
+                layer.addSublayer(&close_button(close, parts, height));
+            }
             layer.addSublayer(&label(tab, parts, height));
         }
         layer.addSublayer(&add_button(bar.add, parts, height));
@@ -205,6 +208,20 @@ pub(super) fn name(name: &Name, texts: &Texts) -> String {
         Name::FullScreen(app) if app.is_empty() => texts.get(Text::FullScreen),
         Name::FullScreen(app) => app.clone(),
     }
+}
+
+fn close_button(frame: DRect, parts: &Parts, height: f64) -> Retained<CALayer> {
+    let button = plain(flipped(frame, height));
+    button.setCornerRadius(frame.size().y / 2.0);
+    button.setBackgroundColor(Some(&color(0.08, 0.08, 0.10, 0.72)));
+    button.setBorderWidth(0.75);
+    button.setBorderColor(Some(&color(1.0, 1.0, 1.0, 0.32)));
+    // SAFETY: a plain read of a constant.
+    let medium: NSFontWeight = unsafe { NSFontWeightMedium };
+    let cross = text_line("×", 12.0, medium, 0.92, parts.scale);
+    in_the_middle(&cross, button.bounds().size, 0.0);
+    button.addSublayer(&cross);
+    button
 }
 
 fn add_button(frame: DRect, parts: &Parts, height: f64) -> Retained<CALayer> {

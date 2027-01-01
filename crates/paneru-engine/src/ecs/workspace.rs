@@ -35,6 +35,7 @@ use crate::config::Config;
 use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{LayoutStrip, PARKED_STRIP_SLIVER, origin_exposing};
 use crate::ecs::native_membership::{NativeMembership, NativeScope};
+use crate::ecs::overview::Overview;
 use crate::ecs::params::Windows;
 use crate::ecs::scroll;
 use crate::ecs::strip_cover::CoverSlide;
@@ -145,6 +146,10 @@ impl Plugin for WorkspaceEventsPlugin {
             desktops::reap_empty_desktops
                 .run_if(|config: Option<Res<Config>>| {
                     config.is_some_and(|config| config.reap_empty_workspaces())
+                })
+                // The user sees every desktop there, and can go to an empty one.
+                .run_if(|overview: Option<Res<Overview>>| {
+                    overview.is_none_or(|overview| !overview.is_open())
                 })
                 .run_if(not(resource_exists::<super::Initializing>))
                 .run_if(not(resource_exists::<super::restore::SessionRestore>))

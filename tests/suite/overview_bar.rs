@@ -4,8 +4,10 @@ use std::time::{Duration, Instant};
 
 use objc2_core_foundation::CGPoint;
 
-use crate::commands::Operation;
-use crate::ecs::overview::bar::{Name, Tab};
+use crate::commands::{Direction, Operation};
+use crate::config::Config;
+use crate::ecs::overview::bar::{Bar, Name, Tab};
+use crate::ecs::overview::layout::DRect;
 use crate::ecs::overview::{Input, RowScene, Scene};
 use crate::events::Event;
 use crate::platform::WinID;
@@ -14,7 +16,7 @@ use super::full_screen_desktops::{
     View::Desktop as On, assert_view, row, three_desktops, three_videos,
 };
 use super::overview::{Log, SETTLE, is_open, on_card, overview, record, shown, two_displays};
-use super::virtual_workspaces::run;
+use super::virtual_workspaces::{focus_window, focused, run};
 use super::*;
 
 const NO_WINDOWS: [WinID; 0] = [];
@@ -62,12 +64,32 @@ fn cards(log: &Log) -> Vec<WinID> {
     cards.iter().map(|card| card.window).collect()
 }
 
+/// A click in the bar of the first display, at the middle of what `find` finds.
+fn click_at(log: &Log, find: impl Fn(&Bar) -> Option<DRect>) -> Event {
+    let row = &shown(log).rows[0];
+    let place = find(&row.bar).expect("it is in the bar");
+    let at = place.center() + row.bounds.min.as_dvec2();
+    Event::Overview(Input::Click(CGPoint::new(at.x, at.y)))
+}
+
+fn tab(bar: &Bar, stop: &str) -> Tab {
+    let tab = bar.tabs.iter().find(|tab| name(tab) == stop);
+    tab.expect("the stop is in the bar").clone()
+}
+
 /// A click on `stop` of the first display, where the bar shows it now.
 fn click_on(log: &Log, stop: &str) -> Event {
-    let row = &shown(log).rows[0];
-    let tab = row.bar.tabs.iter().find(|tab| name(tab) == stop);
-    let at = tab.expect("the stop is in the bar").thumb.center() + row.bounds.min.as_dvec2();
-    Event::Overview(Input::Click(CGPoint::new(at.x, at.y)))
+    click_at(log, |bar| Some(tab(bar, stop).thumb))
+}
+
+/// A click on the `x` of `stop`.
+fn close(log: &Log, stop: &str) -> Event {
+    click_at(log, |bar| tab(bar, stop).close)
+}
+
+/// A click on the `+`.
+fn add(log: &Log) -> Event {
+    click_at(log, |bar| Some(bar.add))
 }
 
 /// Runs one frame, with `event`.
@@ -310,4 +332,155 @@ fn a_click_is_quick_with_many_windows() {
     }
     println!("two frames with a click take {slowest:?} at most");
     assert!(slowest < Duration::from_millis(250), "{slowest:?}");
+}
+
+/// The `+` adds a desktop at the end of the row, and the user stays where they
+/// are. Mutant `add_goes_after_the_current_desktop`.
+#[test]
+fn the_plus_adds_a_desktop_at_the_end() {
+    for (start, before, after) in [
+        (three_desktops(), "[1] 2 3", "[1] 2 3 4"),
+        (three_videos(), "[1] f0 f1 2 f10 3", "[1] f0 f1 2 f10 3 4"),
+    ] {
+        let (mut harness, log) = open(start);
+        let (windows, focus) = (cards(&log), shown(&log).selected);
+        assert_eq!(bar(&log), before);
+        next_frame(&mut harness, add(&log));
+        assert_eq!(bar(&log), after, "at once");
+        harness.advance(SETTLE);
+        assert_eq!((cards(&log), shown(&log).selected), (windows, focus));
+        assert_eq!(bar(&log), after);
+
+        next_frame(&mut harness, click_on(&log, "4"));
+        assert_eq!(cards(&log), NO_WINDOWS);
+        harness.run(vec![Event::Overview(Input::Close)]);
+        harness.advance(SETTLE);
+        assert_view(&mut harness, On(4, None));
+    }
+}
+
+/// With `reap_empty_workspaces`, a desktop that the user just added stays for as
+/// long as the overview is open.
+#[test]
+fn an_added_desktop_stays_while_the_overview_is_open() {
+    let config = Config::try_from("[options]\nreap_empty_workspaces = true\n").unwrap();
+    for goes_there in [false, true] {
+        let (mut harness, log) = open(three_desktops());
+        harness.world().insert_resource(config.clone());
+        harness.run(vec![add(&log)]);
+        harness.advance(SETTLE);
+        assert_eq!(bar(&log), "[1] 2 3 4");
+        if goes_there {
+            harness.run(vec![click_on(&log, "4")]);
+        }
+        harness.run(vec![Event::Overview(Input::Close)]);
+        harness.advance(SETTLE);
+        // The empty desktops out of view go as the overview closes.
+        assert_eq!(row(&mut harness), if goes_there { "1 2 3" } else { "1 2" });
+    }
+}
+
+/// The `x` closes a desktop, in view or not, and its windows go to the one on
+/// its left, or on its right when it was the first.
+#[test]
+fn the_cross_closes_a_desktop() {
+    for (from, closed, bar_now, windows, focus) in [
+        // Out of view: the user stays, and the windows come to them.
+        ("1", "2", "[1] 2", &[0, 1, 2, 3, 10][..], Some(1)),
+        ("2", "1", "[1] 2", &[3, 10, 0, 1, 2], Some(3)),
+        ("1", "3", "[1] 2", &[0, 1, 2], Some(1)),
+        ("3", "2", "1 [2]", &NO_WINDOWS, None),
+        // In view: the user goes along.
+        ("2", "2", "[1] 2", &[0, 1, 2, 3, 10], Some(1)),
+        ("1", "1", "[1] 2", &[3, 10, 0, 1, 2], Some(3)),
+        ("3", "3", "1 [2]", &[3, 10], Some(3)),
+    ] {
+        let what = format!("closes {closed} on {from}");
+        let (mut harness, log) = open(three_desktops());
+        if from != "1" {
+            harness.run(vec![click_on(&log, from)]);
+            harness.advance(SETTLE);
+        }
+        next_frame(&mut harness, close(&log, closed));
+        assert_eq!(bar(&log), bar_now, "{what}, at once");
+        harness.advance(SETTLE);
+        assert!(is_open(&mut harness), "{what}");
+        assert_eq!(
+            (bar(&log).as_str(), &cards(&log)[..]),
+            (bar_now, windows),
+            "{what}"
+        );
+        assert_eq!(shown(&log).selected, focus, "{what}");
+
+        harness.run(vec![Event::Overview(Input::Close)]);
+        harness.advance(SETTLE);
+        let number = bar_now.find('[').map_or(0, |at| at / 2 + 1);
+        assert_view(&mut harness, On(number, focus));
+    }
+}
+
+/// The windows of a closed desktop bring its focus along to an empty one.
+#[test]
+fn a_closed_desktop_brings_its_focus_to_an_empty_one() {
+    let (mut harness, log) = open(three_desktops());
+    harness.run(vec![click_on(&log, "2")]);
+    harness.run(vec![Event::Overview(Input::Step(Direction::East))]);
+    let chosen = shown(&log).selected;
+    harness.run(vec![Event::Overview(Input::Pick)]);
+    harness.advance(SETTLE);
+    assert_view(&mut harness, On(2, chosen));
+    harness.run(vec![overview()]);
+    harness.run(vec![click_on(&log, "3")]);
+    harness.run(vec![close(&log, "1")]);
+    assert_eq!(bar(&log), "1 [2]");
+    harness.run(vec![close(&log, "1")]);
+    harness.advance(SETTLE);
+    assert_eq!(bar(&log), "[1]");
+    assert_eq!(cards(&log), [3, 10, 0, 1, 2]);
+    assert_eq!(shown(&log).selected, chosen);
+    harness.run(vec![Event::Overview(Input::Close)]);
+    harness.advance(SETTLE);
+    assert_view(&mut harness, On(1, chosen));
+}
+
+#[test]
+fn the_only_desktop_and_a_video_have_no_cross() {
+    let crosses = |log: &Log| {
+        let tabs = shown(log).rows[0].bar.tabs.clone();
+        let with = tabs.iter().filter(|tab| tab.close.is_some());
+        with.map(name).collect::<Vec<_>>().join(" ")
+    };
+    let (_harness, log) = open(three_videos());
+    assert_eq!(crosses(&log), "1 2 3");
+
+    let (mut harness, log) = two_displays();
+    harness.run(vec![overview()]);
+    assert_eq!(crosses(&log), "");
+    harness.run(vec![add(&log)]);
+    assert_eq!(crosses(&log), "1 2");
+}
+
+/// On a display that does not have the keyboard, the next desktop shows, and
+/// the keyboard stays where it is.
+#[test]
+fn a_closed_desktop_of_another_display_takes_no_keyboard() {
+    let (mut harness, log) = two_displays();
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtualnum 1");
+    run(&mut harness, "virtualmovenum 2");
+    focus_window(&mut harness, 10);
+    harness.run(vec![overview()]);
+    assert_eq!((bar(&log).as_str(), &cards(&log)[..]), ("1 [2]", &[0][..]));
+
+    harness.run(vec![close(&log, "2")]);
+    harness.advance(SETTLE);
+    assert_eq!(
+        (bar(&log).as_str(), &cards(&log)[..]),
+        ("[1]", &[1, 2, 0][..])
+    );
+    assert!(is_open(&mut harness));
+    assert_eq!(focused(&mut harness), Some(10));
+    harness.run(vec![Event::Overview(Input::Close)]);
+    harness.advance(SETTLE);
+    assert_eq!(focused(&mut harness), Some(10));
 }

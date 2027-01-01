@@ -41,7 +41,9 @@ use crate::ecs::layout::{Column, LayoutStrip};
 use crate::ecs::params::Windows;
 use crate::ecs::slice_photos::{Photo, PhotoError};
 use crate::ecs::workspace::PreviousStripPosition;
-use crate::ecs::workspace::desktops::{DesktopFocus, change_desktops_of, go_to, return_keyboard};
+use crate::ecs::workspace::desktops::{
+    DesktopFocus, add_desktop_to, change_desktops_of, close_desktop, go_to, return_keyboard,
+};
 use crate::ecs::workspace::focus_hold::FocusHold;
 use crate::ecs::workspace::space_switch::ask_for_the_focus;
 use crate::ecs::{
@@ -559,6 +561,7 @@ impl Desk<'_, '_> {
                 stop,
                 name: Name::Desktop(1),
                 windows: Vec::new(),
+                closes: false,
             }],
             bounds: display.physical_bounds(),
             area: display.actual_display_bounds(dock, &self.config),
@@ -742,9 +745,12 @@ fn go_to_another_stop(
         };
         let (display, operation) = match input {
             Input::Click(at) => {
-                if let Some(BarHit::Stop(stop)) = overview.hit_bar(at) {
-                    commands.queue(move |world: &mut World| {
-                        go_to(world, stop.strip, stop.full_screen);
+                if let Some((display, hit)) = overview.hit_bar(at) {
+                    commands.queue(move |world: &mut World| match hit {
+                        BarHit::Stop(stop) => go_to(world, stop.strip, stop.full_screen),
+                        BarHit::Close(desktop) => close_desktop(world, desktop),
+                        BarHit::Add => add_desktop_to(world, display),
+                        BarHit::Nothing => {}
                     });
                 }
                 continue;
@@ -972,10 +978,10 @@ impl Overview {
     }
 
     /// What a click at `point` hits in the bar of its display.
-    fn hit_bar(&self, point: &CGPoint) -> Option<BarHit> {
+    fn hit_bar(&self, point: &CGPoint) -> Option<(CGDirectDisplayID, BarHit)> {
         let row = self.row_at(point)?;
         let local = DVec2::new(point.x, point.y) - row.bounds.min.as_dvec2();
-        row.bar.hit(local)
+        Some((row.display, row.bar.hit(local)?))
     }
 
     /// Handles one input, and returns the window to focus if it picked one.
@@ -1237,12 +1243,15 @@ impl Session {
                 near.chain(rows.by_interest(None))
                     .find(|window| rows.contains(*window))
             }
-            // The first window of an empty desktop has come, or its display
+            // The first windows of an empty desktop have come, or its display
             // has no row now.
-            (None, None) => match rows.on(self.display) {
-                Some(row) => row.cards().next().map(|card| card.window),
-                None => rows.by_interest(None).first().copied(),
-            },
+            (None, None) => {
+                let mut here = self.contents.iter();
+                match here.find(|content| content.display == self.display) {
+                    Some(content) => desk.selected_in(content),
+                    None => rows.by_interest(None).first().copied(),
+                }
+            }
         };
         self.scene.selected = selected;
         if let Some(selected) = selected {

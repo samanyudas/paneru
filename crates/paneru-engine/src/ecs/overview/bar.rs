@@ -30,6 +30,9 @@ const LABEL_GAP: f64 = 6.0;
 const LABEL_HEIGHT: f64 = 18.0;
 const TAB_GAP: f64 = 12.0;
 const ADD_WIDTH: f64 = 48.0;
+const CLOSE_SIZE: f64 = 18.0;
+/// From the corner of the picture.
+const CLOSE_INSET: f64 = 5.0;
 /// The space below the bar that a picture leaves at least.
 const BELOW: f64 = 16.0;
 
@@ -114,6 +117,8 @@ pub struct Picture {
     pub stop: StopId,
     pub name: Name,
     pub windows: Vec<SmallWindow>,
+    /// The user can close it: a desktop that is not the only one of its Space.
+    pub closes: bool,
 }
 
 impl Desk<'_, '_> {
@@ -128,6 +133,7 @@ impl Desk<'_, '_> {
     ) -> Vec<Picture> {
         let bounds = display.physical_bounds();
         let stops = self.stops.around(strip).unwrap_or_default();
+        let space_of = |stop: &Stop| Some(self.strips.get(stop.strip).ok()?.1.id());
         let pictures = stops.iter().filter_map(|stop| {
             let (_, layout, _) = self.strips.get(stop.strip).ok()?;
             let Some(number) = stop.number else {
@@ -144,11 +150,13 @@ impl Desk<'_, '_> {
                     },
                     name: Name::FullScreen(app.map_or_else(String::new, |app| app.name().into())),
                     windows: SmallWindow::new(&placed, bounds).into_iter().collect(),
+                    closes: false,
                 });
             };
             let others = if layout.id() == space { floating } else { &[] };
             let tiled = self.columns(stop.strip);
             let windows = tiled.iter().flatten().chain(others);
+            let mut others = stops.iter().filter(|other| *other != stop);
             Some(Picture {
                 stop: StopId {
                     strip: stop.strip,
@@ -158,6 +166,8 @@ impl Desk<'_, '_> {
                 windows: windows
                     .filter_map(|placed| SmallWindow::new(placed, bounds))
                     .collect(),
+                closes: others
+                    .any(|other| other.number.is_some() && space_of(other) == space_of(stop)),
             })
         });
         pictures.collect()
@@ -174,12 +184,17 @@ pub struct Tab {
     pub frame: DRect,
     pub thumb: DRect,
     pub label: DRect,
+    pub close: Option<DRect>,
 }
 
 /// What the user points at in the bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarHit {
     Stop(StopId),
+    /// The `x` of this desktop.
+    Close(Entity),
+    /// The `+`.
+    Add,
     /// The space between two stops.
     Nothing,
 }
@@ -218,7 +233,11 @@ impl Bar {
         let at = |index| corner + DVec2::new(count(index) * (width + TAB_GAP), 0.0);
         let tabs = pictures.iter().enumerate().map(|(index, picture)| {
             let min = at(index);
+            let close = DRect::new(min + CLOSE_INSET, DVec2::splat(CLOSE_SIZE));
+            // On a narrow one, no click would go to the desktop.
+            let has_room = width >= 2.0 * (CLOSE_INSET + CLOSE_SIZE);
             Tab {
+                close: (picture.closes && has_room).then_some(close),
                 in_view: picture.stop.strip == in_view,
                 picture: picture.clone(),
                 frame: DRect::new(min, DVec2::new(width, whole.y)),
@@ -238,9 +257,19 @@ impl Bar {
 
     /// What is at `point`. None when that is outside of the bar.
     pub(super) fn hit(&self, point: DVec2) -> Option<BarHit> {
-        let tab = self.tabs.iter().find(|tab| tab.frame.contains(point));
-        let stop = tab.map(|tab| BarHit::Stop(tab.picture.stop));
-        stop.or_else(|| self.frame.contains(point).then_some(BarHit::Nothing))
+        if self.add.contains(point) {
+            return Some(BarHit::Add);
+        }
+        let Some(tab) = self.tabs.iter().find(|tab| tab.frame.contains(point)) else {
+            return self.frame.contains(point).then_some(BarHit::Nothing);
+        };
+        let stop = tab.picture.stop;
+        let closes = tab.close.is_some_and(|close| close.contains(point));
+        Some(if closes {
+            BarHit::Close(stop.strip)
+        } else {
+            BarHit::Stop(stop)
+        })
     }
 }
 
@@ -257,6 +286,7 @@ mod tests {
             },
             name: Name::Desktop(number),
             windows: Vec::new(),
+            closes: stops > 1,
         });
         let between = (30.0, size.y * 0.285);
         Bar::new(&pictures.collect::<Vec<_>>(), strip(1), size, between)

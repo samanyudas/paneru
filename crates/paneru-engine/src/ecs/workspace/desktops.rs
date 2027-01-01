@@ -20,11 +20,12 @@ use super::full_screen::{Visit, others_of};
 use super::parking::Parked;
 use super::row::{Row, home_of, keep_rows};
 use super::space_switch::SpaceSwitch;
+use super::{PreviousStripPosition, show_beside_the_keyboard};
 use crate::commands::{Direction, MoveFocus, Operation, filter_window_operations};
 use crate::config::Config;
 use crate::ecs::display_homes::joined_row;
 use crate::ecs::focus::FocusHistory;
-use crate::ecs::layout::{Column, LayoutStrip};
+use crate::ecs::layout::{Column, LayoutStrip, PARKED_STRIP_SLIVER};
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, FocusedMarker, NativeFullscreenMarker,
     PointerFollowsFocus, Position, PreviousManagedStrip, SelectedVirtualMarker, SpawnCommandsExt,
@@ -152,16 +153,42 @@ pub(crate) fn change_desktops_of(
     display: CGDirectDisplayID,
     operation: Operation,
 ) {
-    let display = world
-        .query::<(Entity, &Display)>()
-        .iter(world)
-        .find(|(_, other)| other.id() == display)
-        .map(|(entity, _)| entity);
-    let Some(desktops) = display.and_then(|display| Desktops::on(world, display)) else {
+    let Some(desktops) = row_of(world, display) else {
         debug!("{operation:?} does nothing: no desktop is in view there");
         return;
     };
     desktops.change(world, operation);
+}
+
+/// Adds a desktop at the end of the row of `display`. The user stays where they
+/// are.
+pub(crate) fn add_desktop_to(world: &mut World, display: CGDirectDisplayID) {
+    if let Some(desktops) = row_of(world, display) {
+        desktops.add(world);
+    }
+}
+
+/// Closes `desktop`, in view or not.
+pub(crate) fn close_desktop(world: &mut World, desktop: Entity) {
+    let Some(around) = Desktops::with_shown(world, desktop) else {
+        debug!("{desktop} is gone, so nobody can close it");
+        return;
+    };
+    let shown = Desktops::on(world, around.display).map(|row| row.shown);
+    let desktops = Desktops {
+        // Two apps that share a full-screen Space are no stop.
+        shown: shown.unwrap_or(Entity::PLACEHOLDER),
+        ..around
+    };
+    desktops.close(world, desktop);
+}
+
+fn row_of(world: &mut World, display: CGDirectDisplayID) -> Option<Desktops> {
+    let (display, _) = world
+        .query::<(Entity, &Display)>()
+        .iter(world)
+        .find(|(_, other)| other.id() == display)?;
+    Desktops::on(world, display)
 }
 
 /// Goes to `strip`, a desktop or the window `full_screen`. One that has left
@@ -309,8 +336,11 @@ impl Desktops {
 
     fn change(&self, world: &mut World, operation: Operation) {
         match operation {
-            Operation::VirtualAdd => self.add(world),
-            Operation::VirtualClose => self.close(world),
+            Operation::VirtualAdd => {
+                let added = self.add(world);
+                self.show(world, added);
+            }
+            Operation::VirtualClose => self.close(world, self.shown),
             Operation::Virtual(direction) => {
                 self.show(world, self.towards(&self.stops, &direction));
             }
@@ -396,34 +426,31 @@ impl Desktops {
             .insert((ActiveWorkspaceMarker, PointerFollowsFocus));
     }
 
-    /// Adds an empty desktop after the last one and shows it.
-    fn add(&self, world: &mut World) {
-        let Ok(number) = u32::try_from(self.strips.len()) else {
-            return;
-        };
+    /// Adds an empty desktop after the last one, out of view.
+    fn add(&self, world: &mut World) -> Option<Entity> {
+        let number = u32::try_from(self.strips.len()).ok()?;
         let dock = world.get::<DockPosition>(self.display);
-        let Some(origin) = world.get::<Display>(self.display).map(|display| {
-            display
-                .actual_display_bounds(dock, world.resource::<Config>())
-                .min
-        }) else {
-            return;
-        };
+        let display = world.get::<Display>(self.display)?;
+        let viewport = display.actual_display_bounds(dock, world.resource::<Config>());
+        let parked = display.bounds().max - PARKED_STRIP_SLIVER;
         let strip = LayoutStrip::new(self.space, number);
         let added = world
             .commands()
-            .spawn_parked_strip(strip, origin, self.display)
+            .spawn_parked_strip(strip, parked, self.display)
+            .insert(PreviousStripPosition {
+                origin: viewport.min,
+                focus: None,
+            })
             .id();
         world.flush();
-        self.show(world, Some(added));
+        Some(added)
     }
 
-    /// Closes the shown desktop. Its windows go to the right end of the one on
-    /// its left, or on its right when it is the first, and that one shows as the
-    /// user left it. The only desktop stays.
-    fn close(&self, world: &mut World) {
-        let shown = self.shown;
-        let Some(index) = self.strips.iter().position(|&strip| strip == shown) else {
+    /// Closes `desktop`. Its windows go to the right end of the one on its left,
+    /// or on its right when it is the first, which shows as the user left it.
+    /// The user stays, unless they are on `desktop`. The only desktop stays.
+    fn close(&self, world: &mut World, desktop: Entity) {
+        let Some(index) = self.strips.iter().position(|&strip| strip == desktop) else {
             return;
         };
         let heir = if index == 0 { 1 } else { index - 1 };
@@ -434,13 +461,15 @@ impl Desktops {
         // The two become one. Without a window on the heir, that is the one in
         // view, so nothing moves. Nothing tells the two apart yet. Once
         // desktops have names, the heir's name has to stay.
-        let keeps_view = world
+        let is_selected = world.get::<SelectedVirtualMarker>(desktop).is_some();
+        let heir_is_empty = world
             .get::<LayoutStrip>(heir_strip)
             .is_none_or(LayoutStrip::is_empty);
+        let keeps_view = heir_is_empty && (is_selected || desktop == self.shown);
         let (kept, gone) = if keeps_view {
-            (shown, heir_strip)
+            (desktop, heir_strip)
         } else {
-            (heir_strip, shown)
+            (heir_strip, desktop)
         };
         let columns = world
             .get_mut::<LayoutStrip>(gone)
@@ -452,10 +481,25 @@ impl Desktops {
             (index, heir)
         };
         self.forget(world, gone_index, kept_index, moved_by);
-        if keeps_view && let Some(mut row) = world.get_mut::<Row>(self.display) {
-            row.swap(kept, gone);
+        if keeps_view {
+            if let Some(mut row) = world.get_mut::<Row>(self.display) {
+                row.swap(kept, gone);
+            }
+        } else {
+            if heir_is_empty && let Some(focus) = world.get::<DesktopFocus>(gone).cloned() {
+                world.entity_mut(kept).insert(focus);
+            }
+            self.show_heir(world, desktop, kept, heir_is_empty);
         }
-        if !keeps_view {
+        world.despawn(gone);
+    }
+
+    /// Shows `heir` where `closed` was in view. When the user is on `heir`, and it
+    /// `was_empty`, its first windows take the keyboard.
+    fn show_heir(&self, world: &mut World, closed: Entity, heir: Entity, was_empty: bool) {
+        let has_keyboard = world.get::<ActiveWorkspaceMarker>(closed).is_some();
+        let is_target = world.resource::<SpaceSwitch>().target_on(self.display) == Some(closed);
+        if closed == self.shown && (has_keyboard || is_target) {
             // The heir has a window of its own to focus.
             let focused = world
                 .query_filtered::<Entity, With<FocusedMarker>>()
@@ -464,9 +508,18 @@ impl Desktops {
             for window in focused {
                 world.entity_mut(window).remove::<FocusedMarker>();
             }
-            self.show(world, Some(kept));
+            self.show(world, Some(heir));
+        } else if heir == self.shown && world.get::<ActiveWorkspaceMarker>(heir).is_some() {
+            if was_empty {
+                let focus = focus_of(world, heir);
+                FocusHold::begin(world, focus);
+                focus_or_nothing(world, focus);
+            }
+        } else if world.get::<SelectedVirtualMarker>(closed).is_some()
+            && let Err(err) = world.run_system_cached_with(show_beside_the_keyboard, heir)
+        {
+            warn!("can not show the desktop beside the closed one: {err}");
         }
-        world.despawn(gone);
     }
 
     /// Removes the hidden desktop `empty`. Its neighbour on the left, or else on
