@@ -138,8 +138,7 @@ fn a_full_screen_window_opens_right_of_its_desktop() {
 }
 
 /// A window that was in full screen before the engine started opens right of
-/// the first desktop, wherever macOS has its Space. Mutant
-/// `unknown_full_screen_goes_to_the_end`.
+/// the first desktop, wherever macOS has its Space.
 #[test]
 fn a_full_screen_window_of_before_the_start_opens_right_of_the_first_desktop() {
     for shown in [true, false] {
@@ -159,6 +158,25 @@ fn a_full_screen_window_of_before_the_start_opens_right_of_the_first_desktop() {
         run(&mut harness, "virtualadd");
         assert_eq!(row(&mut harness), "1 f10 2 3", "in view: {shown}");
     }
+}
+
+/// The same when there are several desktops already, and nothing says where the
+/// window came from. Mutant `unknown_full_screen_goes_to_the_end`.
+#[test]
+fn a_full_screen_window_of_an_unknown_desktop_opens_right_of_the_first_one() {
+    let mut harness = three_desktops();
+    run(&mut harness, "virtualnum 2");
+    enter(&mut harness, 10);
+    assert_eq!(row(&mut harness), "1 2 f10 3");
+    let world = harness.world();
+    for mut marker in world.query::<&mut NativeFullscreenMarker>().iter_mut(world) {
+        marker.origin = None;
+    }
+    for mut row in world.query::<&mut Row>().iter_mut(world) {
+        *row = Row::default();
+    }
+    harness.advance(Duration::from_secs(1));
+    assert_eq!(row(&mut harness), "1 f10 2 3");
 }
 
 /// When a desktop closes, the other entries of the row stay where they are.
