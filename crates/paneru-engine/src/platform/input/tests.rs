@@ -850,10 +850,28 @@ fn horizontal_key(verb: &str, side: crate::commands::Side, repeat: bool) -> Even
     receiver.try_recv().expect("keyboard command")
 }
 
-/// A configuration that binds desktop commands keeps those keys, and they do
-/// nothing (miri#852).
+/// What the engine gets for a key that is bound to `verb`, when it is pressed
+/// and while it is held.
+fn press_and_hold(verb: &str) -> [Option<Event>; 2] {
+    let config = Config::try_from(
+        format!("[options]\n[bindings]\nwindow_{verb} = 'ctrl+alt-rightarrow'\n").as_str(),
+    )
+    .expect("valid keyboard config");
+    let (sender, receiver) = EventSender::new();
+    let trust = crate::manager::AccessibilityTrust::for_test(
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        || true,
+    );
+    let handler = InputHandler::new(sender, config, trust);
+    [false, true].map(|repeat| {
+        assert!(handler.handle_keypress(124, CGEventFlags(0x00ac_0021), repeat));
+        receiver.try_recv().ok()
+    })
+}
+
 #[test]
-fn keys_bound_to_desktop_commands_do_nothing() {
+fn keys_reach_the_desktop_commands() {
+    use crate::ecs::workspace::desktops::is_desktop_operation;
     for verb in [
         "virtual_south",
         "virtualnum_2",
@@ -862,18 +880,25 @@ fn keys_bound_to_desktop_commands_do_nothing() {
         "virtualmove_2",
         "virtualsend_south",
     ] {
-        let config = Config::try_from(
-            format!("[options]\n[bindings]\nwindow_{verb} = 'ctrl+alt-rightarrow'\n").as_str(),
-        )
-        .expect("valid keyboard config");
-        let (sender, receiver) = EventSender::new();
-        let trust = crate::manager::AccessibilityTrust::for_test(
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            || true,
+        let [pressed, _] = press_and_hold(verb);
+        assert!(
+            matches!(
+                &pressed,
+                Some(Event::Command { command: Command::Window(operation) })
+                    if is_desktop_operation(operation)
+            ),
+            "`{verb}` sends {pressed:?}"
         );
-        let handler = InputHandler::new(sender, config, trust);
-        assert!(handler.handle_keypress(124, CGEventFlags(0x00ac_0021), false));
-        assert!(receiver.try_recv().is_err(), "`{verb}` sends no command");
+    }
+}
+
+/// macOS repeats a key that is held. One press adds or closes one desktop.
+#[test]
+fn a_held_key_adds_or_closes_one_desktop() {
+    for verb in ["virtualadd", "virtualclose"] {
+        let [pressed, held] = press_and_hold(verb);
+        assert!(pressed.is_some(), "`{verb}` sends its command");
+        assert!(held.is_none(), "`{verb}` sends {held:?} while it is held");
     }
 }
 
