@@ -45,7 +45,7 @@ pub(super) fn builtin_alone_bounds() -> IRect {
     IRect::new(0, 0, 2048, 1332)
 }
 
-fn spawn_row(harness: &TestHarness, space: WorkspaceId, ids: &[WinID], bounds: IRect) {
+pub(super) fn spawn_row(harness: &TestHarness, space: WorkspaceId, ids: &[WinID], bounds: IRect) {
     for (i, &id) in (0..).zip(ids) {
         let x = bounds.min.x + i * WIDTH;
         let y = bounds.min.y + TEST_MENUBAR_HEIGHT;
@@ -1412,11 +1412,11 @@ pub(super) fn config(toml: &str) -> Config {
 
 /// Monitor B is wider than monitor A, so columns that keep their share of
 /// the display get wider.
-fn monitor_b_bounds() -> IRect {
+pub(super) fn monitor_b_bounds() -> IRect {
     IRect::new(0, 0, 3840, 2160)
 }
 
-fn builtin_below_b() -> IRect {
+pub(super) fn builtin_below_b() -> IRect {
     IRect::new(896, 2160, 2944, 3492)
 }
 

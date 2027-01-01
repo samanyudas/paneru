@@ -7,7 +7,7 @@ use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::RemovedComponents;
-use bevy::ecs::query::{Added, Or};
+use bevy::ecs::query::{Added, Changed, Or, With};
 use bevy::ecs::system::Query;
 use bevy::ecs::world::World;
 
@@ -40,9 +40,21 @@ impl Row {
     }
 }
 
-type NewStrips<'w, 's> = Query<'w, 's, (), Or<(Added<LayoutStrip>, Added<NativeFullscreenMarker>)>>;
+type NewStrips<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    (
+        With<LayoutStrip>,
+        Or<(
+            Added<LayoutStrip>,
+            Added<NativeFullscreenMarker>,
+            Changed<ChildOf>,
+        )>,
+    ),
+>;
 
-/// Whether a strip has come or gone.
+/// Whether a strip has come or gone, or is on another display.
 pub(super) fn has_changed(new: NewStrips, mut gone: RemovedComponents<LayoutStrip>) -> bool {
     gone.read().count() > 0 || !new.is_empty()
 }
