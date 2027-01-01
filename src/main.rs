@@ -270,6 +270,7 @@ fn run_main() -> Result<std::process::ExitCode> {
                 let _ = sender_c.send(events::Event::Exit); // just drop the err. we are exiting anyway.
             })
             .map_err(|err| errors::Error::Generic(format!("setting Ctrl-C handler: {err}")))?;
+            parent_watch::yield_on_request(sender.clone());
             parent_watch::exit_with_parent(sender.clone());
             CommandReader::new(sender.clone()).start()?;
             if !check_ax_privilege()
@@ -356,6 +357,7 @@ fn wait_for_accessibility(sender: EventSender, receiver: &Receiver<Event>) -> bo
         match receiver.try_recv() {
             Ok(
                 Event::Exit
+                | Event::Yield
                 | Event::Command {
                     command: commands::Command::Quit,
                 },

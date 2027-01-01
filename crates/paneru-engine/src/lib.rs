@@ -66,6 +66,7 @@ pub fn wait_for_unlock(
         match receiver.recv_timeout(poll) {
             Ok(
                 events::Event::Exit
+                | events::Event::Yield
                 | events::Event::Command {
                     command: commands::Command::Quit,
                 },

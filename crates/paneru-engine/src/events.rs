@@ -83,6 +83,9 @@ impl Event {
 pub enum Event {
     /// Signals the application to exit.
     Exit,
+    /// Another window manager has started. The application exits, and moves only
+    /// the windows of hidden desktops.
+    Yield,
     /// Indicates that the initial set of processes has been loaded.
     ProcessesLoaded,
 

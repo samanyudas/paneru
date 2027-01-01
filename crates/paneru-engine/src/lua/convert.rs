@@ -227,7 +227,7 @@ impl TryFrom<&Event> for LuaEvent {
         };
 
         Ok(match event {
-            E::Exit => L::Exit,
+            E::Exit | E::Yield => L::Exit,
             E::ProcessesLoaded => L::ProcessesLoaded,
             E::ApplicationActivated { pid } => L::ApplicationActivated { pid: *pid },
             E::ApplicationDeactivated { pid } => L::ApplicationDeactivated { pid: *pid },
