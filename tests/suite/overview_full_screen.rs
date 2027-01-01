@@ -8,16 +8,17 @@ use objc2_core_foundation::CGPoint;
 
 use crate::commands::{Direction, Operation};
 use crate::ecs::overview::Input;
+use crate::ecs::overview::bar::BarHit;
 use crate::events::Event;
 use crate::platform::{WinID, WorkspaceId};
 
 use super::full_screen_desktops::{
     View::{self, Desktop as On, FullScreen as Video},
-    assert_view, row, three_videos,
+    assert_view, enter, row, three_desktops_and_a_display, three_videos,
 };
 use super::overview::{EXT_BOUNDS, Log, SETTLE, is_open, on_card, selected, shown};
 use super::overview_bar::{NO_WINDOWS, bar, cards, click_on, close, next_frame, open};
-use super::virtual_workspaces::{desktops, run};
+use super::virtual_workspaces::{desktops, focus_window, focused, run};
 use super::*;
 
 /// The overview of `three_videos`, open on stop `start`.
@@ -242,6 +243,39 @@ fn it_stays_open_when_another_display_goes_to_full_screen() {
     harness.advance(SETTLE);
     assert!(is_open(&mut harness));
     assert_eq!(cards(&log), [0]);
+}
+
+/// The keyboard is on another display when the user goes to a full-screen window
+/// in the bar, or from one to a desktop. It comes along, and stays there when the
+/// overview closes.
+#[test]
+fn the_keyboard_comes_along_from_another_display() {
+    // The row is `1 f1 2 3`.
+    for (starts_on_the_video, stop, view) in [
+        (false, 1, Video(1)),
+        (true, 0, On(1, Some(0))),
+        (true, 3, On(3, None)),
+    ] {
+        let mut harness = three_desktops_and_a_display(true);
+        focus_window(&mut harness, 1);
+        enter(&mut harness, 1);
+        if !starts_on_the_video {
+            run(&mut harness, "virtual west");
+        }
+        run(&mut harness, "focusdisplay west");
+        assert_eq!(focused(&mut harness), Some(11), "test setup");
+
+        let (mut harness, log) = open(harness);
+        let mut rows = shown(&log).rows.into_iter();
+        let row = rows.find(|row| row.display == TEST_DISPLAY_ID);
+        let stop = row.expect("a row").bar.tabs[stop].picture.stop;
+        let press = Input::Bar(TEST_DISPLAY_ID, BarHit::Stop(stop));
+        harness.run(vec![Event::Overview(press)]);
+        harness.advance(SETTLE);
+        harness.run(vec![Event::Overview(Input::Close)]);
+        harness.advance(SETTLE);
+        assert_view(&mut harness, view);
+    }
 }
 
 /// macOS moves the keyboard to a window on a hidden desktop while the overview

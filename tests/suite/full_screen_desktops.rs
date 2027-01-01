@@ -1246,7 +1246,7 @@ fn a_crash_during_a_full_screen_window_brings_the_hidden_windows_back() {
 
 /// [`three_desktops`] with a display on the left, which shows window 11 if
 /// `beside`.
-fn three_desktops_and_a_display(beside: bool) -> TestHarness {
+pub(super) fn three_desktops_and_a_display(beside: bool) -> TestHarness {
     const LEFT: i32 = -EXT_DISPLAY_WIDTH;
     let bounds = IRect::new(LEFT, 0, 0, EXT_DISPLAY_HEIGHT);
     let harness = TestHarness::new().with_display(EXT_DISPLAY_ID, bounds, vec![EXT_WORKSPACE_ID]);

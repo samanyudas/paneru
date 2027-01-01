@@ -21,7 +21,8 @@ use super::full_screen::{Visit, show};
 use crate::ecs::focus::FocusWindow;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{
-    ActiveWorkspaceMarker, NativeFullscreenMarker, PointerFollowsFocus, SelectedVirtualMarker,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, NativeFullscreenMarker, PointerFollowsFocus,
+    SelectedVirtualMarker,
 };
 use crate::events::Event;
 use crate::manager::{Application, Display, WindowManager};
@@ -51,6 +52,8 @@ struct Pending {
     on_the_way: Vec<WorkspaceId>,
     /// The window in full screen, when that is the target.
     visit: Option<Visit>,
+    /// The display that had the keyboard.
+    keyboard: Option<Entity>,
     /// Whether the display has shown another Space than the target's.
     left: bool,
     since: Duration,
@@ -99,6 +102,7 @@ impl SpaceSwitch {
             target,
             on_the_way,
             visit: Visit::to(world, target),
+            keyboard: display_with_keyboard(world),
             left: shown != space,
             since: now,
             asked: now,
@@ -128,6 +132,15 @@ fn ask(world: &mut World, target: Entity, (space, bounds): (WorkspaceId, IRect))
             raise: true,
         });
     }
+}
+
+/// The display of the desktop or full-screen window that the user is on.
+fn display_with_keyboard(world: &mut World) -> Option<Entity> {
+    world
+        .query_filtered::<&ChildOf, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
+        .iter(world)
+        .next()
+        .map(ChildOf::parent)
 }
 
 fn space_of(world: &World, strip: Entity) -> Option<WorkspaceId> {
@@ -174,7 +187,7 @@ pub(super) fn finish_space_switch(world: &mut World) {
     pending.left |= !arrived;
     if arrived && (pending.left || waited >= TURN_BACK) {
         world.resource::<WindowManager>().finish_space_switch();
-        show_target(world, pending.target);
+        show_target(world, &pending);
         return;
     }
     let elsewhere = shown.is_none_or(|shown| !pending.on_the_way.contains(&shown));
@@ -202,11 +215,23 @@ pub(super) fn finish_space_switch(world: &mut World) {
 }
 
 /// Shows `target`, now that its Space is in view.
-fn show_target(world: &mut World, target: Entity) {
+fn show_target(world: &mut World, pending: &Pending) {
+    let target = pending.target;
     // A desktop that was hidden gets its focus back with its place.
     let was_hidden = world.get::<NativeFullscreenMarker>(target).is_none()
         && world.get::<SelectedVirtualMarker>(target).is_none();
     world.entity_mut(target).insert(PointerFollowsFocus);
+    if world.resource::<FocusHold>().waits_for_space()
+        && display_with_keyboard(world) == pending.keyboard
+    {
+        // The user has not gone elsewhere, so the keyboard comes along, also
+        // from another display. What macOS said about the active display
+        // during the switch did not count.
+        world
+            .entity_mut(pending.display)
+            .insert(ActiveDisplayMarker);
+        world.entity_mut(target).insert(ActiveWorkspaceMarker);
+    }
     if show(world, target) && !was_hidden {
         let focus = focus_of(world, target);
         focus_or_nothing(world, focus);
