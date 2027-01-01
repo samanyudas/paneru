@@ -24,7 +24,7 @@ use super::virtual_workspaces::{all_parked, desktops, focus_window, focused, fra
 use super::*;
 
 /// The file that an engine saves its session to.
-struct Session(PathBuf);
+pub(super) struct Session(PathBuf);
 
 impl Drop for Session {
     fn drop(&mut self) {
@@ -33,13 +33,13 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let file = format!("paneru-desktops-{name}-{}.json", std::process::id());
         Self(std::env::temp_dir().join(file))
     }
 
     /// What the engine saves now.
-    fn save(&self, harness: &mut TestHarness) -> PaneruState {
+    pub(super) fn save(&self, harness: &mut TestHarness) -> PaneruState {
         let world = harness.world();
         world.insert_resource(StateFile(self.0.clone()));
         world
@@ -71,7 +71,7 @@ impl Stop {
             Self::Yield => {
                 let stop = |mut guard: ResMut<WindowConflictGuard>,
                             mut exit: MessageWriter<AppExit>| {
-                    guard.stop_now(&mut exit)
+                    guard.stop_now(&mut exit);
                 };
                 harness
                     .world()
@@ -235,6 +235,33 @@ fn one_desktop_stays_one() {
         assert_eq!(desktops(&mut harness), [(vec![0, 1, 2], true)]);
         assert_eq!(frames(&harness, 0..3), before);
     }
+}
+
+/// A file without the row of a display, whose desktops have names, loads. No
+/// window is lost.
+#[test]
+fn a_file_with_named_desktops_loads() {
+    let mut harness = four_desktops();
+    let file = Session::new("named");
+    let session = file.save(&mut harness);
+    let mut json = serde_json::to_value(session).expect("a document");
+    for display in json["displays"].as_array_mut().expect("displays") {
+        display.as_object_mut().expect("a display").remove("row");
+    }
+    for space in json["workspaces"].as_array_mut().expect("Spaces") {
+        for strip in space["strips"].as_array_mut().expect("strips") {
+            strip["name"] = "Mail".into();
+        }
+    }
+    std::fs::write(&file.0, json.to_string()).expect("writing the file");
+    let session = PaneruState::load_from_file(&file.0).expect("the file loads");
+
+    restart(&mut harness, session);
+
+    let all = desktops(&mut harness).into_iter();
+    let mut windows = all.flat_map(|(windows, _)| windows).collect::<Vec<_>>();
+    windows.sort_unstable();
+    assert_eq!(windows, [0, 1, 2, 3, 4]);
 }
 
 /// Each change reaches the file while the engine runs. However the engine
@@ -409,13 +436,13 @@ fn full_screen_windows_keep_their_places() {
         let world = harness.world();
         let mut rows = world.query::<&mut Row>();
         let mut order = rows.single_mut(world).expect("one display");
-        let [_, video, .., last] = order.strips()[..] else {
-            panic!("a row: {order:?}");
-        };
-        order.swap(video, last);
-        assert_eq!(row(&mut harness), "1 3 f1 2 f10 f0", "test setup");
+        let mut strips = order.strips().to_vec();
+        let video = strips.remove(1);
+        strips.push(video);
+        *order = Row::of(strips);
+        assert_eq!(row(&mut harness), "1 f1 2 f10 3 f0", "test setup");
         if shown.is_some() {
-            run(&mut harness, "virtual last");
+            run(&mut harness, "virtualnum 3");
             run(&mut harness, "virtual west");
             assert_view(&mut harness, View::FullScreen(10));
         }
@@ -423,7 +450,7 @@ fn full_screen_windows_keep_their_places() {
 
         restart_with(&APPS, &mut harness, session);
 
-        assert_eq!(row(&mut harness), "1 3 f1 2 f10 f0", "{shown:?} in view");
+        assert_eq!(row(&mut harness), "1 f1 2 f10 3 f0", "{shown:?} in view");
         if shown.is_some() {
             assert_view(&mut harness, View::FullScreen(10));
             leave(&mut harness, 10, false, Steps::Together);

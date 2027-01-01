@@ -72,7 +72,7 @@ impl SpaceSwitch {
 
     /// Asks macOS for the Space of strip `target`, a desktop or a full-screen
     /// window of `display`.
-    pub(super) fn begin(world: &mut World, display: Entity, target: Entity) {
+    pub(crate) fn begin(world: &mut World, display: Entity, target: Entity) {
         let (Some(space), Some((shown, bounds))) =
             (space_of(world, target), shown_on(world, display))
         else {

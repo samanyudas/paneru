@@ -18,6 +18,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
 use crate::ecs::display::DisplayReconcileState;
+use crate::ecs::display_homes::DisplayHomes;
 use crate::ecs::layout::{Before, Column, LayoutStrip, StackItem, ViewportAnchor, ViewportShare};
 use crate::ecs::params::Windows;
 use crate::ecs::workspace::PreviousStripPosition;
@@ -59,12 +60,22 @@ pub struct SavedDisplay {
     pub row: Vec<SavedStop>,
 }
 
+impl SavedDisplay {
+    /// Whether another display had its row, which is then in the rows of both.
+    pub(crate) fn was_away(&self) -> bool {
+        self.workspace_ids.is_empty() && !self.row.is_empty()
+    }
+}
+
 /// One desktop or full-screen window in the row of a display.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedStop {
     /// The strip of this desktop or window in the same file.
     #[serde(flatten)]
     pub strip: SavedStripKey,
+    /// The display shows it. A display that is away shows it when it is back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown: bool,
     /// Where a full-screen window goes when it leaves full screen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub came_from: Option<SavedPlace>,
@@ -351,7 +362,7 @@ impl SavedMaximize {
 }
 
 impl SavedStop {
-    fn of(stop: Entity, strips: &SessionStrips) -> Option<Self> {
+    pub(super) fn of(stop: Entity, strips: &SessionStrips) -> Option<Self> {
         let (_, strip, .., marker) = strips.get(stop).ok()?;
         let origin = marker.and_then(|marker| marker.origin.as_ref());
         let came_from = origin.and_then(|origin| {
@@ -363,6 +374,7 @@ impl SavedStop {
         });
         Some(Self {
             strip: SavedStripKey::of(strip),
+            shown: false,
             came_from,
         })
     }
@@ -1248,11 +1260,13 @@ pub struct SessionSaveEnv<'w, 's> {
     config: Res<'w, Config>,
     windows: Windows<'w, 's>,
     apps: Query<'w, 's, &'static Application>,
+    window_manager: Res<'w, WindowManager>,
+    homes: Res<'w, DisplayHomes>,
 }
 
 impl SessionSaveEnv<'_, '_> {
     fn extract(&self, names: &Names) -> PaneruState {
-        PaneruState::extract_with(
+        let mut state = PaneruState::extract_with(
             &self.workspaces,
             &self.displays,
             &self.docks,
@@ -1260,7 +1274,22 @@ impl SessionSaveEnv<'_, '_> {
             &self.windows,
             &self.apps,
             names,
-        )
+        );
+        for display in &mut state.displays {
+            let space = self.window_manager.active_display_space(display.display_id);
+            let Some(space) = space.ok().and_then(|shown| {
+                let mut spaces = state.workspaces.iter();
+                spaces.find(|space| space.workspace_id == shown)
+            }) else {
+                continue;
+            };
+            for stop in &mut display.row {
+                stop.shown = stop.strip.workspace_id == space.workspace_id
+                    && Some(stop.strip.virtual_index) == space.active_virtual_index;
+            }
+        }
+        state.displays.extend(self.homes.away(&self.workspaces));
+        state
     }
 }
 

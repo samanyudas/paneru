@@ -9,6 +9,7 @@ use bevy::ecs::world::{Mut, World};
 
 use super::SessionRestore;
 use super::desktops::is_same;
+use crate::ecs::display_homes::{DisplayHomes, SavedHome};
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::state::{
     PaneruState, SavedColumn, SavedDisplay, SavedPlace, SavedStripKey, SavedWindow,
@@ -23,6 +24,8 @@ pub(super) struct SavedRows {
     displays: Vec<SavedDisplay>,
     /// The full-screen windows whose place was looked up.
     known: EntityHashSet,
+    /// The displays have their rows.
+    resumed: bool,
     /// Strips have come that the rows do not have yet.
     pub(super) incomplete: bool,
 }
@@ -129,6 +132,17 @@ pub(crate) fn load_rows(world: &mut World) {
             world.entity_mut(display).insert(Row::of(strips));
         }
         keep_rows(world);
+
+        let homes = rows
+            .displays
+            .iter()
+            .map(|saved| SavedHome::of(saved, |stop| desktops.strip(stop.strip)))
+            .collect();
+        if std::mem::replace(&mut rows.resumed, true) {
+            world.resource_mut::<DisplayHomes>().complete(homes);
+        } else {
+            DisplayHomes::resume(world, homes);
+        }
     });
 }
 

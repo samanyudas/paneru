@@ -22,26 +22,26 @@ use crate::platform::{WinID, WorkspaceId};
 
 use super::*;
 
-const EXT: u32 = 3;
-const BUILTIN: u32 = TEST_DISPLAY_ID;
-const EXT_SPACE: WorkspaceId = 515;
-const BUILTIN_SPACE: WorkspaceId = 1214;
+pub(super) const EXT: u32 = 3;
+pub(super) const BUILTIN: u32 = TEST_DISPLAY_ID;
+pub(super) const EXT_SPACE: WorkspaceId = 515;
+pub(super) const BUILTIN_SPACE: WorkspaceId = 1214;
 const BUILTIN_EMPTY_SPACE: WorkspaceId = 1249;
-const NEW_BUILTIN_SPACE: WorkspaceId = 1382;
-const SETTLE: Duration = Duration::from_secs(5);
+pub(super) const NEW_BUILTIN_SPACE: WorkspaceId = 1382;
+pub(super) const SETTLE: Duration = Duration::from_secs(5);
 const WIDTH: i32 = 600;
 const HEIGHT: i32 = 900;
 
-fn ext_bounds() -> IRect {
+pub(super) fn ext_bounds() -> IRect {
     IRect::new(0, 0, 2560, 1440)
 }
 
-fn builtin_bounds() -> IRect {
+pub(super) fn builtin_bounds() -> IRect {
     IRect::new(302, 1440, 2350, 2772)
 }
 
 /// The built-in display alone, which macOS makes the main display at the origin.
-fn builtin_alone_bounds() -> IRect {
+pub(super) fn builtin_alone_bounds() -> IRect {
     IRect::new(0, 0, 2048, 1332)
 }
 
@@ -73,7 +73,7 @@ fn stack_onto_left(harness: &mut TestHarness, id: WinID) {
 
 /// Moves windows by the offset between two display origins, as macOS does when
 /// it moves their Space to another display.
-fn carry(harness: &TestHarness, ids: &[WinID], from: IRect, to: IRect) {
+pub(super) fn carry(harness: &TestHarness, ids: &[WinID], from: IRect, to: IRect) {
     let shift = to.min - from.min;
     for &id in ids {
         harness.mock_state.update_window(id, |window| {
@@ -110,11 +110,11 @@ fn layout_on(world: &mut World, space: WorkspaceId) -> (u32, Vec<Vec<WinID>>) {
 
 /// The built-in display shows `[10] [11 12]` in its current Space, beside an
 /// empty Space. The external main display shows `[50] [51 52] [53]`.
-fn two_displays() -> TestHarness {
+pub(super) fn two_displays() -> TestHarness {
     two_displays_with(Config::default())
 }
 
-fn two_displays_with(config: Config) -> TestHarness {
+pub(super) fn two_displays_with(config: Config) -> TestHarness {
     let mut harness = TestHarness::new().with_config(config);
     harness.mock_state.add_display(
         BUILTIN,
@@ -1394,7 +1394,7 @@ const MONITOR_A_UUID: &str = "MONITOR-A-UUID";
 const ALL: [WinID; 7] = [10, 11, 12, 50, 51, 52, 53];
 
 /// Gives each display the UUID, name, and kind macOS reports for it.
-fn identify_displays(harness: &TestHarness) {
+pub(super) fn identify_displays(harness: &TestHarness) {
     let state = &harness.mock_state;
     state.set_display_metadata(
         BUILTIN,
@@ -1406,7 +1406,7 @@ fn identify_displays(harness: &TestHarness) {
     state.set_display_metadata(MONITOR_B, Some("MONITOR-B-UUID"), Some("Monitor B"), false);
 }
 
-fn config(toml: &str) -> Config {
+pub(super) fn config(toml: &str) -> Config {
     Config::try_from(toml).expect("config parses")
 }
 

@@ -1232,15 +1232,7 @@ pub(super) fn restore_window_state(
         &env.overrides,
         &current_spaces,
     );
-    // macOS, and not the session, says which windows are in full screen now.
-    let mut fullscreen = HashMap::new();
-    current.retain(|window| {
-        window.workspace_id.is_none_or(|space| {
-            !*fullscreen
-                .entry(space)
-                .or_insert_with(|| env.window_manager.space_is_fullscreen(space))
-        })
-    });
+    leave_out_full_screen(&mut current, &env.window_manager);
     let mut plan = planner.plan(&current);
     let live = LiveSpaces::read(
         &active_session.state,
@@ -1297,6 +1289,18 @@ pub(super) fn restore_window_state(
         plan.ignored_missing_windows,
         plan.skipped_ambiguous_matches
     );
+}
+
+/// macOS, and not the session, says which windows are in full screen now.
+fn leave_out_full_screen(current: &mut Vec<CurrentWindowIdentity>, window_manager: &WindowManager) {
+    let mut fullscreen = HashMap::new();
+    current.retain(|window| {
+        window.workspace_id.is_none_or(|space| {
+            !*fullscreen
+                .entry(space)
+                .or_insert_with(|| window_manager.space_is_fullscreen(space))
+        })
+    });
 }
 
 /// Adds the Space of each window that is in no strip yet, as the window server

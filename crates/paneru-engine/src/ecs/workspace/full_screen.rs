@@ -398,7 +398,7 @@ pub(super) fn place_among<'a>(
 
 /// Shows `strip`, which is in the Space that its display shows. The keyboard goes
 /// there only if it is on that display. Returns whether it does.
-pub(super) fn show(world: &mut World, strip: Entity) -> bool {
+pub(crate) fn show(world: &mut World, strip: Entity) -> bool {
     let Some(display) = world.get::<ChildOf>(strip).map(ChildOf::parent) else {
         return false;
     };

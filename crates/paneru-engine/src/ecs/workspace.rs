@@ -688,7 +688,30 @@ pub(crate) struct WorkspaceDestroyEnv<'w, 's> {
     focus_history: ResMut<'w, FocusHistory>,
     display_homes: ResMut<'w, crate::ecs::display_homes::DisplayHomes>,
     native: ResMut<'w, NativeMembership>,
+    reconciling: Res<'w, crate::ecs::display::DisplayReconcileState>,
     time: Res<'w, Time>,
+}
+
+impl WorkspaceDestroyEnv<'_, '_> {
+    /// Whether a display comes or goes, or has just done so.
+    fn displays_change(&self) -> bool {
+        let present = present_ids(&self.window_manager);
+        let mut known = self.displays.iter();
+        self.reconciling.is_reconciling()
+            || known.any(|(_, display, _)| !present.contains(&display.id()))
+    }
+}
+
+/// Whether a Space has several desktops.
+fn has_several(strips: &DestroyableStrips) -> bool {
+    strips
+        .iter()
+        .any(|(strip, _, _, fullscreen, _, _)| fullscreen.is_none() && strip.virtual_index > 0)
+}
+
+fn present_ids(window_manager: &WindowManager) -> HashSet<objc2_core_graphics::CGDirectDisplayID> {
+    let displays = window_manager.present_displays().into_iter();
+    displays.map(|(display, _)| display.id()).collect()
 }
 
 struct FullscreenReturn {
@@ -733,6 +756,11 @@ pub(crate) fn workspace_destroyed_handler(
         if matching.is_empty() {
             continue;
         }
+        let mut full_screen = matching.iter().map(|(.., full_screen, _)| full_screen);
+        if full_screen.all(Option::is_none) && has_several(&workspaces) && env.displays_change() {
+            debug!("Space {space_id} is destroyed by a display change; its desktops stay");
+            continue;
+        }
 
         for (entity, parent, fullscreen, was_active) in matching {
             // macOS deletes the spaces of a removed display and moves their windows later.
@@ -741,13 +769,8 @@ pub(crate) fn workspace_destroyed_handler(
                 && let Ok((strip, _, _, _, _, _)) = workspaces.get(entity)
                 && !strip.is_empty()
             {
-                let present_ids = present_display_ids.get_or_insert_with(|| {
-                    env.window_manager
-                        .present_displays()
-                        .into_iter()
-                        .map(|(present, _)| present.id())
-                        .collect::<HashSet<_>>()
-                });
+                let present_ids =
+                    present_display_ids.get_or_insert_with(|| present_ids(&env.window_manager));
                 let display_present = parent
                     .and_then(|parent| env.displays.get(parent).ok())
                     .is_some_and(|(_, display, _)| present_ids.contains(&display.id()));
@@ -779,13 +802,8 @@ pub(crate) fn workspace_destroyed_handler(
                         entity_commands.try_insert(Unmanaged::Floating);
                     }
                 } else {
-                    let present_ids = present_display_ids.get_or_insert_with(|| {
-                        env.window_manager
-                            .present_displays()
-                            .into_iter()
-                            .map(|(present, _)| present.id())
-                            .collect::<HashSet<_>>()
-                    });
+                    let present_ids =
+                        present_display_ids.get_or_insert_with(|| present_ids(&env.window_manager));
                     restore_exited_fullscreen(
                         FullscreenReturn {
                             destroyed: entity,
@@ -1038,6 +1056,7 @@ fn find_orphaned_workspaces(
     orphans: Populated<(&LayoutStrip, Entity, &Timeout, Option<&ChildOf>), With<Timeout>>,
     displays: Populated<(&Display, Entity)>,
     window_manager: Res<WindowManager>,
+    reconciling: Res<crate::ecs::display::DisplayReconcileState>,
     mut commands: Commands,
 ) {
     let present = window_manager.present_displays();
@@ -1047,7 +1066,7 @@ fn find_orphaned_workspaces(
         // Row 0 is the row every space is created with, so it is re-parented
         // like a populated strip: despawning it leaves the space numbered from
         // "2" with no row that any switch or reap path recreates.
-        if orphan.is_empty() && orphan.virtual_index > 0 {
+        if orphan.is_empty() && orphan.virtual_index > 0 && !reconciling.is_reconciling() {
             if let Ok(mut cmd) = commands.get_entity(orphan_entity) {
                 cmd.try_despawn();
             }
@@ -1481,7 +1500,7 @@ fn shown_origin(
 
 /// Shows strip `shown` on a display that does not have the keyboard, and leaves
 /// the keyboard where it is.
-fn show_beside_the_keyboard(
+pub(crate) fn show_beside_the_keyboard(
     In(shown): In<Entity>,
     windows: Windows,
     mut workspaces: RestorableStrips,
@@ -1648,7 +1667,7 @@ pub(crate) fn show_active_workspace(
 /// Keeps one strip per desktop. A strip added with the Space and number of
 /// another one merges with it, the active or selected strip first. Fullscreen
 /// strips stay on their own.
-fn merge_strips_of_one_desktop(mut set: MergeStrips, mut commands: Commands) {
+pub(crate) fn merge_strips_of_one_desktop(mut set: MergeStrips, mut commands: Commands) {
     let added: HashSet<(WorkspaceId, u32)> = set
         .p0()
         .iter()

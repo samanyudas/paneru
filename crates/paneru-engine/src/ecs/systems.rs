@@ -50,6 +50,7 @@ use crate::ecs::maximize::FloatingMaximized;
 use crate::ecs::params::{FrameActivity, WindowCtx, Windows};
 use crate::ecs::state::{PaneruState, StateFile};
 use crate::ecs::workspace::desktops::is_desktop_operation;
+use crate::ecs::workspace::parking::Parked;
 use crate::ecs::workspace::parking::is_near;
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, BruteforceWindows, FlashMessage, FocusedMarker, Initializing,
@@ -121,7 +122,7 @@ type ChangedWindowFrames<'w, 's> = Populated<
         &'static mut Window,
         Option<Ref<'static, Position>>,
         Option<Ref<'static, Bounds>>,
-        Has<PlacedUnderCover>,
+        (Has<PlacedUnderCover>, Has<Parked>),
         Has<Unmanaged>,
     ),
     (
@@ -1578,14 +1579,16 @@ pub(super) fn commit_window_frame(
     {
         return;
     }
-    for (entity, mut window, position, bounds, covered, unmanaged) in &mut windows {
+    for (entity, mut window, position, bounds, (covered, parked), unmanaged) in &mut windows {
         let size = bounds.map(|bounds| bounds.0);
         let track_write = !unmanaged && conflict.is_some();
         let before = track_write.then(|| window.frame());
         crate::platform::with_autoreleasepool(|| match (position, size) {
             (Some(position), Some(size)) => {
                 let frame = IRect::from_corners(position.0, position.0 + size);
-                if covered {
+                // The corner of a display can reach into the next one. A parked
+                // window that got its size there would go to a Space of that.
+                if covered || parked {
                     window.place_moved_first(frame);
                 } else {
                     window.place(frame);

@@ -8,19 +8,20 @@ use bevy::ecs::component::Component;
 use bevy::ecs::entity::{Entity, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::MessageReader;
-use bevy::ecs::query::{With, Without};
+use bevy::ecs::query::{Has, With, Without};
 use bevy::ecs::system::{Commands, Populated, Query, Res};
 use bevy::ecs::world::World;
 use std::cmp::Reverse;
 use tracing::{debug, warn};
 
-use super::focus_hold::{FocusHold, focus_nothing};
+use super::focus_hold::{FocusHold, focus_nothing, focus_or_nothing};
 use super::full_screen::{Visit, others_of};
 use super::parking::Parked;
 use super::row::{Row, home_of, keep_rows};
 use super::space_switch::SpaceSwitch;
 use crate::commands::{Direction, MoveFocus, Operation, filter_window_operations};
 use crate::config::Config;
+use crate::ecs::display_homes::joined_row;
 use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{Column, LayoutStrip};
 use crate::ecs::{
@@ -185,14 +186,19 @@ pub(super) fn reap_empty_desktops(
 }
 
 /// The stops in the row of the focused display: the desktops of one Space, and
-/// the full-screen windows that came from them.
+/// the full-screen windows that came from them. While the display stands in for
+/// one that is away, the desktops of that one are stops, too, and they can be in
+/// another Space.
 pub(super) struct Desktops {
     space: WorkspaceId,
     display: Entity,
-    /// The desktops in order, so each has its own number as its index.
+    /// The desktops of the Space in order, so each has its own number as its
+    /// index. Only these can take a window from each other.
     strips: Vec<Entity>,
     /// The desktops and the full-screen windows in order.
     stops: Vec<Entity>,
+    /// The desktops among them.
+    numbered: Vec<Entity>,
     /// The one that the display shows, or that it is on its way to.
     shown: Entity,
 }
@@ -221,18 +227,22 @@ impl Desktops {
     fn with_shown(world: &mut World, shown: Entity) -> Option<Self> {
         let display = world.get::<ChildOf>(shown)?.parent();
         keep_rows(world);
+        let joined = joined_row(world, display);
         let row = world.get::<Row>(display)?.strips().to_vec();
         let space = space_of_desktop(world, &row, shown)?;
         let is_desktop = |&strip: &Entity| world.get::<NativeFullscreenMarker>(strip).is_none();
-        let stops = row
+        let here = row
             .iter()
             .copied()
             .filter(|&strip| space_of_desktop(world, &row, strip) == Some(space))
             .collect::<Vec<_>>();
+        let strips = here.iter().copied().filter(is_desktop).collect();
+        let stops = joined.unwrap_or(here);
         stops.contains(&shown).then(|| Self {
             space,
             display,
-            strips: stops.iter().copied().filter(is_desktop).collect(),
+            strips,
+            numbered: stops.iter().copied().filter(is_desktop).collect(),
             stops,
             shown,
         })
@@ -251,14 +261,14 @@ impl Desktops {
             Direction::West | Direction::North => shown.checked_sub(1)?,
             Direction::First => 0,
             Direction::Last => stops.len() - 1,
-            Direction::Nth(index) => return self.strips.get(*index).copied(),
+            Direction::Nth(index) => return self.numbered.get(*index).copied(),
         };
         stops.get(index).copied()
     }
 
     /// The desktop with this number. A full-screen window has none.
     fn numbered(&self, number: u32) -> Option<Entity> {
-        self.strips.get(usize::try_from(number).ok()?).copied()
+        self.numbered.get(usize::try_from(number).ok()?).copied()
     }
 
     /// The desktop `target`, unless there is none or it is the shown one.
@@ -405,30 +415,38 @@ impl Desktops {
         }
     }
 
-    /// Sends the focused window, with the native tabs grouped with it, to the
-    /// right end of `target`. The user goes along, or stays with the window next
-    /// to it.
+    /// Sends the focused window to `target`. The user goes along, or stays with
+    /// the window next to it.
     fn send(&self, world: &mut World, target: Option<Entity>, focus: MoveFocus) {
         let Some(target) = self.other(target) else {
             return;
         };
+        let focused = world
+            .query_filtered::<Entity, With<FocusedMarker>>()
+            .iter(world)
+            .next();
+        if let Some(window) = focused {
+            self.send_window(world, window, target, focus);
+        }
+    }
+
+    /// Sends `window` of the shown desktop, with the native tabs grouped with it,
+    /// to the right end of `target`. Without the keyboard on it, only it moves.
+    fn send_window(&self, world: &mut World, window: Entity, target: Entity, focus: MoveFocus) {
         if !self.strips.contains(&self.shown) {
             debug!("a full-screen window goes to no other desktop");
             return;
         }
-        let shown = self.shown;
-        let Some(window) = world
-            .query_filtered::<Entity, With<FocusedMarker>>()
-            .iter(world)
-            .next()
-        else {
+        if !self.strips.contains(&target) {
+            debug!("no window goes to a desktop in another native Space");
             return;
-        };
+        }
+        let shown = self.shown;
         let Some(strip) = world
             .get::<LayoutStrip>(shown)
             .filter(|strip| strip.contains(window))
         else {
-            debug!("the focused window is on no desktop, so it stays");
+            debug!("the window is on no desktop, so it stays");
             return;
         };
         let members = strip
@@ -442,6 +460,14 @@ impl Desktops {
             strip.extract_windows_into(&members, &mut sent);
         }
         join(world, sent, target);
+        let has_keyboard = world
+            .query_filtered::<Entity, With<FocusedMarker>>()
+            .iter(world)
+            .any(|focused| members.contains(&focused));
+        if !has_keyboard {
+            world.flush();
+            return;
+        }
         match (focus, focus_of(world, shown)) {
             (MoveFocus::Follow, _) => {
                 self.show(world, Some(target));
@@ -498,36 +524,42 @@ pub(super) fn focus_of(world: &World, strip: Entity) -> Option<Entity> {
 }
 
 /// Gives the keyboard to the desktop in view when a window of a hidden one has
-/// it, as the desktops did not come to that window by a choice of the user.
+/// it, or none has, as the user did not choose that. macOS can have moved it
+/// meanwhile, so this asks for it also when it is there.
 pub(crate) fn keep_keyboard_in_view(world: &mut World) {
-    let Some(focused) = world
+    let focused = world
         .query_filtered::<Entity, With<FocusedMarker>>()
         .iter(world)
-        .next()
-    else {
-        return;
+        .next();
+    let mut desktops = world.query_filtered::<
+        (&LayoutStrip, Has<SelectedVirtualMarker>),
+        Without<NativeFullscreenMarker>,
+    >();
+    let is_in_view = match focused {
+        None => false,
+        Some(focused) => {
+            let mut desktops = desktops.iter(world);
+            let Some((_, selected)) = desktops.find(|(strip, _)| strip.contains(focused)) else {
+                // The user has a floating or a full-screen window in front.
+                return;
+            };
+            selected
+        }
     };
-    let is_hidden = world
-        .query_filtered::<&LayoutStrip, (
-            Without<SelectedVirtualMarker>,
-            Without<NativeFullscreenMarker>,
-        )>()
-        .iter(world)
-        .any(|strip| strip.contains(focused));
     let Some(active) = world
         .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
         .iter(world)
         .next()
-        .filter(|_| is_hidden)
+        .filter(|_| desktops.iter(world).any(|(_, selected)| !selected))
     else {
         return;
     };
-    world.entity_mut(focused).remove::<FocusedMarker>();
-    let next = focus_of(world, active);
-    FocusHold::begin(world, next);
-    match next {
-        Some(next) => world.commands().focus_entity_for_command(next, true),
-        None => focus_nothing(world),
+    let next = focused
+        .filter(|_| is_in_view)
+        .or_else(|| focus_of(world, active));
+    if let Some(focused) = focused.filter(|_| !is_in_view) {
+        world.entity_mut(focused).remove::<FocusedMarker>();
     }
-    world.flush();
+    FocusHold::begin(world, next);
+    focus_or_nothing(world, next);
 }

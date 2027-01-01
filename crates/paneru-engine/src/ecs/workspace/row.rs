@@ -20,7 +20,7 @@ use crate::manager::WindowManager;
 pub struct Row(Vec<Entity>);
 
 impl Row {
-    pub(crate) fn of(strips: Vec<Entity>) -> Self {
+    pub fn of(strips: Vec<Entity>) -> Self {
         Self(strips)
     }
 

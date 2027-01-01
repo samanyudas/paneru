@@ -527,7 +527,7 @@ fn strip_width_ratios(world: &World, strip: &LayoutStrip) -> EntityHashMap<f64> 
 /// Remembers the width shares the windows of `strip_entity` were given before
 /// a reconcile pass changed their display. The next layout refresh gives them
 /// those same shares of the viewport the strip then has.
-fn remember_strip_widths(world: &mut World, strip_entity: Entity) {
+pub(crate) fn remember_strip_widths(world: &mut World, strip_entity: Entity) {
     // SpaceDestroyed and DisplayRemoved can both orphan a strip in one frame.
     if world.get::<OrphanedWindowWidths>(strip_entity).is_some() {
         return;

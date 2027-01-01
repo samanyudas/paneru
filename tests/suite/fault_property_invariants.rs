@@ -1575,10 +1575,7 @@ impl Mac {
             if !self.on_screen(id) || slots.get(&entity).is_none_or(|&(.., shown, _)| shown) {
                 continue;
             }
-            // A display that comes back puts its windows where they were when it
-            // went away, also one that is on another desktop since. Desktops
-            // that stay with their display come with samanyudas/miri#852.
-            if front == Some(id) && !self.counts.contains_key("replug") {
+            if front == Some(id) {
                 return Err(format!("window {id} has the keyboard on a hidden desktop"));
             }
             let real = self.harness.mock_state.ax_frame(id);
@@ -1887,6 +1884,8 @@ struct Desktop {
 /// view.
 struct User {
     mac: Mac,
+    /// The native Space with the desktops of each display.
+    spaces: [WorkspaceId; 2],
     desktops: [Vec<Desktop>; 2],
     shown: [usize; 2],
     /// The full-screen window that each display shows instead.
@@ -1905,8 +1904,6 @@ struct User {
     counts: Counts,
 }
 
-const SPACES: [WorkspaceId; 2] = [TEST_WORKSPACE_ID, EXT_WORKSPACE_ID];
-
 impl User {
     fn start(place: Place) -> Self {
         let mut user = Self {
@@ -1914,6 +1911,7 @@ impl User {
                 place,
                 second_app_busy: false,
             }),
+            spaces: [TEST_WORKSPACE_ID, EXT_WORKSPACE_ID],
             desktops: [vec![], vec![]],
             shown: [0, 0],
             watching: [None, None],
@@ -1941,7 +1939,7 @@ impl User {
 
     /// A new engine has all windows of a display on one desktop.
     fn know_one_desktop_each(&mut self) {
-        for (desktops, space) in self.desktops.iter_mut().zip(SPACES) {
+        for (desktops, space) in self.desktops.iter_mut().zip(self.spaces) {
             let state = &self.mac.harness.mock_state;
             let windows = self.mac.windows.iter().copied();
             let windows = windows.filter(|&id| state.space_of(id) == space).collect();
@@ -1990,9 +1988,10 @@ impl User {
         }
         self.mac.crash();
         for id in std::mem::take(&mut self.floating) {
-            let display = usize::from(self.mac.harness.mock_state.space_of(id) == EXT_WORKSPACE_ID);
+            let display = usize::from(self.mac.harness.mock_state.space_of(id) == self.spaces[1]);
             let first = &mut self.desktops[display][0];
             first.windows.push(id);
+            first.order = None;
             first.left.frames.clear();
             if first.windows.len() == 1 || (self.keyboard == Some(id) && self.shown[display] == 0) {
                 first.left.focus = Some(id);
@@ -2010,6 +2009,72 @@ impl User {
             state.simulate_click(state.ax_frame(id).center());
             self.pick(id);
         }
+    }
+
+    /// Whether every window is on a desktop, in view or not. With one desktop on
+    /// each display, the windows join instead.
+    fn can_travel(&self) -> bool {
+        let desktops = self.desktops.iter().flatten();
+        let mut elsewhere = desktops.flat_map(|d| d.minimized.iter().chain(&d.videos));
+        let several = self.desktops.iter().any(|desktops| desktops.len() > 1);
+        several && self.settled && self.floating.is_empty() && elsewhere.next().is_none()
+    }
+
+    /// The user takes the second display away, works on without it, and plugs it
+    /// in again. Its desktops come after the others meanwhile.
+    fn travel(&mut self, merge: Merge, crashes: bool) -> Result<(), String> {
+        self.count("travel");
+        self.mac.pull_cable(merge, false);
+        self.mac.wait(SETTLED);
+        self.check_away()?;
+        if crashes {
+            self.count("crash on the way");
+            for _ in 0..3 {
+                self.mac.wait(600);
+            }
+            self.mac.crash();
+            self.mac.wait(SETTLED);
+            self.check_away()?;
+        }
+        self.mac.push_cable();
+        self.mac.wait(SETTLED);
+
+        let state = self.mac.harness.mock_state.clone();
+        self.spaces = [BUILTIN, EXTERNAL].map(|id| state.shown_space(id));
+        for desktop in self.desktops.iter_mut().flatten() {
+            desktop.left = Left::default();
+        }
+        self.emptied = false;
+        let front = self.front().and_then(|id| self.desktop_of(id));
+        let active = usize::from(state.active_display() == EXTERNAL);
+        self.display = front.map_or(active, |(display, _)| display);
+        self.check()
+    }
+
+    /// The built-in display has the desktops of both.
+    fn check_away(&mut self) -> Result<(), String> {
+        let state = self.mac.harness.mock_state.clone();
+        let sorted = |windows: &[WinID]| {
+            let mut windows = windows.to_vec();
+            windows.sort_unstable();
+            windows
+        };
+        let desktops = self.desktops.iter().flatten();
+        let expected = desktops.map(|d| sorted(&d.windows)).collect::<Vec<_>>();
+        let seen = desktops_in_row(
+            self.mac.harness.world(),
+            BUILTIN,
+            state.shown_space(BUILTIN),
+        );
+        let windows = seen.0.iter().map(|windows| sorted(windows));
+        let seen = (windows.collect::<Vec<_>>(), seen.1);
+        if seen != (expected.clone(), Some(self.shown[0])) {
+            let shown = self.shown[0];
+            return Err(format!(
+                "without the display, expected {expected:?}, {shown} shown, got {seen:?}"
+            ));
+        }
+        self.mac.check_calm()
     }
 
     fn in_view(&mut self) -> &mut Desktop {
@@ -2204,7 +2269,7 @@ impl User {
             self.go_to(number);
             self.expose(id);
         } else {
-            self.display = usize::from(state.space_of(id) == EXT_WORKSPACE_ID);
+            self.display = usize::from(state.space_of(id) == self.spaces[1]);
             self.keyboard = Some(id);
         }
         state.focus_window(id);
@@ -2266,7 +2331,8 @@ impl User {
             .iter()
             .flatten()
             .any(|d| !d.minimized.is_empty());
-        if self.settled && !minimized && rng.usize(8) == 0 {
+        let one_in = self.watching[self.display].map_or(8, |_| 3);
+        if self.settled && !minimized && rng.usize(one_in) == 0 {
             self.crash();
             return "crash".into();
         }
@@ -2789,13 +2855,13 @@ impl User {
     fn check_rows(&mut self) -> Result<(), String> {
         for display in 0..2 {
             let id = [BUILTIN, EXTERNAL][display];
-            let row = row_of(self.mac.harness.world(), id);
+            let row = row_of(self.mac.harness.world(), id, self.spaces[display]);
             let expected = &self.rows[display];
             if &row != expected {
                 return Err(format!("the row is {row:?} instead of {expected:?}"));
             }
             let space = self.mac.harness.mock_state.shown_space(id);
-            let expected = self.watching[display].map_or(SPACES[display], |id| {
+            let expected = self.watching[display].map_or(self.spaces[display], |id| {
                 self.mac.harness.mock_state.space_of(id)
             });
             if space != expected {
@@ -2808,7 +2874,7 @@ impl User {
     /// The windows of each desktop are in the order that the user knows, with no
     /// gap for one that closed.
     fn check_orders(&mut self) -> Result<(), String> {
-        for (display, space) in SPACES.into_iter().enumerate() {
+        for (display, space) in self.spaces.into_iter().enumerate() {
             for number in 0..self.desktops[display].len() {
                 let seen = order_of(self.mac.harness.world(), space, number);
                 let desktop = &mut self.desktops[display][number];
@@ -2832,7 +2898,7 @@ impl User {
 
     /// What the user sees once everything has come to rest.
     fn check(&mut self) -> Result<(), String> {
-        for (display, space) in SPACES.into_iter().enumerate() {
+        for (display, space) in self.spaces.into_iter().enumerate() {
             let seen = strips_of(self.mac.harness.world(), space);
             let desktops = self.desktops[display].iter();
             let expected: Vec<_> = desktops
@@ -3003,10 +3069,21 @@ impl User {
 }
 
 /// The stops in the row of display `id`: a full-screen window, or a desktop.
-fn row_of(world: &mut World, id: u32) -> Vec<Option<WinID>> {
+/// Apart from `home`, an empty Space, which macOS can leave behind, is none.
+fn row_of(world: &mut World, id: u32, home: WorkspaceId) -> Vec<Option<WinID>> {
     let mut rows = world.query::<(&Display, &Row)>();
     let row = rows.iter(world).find(|(display, _)| display.id() == id);
-    let row = row.expect("a display").1.strips().to_vec();
+    let mut row = row.expect("a display").1.strips().to_vec();
+    let space = |strip: Entity| world.get::<LayoutStrip>(strip).map(LayoutStrip::id);
+    let all = row.clone();
+    row.retain(|&strip| {
+        let same = |other: &&Entity| space(**other) == space(strip);
+        space(strip) == Some(home)
+            || all.iter().filter(same).count() > 1
+            || world
+                .get::<LayoutStrip>(strip)
+                .is_some_and(|strip| !strip.is_empty())
+    });
     let window = |strip: Entity| {
         world.get::<NativeFullscreenMarker>(strip)?;
         let window = world.get::<LayoutStrip>(strip)?.first().ok()?.top()?;
@@ -3064,7 +3141,7 @@ fn prop_ecs_desktops_stay_as_the_user_left_them() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     println!("steps: {counts:#?}");
-    assert!(counts.len() == 25, "a step is missing: {counts:#?}");
+    assert!(counts.len() == 29, "a step is missing: {counts:#?}");
 }
 
 fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
@@ -3089,6 +3166,15 @@ fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
         act.map_err(|err| format!("with two videos, {err}\n{place:?}"))?;
     }
     for _ in 0..24 {
+        if user.can_travel() && rng.usize(6) == 0 {
+            let merges = [Merge::Keeps, Merge::DropsBuiltin, Merge::DropsExternal];
+            let (merge, crashes) = (*rng.pick(&merges), rng.bool());
+            trace.push((format!("travel {merge:?}, crash: {crashes}"), 0));
+            user.travel(merge, crashes)
+                .map_err(|err| format!("{err}\n{place:?}: {trace:?}"))?;
+            user.settled = user.answers();
+            continue;
+        }
         let watching = user.watching;
         let act = user.act(&mut rng);
         if (0..2).any(|display| watching[display].is_some() && user.watching[display].is_none()) {
