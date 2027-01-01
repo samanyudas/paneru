@@ -52,6 +52,14 @@ impl DesktopFocus {
         }
     }
 
+    /// The focus is on `window`, and the user has not seen it there.
+    pub(crate) fn unseen_on(window: Entity) -> Self {
+        Self {
+            inherited: true,
+            ..Self::on(window)
+        }
+    }
+
     fn known(&self, strip: &LayoutStrip) -> Option<Entity> {
         let mut order = self.order.iter().copied();
         order.find(|&window| strip.contains(window))

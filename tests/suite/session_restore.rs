@@ -2662,6 +2662,7 @@ fn test_startup_restore_respects_stack_width_limits_for_view_offset() {
         view: Some(SavedView {
             window_id: 2,
             x: 400,
+            unseen: false,
         }),
         virtual_index: 0,
         columns: vec![

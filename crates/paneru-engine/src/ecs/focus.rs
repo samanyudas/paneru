@@ -321,6 +321,13 @@ impl FocusHistory {
         }
     }
 
+    /// Notes that `entity` had the focus in `workspace` before the engine started,
+    /// unless a window of it has had the focus since.
+    pub(crate) fn resume(&mut self, workspace: WorkspaceId, entity: Entity) {
+        let slot = self.by_workspace.entry(workspace).or_default();
+        slot.last_managed.get_or_insert(entity);
+    }
+
     pub fn last_managed(&self, workspace: WorkspaceId) -> Option<Entity> {
         self.by_workspace
             .get(&workspace)

@@ -21,6 +21,7 @@ use super::full_screen_desktops::{
     APPS, Steps, View, assert_view, enter, leave, row, swipe_to_the_desktops, three_desktops,
     three_videos,
 };
+use super::reconnect::two_displays;
 use super::virtual_workspaces::{all_parked, desktops, focus_window, focused, frames, run};
 use super::*;
 
@@ -537,4 +538,54 @@ fn full_screen_windows_that_changed_while_no_engine_ran() {
         desktops(&mut harness),
         [(vec![0, 1, 2], false), (vec![10], true), (vec![], false)]
     );
+}
+
+/// The engine starts again while a window is in full screen that the row behind it
+/// is still scrolled to. The user has not been back there, so the window that has
+/// the focus now is in sight when they come, also on a way over another desktop.
+/// Mutant `a_restart_takes_the_focus_as_seen`.
+#[test]
+fn the_focus_behind_a_full_screen_window_is_in_sight_after_a_restart() {
+    for way in [&["virtualnum 1"][..], &["virtualnum 2", "virtualnum 1"]] {
+        println!("{way:?}");
+        let mut harness = TestHarness::new().with_windows(3).with_finder();
+        harness.settle();
+        harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+        harness.mock_state.set_spaces_follow_focus(true);
+        for id in [0, 1, 2] {
+            focus_window(&mut harness, id);
+            run(&mut harness, "maximize");
+        }
+        run(&mut harness, "virtualadd");
+        run(&mut harness, "virtual first");
+        focus_window(&mut harness, 2);
+        enter(&mut harness, 2);
+        let session = Session::new("behind-full-screen").save(&mut harness);
+        restart(&mut harness, session);
+        for argv in way {
+            run(&mut harness, argv);
+        }
+        harness.advance(Duration::from_secs(1));
+        assert_view(&mut harness, View::Desktop(1, Some(1)));
+        let frame = frames(&harness, [1])[0];
+        assert_eq!((frame.min.x, frame.max.x), (0, TEST_DISPLAY_WIDTH));
+    }
+}
+
+/// Each display knows the window that the user had there last, also after a
+/// restart. With one desktop on each, too. Mutant `a_restart_forgets_the_other_display`.
+#[test]
+fn the_other_display_has_its_last_window_after_a_restart() {
+    let mut harness = two_displays();
+    harness.mock_state.set_spaces_follow_focus(true);
+    focus_window(&mut harness, 10);
+    for last in [53, 51, 50] {
+        focus_window(&mut harness, last);
+        focus_window(&mut harness, 10);
+        let session = Session::new("other-display").save(&mut harness);
+        restart(&mut harness, session);
+        assert_eq!(focused(&mut harness), Some(10));
+        run(&mut harness, "focusdisplay north");
+        assert_eq!(focused(&mut harness), Some(last));
+    }
 }

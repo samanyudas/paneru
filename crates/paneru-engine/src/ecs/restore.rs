@@ -10,6 +10,7 @@ use bevy::ecs::observer::On;
 use bevy::ecs::query::{Has, With};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{Commands, Query, Res, ResMut, SystemParam};
+use bevy::ecs::world::World;
 use bevy::math::IRect;
 use bevy::time::{Time, Timer, TimerMode, Virtual};
 use objc2_core_graphics::CGDirectDisplayID;
@@ -19,6 +20,7 @@ use self::desktops::{LiveSpaces, SavedDesktops};
 use self::rows::SavedRows;
 pub(crate) use self::rows::load_rows;
 use crate::config::{Config, MissingWindowBehavior};
+use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{
     Column, ColumnWidthSource, LayoutStrip, PARKED_STRIP_SLIVER, StackItem, ViewportShare,
 };
@@ -1151,9 +1153,21 @@ fn restore_planned_strip(
         origin: shown,
         focus: view.map(|(anchor, x, _)| (anchor, x)),
     };
+    let unseen = planned.view.is_some_and(|view| view.unseen);
     let desktop_focus = view.map_or_else(DesktopFocus::default, |(anchor, ..)| {
-        DesktopFocus::on(anchor)
+        if unseen {
+            DesktopFocus::unseen_on(anchor)
+        } else {
+            DesktopFocus::on(anchor)
+        }
     });
+    if let Some((anchor, ..)) = view.filter(|_| is_active && !unseen) {
+        // The user can go to this display before a window of it has the focus.
+        let space = planned.workspace_id;
+        ctx.commands.queue(move |world: &mut World| {
+            world.resource_mut::<FocusHistory>().resume(space, anchor);
+        });
+    }
     let focused = ctx
         .windows
         .focused()

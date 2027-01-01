@@ -143,6 +143,7 @@ fn test_state_serialization_covers_all_variants() {
                 view: Some(SavedView {
                     window_id: 1,
                     x: -120,
+                    unseen: false,
                 }),
                 columns: vec![
                     SavedColumn::Single(maximized_window),
