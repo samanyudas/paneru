@@ -10,7 +10,7 @@ use bevy::ecs::query::{Added, Has, With, Without};
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::common_conditions::{not, on_message, resource_exists};
 use bevy::ecs::system::{
-    Commands, Local, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
+    Commands, In, Local, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
 };
 use bevy::ecs::world::World;
 use bevy::time::Time;
@@ -21,10 +21,14 @@ use tracing::{Level, debug, info, instrument, warn};
 
 pub(crate) mod desktops;
 pub(crate) mod focus_hold;
+pub(crate) mod full_screen;
 pub(crate) mod parking;
+pub mod row;
+pub(crate) mod space_switch;
 
 use self::desktops::DesktopFocus;
 use self::focus_hold::{FocusHold, focus_nothing};
+use self::space_switch::SpaceSwitch;
 use super::ActiveDisplayMarker;
 use crate::config::Config;
 use crate::ecs::focus::FocusHistory;
@@ -109,7 +113,7 @@ type DestroyableStrips<'w, 's> = Populated<
         &'static mut LayoutStrip,
         Entity,
         Option<&'static ChildOf>,
-        Option<&'static NativeFullscreenMarker>,
+        Option<&'static mut NativeFullscreenMarker>,
         Has<SelectedVirtualMarker>,
         Has<ActiveWorkspaceMarker>,
     ),
@@ -118,6 +122,7 @@ type DestroyableStrips<'w, 's> = Populated<
 impl Plugin for WorkspaceEventsPlugin {
     fn build(&self, app: &mut App) {
         const DISPLAY_CHANGE_CHECK_FREQ: Duration = Duration::from_secs(1);
+        let switches_space = |switch: Res<SpaceSwitch>| switch.is_pending();
 
         let workspace_or_display_activated =
             |workspace_activated: Query<(), Added<ActiveWorkspaceMarker>>,
@@ -132,6 +137,8 @@ impl Plugin for WorkspaceEventsPlugin {
                 .in_set(super::PreUpdateSet::Dispatch),
         );
         app.init_resource::<FocusHold>();
+        app.init_resource::<SpaceSwitch>();
+        app.register_required_components::<Display, row::Row>();
         app.add_systems(
             Update,
             desktops::reap_empty_desktops
@@ -158,6 +165,7 @@ impl Plugin for WorkspaceEventsPlugin {
                 focus_hold::end_unanswered_hold,
             )
                 .chain()
+                .run_if(not(switches_space))
                 .after(super::triggers::window_focused_trigger)
                 .in_set(super::UpdateSet::Focus),
         );
@@ -172,9 +180,15 @@ impl Plugin for WorkspaceEventsPlugin {
             Update,
             (
                 merge_strips_of_one_desktop,
-                (desktops::return_from_fullscreen, workspace_change_handler)
-                    .chain()
-                    .run_if(on_message::<Event>),
+                (
+                    space_switch::finish_space_switch.run_if(switches_space),
+                    (full_screen::note_clicks, full_screen::follow_visits)
+                        .chain()
+                        .run_if(full_screen::has_visits)
+                        .run_if(not(super::conflict::conflict_tripped)),
+                    workspace_change_handler.run_if(on_message::<Event>),
+                )
+                    .chain(),
                 workspace_created_handler.run_if(on_message::<Event>),
             )
                 .in_set(super::UpdateSet::Events),
@@ -183,6 +197,7 @@ impl Plugin for WorkspaceEventsPlugin {
             Update,
             (
                 recognize_fullscreen_spaces,
+                row::keep_rows.run_if(row::has_changed),
                 desktops::keep_desktop_focus,
                 show_active_workspace,
                 parking::note_parked_windows,
@@ -335,7 +350,9 @@ fn spawn_fullscreen_strip(
     if selected {
         spawned.insert(SelectedVirtualMarker);
     }
-    Some(spawned.id())
+    let spawned = spawned.id();
+    commands.queue(move |world: &mut World| full_screen::count_others(world, spawned));
+    Some(spawned)
 }
 
 /// Whether macOS has window `id` in Space `space_id`, and that Space is full
@@ -775,11 +792,20 @@ fn restore_exited_fullscreen(
     let target =
         find_fullscreen_return_strip(&ret, present_ids, workspaces, displays, window_manager);
     let FullscreenReturn {
+        destroyed,
         was_active,
         window,
         marker: NativeFullscreenMarker { origin },
         ..
     } = ret;
+    let index = origin
+        .filter(|_| target.is_some_and(|(_, preserve_index, _)| preserve_index))
+        .map(|origin| {
+            let strips = workspaces
+                .iter()
+                .filter_map(|(_, entity, _, marker, _, _)| Some((entity, marker?)));
+            full_screen::place_among(strips, destroyed, &origin)
+        });
     if let Some((target_entity, preserve_index, on_shown_space)) = target
         && let Ok((mut strip, _, _, _, _, _)) = workspaces.get_mut(target_entity)
     {
@@ -787,10 +813,16 @@ fn restore_exited_fullscreen(
             "previously fullscreened window {window} returning to strip {target_entity} (space {}, preserve_index={preserve_index})",
             strip.id()
         );
-        if preserve_index && let Some(FullscreenOrigin { index, .. }) = origin {
+        if let Some(index) = index {
             strip.insert_at(index, window);
         } else {
             strip.append(window);
+        }
+        if let Ok((mut full_screen, _, _, marker, _, _)) = workspaces.get_mut(destroyed) {
+            full_screen.remove(window);
+            if let Some(mut marker) = marker {
+                marker.origin = None;
+            }
         }
         if let Ok(mut cmd) = commands.get_entity(window) {
             cmd.try_insert(crate::ecs::RefreshWindowSizeOnFocus);
@@ -897,7 +929,7 @@ fn find_fullscreen_return_strip(
 
     workspaces
         .iter()
-        .filter_map(|(strip, entity, parent, fullscreen, selected, _)| {
+        .filter_map(|(strip, entity, parent, fullscreen, _, _)| {
             let (display_entity, _) = live_desktop(entity, parent, fullscreen)?;
             let tier =
                 if Some(display_entity) == fs_parent && parent_active_space == Some(strip.id()) {
@@ -913,8 +945,10 @@ fn find_fullscreen_return_strip(
                 } else {
                     4
                 };
+            // One that was in full screen before the engine started belongs to
+            // the first desktop.
             Some((
-                (tier, !selected, strip.virtual_index),
+                (tier, strip.virtual_index),
                 (entity, tier == 0 || tier == 2),
             ))
         })
@@ -1399,6 +1433,57 @@ fn park_other_strips(
     parked
 }
 
+/// Where a strip that was parked with `previous` comes back. It moves from there
+/// only to show `exposed`.
+fn shown_origin(
+    previous: &PreviousStripPosition,
+    exposed: Option<Entity>,
+    child: &ChildOf,
+    windows: &Windows,
+    env: &ShowWorkspaceEnv,
+) -> Origin {
+    exposed
+        .and_then(|window| {
+            let layout = windows.layout_position(window)?.0;
+            let size = windows.size(window)?;
+            let (display, dock) = env.displays.get(child.parent()).ok()?;
+            let viewport = display.actual_display_bounds(dock, &env.config);
+            Some(origin_exposing(layout, size, previous.origin, viewport))
+        })
+        .unwrap_or(previous.origin)
+}
+
+/// Shows strip `shown` on a display that does not have the keyboard, and leaves
+/// the keyboard where it is.
+fn show_beside_the_keyboard(
+    In(shown): In<Entity>,
+    windows: Windows,
+    mut workspaces: RestorableStrips,
+    env: ShowWorkspaceEnv,
+    mut commands: Commands,
+) {
+    let Ok(space) = workspaces.get(shown).map(|(_, _, strip, ..)| strip.id()) else {
+        return;
+    };
+    park_other_strips(space, shown, &windows, &mut workspaces, &env, &mut commands);
+    let Ok((_, mut position, strip, child, previous, _, focus)) = workspaces.get_mut(shown) else {
+        return;
+    };
+    if let Some(previous) = previous {
+        let focus = focus.window(strip);
+        position.0 = shown_origin(previous, focus, child, &windows, &env);
+        spawn_snap_strip_guard(shown, &mut commands);
+        if let Some(focus) = focus {
+            commands.ensure_visible_snap(focus, true);
+        }
+    }
+    if let Ok(mut entity_commands) = commands.get_entity(shown) {
+        entity_commands
+            .try_remove::<PreviousStripPosition>()
+            .try_insert(SelectedVirtualMarker);
+    }
+}
+
 #[instrument(level = Level::DEBUG, skip_all)]
 pub(crate) fn show_active_workspace(
     activated: Single<Entity, Added<ActiveWorkspaceMarker>>,
@@ -1493,15 +1578,7 @@ pub(crate) fn show_active_workspace(
         // the same correction `ensure_visible_in_strip` makes - it cannot do it
         // here, because it skips a strip on the frame its
         // `ActiveWorkspaceMarker` is added.
-        let origin = exposed
-            .and_then(|focus_entity| {
-                let layout = windows.layout_position(focus_entity)?.0;
-                let size = windows.size(focus_entity)?;
-                let (display, dock) = env.displays.get(child.parent()).ok()?;
-                let viewport = display.actual_display_bounds(dock, &env.config);
-                Some(origin_exposing(layout, size, previous.origin, viewport))
-            })
-            .unwrap_or(previous.origin);
+        let origin = shown_origin(previous, exposed, child, &windows, &env);
 
         position.0 = origin;
         // The strip's own offset is fixed instantly, but member windows

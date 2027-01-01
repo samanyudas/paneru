@@ -817,7 +817,8 @@ pub struct TopBarRetry(pub bevy::time::Timer);
 /// so they can be navigated left-to-right in that order after the tiled strip.
 #[derive(Clone, Component, Debug)]
 pub struct NativeFullscreenMarker {
-    /// Unknown when the window was in full screen before the engine started.
+    /// Unknown when the window was in full screen before the engine started, and
+    /// gone once the window has returned or closed.
     pub origin: Option<FullscreenOrigin>,
 }
 
@@ -826,6 +827,8 @@ pub struct NativeFullscreenMarker {
 pub struct FullscreenOrigin {
     pub layout_strip: Entity,
     pub workspace_id: WorkspaceId,
+    /// The column among those of the strip and the other windows of it that are
+    /// in full screen.
     pub index: usize,
 }
 

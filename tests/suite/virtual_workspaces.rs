@@ -306,6 +306,43 @@ fn closing_beside_an_empty_desktop_moves_nothing() {
     }
 }
 
+/// A window gets the focus as it comes out of the Dock, or as its app is no
+/// longer hidden, before macOS says that it is back. Its desktop shows.
+#[test]
+fn a_window_with_the_focus_that_comes_back_shows_its_desktop() {
+    for hidden in [false, true] {
+        println!("its app was hidden: {hidden}");
+        let mut harness = windows(2).with_finder();
+        focus_window(&mut harness, 1);
+        run(&mut harness, "virtualadd");
+        run(&mut harness, "virtualnum 1");
+        let (away, back) = if hidden {
+            let pid = TEST_PROCESS_ID;
+            (
+                Event::ApplicationHidden { pid },
+                Event::ApplicationVisible { pid },
+            )
+        } else {
+            (
+                Event::WindowMinimized { window_id: 1 },
+                Event::WindowDeminimized { window_id: 1 },
+            )
+        };
+        harness.run(vec![away]);
+        run(&mut harness, "virtualnum 2");
+        let state = harness.mock_state.clone();
+        state.focus_window(1);
+        harness.advance(Duration::from_millis(100));
+        harness.run(vec![back]);
+        harness.advance(Duration::from_secs(1));
+        assert_eq!(
+            desktops(&mut harness),
+            [(vec![0, 1], true), (vec![], false)]
+        );
+        assert_eq!(focused(&mut harness), Some(1));
+    }
+}
+
 /// Each display has its own desktops, and a command acts on the display with
 /// the focus, wherever the pointer is.
 #[test]

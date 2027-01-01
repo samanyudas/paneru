@@ -7,6 +7,7 @@ use bevy::tasks::{AsyncComputeTaskPool, Task};
 use core::ptr::NonNull;
 use derive_more::{DerefMut, with_trait::Deref};
 use notify::{RecursiveMode, Watcher};
+use objc2_app_kit::NSRunningApplication;
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFMutableData, CFNumber, CFPreferencesAppSynchronize,
     CFPreferencesGetAppBooleanValue, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
@@ -65,6 +66,7 @@ pub(crate) mod ax_ffi;
 mod display;
 mod process;
 pub(crate) mod skylight;
+mod space_hop;
 pub mod window_writer;
 mod windows;
 
@@ -147,6 +149,13 @@ pub trait WindowManagerApi: Send + Sync {
     /// Focuses the desktop of the display with `bounds`, which makes that
     /// display the active one without moving the pointer.
     fn focus_desktop(&self, bounds: IRect) -> Result<()>;
+    /// Brings the app with `pid` to the front, and its Space with it.
+    fn activate_application(&self, pid: Pid);
+    /// Asks macOS to show ordinary Space `space_id` on the display with
+    /// `bounds`, without the help of a window there. The keyboard is nowhere
+    /// until [`Self::finish_space_switch`].
+    fn switch_to_space(&self, space_id: WorkspaceId, bounds: IRect) -> Result<()>;
+    fn finish_space_switch(&self);
     fn find_existing_application_windows(
         &self,
         app: &mut Application,
@@ -575,6 +584,20 @@ impl WindowManagerApi for WindowManagerOS {
         let (window_id, pid) = desktop_window_at(bounds.center())
             .ok_or_else(|| Error::NotFound(format!("no desktop window covers {bounds:?}")))?;
         windows::focus_desktop_window(process::psn_for_pid(pid)?, window_id)
+    }
+
+    fn activate_application(&self, pid: Pid) {
+        if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+            space_hop::activate(&app);
+        }
+    }
+
+    fn switch_to_space(&self, space_id: WorkspaceId, bounds: IRect) -> Result<()> {
+        space_hop::open(space_id, bounds)
+    }
+
+    fn finish_space_switch(&self) {
+        space_hop::close();
     }
 
     fn find_existing_application_windows(

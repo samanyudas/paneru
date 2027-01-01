@@ -23,6 +23,8 @@ use crate::config::Config;
 use crate::ecs::display_homes::{DisplayHomes, Pass};
 use crate::ecs::layout::{Before, Column, LayoutStrip, PARKED_STRIP_SLIVER};
 use crate::ecs::workspace::PreviousStripPosition;
+use crate::ecs::workspace::focus_hold::FocusHold;
+use crate::ecs::workspace::space_switch::SpaceSwitch;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, EnsureVisibleMarker,
     FocusedMarker, LayoutPosition, ManualStripOffset, MaximumHeight, MinimumHeight,
@@ -797,9 +799,15 @@ fn cleanup_active_display_marker(
 }
 
 /// Handles display change events.
+///
+/// macOS can make another display active for a moment while one goes to the
+/// Space that the engine asked for. The engine stays on that display, unless
+/// the user chooses a focus meanwhile.
 #[instrument(level = Level::DEBUG, skip_all)]
 fn display_change_handler(
     mut messages: MessageReader<Event>,
+    hold: Res<FocusHold>,
+    switch: Res<SpaceSwitch>,
     displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
     windows: Query<Entity, With<Window>>,
     window_manager: Res<WindowManager>,
@@ -808,6 +816,7 @@ fn display_change_handler(
     if !messages
         .read()
         .any(|event| matches!(event, Event::DisplayChanged))
+        || (switch.is_pending() && hold.waits_for_space())
     {
         return;
     }

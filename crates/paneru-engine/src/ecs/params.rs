@@ -256,6 +256,9 @@ pub struct FrameActivity<'w, 's> {
     front_switches: Query<'w, 's, &'static crate::ecs::FrontSwitchQuestion>,
     window_focus_questions: Query<'w, 's, (), With<crate::ecs::WindowFocusQuestion>>,
     shown_space: Option<Res<'w, crate::ecs::shown_space::ShownSpaceCheck>>,
+    space_switch: Option<Res<'w, crate::ecs::workspace::space_switch::SpaceSwitch>>,
+    visits: Query<'w, 's, &'static crate::ecs::workspace::full_screen::Visit>,
+    hides_desktops: Query<'w, 's, &'static crate::ecs::workspace::full_screen::HidesDesktops>,
     dim_state: Option<Res<'w, crate::ecs::focus::WindowDimState>>,
     pending_same_app_focus: Option<Res<'w, crate::ecs::focus::PendingSameAppFocus>>,
     overview: Option<Res<'w, crate::ecs::overview::Overview>>,
@@ -291,6 +294,18 @@ impl FrameActivity<'_, '_> {
                 .shown_space
                 .as_ref()
                 .is_some_and(|check| check.is_pending())
+            || self
+                .space_switch
+                .as_ref()
+                .is_some_and(|switch| switch.is_pending())
+            || self
+                .visits
+                .iter()
+                .any(crate::ecs::workspace::full_screen::Visit::needs_frame)
+            || self
+                .hides_desktops
+                .iter()
+                .any(crate::ecs::workspace::full_screen::HidesDesktops::needs_frame)
             || self.dim_state.as_ref().is_some_and(|dim| dim.is_fading())
             || self
                 .native_resizes

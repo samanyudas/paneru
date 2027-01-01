@@ -4,7 +4,7 @@
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::query::{Has, With, Without};
-use bevy::ecs::system::{Commands, Populated, Query, Res, SystemParam};
+use bevy::ecs::system::{Commands, Query, Res, SystemParam};
 use bevy::math::IRect;
 use std::collections::{HashMap, HashSet};
 use std::task::Poll;
@@ -63,7 +63,7 @@ pub(super) fn note_parked_windows(
     }
 }
 
-type ParkedWindows<'w, 's> = Populated<
+type ParkedWindows<'w, 's> = Query<
     'w,
     's,
     (
@@ -87,8 +87,7 @@ pub(super) struct Desk<'w, 's> {
 
 impl Desk<'_, '_> {
     fn is_busy(&self) -> bool {
-        self.motion.is_moving()
-            || *self.drag != DragState::Idle
+        *self.drag != DragState::Idle
             || self.displays.is_settling()
             || self.window_manager.left_button_down()
             || self.window_manager.screen_locked()
@@ -101,8 +100,8 @@ impl Desk<'_, '_> {
 /// says where the windows are, so an app is asked only about a window that is
 /// off.
 ///
-/// It waits while anything moves, is dragged, or cannot answer, and leaves the
-/// windows that macOS does not show now.
+/// It waits while anything is dragged or cannot answer, and leaves the windows
+/// that macOS does not show now. Those in view wait while anything moves, too.
 pub(super) fn return_windows_to_their_places(
     mut windows: ParkedWindows,
     strips: Query<(&LayoutStrip, Has<SelectedVirtualMarker>)>,
@@ -110,9 +109,10 @@ pub(super) fn return_windows_to_their_places(
     desk: Desk,
     mut commands: Commands,
 ) {
-    if desk.is_busy() {
+    if windows.is_empty() || desk.is_busy() {
         return;
     }
+    let moving = desk.motion.is_moving();
     let in_view = displays
         .iter()
         .filter_map(|display| desk.window_manager.active_display_space(display.id()).ok())
@@ -138,7 +138,7 @@ pub(super) fn return_windows_to_their_places(
             {
                 !selected
             }
-            (None, Some(Unmanaged::Floating)) => {
+            (None, Some(Unmanaged::Floating)) if !moving => {
                 // It has no place of its own, so any that shows it will do.
                 if !is_in_sight(frame, &bounds)
                     && let Some(target) = exit_frame(frame, None, &bounds)
@@ -149,6 +149,9 @@ pub(super) fn return_windows_to_their_places(
             }
             _ => continue,
         };
+        if moving && !hidden {
+            continue;
+        }
         if is_near(window.margins().tracked(frame).min, place.0) {
             if !hidden && let Ok(mut entity_commands) = commands.get_entity(entity) {
                 entity_commands.try_remove::<Parked>();
