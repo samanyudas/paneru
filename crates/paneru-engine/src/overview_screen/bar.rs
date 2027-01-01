@@ -144,7 +144,7 @@ fn set_contents(layer: &CALayer, contents: Option<&CFType>) {
     unsafe { layer.setContents(contents.map(AsRef::as_ref)) };
 }
 
-fn round(layer: &CALayer, radius: f64) {
+pub(super) fn round(layer: &CALayer, radius: f64) {
     layer.setCornerRadius(radius);
     // SAFETY: a plain read of a constant.
     layer.setCornerCurve(unsafe { kCACornerCurveContinuous });

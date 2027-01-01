@@ -670,13 +670,17 @@ impl Panel {
     }
 
     fn show_map(&mut self, row: &RowScene, icons: &Icons, motion: Motion) {
-        if !self.map.as_ref().is_some_and(|map| map.draws(row)) {
+        let Some(map) = &row.map else {
             if let Some(old) = self.map.take() {
                 old.layer.removeFromSuperlayer();
             }
-            self.map = MapLayers::new(row, icons, self.size.y);
-            if let Some(map) = &self.map {
-                self.stage.layer.addSublayer(&map.layer);
+            return;
+        };
+        if !self.map.as_ref().is_some_and(|old| old.draws(map)) {
+            let new = MapLayers::new(map, icons, self.size.y);
+            self.stage.layer.addSublayer(&new.layer);
+            if let Some(old) = self.map.replace(new) {
+                old.layer.removeFromSuperlayer();
             }
         }
         if let Some(map) = &self.map {

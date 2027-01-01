@@ -11,6 +11,7 @@ use objc2_core_graphics::CGDirectDisplayID;
 use crate::commands::{Direction, display_in_direction};
 use crate::ecs::overview::CardHit;
 use crate::ecs::overview::bar::{Bar, Picture};
+use crate::ecs::overview::map::Map;
 use crate::platform::{Pid, WinID, WorkspaceId};
 
 /// The strip is drawn at this share of its size.
@@ -26,16 +27,6 @@ const SHELF_MIN_HEIGHT: f64 = 44.0;
 const SHELF_GAP: f64 = 12.0;
 /// The space between the desktop bar and the shelf.
 const SHELF_SPACE: f64 = 12.0;
-/// The map's icons, the space between those of one column, between those of
-/// two columns, and beside the first and last.
-const MAP_ICON: f64 = 26.0;
-const MAP_ITEM_GAP: f64 = 6.0;
-const MAP_COLUMN_GAP: f64 = 16.0;
-const MAP_PAD: f64 = 16.0;
-const MAP_HEIGHT: f64 = 50.0;
-/// The space below the map.
-const MAP_SPACE: f64 = 44.0;
-
 /// A rectangle from its top left corner to its bottom right one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DRect {
@@ -127,78 +118,6 @@ pub struct Card {
     pub frame: DRect,
 }
 
-/// The whole strip as a line of app icons, below the cards. It shows where
-/// the cards in view are in a strip that is wider than the display.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Map {
-    pub frame: DRect,
-    /// One for each tiled window, in strip order.
-    pub icons: Vec<Card>,
-    /// Around the icons of the columns that the display shows now.
-    pub here: Option<DRect>,
-}
-
-impl Map {
-    /// The map of `columns` on a display of `size`. A strip of one window
-    /// needs none.
-    fn new(columns: &[Vec<Card>], screen: DRect, size: DVec2) -> Option<Self> {
-        let windows = columns.iter().map(Vec::len).sum::<usize>();
-        if windows < 2 {
-            return None;
-        }
-        let width = 2.0 * MAP_PAD
-            + count(windows) * MAP_ICON
-            + count(windows - columns.len()) * MAP_ITEM_GAP
-            + gaps(columns.len(), MAP_COLUMN_GAP);
-        // They shrink together when they would not fit the display.
-        let shrink = ((size.x - 2.0 * MARGIN) / width).min(1.0);
-        let icon = MAP_ICON * shrink;
-        let frame = DRect::new(
-            DVec2::new(
-                (size.x - width * shrink) / 2.0,
-                size.y - MAP_SPACE - MAP_HEIGHT,
-            ),
-            DVec2::new(width * shrink, MAP_HEIGHT),
-        );
-        let top = frame.center().y - icon / 2.0;
-        let mut x = frame.min.x + MAP_PAD * shrink;
-        let mut icons = Vec::with_capacity(windows);
-        let mut here: Option<DRect> = None;
-        for cards in columns {
-            let first = x;
-            for card in cards {
-                icons.push(Card {
-                    window: card.window,
-                    frame: DRect::new(DVec2::new(x, top), DVec2::splat(icon)),
-                });
-                x += icon + MAP_ITEM_GAP * shrink;
-            }
-            x -= MAP_ITEM_GAP * shrink;
-            let middle = cards[0].frame.center().x;
-            if (screen.min.x..screen.max.x).contains(&middle) {
-                let beside = MAP_COLUMN_GAP * shrink / 2.0;
-                let min = here.map_or(DVec2::new(first - beside, frame.min.y + 5.0), |here| {
-                    here.min
-                });
-                let max = DVec2::new(x + beside, frame.max.y - 5.0);
-                here = Some(DRect { min, max });
-            }
-            x += MAP_COLUMN_GAP * shrink;
-        }
-        Some(Self { frame, icons, here })
-    }
-
-    /// The window whose icon is nearest to `point`, if the map is there.
-    fn hit(&self, point: DVec2) -> Option<WinID> {
-        let away = |card: &Card| (card.frame.center().x - point.x).abs();
-        self.icons
-            .iter()
-            .filter(|_| self.frame.contains(point))
-            .min_by(|a, b| away(a).total_cmp(&away(b)))
-            .map(|card| card.window)
-    }
-}
-
 /// The cards of one display.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
@@ -252,7 +171,7 @@ impl Row {
             stop: content.stop,
             bounds: content.bounds,
             bar,
-            map: Map::new(&columns, screen, size),
+            map: Map::new(&content.columns, &columns, screen, size),
             columns,
             shelf: shelf(&content.floating, size.x, (under_bar, room)),
             screen,
@@ -490,7 +409,7 @@ fn column(mut cards: Vec<Card>) -> Vec<Card> {
 }
 
 /// `n` as a float. A display never has enough windows to lose any.
-pub(super) fn count(n: usize) -> f64 {
+pub(crate) fn count(n: usize) -> f64 {
     f64::from(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
@@ -633,6 +552,7 @@ impl Rows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ecs::overview::map::{Kind, Slot, Tile};
 
     const DISPLAY: IRect = IRect {
         min: IVec2::ZERO,
@@ -796,33 +716,63 @@ mod tests {
         assert!(row.shelf[19].frame.max.x <= 1440.0 - MARGIN + 0.001);
     }
 
+    /// Windows with `ids` of app `pid`, over each other in one column.
+    fn stack(ids: impl IntoIterator<Item = (WinID, Pid)>) -> Vec<Placed> {
+        let place = IRect::new(720, 30, 1440, 430);
+        ids.into_iter()
+            .map(|(window, pid)| Placed { window, pid, place })
+            .collect()
+    }
+
     #[test]
-    fn the_map_shows_the_whole_strip_and_marks_what_is_on_the_display() {
-        let mut columns = singles(1..12, 720);
-        columns[1].push((20, IRect::new(720, 430, 1440, 830)));
-        columns[1][0].1.max.y = 430;
-        let mut rows = Rows::new(&[content(columns, floats(90..91))]);
+    fn the_map_groups_the_windows_of_a_stack_as_the_dock_does() {
+        let mut content = content(singles(1..12, 720), floats(90..91));
+        content.columns[1] = stack([(2, 7), (20, 8), (21, 7)]);
+        content.columns[2] = stack([(3, 9), (30, 9), (31, 9), (32, 9)]);
+        let mut rows = Rows::new(&[content]);
         let map = rows.0[0].map.clone().unwrap();
-        let ids = map.icons.iter().map(|icon| icon.window).collect::<Vec<_>>();
-        assert_eq!(ids, vec![1, 2, 20, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
-        let here = map.here.unwrap();
-        let inside = |icon: &&Card| here.contains(icon.frame.center());
-        assert_eq!(map.icons.iter().filter(inside).count(), 3);
-        assert!(near(map.frame.center().x, 720.0));
-        assert!(map.frame.min.y > rows.0[0].screen.max.y);
+        let slot = |index: usize| {
+            let slot = &map.slots[index];
+            let tiles = slot.tiles.iter().map(|tile| tile.windows.as_slice());
+            (slot.kind, tiles.collect::<Vec<_>>())
+        };
+        assert_eq!(map.slots.len(), 11);
+        assert_eq!(slot(0), (Kind::OneWindow, vec![&[1][..]]));
+        let several: [&[WinID]; 2] = [&[2, 21], &[20]];
+        assert_eq!(slot(1), (Kind::SeveralApps, several.to_vec()));
+        let fan: [&[WinID]; 3] = [&[3, 30, 31, 32]; 3];
+        assert_eq!(slot(2), (Kind::OneApp, fan.to_vec()));
+        for slot in &map.slots {
+            let inside = |tile: &Tile| slot.frame.contains(tile.frame.center());
+            assert!(slot.tiles.iter().all(inside));
+            let over = |two: &[Tile]| two[1].frame.min.x < two[0].frame.max.x;
+            assert!(slot.tiles.windows(2).all(over));
+        }
 
         _ = rows.pan(DVec2::new(10.0, 10.0), 900.0, None);
-        for icon in &map.icons {
-            assert_eq!(rows.hit(icon.frame.center()), Some(icon.window));
-        }
+        let hit = |tile: &Tile| rows.hit(tile.frame.center());
+        assert_eq!(hit(&map.slots[0].tiles[0]), Some(1));
+        assert_eq!(hit(&map.slots[1].tiles[1]), Some(20));
+        assert_eq!(hit(&map.slots[2].tiles[2]), Some(3));
+    }
+
+    #[test]
+    fn the_map_marks_what_is_on_the_display() {
+        let row = Row::new(&content(singles(1..12, 720), floats(90..91)));
+        let map = row.map.unwrap();
+        let here = map.here.unwrap();
+        let inside = |slot: &&Slot| here.contains(slot.frame.center());
+        assert_eq!(map.slots.iter().filter(inside).count(), 2);
+        assert!(near(map.frame.center().x, 720.0));
+        assert!(map.frame.min.y > row.screen.max.y);
     }
 
     #[test]
     fn a_long_map_shrinks_to_the_display_and_one_window_has_none() {
         let map = Row::new(&content(singles(1..81, 720), vec![])).map.unwrap();
         assert!(near(map.frame.min.x, MARGIN));
-        assert!(map.icons[79].frame.max.x < map.frame.max.x);
-        let mut pairs = map.icons.windows(2);
+        assert!(map.slots[79].frame.max.x < map.frame.max.x);
+        let mut pairs = map.slots.windows(2);
         assert!(pairs.all(|pair| pair[0].frame.max.x < pair[1].frame.min.x));
         assert_eq!(Row::new(&content(singles(1..2, 720), vec![])).map, None);
     }

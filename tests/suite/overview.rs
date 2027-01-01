@@ -1236,9 +1236,10 @@ fn a_click_during_a_centring_spring_hits_the_visible_card() {
         .map
         .as_ref()
         .unwrap()
-        .icons
+        .slots
         .iter()
-        .find(|icon| icon.window == map_target)
+        .flat_map(|slot| &slot.tiles)
+        .find(|tile| tile.windows == [map_target])
         .unwrap()
         .frame
         .center();

@@ -56,10 +56,12 @@ use crate::platform::{Pid, WinID, WorkspaceId};
 
 pub mod bar;
 pub mod layout;
+pub mod map;
 mod pictures;
 
 use bar::{Bar, BarHit, Name, Picture, StopId, Stops};
-use layout::{Content, DRect, Map, Placed, Row, Rows};
+use layout::{Content, DRect, Placed, Row, Rows};
+use map::Map;
 use pictures::AskedForBar;
 
 /// How long a scroll rests before the selected card moves the rest of the way
