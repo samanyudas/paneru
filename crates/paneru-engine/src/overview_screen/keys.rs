@@ -13,23 +13,24 @@ use objc2::{DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, m
 use objc2_app_kit::{
     NSAccessibility as _, NSAccessibilityButtonRole, NSAccessibilityElement,
     NSAccessibilityFocusedUIElementChangedNotification, NSAccessibilityListRole,
-    NSAccessibilityPostNotification, NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags,
+    NSAccessibilityPostNotification, NSAccessibilityRadioButtonRole,
+    NSAccessibilityTabButtonSubrole, NSBackingStoreType, NSColor, NSEvent, NSEventModifierFlags,
     NSPanel, NSView, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSNumber, NSPoint, NSRect, NSSize, NSString};
 
+use super::spoken::{Part, Spoken};
 use crate::ecs::overview::Input;
 use crate::events::{Event, EventSender};
-use crate::platform::WinID;
-use crate::platform::cocoa_ui::OverlayLevel;
+use crate::platform::cocoa_ui::{OverlayLevel, cocoa_frame};
 use crate::platform::input::overview_key_input;
 
 fn send(events: &EventSender, input: Input) {
     _ = events.send(Event::Overview(input));
 }
 
-struct CardIvars {
-    window: WinID,
+struct PartIvars {
+    part: Part,
     events: EventSender,
 }
 
@@ -38,39 +39,64 @@ define_class!(
     // not implement `Drop`.
     #[unsafe(super(NSAccessibilityElement))]
     #[thread_kind = MainThreadOnly]
-    #[name = "PaneruOverviewCardElement"]
-    #[ivars = CardIvars]
-    struct CardElement;
+    #[name = "PaneruOverviewPartElement"]
+    #[ivars = PartIvars]
+    struct PartElement;
 
-    impl CardElement {
+    impl PartElement {
         #[unsafe(method(accessibilityPerformPress))]
         fn press(&self) -> bool {
             let ivars = self.ivars();
-            send(&ivars.events, Input::Press(ivars.window));
+            send(&ivars.events, ivars.part.press());
             true
         }
 
         #[unsafe(method(setAccessibilityFocused:))]
         fn set_focused(&self, focused: bool) {
-            if focused {
-                let ivars = self.ivars();
-                send(&ivars.events, Input::Select(ivars.window));
+            let ivars = self.ivars();
+            if focused && let Part::Card(window) = ivars.part {
+                send(&ivars.events, Input::Select(window));
             }
         }
     }
 );
 
-impl CardElement {
-    fn new(mtm: MainThreadMarker, window: WinID, events: EventSender) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(CardIvars { window, events });
+impl PartElement {
+    /// The element of `part` in `view`. A stop is a tab, so that `VoiceOver` says
+    /// which one is selected.
+    fn new(
+        mtm: MainThreadMarker,
+        part: Part,
+        events: EventSender,
+        view: &KeyView,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(PartIvars { part, events });
         // SAFETY: `init` takes a freshly allocated object.
-        unsafe { msg_send![super(this), init] }
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        if matches!(part, Part::Stop(..)) {
+            // SAFETY: plain reads of constants.
+            let (role, subrole) = unsafe {
+                (
+                    NSAccessibilityRadioButtonRole,
+                    NSAccessibilityTabButtonSubrole,
+                )
+            };
+            this.setAccessibilityRole(Some(role));
+            this.setAccessibilitySubrole(Some(subrole));
+        } else {
+            // SAFETY: a plain read of a constant.
+            this.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
+        }
+        // SAFETY: the parent is an accessibility element, and outlives this one,
+        // which goes when `Keys` does.
+        unsafe { this.setAccessibilityParent(Some(view)) };
+        this
     }
 }
 
 struct ViewIvars {
     events: EventSender,
-    selected: RefCell<Option<Retained<CardElement>>>,
+    selected: RefCell<Option<Retained<PartElement>>>,
 }
 
 define_class!(
@@ -151,20 +177,12 @@ define_class!(
     }
 );
 
-/// A card as `VoiceOver` reads it.
-pub(super) struct SpokenCard {
-    pub(super) window: WinID,
-    pub(super) label: String,
-    /// In Cocoa screen coordinates.
-    pub(super) frame: NSRect,
-}
-
 pub(super) struct Keys {
     mtm: MainThreadMarker,
     events: EventSender,
     panel: Retained<KeyPanel>,
     view: Retained<KeyView>,
-    cards: Vec<Retained<CardElement>>,
+    parts: Vec<Retained<PartElement>>,
 }
 
 impl Keys {
@@ -218,7 +236,7 @@ impl Keys {
             events,
             panel,
             view,
-            cards: Vec::new(),
+            parts: Vec::new(),
         }
     }
 
@@ -226,52 +244,47 @@ impl Keys {
         self.panel.makeKeyAndOrderFront(None);
     }
 
-    /// Tells `VoiceOver` about the cards, and moves it to the selected one.
-    pub(super) fn describe(&mut self, cards: &[SpokenCard], selected: Option<WinID>) {
-        let known = self.cards.iter().map(|card| card.ivars().window);
-        let rebuilt = !known.eq(cards.iter().map(|card| card.window));
-        if rebuilt {
-            self.cards = cards
-                .iter()
-                .map(|card| CardElement::new(self.mtm, card.window, self.events.clone()))
-                .collect();
-            for card in &self.cards {
-                // SAFETY: a plain read of a constant.
-                card.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
-                // SAFETY: the parent is an accessibility element, and outlives
-                // the card, which goes when `Keys` does.
-                unsafe { card.setAccessibilityParent(Some(&self.view)) };
-            }
-            let children = self
-                .cards
-                .iter()
-                .map(|card| -> &AnyObject { card })
-                .collect::<Vec<_>>();
+    /// Tells `VoiceOver` about `parts`, and moves it to `focus` when that is
+    /// another one than before. A part that stays keeps its element, so that
+    /// `VoiceOver` stays on it, too.
+    pub(super) fn describe(&mut self, parts: &[Spoken], focus: Option<Part>) {
+        let known = self.parts.iter().map(|element| element.ivars().part);
+        if !known.eq(parts.iter().map(|spoken| spoken.part)) {
+            let element = |spoken: &Spoken| {
+                let mut old = self.parts.iter();
+                old.find(|element| element.ivars().part == spoken.part)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        PartElement::new(self.mtm, spoken.part, self.events.clone(), &self.view)
+                    })
+            };
+            self.parts = parts.iter().map(element).collect();
+            let children = self.parts.iter().map(|element| -> &AnyObject { element });
+            let children = children.collect::<Vec<_>>();
             // SAFETY: every child is an accessibility element.
             unsafe {
                 self.view
                     .setAccessibilityChildren(Some(&NSArray::from_slice(&children)));
             }
         }
-        for (element, card) in self.cards.iter().zip(cards) {
-            element.setAccessibilityLabel(Some(&NSString::from_str(&card.label)));
-            element.setAccessibilityFrame(card.frame);
+        for (element, spoken) in self.parts.iter().zip(parts) {
+            element.setAccessibilityLabel(Some(&NSString::from_str(&spoken.label)));
+            element.setAccessibilityFrame(cocoa_frame(self.mtm, spoken.frame));
+            if matches!(spoken.part, Part::Stop(..)) {
+                let value = NSNumber::new_bool(spoken.in_view);
+                // SAFETY: the value of a tab is a number.
+                unsafe { element.setAccessibilityValue(Some(&value)) };
+            }
         }
-        let focus = self
-            .cards
-            .iter()
-            .find(|card| Some(card.ivars().window) == selected)
-            .cloned();
-        let moved = {
-            let shown = self.view.ivars().selected.borrow();
-            rebuilt || shown.as_ref().map(|card| card.ivars().window) != selected
-        };
-        self.view.ivars().selected.replace(focus.clone());
-        if let Some(focus) = focus.filter(|_| moved) {
+        let mut elements = self.parts.iter();
+        let focus = elements.find(|element| Some(element.ivars().part) == focus);
+        let was = self.view.ivars().selected.replace(focus.cloned());
+        let was = was.map(|element| element.ivars().part);
+        if let Some(focus) = focus.filter(|focus| was != Some(focus.ivars().part)) {
             // SAFETY: the element is valid, and the name is a constant.
             unsafe {
                 NSAccessibilityPostNotification(
-                    &focus,
+                    focus,
                     NSAccessibilityFocusedUIElementChangedNotification,
                 );
             }

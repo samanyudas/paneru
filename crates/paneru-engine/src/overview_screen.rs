@@ -45,13 +45,14 @@ mod icons;
 mod keys;
 mod live;
 mod map;
+mod spoken;
 mod stage;
 mod texts;
 
 use bar::{BarLayers, Media, Parts, Photos};
 use card::CardLayers;
 use icons::Icons;
-use keys::{Keys, SpokenCard};
+use keys::Keys;
 use live::{Live, Wanted};
 use map::MapLayers;
 use stage::{Stage, Way};
@@ -228,34 +229,9 @@ impl OverviewScreenOS {
     }
 
     fn describe(&mut self, scene: &Scene) {
-        let mut spoken = Vec::new();
-        for row in &scene.rows {
-            for card in &row.cards {
-                let pan = if card.floating { 0.0 } else { row.pan };
-                let min = card.frame.min - DVec2::new(pan, 0.0) + row.bounds.min.as_dvec2();
-                let on_screen = bevy::math::IRect::from_corners(
-                    min.as_ivec2(),
-                    (min + card.frame.size()).as_ivec2(),
-                );
-                spoken.push(SpokenCard {
-                    window: card.window,
-                    label: spoken_label(&card.title, &card.app),
-                    frame: cocoa_frame(self.mtm, on_screen),
-                });
-            }
-        }
         if let Some(keys) = &mut self.keys {
-            keys.describe(&spoken, scene.selected);
+            keys.describe(&spoken::parts(scene, &self.texts), spoken::focus(scene));
         }
-    }
-}
-
-fn spoken_label(title: &str, app: &str) -> String {
-    match (title, app) {
-        ("", app) => app.to_string(),
-        (title, "") => title.to_string(),
-        (title, app) if title == app => title.to_string(),
-        (title, app) => format!("{title}, {app}"),
     }
 }
 
@@ -1037,14 +1013,6 @@ impl OverviewScreen for OverviewScreenOS {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn voiceover_reads_the_title_then_the_app_once_each() {
-        assert_eq!(spoken_label("Inbox", "Mail"), "Inbox, Mail");
-        assert_eq!(spoken_label("Mail", "Mail"), "Mail");
-        assert_eq!(spoken_label("", "Mail"), "Mail");
-        assert_eq!(spoken_label("Inbox", ""), "Inbox");
-    }
 
     #[test]
     fn a_card_starts_exactly_over_its_window() {

@@ -6,7 +6,7 @@ use objc2_core_foundation::CGPoint;
 
 use crate::commands::{Direction, Operation};
 use crate::config::Config;
-use crate::ecs::overview::bar::{Bar, Name, Tab};
+use crate::ecs::overview::bar::{Bar, BarHit, Name, Tab};
 use crate::ecs::overview::layout::DRect;
 use crate::ecs::overview::{Input, RowScene, Scene};
 use crate::events::Event;
@@ -378,6 +378,44 @@ fn an_added_desktop_stays_while_the_overview_is_open() {
         // The empty desktops out of view go as the overview closes.
         assert_eq!(row(&mut harness), if goes_there { "1 2 3" } else { "1 2" });
     }
+}
+
+/// `VoiceOver` presses what it reads: a stop, a video and the `+`. A press on a
+/// desktop that went in the same moment does nothing, and neither does one that
+/// comes after the overview.
+#[test]
+fn voiceover_goes_to_a_stop_and_adds_a_desktop() {
+    let press = |log: &Log, hit| Event::Overview(Input::Bar(shown(log).rows[0].display, hit));
+    let stop = |log: &Log, name| BarHit::Stop(tab(&shown(log).rows[0].bar, name).picture.stop);
+    let (mut harness, log) = open(three_videos());
+    for (name, after) in [
+        ("2", "1 f0 f1 [2] f10 3"),
+        ("f10", "1 f0 f1 2 [f10] 3"),
+        ("3", "1 f0 f1 2 f10 [3]"),
+    ] {
+        let event = press(&log, stop(&log, name));
+        next_frame(&mut harness, event);
+        harness.advance(SETTLE);
+        assert_eq!(bar(&log), after);
+        assert!(is_open(&mut harness));
+    }
+    let event = press(&log, BarHit::Add);
+    next_frame(&mut harness, event);
+    assert_eq!(bar(&log), "1 f0 f1 2 f10 [3] 4");
+
+    let (fourth, second) = (stop(&log, "4"), stop(&log, "2"));
+    let closed = close(&log, "4");
+    harness.world().write_message(closed);
+    let event = press(&log, fourth);
+    next_frame(&mut harness, event);
+    harness.advance(SETTLE);
+    assert_eq!(bar(&log), "1 f0 f1 2 f10 [3]");
+
+    let late = press(&log, second);
+    harness.run(vec![Event::Overview(Input::Close)]);
+    harness.run(vec![late]);
+    harness.advance(SETTLE);
+    assert_view(&mut harness, On(3, None));
 }
 
 /// The `x` closes a desktop, in view or not, and its windows go to the one on

@@ -102,6 +102,9 @@ pub enum Input {
     /// Focuses this window: `VoiceOver` pressed its card. Does nothing when the
     /// card is gone.
     Press(WinID),
+    /// Goes to a stop in the bar of a display, or adds a desktop there:
+    /// `VoiceOver` pressed it.
+    Bar(CGDirectDisplayID, BarHit),
     /// Selects this window: `VoiceOver` moved to its card.
     Select(WinID),
     /// Goes to another desktop, adds one, or closes the one in view, on the
@@ -799,18 +802,21 @@ fn go_to_another_stop(
         let Event::Overview(input) = event else {
             continue;
         };
+        let in_bar = match input {
+            Input::Click(at) => overview.hit_bar(at),
+            Input::Bar(display, hit) if overview.is_open() => Some((*display, *hit)),
+            _ => None,
+        };
+        if let Some((display, hit)) = in_bar {
+            commands.queue(move |world: &mut World| match hit {
+                BarHit::Stop(stop) => go_to(world, stop.strip, stop.full_screen),
+                BarHit::Close(desktop) => close_desktop(world, desktop),
+                BarHit::Add => add_desktop_to(world, display),
+                BarHit::Nothing => {}
+            });
+            continue;
+        }
         let (display, operation) = match input {
-            Input::Click(at) => {
-                if let Some((display, hit)) = overview.hit_bar(at) {
-                    commands.queue(move |world: &mut World| match hit {
-                        BarHit::Stop(stop) => go_to(world, stop.strip, stop.full_screen),
-                        BarHit::Close(desktop) => close_desktop(world, desktop),
-                        BarHit::Add => add_desktop_to(world, display),
-                        BarHit::Nothing => {}
-                    });
-                }
-                continue;
-            }
             Input::Desktop(operation) => (overview.display(), operation.clone()),
             Input::Swipe(way) => {
                 let way = focus_direction(config.swipe_gesture_direction(), *way);
@@ -880,7 +886,7 @@ fn drive(
                 snapshot = overview.open(screen, &desk);
             }
             // `go_to_another_stop` did it.
-            Event::Overview(Input::Desktop(_) | Input::Swipe(_)) => {}
+            Event::Overview(Input::Desktop(_) | Input::Swipe(_) | Input::Bar(..)) => {}
             Event::Overview(_) if in_bar => {}
             Event::Overview(input) if overview.is_open() => {
                 if !matches!(input, Input::Open | Input::Close | Input::LostKeyboard)
@@ -1105,7 +1111,7 @@ impl Overview {
                 session.show(screen, desk, Motion::Instant);
                 return None;
             }
-            Input::Close | Input::Desktop(_) | Input::Swipe(_) => None,
+            Input::Close | Input::Desktop(_) | Input::Swipe(_) | Input::Bar(..) => None,
             // On an empty desktop the user stays there.
             Input::Pick => session.scene.selected,
             Input::Press(window) if !session.rows.contains(*window) => return None,

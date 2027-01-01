@@ -16,6 +16,8 @@ pub(super) enum Text {
     Desktop(u32),
     /// The name of a full-screen window whose app has no name.
     FullScreen,
+    /// What `VoiceOver` calls the `+`.
+    AddDesktop,
     /// In place of the cards, and the text below it.
     EmptyDesktop,
     EmptyDesktopHint,
@@ -26,6 +28,7 @@ impl Text {
         match self {
             Self::Desktop(_) => ns_string!("Desktop %lld"),
             Self::FullScreen => ns_string!("Full Screen"),
+            Self::AddDesktop => ns_string!("Add Desktop"),
             Self::EmptyDesktop => ns_string!("Empty Desktop"),
             Self::EmptyDesktopHint => ns_string!("Click to use this desktop"),
         }
