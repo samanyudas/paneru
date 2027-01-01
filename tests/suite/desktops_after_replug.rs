@@ -14,10 +14,11 @@ use crate::platform::{WinID, WorkspaceId};
 use super::desktops_after_restart::Session;
 use super::reconnect::{
     B_SPACE, BUILTIN, BUILTIN_EMPTY_SPACE, BUILTIN_SPACE, EXT, EXT_SPACE, MONITOR_A_UUID,
-    MONITOR_B, NEW_BUILTIN_SPACE, SETTLE, builtin_alone_bounds, builtin_bounds, carry, config,
-    ext_bounds, identify_displays, plug_monitor_b, two_displays_with,
+    MONITOR_B, NEW_BUILTIN_SPACE, SETTLE, builtin_alone_bounds, builtin_below_b, builtin_bounds,
+    carry, config, ext_bounds, identify_displays, monitor_b_bounds, plug_monitor_b, spawn_row,
+    two_displays, two_displays_with,
 };
-use super::virtual_workspaces::{focus_window, focused, query_state, run};
+use super::virtual_workspaces::{focus_window, focused, frames, query_state, run};
 use super::*;
 
 /// What macOS does with the Spaces when the external display goes away. See
@@ -36,6 +37,7 @@ const NEW_SPACE: WorkspaceId = 3000;
 const VIDEO_SPACE: WorkspaceId = 4000;
 
 /// The desktops of display `id` in the order of its row, and which one it shows.
+#[track_caller]
 fn row(harness: &mut TestHarness, id: u32) -> (Vec<Vec<WinID>>, usize) {
     let space = harness.mock_state.shown_space(id);
     let (desktops, in_view) = desktops_in_row(harness.world(), id, space);
@@ -82,14 +84,18 @@ fn macos_unplugs(harness: &mut TestHarness, merge: Merge) -> Option<WorkspaceId>
         }
     }
     state.remove_display(EXT);
+    let mut ext_spaces = ext.iter().copied();
+    let ext_desktop = ext_spaces.find(|&space| space != VIDEO_SPACE);
+    let ext_desktop = ext_desktop.expect("a Space with desktops");
     let (shown, dropped) = match merge {
         Merge::Keeps => (ext[0], None),
-        Merge::DropsBuiltin => (ext[0], Some(builtin[0])),
-        Merge::DropsExternal => (builtin[0], Some(ext[0])),
+        Merge::DropsBuiltin => (ext[0], Some((builtin[0], ext_desktop))),
+        Merge::DropsExternal => (builtin[0], Some((ext_desktop, builtin[0]))),
     };
-    if let Some(dropped) = dropped {
-        move_windows(harness, dropped, shown);
-    }
+    let dropped = dropped.map(|(from, to)| {
+        move_windows(harness, from, to);
+        from
+    });
     let mut spaces = vec![shown];
     let others = ext.into_iter().chain(builtin);
     spaces.extend(others.filter(|&space| space != shown && Some(space) != dropped));
@@ -416,6 +422,31 @@ fn left_of_video(harness: &mut TestHarness, id: WinID) -> (u32, Vec<WinID>) {
         .expect("the window is in a row")
 }
 
+/// Window 52 of the external display enters full screen.
+fn watch_video(harness: &mut TestHarness) {
+    harness.mock_state.update_window(52, |window| {
+        window.workspace_id = VIDEO_SPACE;
+        window.is_full_screen = true;
+        window.frame = ext_bounds();
+    });
+    harness
+        .mock_state
+        .activate_workspace(EXT, VIDEO_SPACE, true);
+    harness.mock_state.focus_window(52);
+    harness.run_event(Event::SpaceChanged);
+    harness.advance(SETTLE);
+}
+
+/// Display `id` shows its desktops again, and window 52 stays in full screen.
+fn swipe_from_video(harness: &mut TestHarness, id: u32) {
+    let mut spaces = harness.mock_state.spaces_on(id).into_iter();
+    let desktops = spaces.find(|&space| space != VIDEO_SPACE);
+    let desktops = desktops.expect("a Space with desktops");
+    harness.mock_state.show_space(id, desktops);
+    harness.run_event(Event::SpaceChanged);
+    harness.advance(SETTLE);
+}
+
 /// A window in full screen goes along with its display, right of its desktop, and
 /// comes back with it. Once it leaves full screen, it is on that desktop.
 #[test]
@@ -423,21 +454,8 @@ fn a_full_screen_window_follows_its_display() {
     for merge in MERGES {
         println!("{merge:?}");
         let mut harness = several_desktops(1);
-        let bounds = ext_bounds();
-        harness.mock_state.update_window(52, |window| {
-            window.workspace_id = VIDEO_SPACE;
-            window.is_full_screen = true;
-            window.frame = bounds;
-        });
-        harness
-            .mock_state
-            .activate_workspace(EXT, VIDEO_SPACE, true);
-        harness.mock_state.focus_window(52);
-        harness.run_event(Event::SpaceChanged);
-        harness.advance(SETTLE);
-        harness.mock_state.show_space(EXT, EXT_SPACE);
-        harness.run_event(Event::SpaceChanged);
-        harness.advance(SETTLE);
+        watch_video(&mut harness);
+        swipe_from_video(&mut harness, EXT);
         assert_eq!(left_of_video(&mut harness, 52), (EXT, vec![51]), "setup");
 
         let mut ext = ext_row();
@@ -612,4 +630,190 @@ fn a_query_has_the_display_of_every_desktop() {
     // The built-in display also has an empty native Space.
     assert_eq!((rows(BUILTIN), rows(EXT)), (4, 5));
     assert_eq!(state.virtual_workspaces.len(), 9);
+}
+
+/// What macOS does when it makes one Space of those of two displays. When it
+/// keeps both, the engine leaves the windows of a single desktop in theirs.
+const JOINS: [Merge; 2] = [Merge::DropsBuiltin, Merge::DropsExternal];
+
+/// The windows of the only desktop of display `id`, sorted. That one is in view.
+#[track_caller]
+fn only_desktop(harness: &mut TestHarness, id: u32) -> Vec<WinID> {
+    let (mut desktops, shown) = row(harness, id);
+    assert_eq!((desktops.len(), shown), (1, 0), "{desktops:?}");
+    desktops[0].sort_unstable();
+    desktops.remove(0)
+}
+
+/// With one desktop on each display, the windows join the one in view, also
+/// while no engine runs.
+#[test]
+fn the_windows_of_a_single_desktop_join_while_no_engine_runs() {
+    for merge in JOINS {
+        println!("{merge:?}");
+        let mut harness = two_displays();
+        focus_window(&mut harness, 51);
+        restart_after(&mut harness, |harness| {
+            macos_unplugs(harness, merge);
+        });
+        let all = only_desktop(&mut harness, BUILTIN);
+        assert_eq!(all, [10, 11, 12, 50, 51, 52, 53]);
+        assert_eq!(focused(&mut harness), Some(51));
+        assert_no_strays(&mut harness);
+    }
+}
+
+/// With two desktops on one of the displays, nothing joins, whichever display
+/// goes away with them. Mutant `several_desktops_join`.
+#[test]
+fn nothing_joins_when_one_display_has_two_desktops() {
+    for merge in MERGES {
+        for (several, first) in [(BUILTIN, 10), (EXT, 50)] {
+            for offline in [false, true] {
+                println!("{merge:?}, two on {several}, offline: {offline}");
+                let mut harness = two_displays();
+                harness.mock_state.set_spaces_follow_focus(true);
+                focus_window(&mut harness, first);
+                run(&mut harness, "virtualadd");
+                run(&mut harness, "virtual first");
+                focus_window(&mut harness, first);
+                let (builtin, _) = row(&mut harness, BUILTIN);
+                let (ext, _) = row(&mut harness, EXT);
+                let two_and_one = if several == BUILTIN { (2, 1) } else { (1, 2) };
+                assert_eq!((builtin.len(), ext.len()), two_and_one, "test setup");
+
+                if offline {
+                    restart_after(&mut harness, |harness| {
+                        macos_unplugs(harness, merge);
+                    });
+                } else {
+                    unplug(&mut harness, merge);
+                }
+                let both = [builtin.clone(), ext.clone()].concat();
+                assert_eq!(row(&mut harness, BUILTIN), (both, 0));
+                assert!(focused(&mut harness).is_some_and(|id| builtin[0].contains(&id)));
+                assert_no_strays(&mut harness);
+
+                replug(&mut harness, merge, NEW_SPACE);
+                assert_eq!(row(&mut harness, BUILTIN), (builtin, 0));
+                assert_eq!(row(&mut harness, EXT), (ext, 0));
+                assert_no_strays(&mut harness);
+            }
+        }
+    }
+}
+
+/// A window in full screen is no second desktop, so the others still join. It
+/// stays in full screen, right of them, and goes back with its display. Mutant
+/// `one_desktop_never_joins`.
+#[test]
+fn a_full_screen_window_keeps_no_windows_from_joining() {
+    for merge in JOINS {
+        for watches in [false, true] {
+            println!("{merge:?}, in view: {watches}");
+            let mut harness = two_displays();
+            watch_video(&mut harness);
+            if !watches {
+                swipe_from_video(&mut harness, EXT);
+            }
+            unplug(&mut harness, merge);
+            if harness.mock_state.shown_space(BUILTIN) == VIDEO_SPACE {
+                swipe_from_video(&mut harness, BUILTIN);
+            }
+            let all = only_desktop(&mut harness, BUILTIN);
+            assert_eq!(all, [10, 11, 12, 50, 51, 53]);
+            let (display, mut left) = left_of_video(&mut harness, 52);
+            left.sort_unstable();
+            assert_eq!((display, left), (BUILTIN, all));
+            assert_eq!(harness.mock_state.space_of(52), VIDEO_SPACE);
+            assert_no_strays(&mut harness);
+
+            replug(&mut harness, merge, NEW_SPACE);
+            assert_eq!(only_desktop(&mut harness, BUILTIN), [10, 11, 12]);
+            let (display, left) = left_of_video(&mut harness, 52);
+            assert_eq!((display, left), (EXT, vec![50, 51, 53]));
+            assert_no_strays(&mut harness);
+        }
+    }
+}
+
+/// The lid closes beside a new display that has no window yet. All windows are
+/// in view there, and the keyboard stays. They go back when the lid opens,
+/// whichever of the two Spaces macOS keeps. Mutants `one_desktop_never_joins` and
+/// `a_moved_strip_keeps_its_row`.
+#[test]
+fn a_new_display_takes_the_windows_when_the_lid_closes() {
+    const WINDOWS: [WinID; 3] = [10, 11, 12];
+    for keeps_builtin_space in [false, true] {
+        println!("macOS keeps the Space of the laptop: {keeps_builtin_space}");
+        let mut harness = TestHarness::new();
+        let (alone, below) = (builtin_alone_bounds(), builtin_below_b());
+        let mut state = harness.mock_state.clone();
+        state.add_display(BUILTIN, alone, vec![BUILTIN_SPACE]);
+        identify_displays(&harness);
+        state.activate_display(BUILTIN);
+        state.set_spaces_follow_frames(true);
+        spawn_row(&harness, BUILTIN_SPACE, &WINDOWS, alone);
+        harness.advance(SETTLE);
+        focus_window(&mut harness, 11);
+        plug_monitor_b(&mut harness, vec![BUILTIN_SPACE], &WINDOWS);
+        let before = frames(&harness, WINDOWS);
+        assert_eq!(only_desktop(&mut harness, BUILTIN), WINDOWS, "test setup");
+        let other = only_desktop(&mut harness, MONITOR_B);
+        assert_eq!(other, [0; 0], "the new display has its own row");
+
+        harness.world().write_message(Event::DisplayConfigured {
+            display_id: BUILTIN,
+        });
+        harness.advance(Duration::from_millis(20));
+        state.remove_display(BUILTIN);
+        let (kept, space_id) = if keeps_builtin_space {
+            (BUILTIN_SPACE, B_SPACE)
+        } else {
+            (B_SPACE, BUILTIN_SPACE)
+        };
+        for id in WINDOWS {
+            state.update_window(id, |window| window.workspace_id = kept);
+        }
+        state.add_display(MONITOR_B, monitor_b_bounds(), vec![kept]);
+        carry(&harness, &WINDOWS, below, monitor_b_bounds());
+        for event in [
+            Event::SpaceDestroyed { space_id },
+            Event::DisplayRemoved {
+                display_id: BUILTIN,
+            },
+        ] {
+            harness.world().write_message(event);
+        }
+        harness.advance(SETTLE);
+        assert_eq!(only_desktop(&mut harness, MONITOR_B), WINDOWS);
+        assert_eq!(focused(&mut harness), Some(11));
+        for id in WINDOWS {
+            let frame = state.ax_frame(id);
+            assert_eq!(frame.intersect(monitor_b_bounds()), frame, "window {id}");
+        }
+        assert_no_strays(&mut harness);
+
+        harness.world().write_message(Event::DisplayConfigured {
+            display_id: BUILTIN,
+        });
+        harness.advance(Duration::from_millis(20));
+        state.add_display(BUILTIN, below, vec![NEW_BUILTIN_SPACE]);
+        for event in [
+            Event::SpaceCreated {
+                space_id: NEW_BUILTIN_SPACE,
+            },
+            Event::DisplayAdded {
+                display_id: BUILTIN,
+            },
+        ] {
+            harness.world().write_message(event);
+        }
+        harness.advance(SETTLE);
+        assert_eq!(only_desktop(&mut harness, BUILTIN), WINDOWS);
+        assert_eq!(only_desktop(&mut harness, MONITOR_B), [0; 0]);
+        assert_eq!(frames(&harness, WINDOWS), before);
+        assert_eq!(focused(&mut harness), Some(11));
+        assert_no_strays(&mut harness);
+    }
 }
