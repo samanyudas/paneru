@@ -510,10 +510,10 @@ impl Desktops {
             }
             self.show(world, Some(heir));
         } else if heir == self.shown && world.get::<ActiveWorkspaceMarker>(heir).is_some() {
-            if was_empty {
-                let focus = focus_of(world, heir);
-                FocusHold::begin(world, focus);
-                focus_or_nothing(world, focus);
+            // Without a window, nothing changes for the user.
+            if was_empty && let Some(focus) = focus_of(world, heir) {
+                FocusHold::begin(world, Some(focus));
+                focus_or_nothing(world, Some(focus));
             }
         } else if world.get::<SelectedVirtualMarker>(closed).is_some()
             && let Err(err) = world.run_system_cached_with(show_beside_the_keyboard, heir)

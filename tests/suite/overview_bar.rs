@@ -481,6 +481,25 @@ fn a_closed_desktop_brings_its_focus_to_an_empty_one() {
     assert_view(&mut harness, On(1, chosen));
 }
 
+/// The user is on an empty desktop and closes another empty one. They stay, and
+/// macOS is not asked for the focus again. It would open the window of the input
+/// helper once more, which got the focus now that one desktop is left.
+#[test]
+fn a_closed_empty_desktop_changes_no_focus() {
+    let mut harness = TestHarness::new().with_finder();
+    harness.settle();
+    harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+    run(&mut harness, "virtualadd");
+    let (mut harness, log) = open(harness);
+    assert_eq!(bar(&log), "1 [2]");
+    let helper = harness.mock_state.input_helper_window();
+    harness.run(vec![close(&log, "1")]);
+    harness.advance(SETTLE);
+    assert_eq!(bar(&log), "[1]");
+    assert_eq!(harness.mock_state.input_helper_window(), helper);
+    assert_eq!(focused(&mut harness), None);
+}
+
 #[test]
 fn the_only_desktop_and_a_video_have_no_cross() {
     let crosses = |log: &Log| {
