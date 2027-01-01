@@ -23,9 +23,9 @@ use crate::ecs::workspace::is_in_fullscreen_space;
 use crate::ecs::{
     AboveOrdinaryCheck, ActiveDisplayMarker, ActiveWorkspaceMarker, AwaitsTitleMatch, Bounds,
     DockPosition, FloatsWhenRestored, FocusedMarker, Initializing, LaunchWindows, LayoutPosition,
-    OpenedHidden, Position, PreLaunchFrame, RepositionMarker, ResizeMarker, RestoreWindowState,
-    SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, SpawnWindowTrigger, Unmanaged,
-    VerifyWindowSize, WidthRatio, WindowProperties,
+    OpenedHidden, OpenedOffScreen, Position, PreLaunchFrame, RepositionMarker, ResizeMarker,
+    RestoreWindowState, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt,
+    SpawnWindowTrigger, Unmanaged, VerifyWindowSize, WidthRatio, WindowProperties,
 };
 use crate::events::Event;
 use crate::manager::{Application, Display, Origin, Size, Window, WindowManager, WindowPadding};
@@ -769,7 +769,7 @@ fn place_floating_new_window(
     window: &Window,
     app: &Application,
     properties: WindowProperties,
-    (workspaces, initializing): (&mut SpawnStrips, bool),
+    (workspaces, window_manager, initializing): (&mut SpawnStrips, &WindowManager, bool),
     commands: &mut Commands,
 ) {
     if let Some(mut strip) = workspaces
@@ -791,6 +791,9 @@ fn place_floating_new_window(
             }
         } else {
             entity_commands.try_insert(Unmanaged::Floating);
+            if matches!(window_manager.window_ordered_in(window.id()), Ok(false)) {
+                entity_commands.try_insert(OpenedOffScreen);
+            }
         }
     }
     // macOS reported the new window's focus before it was tracked, so
@@ -1013,7 +1016,7 @@ pub(in crate::ecs) fn apply_window_positions(
                 window,
                 app,
                 properties,
-                (&mut env.workspaces, initializing),
+                (&mut env.workspaces, &env.window_manager, initializing),
                 &mut ctx.commands,
             );
             continue;

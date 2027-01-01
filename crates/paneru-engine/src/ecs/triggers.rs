@@ -41,8 +41,9 @@ use spawn::{NewColumnSpec, size_new_column};
 use super::{
     ActiveDisplayMarker, AwaitingHandle, BProcess, DepartureConfirmed, DragReleasedOutsideMarker,
     FloatsWhenRestored, FocusOnDeminimize, FocusedMarker, FrontSwitchQuestion,
-    MissionControlActive, MouseHeldMarker, OpenedHidden, PendingDestroyCheck, PreviousManagedStrip,
-    Rejoin, StrayFocusEvent, SystemTheme, Timeout, Unmanaged, WindowFocusQuestion,
+    MissionControlActive, MouseHeldMarker, OpenedHidden, OpenedOffScreen, PendingDestroyCheck,
+    PreviousManagedStrip, Rejoin, StrayFocusEvent, SystemTheme, Timeout, Unmanaged,
+    WindowFocusQuestion,
 };
 use crate::config::{Config, FocusOnClose};
 use crate::ecs::focus::FocusHistory;
@@ -366,6 +367,7 @@ pub(super) struct WindowFocusEnv<'w, 's> {
     confirmed_focus: Option<ResMut<'w, ConfirmedAppFocus>>,
     hold: ResMut<'w, FocusHold>,
     window_manager: Res<'w, WindowManager>,
+    opened_off_screen: Query<'w, 's, (), With<OpenedOffScreen>>,
 }
 
 struct FocusBatchState {
@@ -502,6 +504,19 @@ fn consume_focus_guards(entity: Entity, env: &WindowFocusEnv, commands: &mut Com
     restored_focus || drag_released_focus || held_focus
 }
 
+/// Whether `entity` is a window that has not been on screen since it opened, and
+/// there are several desktops. The user cannot have picked it. With its focus,
+/// an empty desktop would have a window for commands to act on, and it would
+/// look like one that closed in [`replaces_a_gone_window`].
+fn was_never_in_view((entity, window): (Entity, &Window), env: &WindowFocusEnv) -> bool {
+    env.opened_off_screen.contains(entity)
+        && env
+            .workspaces
+            .iter()
+            .any(|(_, strip, _)| strip.virtual_index > 0)
+        && matches!(env.window_manager.window_ordered_in(window.id()), Ok(false))
+}
+
 /// Whether macOS gave `entity` the focus because the focused window went away:
 /// `entity` is on a hidden desktop of the Space in view, and the focused window
 /// is gone already. The engine hears that it closed a moment later, and then
@@ -544,6 +559,10 @@ fn apply_window_focus(
         return;
     };
 
+    if was_never_in_view((entity, window), env) {
+        debug!("window {window_id} ({entity}) was never in view");
+        return;
+    }
     let strips = env.workspaces.iter().map(|(_, strip, _)| strip);
     if !env.hold.accepts(entity, |focus, window| {
         super::focus::shares_a_tab_group_in_strips(strips, &ctx.windows, focus, window)

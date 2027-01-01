@@ -345,6 +345,15 @@ struct MockBehaviorFlags {
     lags: bool,
 }
 
+/// See [`MockState::set_input_helper`].
+struct MockInputHelper {
+    pid: Pid,
+    window: Option<WinID>,
+    next_window: WinID,
+    /// Finder came to the front, and the window for that is not open yet.
+    due: bool,
+}
+
 /// Chronological trace entry of OS focus calls made on mocked windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MockFocusOp {
@@ -373,6 +382,7 @@ struct MockStateInner {
     cursor_position: Origin,
     /// The display bounds whose desktop the engine last focused.
     focused_desktop: Option<IRect>,
+    input_helper: Option<MockInputHelper>,
     os: MockOsState,
     behavior: MockBehaviorFlags,
     /// The presses the engine posted, oldest first, each where it posted it.
@@ -434,6 +444,16 @@ struct MockStateInner {
 type WaitWritesLandedHook = Box<dyn FnOnce(&MockState, Duration) + Send + Sync>;
 
 impl MockStateInner {
+    /// Finder comes to the front without a window, as on an empty desktop.
+    fn bring_finder_to_front(&mut self) {
+        for app in self.apps.values_mut() {
+            app.is_frontmost = false;
+        }
+        if let Some(helper) = &mut self.input_helper {
+            helper.due = true;
+        }
+    }
+
     /// Where macOS puts window `id` when it is moved to `origin`. A window that
     /// would leave every display stops with 40 points of its width and 32 of
     /// its height still showing, as measured on macOS 27.0.
@@ -845,6 +865,7 @@ impl MockState {
             active_display_id: 0,
             cursor_position: Origin::ZERO,
             focused_desktop: None,
+            input_helper: None,
             os: MockOsState {
                 screen_locked: false,
                 screen_locked_fresh: None,
@@ -1057,6 +1078,56 @@ impl MockState {
                 .event_queue
                 .push_back(Event::ApplicationFrontSwitched { psn });
         }
+    }
+
+    /// Makes app `pid` the process of macOS that shows the input language. Each
+    /// time Finder comes to the front without a window, it closes its window
+    /// and opens another, which has no size and never comes on screen. The
+    /// engine takes the process for the front app while no other app is.
+    pub fn set_input_helper(&self, pid: Pid) {
+        self.inner.force_write().input_helper = Some(MockInputHelper {
+            pid,
+            window: None,
+            next_window: 9000,
+            due: false,
+        });
+    }
+
+    /// The user clicks the empty part of the screen, which brings Finder to the
+    /// front without a window.
+    pub fn os_click_desktop(&self) {
+        self.inner.force_write().bring_finder_to_front();
+    }
+
+    /// The window that the input helper has open.
+    pub fn input_helper_window(&self) -> Option<WinID> {
+        let inner = self.inner.force_read();
+        inner.input_helper.as_ref()?.window
+    }
+
+    /// The window that the input helper opens now, if it opens one. See
+    /// [`Self::set_input_helper`].
+    pub fn open_input_helper(&self) -> Option<Window> {
+        let (pid, old, id) = {
+            let mut inner = self.inner.force_write();
+            let helper = inner.input_helper.as_mut().filter(|helper| helper.due)?;
+            helper.due = false;
+            let id = helper.next_window;
+            helper.next_window += 1;
+            (helper.pid, helper.window.replace(id), id)
+        };
+        if let Some(old) = old {
+            self.os_close_window(old);
+        }
+        // The window server lists it in no Space.
+        self.spawn_window(pid, 0, id, IRect::default());
+        self.set_window_unordered(id, true);
+        self.update_window(id, |window| {
+            window.title.clear();
+            window.visible = false;
+            window.traits.fixed_size = true;
+        });
+        Some(self.create_window(id))
     }
 
     /// How many position writes every window's app has taken so far.
@@ -2730,12 +2801,12 @@ impl ApplicationApi for FakeApplication {
     fn unobserve_window(&mut self, _window: &Window) {}
 
     fn is_frontmost(&self) -> bool {
-        self.state
-            .inner
-            .force_read()
-            .apps
-            .get(&self.pid)
-            .is_some_and(|a| a.is_frontmost)
+        let inner = self.state.inner.force_read();
+        let helper = inner.input_helper.as_ref().map(|helper| helper.pid);
+        if helper == Some(self.pid) {
+            return !inner.apps.values().any(|app| app.is_frontmost);
+        }
+        inner.apps.get(&self.pid).is_some_and(|a| a.is_frontmost)
     }
 
     fn is_hidden(&self) -> bool {
@@ -2859,9 +2930,7 @@ impl WindowManagerApi for FakeWindowManager {
         if inner.behavior.lags {
             // Finder comes to the front, without a window.
             inner.pending_activations.clear();
-            for app in inner.apps.values_mut() {
-                app.is_frontmost = false;
-            }
+            inner.bring_finder_to_front();
         }
         let shown = inner
             .displays

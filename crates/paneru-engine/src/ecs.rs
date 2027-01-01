@@ -845,6 +845,12 @@ pub enum Unmanaged {
 #[derive(Component, Debug)]
 pub struct FloatsWhenRestored;
 
+/// Marks a floating window that was not on screen when it opened. macOS opens
+/// one that never is, to show the input language, each time the keyboard goes
+/// to Finder.
+#[derive(Component, Debug)]
+pub struct OpenedOffScreen;
+
 /// Attached to a window whose `Event::WindowDestroyed` was deferred while the
 /// screen was locked or displays were unsettled. Once unlocked and settled,
 /// `verify_pending_destroys` checks liveness with a bounded attempt budget so

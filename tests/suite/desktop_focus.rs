@@ -22,10 +22,10 @@ const OTHER_APP: Pid = 4242;
 /// 10 on the first, and 2, 3, and 11 on the second. Each app answers a moment
 /// late, and one is in front.
 fn two_desktops() -> TestHarness {
-    let mut harness =
-        TestHarness::new()
-            .with_windows(4)
-            .with_app(OTHER_APP, "other", "OtherApp", |_| {});
+    let mut harness = TestHarness::new()
+        .with_windows(4)
+        .with_app(OTHER_APP, "other", "OtherApp", |_| {})
+        .with_input_helper();
     harness.settle();
     // A new window opens beside the one with the focus.
     run(&mut harness, "focus last");
@@ -188,6 +188,48 @@ fn no_window_has_the_focus_on_an_empty_desktop() {
     }
 }
 
+/// The user picks a window of a hidden desktop with Command-Tab while Finder is
+/// in front, on an empty desktop or after a click on the background. macOS has
+/// opened an invisible window by then, which is no window that closed.
+#[test]
+fn a_switch_to_an_app_from_finder_shows_the_desktop_of_its_window() {
+    for wait in [500, 3000] {
+        for (empty, picked) in [(true, 1), (true, 10), (false, 2), (false, 11)] {
+            let mut harness = two_desktops();
+            if empty {
+                start(&mut harness, Operation::VirtualAdd);
+            } else {
+                harness.mock_state.os_click_desktop();
+            }
+            harness.advance(Duration::from_millis(wait));
+            harness.mock_state.focus_window(picked);
+            assert_in_view(&mut harness, usize::from(!empty), Some(picked));
+        }
+    }
+}
+
+/// With one desktop, the invisible window of macOS has the focus of the engine,
+/// as ever. With several, the window that had it keeps it.
+#[test]
+fn an_invisible_window_gets_no_focus_with_several_desktops() {
+    for several in [false, true] {
+        let mut harness = TestHarness::new().with_windows(2).with_input_helper();
+        harness.settle();
+        harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+        if several {
+            run(&mut harness, "virtualadd");
+            run(&mut harness, "virtual first");
+        }
+        focus_window(&mut harness, 1);
+        harness.mock_state.os_click_desktop();
+        harness.advance(Duration::from_secs(2));
+        let invisible = harness.mock_state.input_helper_window();
+        assert!(invisible.is_some());
+        let expected = if several { Some(1) } else { invisible };
+        assert_eq!(focused(&mut harness), expected, "several: {several}");
+    }
+}
+
 /// A new window takes the focus, also while a switch is under way.
 #[test]
 fn a_new_window_takes_the_focus_on_an_empty_desktop() {
@@ -286,10 +328,11 @@ fn closing_a_window_does_not_show_another_desktop() {
     }
 }
 
-/// Closing the last window of a desktop leaves it empty and in view.
+/// Closing the last window of a desktop leaves it empty and in view, also when
+/// that window floats.
 #[test]
 fn closing_the_last_window_leaves_an_empty_desktop_in_view() {
-    for report_first in [true, false] {
+    for (report_first, floats) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut harness = two_desktops();
         focus_window(&mut harness, 1);
         run(&mut harness, "virtualadd");
@@ -297,6 +340,10 @@ fn closing_the_last_window_leaves_an_empty_desktop_in_view() {
         run(&mut harness, "virtualsendnum 3");
         run(&mut harness, "virtual last");
         assert_in_view(&mut harness, 2, Some(1));
+        if floats {
+            run(&mut harness, "manage");
+            assert_eq!(desktops(&mut harness)[2], (vec![], true));
+        }
 
         harness.mock_state.os_close_window(1);
         let destroyed = harness.mock_state.drain_events();
@@ -399,7 +446,7 @@ fn a_disturbance_during_a_switch_changes_nothing() {
 
 /// Three windows of one app, with the focus on window 0, and a second desktop.
 fn one_app() -> TestHarness {
-    let mut harness = TestHarness::new().with_windows(3);
+    let mut harness = TestHarness::new().with_windows(3).with_input_helper();
     harness.settle();
     harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
     run(&mut harness, "virtualadd");

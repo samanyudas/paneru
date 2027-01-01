@@ -272,7 +272,8 @@ impl Mac {
             .with_config(config())
             .with_app(SECOND_APP, "com.example.second", "SecondApp", |app| {
                 app.ax.busy = start.second_app_busy;
-            });
+            })
+            .with_input_helper();
         let state = harness.mock_state.clone();
         state.set_display_metadata(BUILTIN, Some("FAULT-BUILTIN"), Some("Built-in"), true);
         state.set_display_metadata(EXTERNAL, Some("FAULT-EXTERNAL"), Some("External"), false);
@@ -1248,8 +1249,9 @@ impl Mac {
         if session.is_some() {
             self.count("engine crashes with a saved session");
         }
+        let pids = [APPS[0], APPS[1], INPUT_HELPER];
         self.harness
-            .restart_engine(&APPS, self.config.clone(), session);
+            .restart_engine(&pids, self.config.clone(), session);
         self.harness
             .world()
             .insert_resource(StateFile(self.session.0.clone()));
@@ -1498,7 +1500,8 @@ impl Mac {
                 shown_columns.push((id, display, column, real));
             }
         }
-        if let Some(id) = tracked.keys().next() {
+        let helper = self.harness.mock_state.input_helper_window();
+        if let Some(id) = tracked.keys().find(|&&id| Some(id) != helper) {
             return Err(format!("window {id} is closed but still tracked"));
         }
         check_overlaps(&shown_columns)?;
@@ -2178,6 +2181,9 @@ impl User {
                 });
                 let id = same_app.or_else(|| self.choose(pick, Self::is_hidden))?;
                 self.count("Command-Tab to a hidden window");
+                if app.is_none() && self.in_view().windows.is_empty() {
+                    self.count("Command-Tab from an empty desktop");
+                }
                 let (from, number) = (self.display, self.shown[self.display]);
                 self.pick(id);
                 if pick.is_multiple_of(2) && self.display == from {
@@ -2459,7 +2465,7 @@ fn prop_ecs_desktops_stay_as_the_user_left_them() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     println!("steps: {counts:#?}");
-    assert!(counts.len() == 10, "a step is missing: {counts:#?}");
+    assert!(counts.len() == 11, "a step is missing: {counts:#?}");
 }
 
 fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
