@@ -360,6 +360,10 @@ fn a_change_is_saved_without_asking_the_apps() {
 /// after the other when the Mac starts. Its window IDs are new then.
 fn open_late(harness: &mut TestHarness, pid: Pid, id: WinID, title: &str) {
     harness.add_app(pid, "late.app", "Late", |app| app.is_frontmost = false);
+    spawn_late(harness, pid, id, title);
+}
+
+fn spawn_late(harness: &mut TestHarness, pid: Pid, id: WinID, title: &str) {
     let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
     let window = harness
         .mock_state
@@ -424,6 +428,31 @@ fn the_windows_of_a_late_app_find_their_desktops() {
         }
         harness.mock_state.os_close_window(31);
     }
+}
+
+/// An app can get the keyboard before the engine has its windows. Then the
+/// desktop that they go to comes into view.
+#[test]
+fn a_late_app_with_the_keyboard_shows_its_desktop() {
+    const LATE: Pid = 77;
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.settle();
+    open_late(&mut harness, LATE, 20, "Late 20");
+    run(&mut harness, "virtualadd");
+    focus_window(&mut harness, 20);
+    run(&mut harness, "virtualsendnum 2");
+    let session = Session::new("late-keyboard").save(&mut harness);
+    harness.mock_state.os_close_window(20);
+
+    restart(&mut harness, session);
+    let state = harness.mock_state.clone();
+    harness.add_app(LATE + 1, "late.app", "Late", |app| {
+        app.focused_window_id = Some(30);
+    });
+    state.update_app(TEST_PROCESS_ID, |app| app.is_frontmost = false);
+    spawn_late(&mut harness, LATE + 1, 30, "Late 20");
+    assert_eq!(desktops(&mut harness), [(vec![0], false), (vec![30], true)]);
+    assert_eq!(focused(&mut harness), Some(30));
 }
 
 /// Each full-screen window keeps its place in the row, also one that is no

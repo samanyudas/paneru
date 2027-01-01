@@ -102,6 +102,19 @@ impl LiveSpaces {
             .map(|(.., strip)| *strip)
     }
 
+    /// Whether windows in `space` can go to `strip`: it is in the same Space, or on
+    /// another display.
+    fn can_take(&self, strip: Entity, space: WorkspaceId) -> bool {
+        let Some((own, ..)) = self.strips.iter().find(|(.., other)| *other == strip) else {
+            return false;
+        };
+        *own == space
+            || !self
+                .displays
+                .values()
+                .any(|spaces| spaces.contains(own) && spaces.contains(&space))
+    }
+
     /// The Space for the desktops of `saved`, none of whose windows is there.
     /// macOS can have given the Space a new ID, and then it is one of its display
     /// that is not `taken`. Without that display, the desktops go to the Space in
@@ -288,11 +301,11 @@ impl SavedDesktops {
     }
 
     /// The strip that the desktop of `planned` is now, or else the first one of
-    /// its Space.
+    /// its Space. No window can go to another Space of its display.
     fn strip_now(&self, planned: &PlannedStrip, live: &LiveSpaces) -> Option<Entity> {
         let own = planned.saved.iter().find_map(|key| self.strips.get(key));
         own.copied()
-            .filter(|own| live.strips.iter().any(|(.., strip)| strip == own))
+            .filter(|own| live.can_take(*own, planned.workspace_id))
             .or_else(|| live.strips_of(planned.workspace_id).next())
     }
 }

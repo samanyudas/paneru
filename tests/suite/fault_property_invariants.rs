@@ -3675,6 +3675,38 @@ const CAUGHT: &[(&str, Start, &[Step])] = {
                 (Crash, 40),
             ],
         ),
+        (
+            "the windows of a late app replace a desktop that has gone to another Space",
+            Start {
+                place: Place::Left,
+                second_app_busy: false,
+            },
+            &[
+                (
+                    Unplug {
+                        merge: Merge::DropsExternal,
+                        early_space_change: true,
+                    },
+                    0,
+                ),
+                (Press(Operation::VirtualAdd), 160),
+                (
+                    Press(Operation::VirtualMoveNumber(0, MoveFocus::Stay)),
+                    3000,
+                ),
+                (StopAnswering(11), 0),
+                (Crash, 160),
+                (Replug, 0),
+                (
+                    Unplug {
+                        merge: Merge::DropsBuiltin,
+                        early_space_change: false,
+                    },
+                    600,
+                ),
+                (RefuseNarrow(5, 387), 3000),
+            ],
+        ),
     ]
 };
 

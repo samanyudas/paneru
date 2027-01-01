@@ -32,9 +32,10 @@ use crate::ecs::workspace::desktops::{DesktopFocus, keep_keyboard_in_view};
 use crate::ecs::workspace::{PreviousStripPosition, RestoredActivation};
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, AwaitsTitleMatch, DockPosition, Position,
-    RestoreWindowState, SelectedVirtualMarker, SpawnCommandsExt, Unmanaged, WidthLimits,
-    WindowProperties,
+    RestoreWindowState, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt, Unmanaged,
+    WidthLimits, WindowProperties,
 };
+use crate::events::Event;
 use crate::manager::{Application, Display, Size, Window, WindowManager};
 use crate::platform::{Pid, WinID, WorkspaceId};
 use crate::types::commands::Side;
@@ -1097,8 +1098,9 @@ fn restore_planned_strip(
 
     // Once a workspace's active row was already restored by an earlier pass,
     // late-arriving windows merge into their existing row without replacing
-    // user swaps, moves, or resizes on already-restored windows.
-    if state.activated_workspaces.contains(&planned.workspace_id) {
+    // user swaps, moves, or resizes on already-restored windows. Since then, its
+    // desktops can have moved to another Space.
+    if planned.into.is_some() || state.activated_workspaces.contains(&planned.workspace_id) {
         return Some(restore_into_activated_workspace(
             planned,
             strip,
@@ -1276,6 +1278,7 @@ pub(super) fn restore_window_state(
 
     if let Some(session) = env.session.as_deref_mut() {
         session.record_applied(&plan, &strips);
+        ask_late_app_for_focus(session, &plan, &env.apps, &ctx.windows, &mut ctx.commands);
     } else if let Some(mut new_session) = initial_session {
         ctx.commands.queue(keep_keyboard_in_view);
         new_session.record_applied(&plan, &strips);
@@ -1289,6 +1292,31 @@ pub(super) fn restore_window_state(
         plan.ignored_missing_windows,
         plan.skipped_ambiguous_matches
     );
+}
+
+/// Asks the app in front for its focus, now that `plan` has its late windows. One
+/// can have got the keyboard before the engine had it, and with several desktops
+/// its own can be a hidden one.
+fn ask_late_app_for_focus(
+    session: &SessionRestore,
+    plan: &RestorePlan,
+    apps: &Query<&Application>,
+    windows: &Windows,
+    commands: &mut Commands,
+) {
+    if !session.desktops.has_several() {
+        return;
+    }
+    let late = plan
+        .consumed_entities
+        .iter()
+        .filter_map(|window| windows.get(*window)?.pid().ok())
+        .collect::<HashSet<_>>();
+    let mut apps = apps.iter().filter(|app| late.contains(&app.pid()));
+    if let Some(app) = apps.find(|app| app.is_frontmost()) {
+        let psn = app.psn();
+        commands.trigger(SendMessageTrigger(Event::ApplicationFrontSwitched { psn }));
+    }
 }
 
 /// macOS, and not the session, says which windows are in full screen now.
