@@ -1534,7 +1534,9 @@ impl Mac {
                      but macOS has it in Space {space} on display {display}"
                 ));
             }
-            if self.full_screen(id) {
+            // The engine looks at the hidden windows behind a full-screen window
+            // only once the desktops come into view.
+            if self.full_screen(id) || (!shown && self.is_behind_full_screen(id)) {
                 continue;
             }
             // macOS lifts a window in the corner, which changes nothing there. A
@@ -2637,6 +2639,7 @@ impl User {
         for id in self.mac.windows.clone() {
             if self.is_hidden(id)
                 && !self.mac.is_behind_full_screen(id)
+                && !self.mac.window(id, |window| window.minimized)
                 && !self.mac.busy(self.mac.owner(id))
                 && let Some((_, bounds)) = self.mac.display_of(id)
             {
@@ -2645,6 +2648,21 @@ impl User {
                     let min = bounds.min + IVec2::new(100, 100);
                     window.frame = IRect::from_corners(min, min + window.frame.size());
                 });
+            }
+        }
+    }
+
+    /// The user looks at a desktop again on each display that shows a full-screen
+    /// window, so that nothing stays wrong behind it.
+    fn leave_full_screen_windows(&mut self) {
+        for _ in 0..2 {
+            if self.watching[self.display].is_some() {
+                self.press(&Operation::VirtualNumber(0));
+                self.mac.wait(SETTLED);
+            }
+            if self.watching[1 - self.display].is_some() {
+                self.go_to_the_other_display();
+                self.mac.wait(SETTLED);
             }
         }
     }
@@ -2928,6 +2946,7 @@ fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
         }
     }
     user.mac.calm();
+    user.leave_full_screen_windows();
     user.check()
         .and_then(|()| user.stop())
         .map_err(|err| format!("at the end, {err}\n{place:?}: {trace:?}"))?;
