@@ -1,6 +1,7 @@
 //! The desktops come back after a restart as the user left them.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bevy::app::AppExit;
@@ -34,7 +35,10 @@ impl Drop for Session {
 
 impl Session {
     pub(super) fn new(name: &str) -> Self {
-        let file = format!("paneru-desktops-{name}-{}.json", std::process::id());
+        // Tests run at the same time, and some share a name.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let (pid, number) = (std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let file = format!("paneru-desktops-{name}-{pid}-{number}.json");
         Self(std::env::temp_dir().join(file))
     }
 
