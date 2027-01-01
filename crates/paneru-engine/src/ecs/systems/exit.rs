@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
@@ -14,9 +14,12 @@ use tracing::{info, warn};
 use crate::ecs::drag::DragOverlayHandle;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::overview::{Motion, Overview, OverviewScreenHandle};
+use crate::ecs::pacing::ShownFrames;
 use crate::ecs::workspace::PreviousStripPosition;
-use crate::ecs::workspace::parking::Parked;
-use crate::ecs::{LayoutPosition, OpenedHidden, PreLaunchFrame, PreviousManagedStrip, Unmanaged};
+use crate::ecs::workspace::parking::{Parked, is_in_sight, is_near};
+use crate::ecs::{
+    LayoutPosition, OpenedHidden, Position, PreLaunchFrame, PreviousManagedStrip, Unmanaged,
+};
 use crate::manager::{Display, WINDOW_CONFLICT_EXIT_CODE, Window, WindowManager};
 use crate::overlay::OverlayManager;
 use crate::platform::{Pid, PlatformCallbacks, WinID};
@@ -30,6 +33,7 @@ type ExitWindow = (
     Option<&'static LayoutPosition>,
     Option<&'static PreviousManagedStrip>,
     Has<Parked>,
+    Option<&'static Position>,
 );
 
 type ExitStrips<'w, 's> = Query<
@@ -41,6 +45,59 @@ type ExitStrips<'w, 's> = Query<
         Option<&'static PreviousStripPosition>,
     ),
 >;
+
+/// Where the windows belong, and where they are.
+#[derive(SystemParam)]
+pub struct ExitDesk<'w, 's> {
+    strips: ExitStrips<'w, 's>,
+    displays: Query<'w, 's, &'static Display>,
+    shown_frames: Option<Res<'w, ShownFrames>>,
+}
+
+impl ExitDesk<'_, '_> {
+    /// The windows that are out of sight because Miri put them in the corner. One
+    /// that came back into view can keep its [`Parked`] for a while, so what
+    /// counts is where the window server shows it.
+    fn left_in_the_corner(&self, windows: &Query<ExitWindow>) -> HashSet<Entity> {
+        let bounds = self
+            .displays
+            .iter()
+            .map(Display::bounds)
+            .collect::<Vec<_>>();
+        let parked = || windows.iter().filter(|(.., parked, _)| *parked);
+        let ids = parked()
+            .map(|(_, window, ..)| window.id())
+            .collect::<Vec<_>>();
+        let shown = self
+            .shown_frames
+            .as_ref()
+            .map(|frames| frames.now(&ids).into_iter().collect::<HashMap<_, _>>())
+            .unwrap_or_default();
+        parked()
+            .filter(|(entity, window, .., place)| {
+                let strip = self
+                    .strips
+                    .iter()
+                    .find(|(strip, ..)| strip.contains(*entity));
+                if strip.is_some_and(|(strip, ..)| strip.is_fullscreen()) {
+                    return false;
+                }
+                let Some(&frame) = shown.get(&window.id()) else {
+                    return true;
+                };
+                let near = place
+                    .is_some_and(|place| is_near(window.margins().tracked(frame).min, place.0));
+                match strip {
+                    // The place of a hidden desktop's window is the corner. That
+                    // of a shown one's can be beside its display.
+                    Some((.., hidden)) if near => hidden.is_some(),
+                    _ => !is_in_sight(frame, &bounds),
+                }
+            })
+            .map(|(entity, ..)| entity)
+            .collect()
+    }
+}
 
 #[derive(SystemParam)]
 pub struct ExitOverlays<'w> {
@@ -76,13 +133,12 @@ const CONFLICT_FINISH_GRACE: Duration =
 /// parked off-screen. A window in a strip stays on that strip's display.
 /// Hidden apps' windows still hold tiled frames, so they are restored too;
 /// floating windows stay where they are, and so do minimized ones that were not
-/// parked. After a clash with another window manager, only the windows of
-/// hidden desktops move.
+/// parked. After a clash with another window manager, only the windows that
+/// Miri left in the corner move.
 pub fn cleanup_on_exit(
     mut exit_events: MessageReader<AppExit>,
     mut all_windows: Query<ExitWindow>,
-    strips: ExitStrips,
-    displays: Query<&Display>,
+    desk: ExitDesk,
     window_manager: Res<WindowManager>,
     mut overlays: ExitOverlays,
     mut dim_state: Option<ResMut<crate::ecs::focus::WindowDimState>>,
@@ -104,6 +160,11 @@ pub fn cleanup_on_exit(
         .as_deref()
         .is_some_and(crate::ecs::conflict::WindowConflictGuard::is_tripped)
         || saw_conflict;
+    let started = Instant::now();
+    if is_conflict {
+        // The other window manager has the windows in view now.
+        window_manager.cancel_window_writes();
+    }
 
     if let Some(ref mut platform) = overlays.platform {
         platform.disable_input_tap();
@@ -145,7 +206,11 @@ pub fn cleanup_on_exit(
 
     let trusted = window_manager.accessibility_trusted();
     let targets = if trusted {
-        place_exit_windows(&mut all_windows, &strips, &displays, is_conflict)
+        if is_conflict && all_windows.iter().any(|(.., parked, _)| parked) {
+            // An app can be in a move still, which says where its window ends up.
+            window_manager.wait_window_writes_landed(crate::manager::app::AX_MESSAGING_TIMEOUT);
+        }
+        place_exit_windows(&mut all_windows, &desk, is_conflict)
     } else {
         info!("exit cleanup: Accessibility permission revoked; skipping window placement");
         Vec::new()
@@ -156,22 +221,25 @@ pub fn cleanup_on_exit(
             warn!("exit cleanup: window writer cleanup timed out after conflict");
         }
     } else if trusted {
-        settle_exit_frames(&mut all_windows, &window_manager, targets);
+        settle_exit_frames(&mut all_windows, &window_manager, targets, started);
     }
 }
 
 /// Asks each window to go where [`exit_frame`] says, and returns what was asked.
 /// A window of a hidden desktop goes where it would be if that desktop showed.
-/// With `only_hidden`, only the windows in the corner move.
+/// With `only_hidden`, only the windows that are still in the corner move.
 fn place_exit_windows(
     all_windows: &mut Query<ExitWindow>,
-    strips: &ExitStrips,
-    displays: &Query<&Display>,
+    desk: &ExitDesk,
     only_hidden: bool,
 ) -> Vec<(WinID, Option<Pid>, IRect)> {
+    let ExitDesk {
+        strips, displays, ..
+    } = desk;
+    let hidden = only_hidden.then(|| desk.left_in_the_corner(all_windows));
     let display_bounds = displays.iter().map(Display::bounds).collect::<Vec<_>>();
     let mut targets = Vec::new();
-    for (entity, mut window, unmanaged, pre_launch, opened_hidden, slot, left, parked) in
+    for (entity, mut window, unmanaged, pre_launch, opened_hidden, slot, left, parked, _) in
         all_windows
     {
         let own = strips.iter().find(|(strip, ..)| strip.contains(entity));
@@ -181,8 +249,11 @@ fn place_exit_windows(
                 .iter()
                 .find(|(strip, ..)| left.is_some_and(|left| left.left(strip)))
         });
-        let stays = matches!(unmanaged, Some(Unmanaged::Floating | Unmanaged::Minimized));
-        if opened_hidden || (!parked && (only_hidden || stays)) {
+        let stays = hidden.as_ref().map_or_else(
+            || !parked && matches!(unmanaged, Some(Unmanaged::Floating | Unmanaged::Minimized)),
+            |hidden| !hidden.contains(&entity),
+        );
+        if opened_hidden || stays {
             continue;
         }
         let current = own
@@ -227,18 +298,19 @@ fn place_exit_windows(
 ///
 /// Each app's writer carries the writes off this thread, and the process ends
 /// once this returns, so every check, and the return, first waits for the
-/// writes asked for so far to reach their apps, within the same deadline.
+/// writes asked for so far to reach their apps, within the same deadline. The
+/// deadline counts from `started`, when the exit began.
 fn settle_exit_frames(
     all_windows: &mut Query<ExitWindow>,
     window_manager: &WindowManager,
     mut pending: Vec<(WinID, Option<Pid>, IRect)>,
+    started: Instant,
 ) {
     const ROUNDS: usize = 5;
     const WAIT: Duration = Duration::from_millis(60);
     const BUDGET: Duration = Duration::from_secs(1);
 
-    let start = Instant::now();
-    let retry_deadline = start + BUDGET;
+    let retry_deadline = started + BUDGET;
     let writes_landed = || {
         window_manager
             .wait_window_writes_landed(retry_deadline.saturating_duration_since(Instant::now()))
