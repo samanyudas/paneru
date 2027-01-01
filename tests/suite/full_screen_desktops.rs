@@ -11,9 +11,9 @@ use crate::config::Config;
 use crate::ecs::NativeFullscreenMarker;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::workspace::row::Row;
-use crate::events::Event;
+use crate::events::{Event, MouseButton};
 use crate::manager::{Display, WINDOW_CONFLICT_EXIT_CODE, Window};
-use crate::platform::{Pid, WinID, WorkspaceId};
+use crate::platform::{Modifiers, Pid, WinID, WorkspaceId};
 
 use super::virtual_workspaces::{all_parked, desktops, focus_window, focused, frames, run};
 use super::*;
@@ -669,6 +669,139 @@ fn a_window_that_closed_in_full_screen_does_not_count_for_the_others() {
             leave(&mut harness, id, closes, steps);
             assert_eq!(desktops(&mut harness), [(left.to_vec(), true)]);
         }
+    }
+}
+
+/// The user picks another window with Command-Tab, and the video ends right
+/// after. They stay there, and the window goes to its desktop. Mutant
+/// `late_exit_beats_the_user`.
+#[test]
+fn a_video_that_ends_after_command_tab_changes_nothing() {
+    for (id, view) in [(10, On(2, Some(10))), (2, On(1, Some(2)))] {
+        for after in [0, 50, 200, 500, 900, 1500] {
+            for steps in ORDERS {
+                println!("window {id}, {steps:?} after {after} ms");
+                let mut harness = three_desktops();
+                enter(&mut harness, 1);
+                harness.mock_state.focus_window(id);
+                harness.advance(Duration::from_millis(50));
+                assert_eq!(focused(&mut harness), Some(id));
+                harness.advance(Duration::from_millis(after));
+                leave(&mut harness, 1, false, steps);
+                assert_view(&mut harness, view);
+                assert_eq!(desktops(&mut harness)[0].0, [0, 1, 2]);
+            }
+        }
+    }
+}
+
+/// The window that the user went to stays in view when the video returns beside
+/// it. Windows as wide as the display make each move of the strip show.
+#[test]
+fn a_video_that_returns_beside_the_window_in_view_does_not_scroll() {
+    for after in [60, 300, 600] {
+        for steps in ORDERS {
+            for (video, other) in [(1, 2), (1, 0), (0, 2), (2, 0)] {
+                println!("video {video}, window {other}, {steps:?} after {after} ms");
+                let mut harness = three_desktops();
+                for id in 0..3 {
+                    focus_window(&mut harness, id);
+                    run(&mut harness, "maximize");
+                }
+                focus_window(&mut harness, other);
+                let before = frames(&harness, [other]);
+                focus_window(&mut harness, video);
+                enter(&mut harness, video);
+                harness.mock_state.focus_window(other);
+                harness.advance(Duration::from_millis(after));
+                leave(&mut harness, video, false, steps);
+                assert_view(&mut harness, On(1, Some(other)));
+                assert_eq!(frames(&harness, [other]), before);
+            }
+        }
+    }
+}
+
+/// The user clicks window `id`.
+fn click(harness: &mut TestHarness, id: WinID) {
+    let center = harness.mock_state.ax_frame(id).center();
+    let screen = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    assert!(screen.contains(center), "test setup: {center} is in view");
+    let point = CGPoint::new(f64::from(center.x), f64::from(center.y));
+    let (modifiers, button) = (Modifiers::empty(), MouseButton::Left);
+    harness.world().write_message(Event::MouseDown {
+        point,
+        modifiers,
+        button,
+        window_id: Some(id),
+        clicks: 1,
+        hold: None,
+    });
+    harness.mock_state.focus_window(id);
+    harness.advance(Duration::from_millis(20));
+    harness.world().write_message(Event::MouseUp {
+        point,
+        modifiers,
+        button,
+    });
+}
+
+/// After Escape the desktop comes into view before the window does. The user
+/// clicks another window by then and keeps it, also when macOS then says that
+/// the returning window has the focus.
+#[test]
+fn a_click_while_a_window_leaves_full_screen_counts() {
+    for (closes, macos_focuses_it) in [(false, false), (false, true), (true, false)] {
+        for wait in [0, 100, 250] {
+            println!("closes: {closes}, macOS focuses it: {macos_focuses_it}, {wait} ms");
+            let mut harness = three_desktops();
+            focus_window(&mut harness, 0);
+            focus_window(&mut harness, 1);
+            enter(&mut harness, 1);
+            harness
+                .mock_state
+                .show_space(TEST_DISPLAY_ID, TEST_WORKSPACE_ID);
+            harness.world().write_message(Event::SpaceChanged);
+            harness.advance(Duration::from_millis(150));
+            click(&mut harness, 2);
+            harness.advance(Duration::from_millis(wait));
+            if wait > 0 {
+                assert_view(&mut harness, On(1, Some(2)));
+            }
+            if macos_focuses_it {
+                harness.mock_state.focus_window_unreported(1);
+                harness
+                    .world()
+                    .write_message(Event::WindowFocused { window_id: 1 });
+            }
+            leave(&mut harness, 1, closes, Steps::Together);
+            assert_view(&mut harness, On(1, Some(2)));
+            let left: &[WinID] = if closes { &[0, 2] } else { &[0, 1, 2] };
+            assert_eq!(desktops(&mut harness)[0].0, left);
+        }
+    }
+}
+
+/// The user is on the way to a video and clicks a window instead. Then the video
+/// ends. They stay at that window.
+#[test]
+fn a_click_on_the_way_to_a_video_that_ends_counts() {
+    for (steps, closes) in ORDERS
+        .into_iter()
+        .flat_map(|steps| [(steps, false), (steps, true)])
+    {
+        println!("{steps:?}, closes: {closes}");
+        let mut harness = three_videos();
+        run(&mut harness, "virtualnum 2");
+        harness.mock_state.hold_space_switches(true);
+        run(&mut harness, "virtual west");
+        click(&mut harness, 3);
+        harness.advance(Duration::from_millis(100));
+        leave(&mut harness, 1, closes, steps);
+        harness.mock_state.hold_space_switches(false);
+        assert_view(&mut harness, On(2, Some(3)));
+        let left: &[WinID] = if closes { &[2] } else { &[1, 2] };
+        assert_eq!(desktops(&mut harness)[0].0, left);
     }
 }
 

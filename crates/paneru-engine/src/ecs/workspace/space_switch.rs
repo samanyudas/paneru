@@ -140,7 +140,8 @@ pub(super) fn finish_space_switch(world: &mut World) {
     {
         // The window left full screen first. Its desktop shows instead.
         world.resource::<WindowManager>().finish_space_switch();
-        if !FocusHold::end_wait(world) {
+        let left = !FocusHold::end_wait(world);
+        if left {
             // The user has chosen a focus meanwhile.
         } else if let Some(window) = visit.open_window(world) {
             FocusHold::begin(world, Some(window));
@@ -148,7 +149,7 @@ pub(super) fn finish_space_switch(world: &mut World) {
         } else {
             keep_shown(world);
         }
-        let visit = visit.clone().ends_at(now);
+        let visit = visit.clone().ends_at(now, left);
         world.entity_mut(pending.display).insert(visit);
         return;
     }

@@ -2469,13 +2469,14 @@ impl User {
                 self.enter_full_screen(id);
                 Some(format!("{id} enters full screen"))
             }
-            13..=19 => {
+            13..=18 => {
                 let closes = pick % 4 < 2 && self.mac.windows.len() > 3;
                 let id = self.choose_video(pick)?;
                 self.mac.late_space_removal = pick.is_multiple_of(2);
                 self.end_full_screen(id, closes);
                 Some(format!("{id} leaves full screen, closes: {closes}"))
             }
+            19 => self.go_on_as_a_video_ends(pick),
             _ => {
                 let (direction, late) = [
                     (Direction::West, true),
@@ -2489,6 +2490,63 @@ impl User {
                 Some(self.switch_slowly(&direction, late, pick))
             }
         }
+    }
+
+    /// The user goes from the video in view to another window, and then the video
+    /// ends. When it closes, macOS picks a window itself, so this one does not.
+    fn go_on_as_a_video_ends(&mut self, pick: usize) -> Option<String> {
+        let id = self.watching[self.display]?;
+        // With one desktop, a window that returns scrolls it to itself.
+        if self.mac.busy(self.mac.owner(id)) || self.desktops[self.display].len() == 1 {
+            return None;
+        }
+        let other = self.choose(pick, |_, _| true)?;
+        self.count("Command-Tab from a video that ends");
+        self.pick(other);
+        let wait = [100, 300, 600][pick % 3];
+        self.mac.wait(wait);
+        self.mac.late_space_removal = pick.is_multiple_of(2);
+        self.end_full_screen(id, false);
+        Some(format!(
+            "Command-Tab from {id} to {other}, {id} leaves full screen after {wait} ms"
+        ))
+    }
+
+    /// Two things that the steps alone seldom lead to. The user goes on as a
+    /// video ends beside several desktops. Or two windows of one desktop are in
+    /// full screen, and the left one closes before the right one returns.
+    fn begin_with_videos(&mut self, goes_on: bool, pick: usize) -> Result<(), String> {
+        if goes_on {
+            let id = self.front().ok_or("no window has the keyboard")?;
+            self.press(&Operation::VirtualAdd);
+            self.mac.wait(SETTLED);
+            self.pick(id);
+            self.mac.wait(SETTLED);
+            self.go_on_as_a_video_ends(pick).ok_or("no video ended")?;
+            self.mac.wait(SETTLED);
+            return self.check();
+        }
+        self.press(&Operation::VirtualNumber(0));
+        self.mac.wait(SETTLED);
+        self.check()?;
+        let desktop = self.in_view();
+        let mut windows = desktop.order.clone().unwrap_or_default();
+        windows.retain(|id| desktop.windows.contains(id));
+        let (Some(&left), Some(&right)) = (windows.first(), windows.get(1)) else {
+            return Ok(());
+        };
+        for id in [left, right] {
+            self.pick(id);
+            self.mac.wait(SETTLED);
+            self.enter_full_screen(id);
+            self.mac.wait(SETTLED);
+        }
+        for (id, closes) in [(left, true), (right, false)] {
+            self.end_full_screen(id, closes);
+            self.mac.wait(SETTLED);
+            self.check()?;
+        }
+        Ok(())
     }
 
     /// The display and the number of the desktop that full-screen window `id`
@@ -2622,7 +2680,7 @@ impl User {
             (true, false) => "macOS does not answer",
         });
         let mut ended = None;
-        let passes = crosses && answers && pick % 4 >= 2;
+        let passes = crosses && answers && pick % 4 >= 1;
         if passes {
             self.count("the other display is active on the way");
             self.mac.wait(40);
@@ -2969,7 +3027,7 @@ fn prop_ecs_desktops_stay_as_the_user_left_them() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     println!("steps: {counts:#?}");
-    assert!(counts.len() == 24, "a step is missing: {counts:#?}");
+    assert!(counts.len() == 25, "a step is missing: {counts:#?}");
 }
 
 fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
@@ -2989,6 +3047,10 @@ fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
         }
     }
     let mut trace = Vec::new();
+    if seed % 4 >= 2 {
+        let act = user.begin_with_videos(seed % 4 == 3, rng.usize(12));
+        act.map_err(|err| format!("with two videos, {err}\n{place:?}"))?;
+    }
     for _ in 0..24 {
         let watching = user.watching;
         let act = user.act(&mut rng);

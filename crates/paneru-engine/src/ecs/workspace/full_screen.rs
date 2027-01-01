@@ -5,10 +5,14 @@
 //! comes into view, the window is in it, and the full-screen Space is gone. A
 //! closed window is only gone. A swipe to the desktops looks the same at first,
 //! but the window stays in full screen.
+//!
+//! What the user picks once the desktops are in view is newer than all that. The
+//! window then goes to its desktop, and the view and the keyboard stay.
 
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
+use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Or, With, Without};
 use bevy::ecs::system::Query;
 use bevy::ecs::world::World;
@@ -17,17 +21,19 @@ use std::time::Duration;
 use tracing::{debug, warn};
 
 use super::desktops::{DesktopFocus, focus_of};
-use super::focus_hold::FocusHold;
+use super::focus_hold::{FocusHold, focus_or_nothing};
 use super::parking::return_windows_to_their_places;
 use super::row::{Row, home_of, keep_rows};
 use super::show_beside_the_keyboard;
 use super::space_switch::SpaceSwitch;
 use crate::ecs::focus::FocusWindow;
 use crate::ecs::layout::LayoutStrip;
+use crate::ecs::params::Windows;
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, FullscreenOrigin, NativeFullscreenMarker,
-    RefreshWindowSizeOnFocus, SpawnCommandsExt,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, FocusedMarker, FullscreenOrigin,
+    NativeFullscreenMarker, RefreshWindowSizeOnFocus, SpawnCommandsExt,
 };
+use crate::events::Event;
 use crate::manager::{Display, Window, WindowManager};
 use crate::platform::WorkspaceId;
 
@@ -47,6 +53,10 @@ pub(crate) struct Visit {
     heir: Option<Entity>,
     /// When the desktops came into view again.
     back: Option<Duration>,
+    /// The user has gone on to something else since then.
+    left: bool,
+    /// The window that they clicked.
+    clicked: Option<Entity>,
 }
 
 impl Visit {
@@ -63,12 +73,17 @@ impl Visit {
             home,
             heir: focus_of(world, home),
             back: None,
+            left: false,
+            clicked: None,
         })
     }
 
-    pub(super) fn ends_at(self, now: Duration) -> Self {
+    /// The desktops came into view at `now`. `left` tells whether the user has
+    /// picked a focus there.
+    pub(super) fn ends_at(self, now: Duration, left: bool) -> Self {
         Self {
             back: Some(now),
+            left,
             ..self
         }
     }
@@ -80,6 +95,26 @@ impl Visit {
     /// `None` once the window has closed.
     pub(super) fn open_window(&self, world: &World) -> Option<Entity> {
         world.get::<Window>(self.window).map(|_| self.window)
+    }
+
+    /// Whether the user has picked a focus since the desktops of `display` came
+    /// into view, and which window that is, if macOS or a click named one.
+    ///
+    /// A window that leaves full screen keeps the keyboard, so another one has
+    /// it only by a choice of the user. After a window that closed, macOS gives
+    /// it to one by itself, and only a click is a choice.
+    fn choice_of_the_user(&self, world: &mut World, display: Entity) -> (bool, Option<Entity>) {
+        let focused = world
+            .query_filtered::<Entity, With<FocusedMarker>>()
+            .iter(world)
+            .next()
+            .filter(|&focused| focused != self.window);
+        let is_here = world
+            .query_filtered::<&ChildOf, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
+            .iter(world)
+            .any(|parent| parent.parent() == display);
+        let chose = self.left || (focused.is_some() && self.open_window(world).is_some());
+        (is_here && chose, self.clicked.or(focused))
     }
 
     /// Whether the window is no longer in full screen, now that its display
@@ -96,6 +131,25 @@ impl Visit {
                 .resource::<WindowManager>()
                 .windows_in_workspace(space)
                 .is_ok_and(|listed| listed.contains(&window.id()))
+    }
+}
+
+/// Notes a click elsewhere than on the window that leaves full screen.
+pub(super) fn note_clicks(
+    mut messages: MessageReader<Event>,
+    windows: Windows,
+    mut visits: Query<&mut Visit>,
+) {
+    for event in messages.read().filter(|event| FocusHold::is_choice(event)) {
+        let clicked = match event {
+            Event::MouseDown { window_id, .. } => window_id.and_then(|id| windows.find(id)),
+            _ => None,
+        };
+        let clicked = clicked.map(|(_, window)| window);
+        for mut visit in visits.iter_mut().filter(|visit| visit.back.is_some()) {
+            visit.left = clicked != Some(visit.window);
+            visit.clicked = clicked;
+        }
     }
 }
 
@@ -178,7 +232,7 @@ pub(super) fn follow_visits(world: &mut World) {
         let visit = visit.clone();
         if visit.is_over(world, space) {
             world.entity_mut(display).remove::<Visit>();
-            return_home(world, &visit, space);
+            return_home(world, display, &visit, space);
         } else if now.saturating_sub(back) >= LATE {
             world.entity_mut(display).remove::<Visit>();
         }
@@ -186,10 +240,10 @@ pub(super) fn follow_visits(world: &mut World) {
 }
 
 /// Shows the desktop that the window of `visit` came from, when `space` has
-/// several. The window is there at once, so that it has the focus. Until
-/// macOS says that the full-screen Space is gone, its strip stays, without a
-/// window.
-fn return_home(world: &mut World, visit: &Visit, space: WorkspaceId) {
+/// several and the user has picked nothing else. The window is there at once, so
+/// that it has the focus. Until macOS says that the full-screen Space is gone,
+/// its strip stays, without a window.
+fn return_home(world: &mut World, display: Entity, visit: &Visit, space: WorkspaceId) {
     let &Visit {
         strip,
         window,
@@ -207,6 +261,7 @@ fn return_home(world: &mut World, visit: &Visit, space: WorkspaceId) {
         return;
     }
     debug!("window {window} leaves full screen for desktop {home}");
+    let (stays, choice) = visit.choice_of_the_user(world, display);
     let origin = world
         .get::<NativeFullscreenMarker>(strip)
         .and_then(|marker| marker.origin.clone());
@@ -228,7 +283,20 @@ fn return_home(world: &mut World, visit: &Visit, space: WorkspaceId) {
             }
         }
         world.entity_mut(window).insert(RefreshWindowSizeOnFocus);
-        world.commands().reshuffle_around(window);
+        // The window with the keyboard stays in view.
+        let in_view = choice.filter(|choice| {
+            let desktop = world.get::<LayoutStrip>(home);
+            stays && desktop.is_some_and(|desktop| desktop.contains(*choice))
+        });
+        world.commands().reshuffle_around(in_view.unwrap_or(window));
+    }
+    if stays {
+        debug!("the user stays with {choice:?}");
+        if choice.is_some() {
+            FocusHold::begin(world, choice);
+            focus_or_nothing(world, choice);
+        }
+        return;
     }
     // macOS can give the keyboard to another window before the engine hears that
     // this one closed.
