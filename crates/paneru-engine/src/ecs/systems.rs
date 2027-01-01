@@ -1068,6 +1068,7 @@ pub struct PumpOutputs<'w> {
     pumped: ResMut<'w, PumpedPointerMotion>,
     frame_work_start: Option<ResMut<'w, FrameWorkStart>>,
     overview: Option<Res<'w, crate::ecs::overview::Overview>>,
+    conflict: ResMut<'w, crate::ecs::conflict::WindowConflictGuard>,
 }
 
 impl PumpOutputs<'_> {
@@ -1209,6 +1210,7 @@ pub fn pump_events(
                 out.write_exit(platform.accessibility_revoked());
                 return;
             }
+            Ok(Event::Yield) => return out.conflict.stop_now(&mut out.exit),
             Ok(event) => {
                 woke |= matches!(event, Event::SystemWoke { .. } | Event::ScreenUnlocked);
                 *timers.timeout = LOOP_TIMEOUT_STEP;
@@ -1335,6 +1337,7 @@ pub fn gather_initial_processes(
             Ok(Event::ProcessesLoaded) => break,
             Ok(
                 Event::Exit
+                | Event::Yield
                 | Event::Command {
                     command: Command::Quit,
                 },
@@ -1842,14 +1845,14 @@ mod startup_exit_tests {
 
     #[test]
     fn quit_command_and_disconnect_during_startup_stop_cleanly() {
-        // `paneru send-cmd quit` received ahead of `ProcessesLoaded`.
-        {
+        // `paneru send-cmd quit`, or a request to yield, received ahead of
+        // `ProcessesLoaded`.
+        let quit = Event::Command {
+            command: Command::Quit,
+        };
+        for asked in [quit, Event::Yield] {
             let (sender, receiver) = channel();
-            sender
-                .send(Event::Command {
-                    command: Command::Quit,
-                })
-                .expect("send quit");
+            sender.send(asked).expect("send quit");
             sender.send(Event::ProcessesLoaded).expect("send loaded");
 
             let mut app = App::new();

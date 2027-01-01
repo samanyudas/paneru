@@ -2605,13 +2605,16 @@ fn test_startup_goes_on_at_once_when_the_screen_is_unlocked() {
 
 #[test]
 fn test_startup_waiting_for_the_unlock_quits_when_asked() {
-    let (sender, receiver) = crate::events::EventSender::new();
-    sender.send(crate::events::Event::Exit).unwrap();
-    assert!(!crate::wait_for_unlock(
-        &receiver,
-        || true,
-        Duration::from_millis(1)
-    ));
+    use crate::events::{Event, EventSender};
+    for asked in [Event::Exit, Event::Yield] {
+        let (sender, receiver) = EventSender::new();
+        sender.send(asked).unwrap();
+        assert!(!crate::wait_for_unlock(
+            &receiver,
+            || true,
+            Duration::from_millis(1)
+        ));
+    }
 }
 
 /// #598 (Sol R1 S1): Restoring a saved view anchored to a column right of a

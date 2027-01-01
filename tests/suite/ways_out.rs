@@ -1,16 +1,20 @@
 //! However the engine stops, every window of a hidden desktop comes back to
 //! its display.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bevy::app::AppExit;
+use bevy::ecs::message::MessageWriter;
+use bevy::ecs::system::ResMut;
 use bevy::ecs::system::RunSystemOnce as _;
 use bevy::math::{IRect, IVec2};
 
+use crate::config::{Config, MainOptions};
 use crate::ecs::conflict::WindowConflictGuard;
 use crate::events::Event;
 use crate::manager::{Origin, WINDOW_CONFLICT_EXIT_CODE};
-use crate::platform::WinID;
+use crate::platform::{Pid, WinID};
+use crate::types::argv::parse_command;
 
 use super::virtual_workspaces::{desktops, desktops_of, focus_window, frames, run};
 use super::*;
@@ -201,6 +205,125 @@ fn a_clash_brings_only_the_hidden_windows_back() {
     exit(&mut harness, AppExit::from_code(WINDOW_CONFLICT_EXIT_CODE));
     within(&harness, HERE, 2..5);
     assert_eq!(frames(&harness, [0, 1]), shown, "the shown windows stay");
+}
+
+/// Another window manager has started, and Miri asks the engine to stop. The
+/// engine stops in the next frame.
+fn yield_now(harness: &mut TestHarness) {
+    harness
+        .world()
+        .run_system_once(
+            |mut guard: ResMut<WindowConflictGuard>, mut exit: MessageWriter<AppExit>| {
+                guard.stop_now(&mut exit);
+            },
+        )
+        .expect("asking the engine to yield");
+    harness.app.update();
+    assert_eq!(
+        harness.app.should_exit(),
+        Some(AppExit::from_code(WINDOW_CONFLICT_EXIT_CODE))
+    );
+}
+
+/// The hidden windows come back, and the shown ones stay where the other window
+/// manager put them, also in the middle of a slide.
+#[test]
+fn a_request_to_yield_moves_only_the_hidden_windows() {
+    let slides = MainOptions {
+        animation_speed: Some(14.0),
+        ..Default::default()
+    };
+    let config: Config = (slides, vec![]).into();
+    for hidden in [true, false] {
+        let mut harness = TestHarness::new()
+            .with_config(config.clone())
+            .with_windows(4);
+        harness.mock_state.queue_writes(TEST_PROCESS_ID);
+        harness.settle();
+        if hidden {
+            run(&mut harness, "virtualadd");
+            run(&mut harness, "virtual first");
+            focus_window(&mut harness, 3);
+            run(&mut harness, "virtualsendnum 2");
+        }
+        focus_window(&mut harness, 0);
+        harness.advance(Duration::from_secs(3));
+        let rest = frames(&harness, [0, 1]);
+        let command = parse_command(&["window", "focus", "last"]).expect("a command");
+        harness.world().write_message(Event::Command { command });
+        harness.advance(Duration::from_millis(40));
+        assert!(harness.mock_state.flush_writes(Duration::from_secs(5)));
+        assert_ne!(frames(&harness, [0, 1]), rest, "test setup: a slide");
+        for (id, origin) in [(0, Origin::new(150, 300)), (1, Origin::new(600, 300))] {
+            harness.mock_state.os_move_window(id, origin);
+        }
+        let shown = frames(&harness, [0, 1]);
+
+        yield_now(&mut harness);
+        assert_eq!(frames(&harness, [0, 1]), shown, "the shown windows stay");
+        if hidden {
+            within(&harness, HERE, [3]);
+        }
+    }
+}
+
+/// An app that hangs for the whole time keeps neither the engine nor the hidden
+/// windows of other apps.
+#[test]
+fn a_hung_app_does_not_hold_up_a_request_to_yield() {
+    const OTHER_APP: Pid = 2;
+    let mut harness =
+        TestHarness::new()
+            .with_windows(1)
+            .with_app(OTHER_APP, "other", "OtherApp", |_| {});
+    for pid in [TEST_PROCESS_ID, OTHER_APP] {
+        harness.mock_state.queue_writes(pid);
+    }
+    let frame = IRect::new(0, 20, TEST_WINDOW_WIDTH, 768);
+    let window = harness
+        .mock_state
+        .spawn_window(OTHER_APP, TEST_WORKSPACE_ID, 5, frame);
+    harness
+        .world()
+        .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
+    harness.settle();
+    run(&mut harness, "virtualadd");
+    harness.advance(Duration::from_secs(3));
+    for frame in frames(&harness, [0, 5]) {
+        assert!(HERE.intersect(frame).width() <= 10, "test setup: {frame:?}");
+    }
+
+    harness.mock_state.hold_writes(TEST_PROCESS_ID);
+    let asked = Instant::now();
+    yield_now(&mut harness);
+    let took = asked.elapsed();
+    within(&harness, HERE, [5]);
+    harness.mock_state.release_writes(TEST_PROCESS_ID);
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+/// An engine that ends before it can bring a window back, because the app hangs
+/// or the engine has only just started, leaves it in the corner. The next
+/// engine has it on the desktop in view.
+#[test]
+fn the_next_start_brings_back_what_is_still_in_the_corner() {
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.settle();
+    run(&mut harness, "virtualadd");
+    harness.advance(Duration::from_secs(3));
+    for frame in frames(&harness, 0..3) {
+        assert!(HERE.intersect(frame).width() <= 10, "test setup: {frame:?}");
+    }
+
+    harness.restart_engine(&[TEST_PROCESS_ID], Config::default(), None);
+    harness.advance(Duration::from_secs(3));
+    let rows = desktops(&mut harness);
+    assert!(rows.len() == 1 && rows[0].1, "{rows:?}");
+    for id in 0..3 {
+        focus_window(&mut harness, id);
+        harness.advance(Duration::from_secs(1));
+        within(&harness, HERE, [id]);
+    }
 }
 
 /// The same when its desktop is empty now, or shows again when the engine

@@ -100,6 +100,14 @@ impl WindowConflictGuard {
         self.tripped
     }
 
+    /// Stops the engine as after a clash, because another window manager has
+    /// started.
+    pub fn stop_now(&mut self, exit: &mut MessageWriter<AppExit>) {
+        warn!("another window manager has started; stopping engine to yield control");
+        self.tripped = true;
+        write_conflict_exit(exit);
+    }
+
     /// Clears tracked write state for `entity` after user-driven drag/resize or
     /// adopting an external frame so later observations do not compare against a stale slot.
     pub fn clear_write(&mut self, entity: Entity) {

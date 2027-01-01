@@ -1,10 +1,11 @@
-//! Ends the daemon when the app that started it is gone.
+//! Ends the daemon when the app that started it is gone, or asks for it.
 //!
 //! Miri starts the engine as a child process and sets `PANERU_PARENT_PID`.
 //! If Miri dies without stopping the engine (a crash, `kill`, or Force Quit),
 //! the engine would otherwise keep managing windows that no app controls.
 
 use std::io;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::thread;
 
 use tracing::{error, info};
@@ -38,77 +39,106 @@ pub fn exit_with_parent(sender: EventSender) {
     });
 }
 
-/// Blocks until process `pid` exits. Returns at once when it is already gone.
-fn wait_for_exit(pid: u32) -> io::Result<()> {
-    // SAFETY: `kqueue()` takes no arguments and returns a new file descriptor or -1.
-    let queue = unsafe { libc::kqueue() };
-    if queue < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let result = wait_on_queue(queue, pid);
-    // SAFETY: `queue` is a valid open file descriptor owned exclusively by this function
-    // and closed once here.
-    unsafe { libc::close(queue) };
-    result
+/// Sends [`Event::Yield`] when the app sends `SIGUSR1`, because another window
+/// manager has started. Later ones change nothing.
+pub fn yield_on_request(sender: EventSender) {
+    let asked = match Watch::new(libc::SIGUSR1 as libc::uintptr_t, libc::EVFILT_SIGNAL, 0) {
+        Ok(asked) => asked,
+        Err(err) => {
+            error!("cannot watch for SIGUSR1: {err}");
+            return;
+        }
+    };
+    // SAFETY: `SIG_IGN` installs no handler. It keeps the signal from ending the
+    // process, and the queue still reports it.
+    unsafe { libc::signal(libc::SIGUSR1, libc::SIG_IGN) };
+    thread::spawn(move || match asked.wait() {
+        Ok(()) => {
+            let _ = sender.send(Event::Yield);
+        }
+        Err(err) => error!("cannot wait for SIGUSR1: {err}"),
+    });
 }
 
-fn wait_on_queue(queue: libc::c_int, pid: u32) -> io::Result<()> {
-    let change = libc::kevent {
-        ident: pid as libc::uintptr_t,
-        filter: libc::EVFILT_PROC,
-        flags: libc::EV_ADD | libc::EV_ONESHOT,
-        fflags: libc::NOTE_EXIT,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    };
-    // SAFETY: `queue` is a valid kqueue fd, `&raw const change` points to one initialized
-    // `kevent`, and eventlist/timeout are null with `nevents == 0`.
-    let registered = unsafe {
-        libc::kevent(
-            queue,
-            &raw const change,
-            1,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null(),
-        )
-    };
-    if registered < 0 {
-        let err = io::Error::last_os_error();
-        return match err.raw_os_error() {
-            Some(libc::ESRCH) => Ok(()),
-            _ => Err(err),
-        };
+/// Blocks until process `pid` exits. Returns at once when it is already gone.
+fn wait_for_exit(pid: u32) -> io::Result<()> {
+    match Watch::new(pid as libc::uintptr_t, libc::EVFILT_PROC, libc::NOTE_EXIT) {
+        Ok(exit) => exit.wait(),
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        Err(err) => Err(err),
     }
-    // SAFETY: `libc::kevent` is a plain C struct of integer and pointer fields where
-    // all-zeros is a valid representation.
-    let mut event = unsafe { std::mem::zeroed::<libc::kevent>() };
-    loop {
-        // SAFETY: `queue` is a valid kqueue fd, `&raw mut event` points to one writable
-        // `kevent` slot, and changelist/timeout are null with `nchanges == 0`.
-        let count = unsafe {
+}
+
+/// A kernel queue that reports one thing, once.
+struct Watch(OwnedFd);
+
+impl Watch {
+    fn new(ident: libc::uintptr_t, filter: i16, fflags: u32) -> io::Result<Self> {
+        // SAFETY: `kqueue()` takes no arguments and returns a new file descriptor or -1.
+        let queue = unsafe { libc::kqueue() };
+        if queue < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `queue` is an open file descriptor that nothing else owns.
+        let queue = unsafe { OwnedFd::from_raw_fd(queue) };
+        let change = libc::kevent {
+            ident,
+            filter,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: `queue` is a valid kqueue fd, `&raw const change` points to one initialized
+        // `kevent`, and eventlist/timeout are null with `nevents == 0`.
+        let registered = unsafe {
             libc::kevent(
-                queue,
-                std::ptr::null(),
-                0,
-                &raw mut event,
+                queue.as_raw_fd(),
+                &raw const change,
                 1,
+                std::ptr::null_mut(),
+                0,
                 std::ptr::null(),
             )
         };
-        if count > 0 {
-            return Ok(());
+        if registered < 0 {
+            return Err(io::Error::last_os_error());
         }
-        let err = io::Error::last_os_error();
-        if count < 0 && err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
+        Ok(Self(queue))
+    }
+
+    fn wait(&self) -> io::Result<()> {
+        // SAFETY: `libc::kevent` is a plain C struct of integer and pointer fields where
+        // all-zeros is a valid representation.
+        let mut event = unsafe { std::mem::zeroed::<libc::kevent>() };
+        loop {
+            // SAFETY: the queue is a valid kqueue fd, `&raw mut event` points to one writable
+            // `kevent` slot, and changelist/timeout are null with `nchanges == 0`.
+            let count = unsafe {
+                libc::kevent(
+                    self.0.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    &raw mut event,
+                    1,
+                    std::ptr::null(),
+                )
+            };
+            if count > 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if count < 0 && err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::wait_for_exit;
+    use super::{wait_for_exit, yield_on_request};
+    use crate::events::{Event, EventSender};
     use std::process::Command;
     use std::time::{Duration, Instant};
 
@@ -134,5 +164,19 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         wait_for_exit(pid).unwrap();
+    }
+
+    /// The engine does not die of the signal, and a second one changes nothing.
+    #[test]
+    fn a_request_to_yield_arrives_once() {
+        let (sender, receiver) = EventSender::new();
+        yield_on_request(sender);
+        for _ in 0..2 {
+            // SAFETY: `yield_on_request` keeps this signal from ending the process.
+            unsafe { libc::kill(libc::getpid(), libc::SIGUSR1) };
+        }
+        let asked = receiver.recv_timeout(Duration::from_secs(5));
+        assert!(matches!(asked, Ok(Event::Yield)), "{asked:?}");
+        assert!(receiver.recv_timeout(Duration::from_millis(100)).is_err());
     }
 }
