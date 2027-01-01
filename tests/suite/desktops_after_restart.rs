@@ -41,11 +41,20 @@ impl Session {
     /// What the engine saves now.
     pub(super) fn save(&self, harness: &mut TestHarness) -> PaneruState {
         let world = harness.world();
-        world.insert_resource(StateFile(self.0.clone()));
+        world.insert_resource(self.file());
         world
             .run_system_once(periodic_state_save)
             .expect("saving the session");
         world.remove_resource::<StateFile>();
+        self.load()
+    }
+
+    /// The file, for an engine that saves by itself.
+    pub(super) fn file(&self) -> StateFile {
+        StateFile(self.0.clone())
+    }
+
+    pub(super) fn load(&self) -> PaneruState {
         PaneruState::load_from_file(&self.0).expect("a saved session")
     }
 }
@@ -272,9 +281,7 @@ fn the_desktops_come_back_however_the_engine_stops() {
     for stop in Stop::ALL {
         let mut harness = four_desktops();
         let session = Session::new(&format!("stop-{stop:?}"));
-        harness
-            .world()
-            .insert_resource(StateFile(session.0.clone()));
+        harness.world().insert_resource(session.file());
         let steps = [
             "virtualnum 3",
             "virtualsendnum 2",
@@ -284,7 +291,7 @@ fn the_desktops_come_back_however_the_engine_stops() {
         for step in steps {
             run(&mut harness, step);
             harness.advance(Duration::from_secs(2));
-            let saved = PaneruState::load_from_file(&session.0).expect("a saved session");
+            let saved = session.load();
             assert_eq!(
                 saved_desktops(&saved),
                 desktops(&mut harness),
@@ -294,7 +301,7 @@ fn the_desktops_come_back_however_the_engine_stops() {
         let before = desktops(&mut harness);
 
         stop.run(&mut harness);
-        let saved = PaneruState::load_from_file(&session.0).expect("a saved session");
+        let saved = session.load();
         restart(&mut harness, saved);
 
         assert_eq!(desktops(&mut harness), before, "{stop:?}");
@@ -326,7 +333,7 @@ fn saved_desktops(session: &PaneruState) -> Vec<(Vec<WinID>, bool)> {
 #[test]
 fn a_change_is_saved_without_asking_the_apps() {
     let titles = |session: &Session| {
-        let saved = PaneruState::load_from_file(&session.0).expect("a saved session");
+        let saved = session.load();
         let columns = saved.workspaces[0].strips[0].columns.iter();
         columns
             .flat_map(SavedColumn::windows)
@@ -337,9 +344,7 @@ fn a_change_is_saved_without_asking_the_apps() {
     harness.settle();
     let session = Session::new("names");
     session.save(&mut harness);
-    harness
-        .world()
-        .insert_resource(StateFile(session.0.clone()));
+    harness.world().insert_resource(session.file());
     let before = titles(&session);
     assert!(before.iter().all(|(_, title)| !title.is_empty()));
 

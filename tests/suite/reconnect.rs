@@ -1390,7 +1390,7 @@ fn space_destroyed_before_display_removed_still_restores_external_home() {
 pub(super) const MONITOR_B: u32 = 4;
 pub(super) const B_SPACE: WorkspaceId = 2001;
 const BUILTIN_UUID: &str = "BUILTIN-UUID";
-const MONITOR_A_UUID: &str = "MONITOR-A-UUID";
+pub(super) const MONITOR_A_UUID: &str = "MONITOR-A-UUID";
 const ALL: [WinID; 7] = [10, 11, 12, 50, 51, 52, 53];
 
 /// Gives each display the UUID, name, and kind macOS reports for it.

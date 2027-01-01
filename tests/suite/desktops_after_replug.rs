@@ -13,9 +13,9 @@ use crate::platform::{WinID, WorkspaceId};
 
 use super::desktops_after_restart::Session;
 use super::reconnect::{
-    B_SPACE, BUILTIN, BUILTIN_EMPTY_SPACE, BUILTIN_SPACE, EXT, EXT_SPACE, MONITOR_B,
-    NEW_BUILTIN_SPACE, SETTLE, builtin_alone_bounds, builtin_bounds, carry, config, ext_bounds,
-    identify_displays, plug_monitor_b, two_displays_with,
+    B_SPACE, BUILTIN, BUILTIN_EMPTY_SPACE, BUILTIN_SPACE, EXT, EXT_SPACE, MONITOR_A_UUID,
+    MONITOR_B, NEW_BUILTIN_SPACE, SETTLE, builtin_alone_bounds, builtin_bounds, carry, config,
+    ext_bounds, identify_displays, plug_monitor_b, two_displays_with,
 };
 use super::virtual_workspaces::{focus_window, focused, query_state, run};
 use super::*;
@@ -332,6 +332,67 @@ fn the_desktops_come_back_when_macos_mixed_the_spaces_while_no_engine_ran() {
         assert_eq!(row(&mut harness, BUILTIN), (builtin_row(), 2));
         assert_eq!(row(&mut harness, EXT), (ext_row(), 1));
         assert_no_strays(&mut harness);
+    }
+}
+
+/// After a restart of the Mac, each Space and a display can have a new ID. The
+/// UUID of the display says whose desktops are whose, also without any window.
+#[test]
+fn empty_desktops_find_their_display_after_a_restart_of_the_mac() {
+    let mut harness = several_desktops(1);
+    restart_after(&mut harness, |harness| {
+        move_windows(harness, BUILTIN_SPACE, NEW_BUILTIN_SPACE);
+        harness.mock_state.focus_window(12);
+        for id in [50, 51, 52, 53] {
+            harness.mock_state.os_close_window(id);
+        }
+        let state = &mut harness.mock_state;
+        state.remove_display(EXT);
+        state.add_display(MONITOR_B, ext_bounds(), vec![NEW_SPACE]);
+        state.add_display(BUILTIN, builtin_bounds(), vec![NEW_BUILTIN_SPACE]);
+        identify_displays(harness);
+        let state = &harness.mock_state;
+        state.set_display_metadata(MONITOR_B, Some(MONITOR_A_UUID), None, false);
+        harness.mock_state.activate_display(BUILTIN);
+    });
+    assert_eq!(row(&mut harness, BUILTIN), (builtin_row(), 2));
+    assert_eq!(row(&mut harness, MONITOR_B), (vec![vec![]; 5], 1));
+    assert_no_strays(&mut harness);
+}
+
+/// The engine can crash at any moment of a display change, also with a change of
+/// the user that it has not saved yet. What it saved then has every desktop.
+#[test]
+fn a_crash_during_a_display_change_keeps_every_desktop() {
+    for merge in MERGES {
+        for wait in [0, 200, 500, 1500, 3000] {
+            println!("{merge:?}: after {wait} ms");
+            let mut harness = several_desktops(3);
+            let session = Session::new("burst");
+            session.save(&mut harness);
+            harness.world().insert_resource(session.file());
+            harness.advance(Duration::from_secs(2));
+            run(&mut harness, "virtualnum 2");
+            harness.advance(Duration::from_millis(900));
+
+            harness
+                .world()
+                .write_message(Event::DisplayConfigured { display_id: EXT });
+            harness.advance(Duration::from_millis(20));
+            macos_unplugs(&mut harness, merge);
+            harness
+                .world()
+                .write_message(Event::DisplayRemoved { display_id: EXT });
+            harness.advance(Duration::from_millis(wait));
+
+            let saved = session.load();
+            macos_replugs(&mut harness, merge, NEW_SPACE);
+            harness.restart_engine(&[TEST_PROCESS_ID], Config::default(), Some(saved));
+            harness.advance(Duration::from_secs(4));
+            assert_eq!(row(&mut harness, BUILTIN), (builtin_row(), 2));
+            assert_eq!(row(&mut harness, EXT).0, ext_row());
+            assert_no_strays(&mut harness);
+        }
     }
 }
 
