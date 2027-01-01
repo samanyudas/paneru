@@ -826,6 +826,8 @@ pub struct NativeFullscreenMarker {
 pub struct FullscreenOrigin {
     pub layout_strip: Entity,
     pub workspace_id: WorkspaceId,
+    /// The column among those of the strip and the other windows of it that are
+    /// in full screen.
     pub index: usize,
 }
 

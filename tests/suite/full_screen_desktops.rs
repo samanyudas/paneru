@@ -412,3 +412,369 @@ fn another_space_that_the_user_goes_to_ends_the_switch() {
     run(&mut harness, "virtual west");
     assert_view(&mut harness, Video(0));
 }
+
+/// In which order macOS tells that a window left full screen.
+#[derive(Clone, Copy, Debug)]
+enum Steps {
+    /// The full-screen Space is gone, and then the desktops come into view.
+    SpaceFirst,
+    /// The desktops come into view, with the window.
+    DesktopsFirst,
+    /// The desktops come into view, and the window follows a moment later.
+    WindowLast,
+    Together,
+}
+const ORDERS: [Steps; 4] = [
+    Steps::SpaceFirst,
+    Steps::DesktopsFirst,
+    Steps::WindowLast,
+    Steps::Together,
+];
+
+/// Window `id` leaves full screen, or closes there. macOS shows the desktops if
+/// the window was in view.
+fn leave(harness: &mut TestHarness, id: WinID, closes: bool, steps: Steps) {
+    const MOMENT: Duration = Duration::from_millis(300);
+    let space = full_screen_space(id);
+    let was_in_view = harness.mock_state.shown_space(TEST_DISPLAY_ID) == space;
+    let put_back = |harness: &mut TestHarness| {
+        harness.mock_state.update_window(id, |window| {
+            window.workspace_id = TEST_WORKSPACE_ID;
+            window.is_full_screen = false;
+            window.frame = IRect::new(300, 100, 300 + TEST_WINDOW_WIDTH, 700);
+        });
+        harness
+            .world()
+            .write_message(Event::WindowMoved { window_id: id });
+        harness
+            .world()
+            .write_message(Event::WindowResized { window_id: id });
+    };
+    let show_desktops = |harness: &mut TestHarness| {
+        if was_in_view {
+            harness
+                .mock_state
+                .show_space(TEST_DISPLAY_ID, TEST_WORKSPACE_ID);
+            harness.world().write_message(Event::SpaceChanged);
+        }
+    };
+    let destroy = |harness: &mut TestHarness| {
+        harness
+            .world()
+            .write_message(Event::SpaceDestroyed { space_id: space });
+    };
+    if closes {
+        harness.mock_state.os_close_window(id);
+        harness.mock_state.os_settle_window_list();
+    } else if was_in_view {
+        harness.mock_state.focus_window_unreported(id);
+    }
+    match steps {
+        Steps::SpaceFirst => {
+            destroy(harness);
+            harness.advance(MOMENT);
+            if !closes {
+                put_back(harness);
+            }
+            show_desktops(harness);
+        }
+        Steps::DesktopsFirst | Steps::Together => {
+            if !closes {
+                put_back(harness);
+            }
+            show_desktops(harness);
+            if matches!(steps, Steps::DesktopsFirst) {
+                harness.advance(MOMENT);
+            }
+            destroy(harness);
+        }
+        Steps::WindowLast => {
+            show_desktops(harness);
+            harness.advance(MOMENT);
+            if !closes {
+                put_back(harness);
+            }
+            destroy(harness);
+        }
+    }
+    harness.advance(Duration::from_secs(3));
+}
+
+/// A video ends while the user watches it. Its desktop comes into view with the
+/// window at its old place and the keyboard on it, also when another desktop was
+/// the last in view. Mutant `exit_stays_on_last_desktop`.
+#[test]
+fn a_window_that_leaves_full_screen_shows_its_desktop() {
+    for steps in ORDERS {
+        for last in ["virtualnum 1", "virtualnum 2", "virtualnum 3"] {
+            println!("{steps:?}, from `{last}`");
+            let mut harness = three_desktops();
+            enter(&mut harness, 1);
+            run(&mut harness, last);
+            run(&mut harness, "virtual first");
+            run(&mut harness, last);
+            while harness.mock_state.shown_space(TEST_DISPLAY_ID) != full_screen_space(1) {
+                let on_the_first = desktops(&mut harness)[0].1;
+                let argv = ["virtual west", "virtual east"][usize::from(on_the_first)];
+                run(&mut harness, argv);
+            }
+            assert_view(&mut harness, Video(1));
+            leave(&mut harness, 1, false, steps);
+            assert_view(&mut harness, On(1, Some(1)));
+            assert_eq!(desktops(&mut harness)[0].0, [0, 1, 2]);
+            assert_eq!(row(&mut harness), "1 2 3");
+        }
+    }
+}
+
+/// The user closes a window in full screen and sees the desktop that it came
+/// from, as they left it.
+#[test]
+fn a_window_that_closes_in_full_screen_shows_its_desktop() {
+    for steps in ORDERS {
+        println!("{steps:?}");
+        let mut harness = three_videos();
+        run(&mut harness, "virtualnum 3");
+        run(&mut harness, "virtual west");
+        assert_view(&mut harness, Video(10));
+        leave(&mut harness, 10, true, steps);
+        assert_view(&mut harness, On(2, Some(3)));
+        assert_eq!(row(&mut harness), "1 f0 f1 2 3");
+
+        // A desktop whose only window closes is empty.
+        focus_window(&mut harness, 3);
+        enter(&mut harness, 3);
+        run(&mut harness, "virtual last");
+        run(&mut harness, "virtual west");
+        assert_view(&mut harness, Video(3));
+        leave(&mut harness, 3, true, steps);
+        assert_view(&mut harness, On(2, None));
+    }
+}
+
+/// A video ends where nobody looks. The user stays, and the window hides with
+/// its desktop. Mutant `background_exit_not_parked`.
+#[test]
+fn a_window_that_leaves_full_screen_out_of_view_changes_nothing() {
+    for (at, view) in [
+        ("virtualnum 1", On(1, Some(2))),
+        ("virtualnum 2", On(2, Some(3))),
+        ("virtualnum 3", On(3, None)),
+    ] {
+        for steps in ORDERS {
+            println!("{steps:?}, at `{at}`");
+            let mut harness = three_videos();
+            run(&mut harness, at);
+            leave(&mut harness, 1, false, steps);
+            assert_view(&mut harness, view);
+            assert_eq!(row(&mut harness), "1 f0 2 f10 3");
+            leave(&mut harness, 10, false, steps);
+            assert_view(&mut harness, view);
+            leave(&mut harness, 0, true, steps);
+            assert_view(&mut harness, view);
+            let windows = desktops(&mut harness)
+                .into_iter()
+                .map(|(windows, _)| windows)
+                .collect::<Vec<_>>();
+            assert_eq!(windows, [vec![1, 2], vec![3, 10], vec![]]);
+        }
+        // Another video is in view.
+        let mut harness = three_videos();
+        run(&mut harness, at);
+        run(&mut harness, "virtual first");
+        run(&mut harness, "virtual east");
+        leave(&mut harness, 1, false, Steps::Together);
+        assert_view(&mut harness, Video(0));
+        run(&mut harness, "virtual west");
+        assert_view(&mut harness, On(1, Some(2)));
+    }
+}
+
+/// The window goes to the desktop that it came from, and not to the one on the
+/// left of its entry, which the user can move elsewhere. Mutant
+/// `exit_goes_to_the_desktop_beside_its_slot`.
+#[test]
+fn a_window_returns_to_its_desktop_wherever_its_entry_is() {
+    for steps in ORDERS {
+        let mut harness = three_videos();
+        let [video, other] = [10, 1].map(|id| strip_of(&mut harness, id));
+        let world = harness.world();
+        world
+            .query::<&mut Row>()
+            .single_mut(world)
+            .expect("one display")
+            .swap(video, other);
+        assert_eq!(row(&mut harness), "1 f0 f10 2 f1 3", "test setup");
+        run(&mut harness, "virtual last");
+        run(&mut harness, "virtual west");
+        assert_view(&mut harness, Video(1));
+        leave(&mut harness, 1, false, steps);
+        assert_view(&mut harness, On(1, Some(1)));
+        assert_eq!(row(&mut harness), "1 f0 f10 2 3");
+    }
+}
+
+/// The strip that has window `id`.
+fn strip_of(harness: &mut TestHarness, id: WinID) -> Entity {
+    let window = harness.window_entity(id);
+    let world = harness.world();
+    world
+        .query::<(Entity, &LayoutStrip)>()
+        .iter(world)
+        .find(|(_, strip)| strip.contains(window))
+        .map(|(entity, _)| entity)
+        .expect("the window is in a strip")
+}
+
+/// The desktop of a full-screen window closes. The window belongs to the desktop
+/// that took the others, and returns there.
+#[test]
+fn a_window_returns_to_the_desktop_that_took_over_from_its_own() {
+    for steps in ORDERS {
+        let mut harness = three_videos();
+        run(&mut harness, "virtualnum 2");
+        run(&mut harness, "virtualclose");
+        assert_eq!(row(&mut harness), "1 f0 f1 f10 2");
+        run(&mut harness, "virtual last");
+        run(&mut harness, "virtual west");
+        assert_view(&mut harness, Video(10));
+        leave(&mut harness, 10, false, steps);
+        assert_view(&mut harness, On(1, Some(10)));
+        assert_eq!(desktops(&mut harness)[0].0, [2, 3, 10]);
+    }
+}
+
+/// A window that was in full screen before the engine started belongs to the
+/// first desktop, whichever is in view. Mutant
+/// `unknown_full_screen_goes_to_desktop_1`.
+#[test]
+fn a_full_screen_window_of_before_the_start_belongs_to_the_first_desktop() {
+    for steps in ORDERS {
+        for closes_first in [false, true] {
+            println!("{steps:?}, the first desktop closes: {closes_first}");
+            let mut harness = three_desktops();
+            enter(&mut harness, 10);
+            harness.restart_engine(&APPS, Config::default(), None);
+            harness.advance(Duration::from_secs(3));
+            run(&mut harness, "virtual west");
+            run(&mut harness, "virtualadd");
+            run(&mut harness, "virtualadd");
+            let mut left = vec![0, 1, 2, 3];
+            if closes_first {
+                run(&mut harness, "virtualnum 1");
+                for id in [1, 2, 3] {
+                    focus_window(&mut harness, id);
+                    run(&mut harness, "virtualsendnum 2");
+                }
+                run(&mut harness, "virtualclose");
+                assert_eq!(row(&mut harness), "f10 1 2");
+                left = vec![1, 2, 3, 0];
+            }
+            run(&mut harness, "virtual last");
+            let back = ["virtual west", "virtual first"][usize::from(closes_first)];
+            run(&mut harness, back);
+            if !closes_first {
+                run(&mut harness, back);
+            }
+            assert_view(&mut harness, Video(10));
+            leave(&mut harness, 10, false, steps);
+            assert_view(&mut harness, On(1, Some(10)));
+            left.push(10);
+            assert_eq!(desktops(&mut harness)[0].0, left);
+        }
+    }
+}
+
+/// The desktop that a window leaves for full screen gives its focus to the
+/// neighbour on the left, or else on the right.
+#[test]
+fn a_desktop_gives_its_focus_to_the_neighbour_of_a_full_screen_window() {
+    for (id, neighbour) in [(1, 0), (2, 1), (0, 1)] {
+        let mut harness = three_desktops();
+        focus_window(&mut harness, id);
+        enter(&mut harness, id);
+        run(&mut harness, "virtual west");
+        assert_view(&mut harness, On(1, Some(neighbour)));
+    }
+}
+
+/// The user goes to a video, and it ends, or its window closes, before macOS
+/// shows it. They see its desktop instead.
+#[test]
+fn a_window_that_leaves_full_screen_during_the_switch_to_it_shows_its_desktop() {
+    for (closes, focus) in [(false, 10), (true, 3)] {
+        for steps in ORDERS {
+            println!("{steps:?}, closes: {closes}");
+            let mut harness = three_videos();
+            run(&mut harness, "virtual last");
+            harness.mock_state.hold_space_switches(true);
+            start(&mut harness, "virtual west");
+            harness.advance(Duration::from_millis(50));
+            leave(&mut harness, 10, closes, steps);
+            harness.mock_state.hold_space_switches(false);
+            harness.advance(Duration::from_secs(4));
+            assert_view(&mut harness, On(2, Some(focus)));
+            run(&mut harness, "virtual west");
+            assert_view(&mut harness, Video(1));
+        }
+    }
+}
+
+/// A video ends on a display while the keyboard is on another one. Its desktop
+/// comes into view there, and the keyboard stays where it is.
+#[test]
+fn a_window_that_leaves_full_screen_beside_the_keyboard_shows_its_desktop() {
+    const RIGHT: i32 = TEST_DISPLAY_WIDTH;
+    let bounds = IRect::new(RIGHT, 0, RIGHT + EXT_DISPLAY_WIDTH, EXT_DISPLAY_HEIGHT);
+    for closes in [false, true] {
+        for steps in ORDERS {
+            println!("{steps:?}, closes: {closes}");
+            let mut harness = TestHarness::new()
+                .with_display(EXT_DISPLAY_ID, bounds, vec![EXT_WORKSPACE_ID])
+                .with_windows(2)
+                .with_app(OTHER_APP, "other", "OtherApp", |_| {})
+                .with_finder();
+            harness.settle();
+            let frame = IRect::new(RIGHT, 20, RIGHT + TEST_WINDOW_WIDTH, 768);
+            let window = harness
+                .mock_state
+                .spawn_window(OTHER_APP, EXT_WORKSPACE_ID, 10, frame);
+            harness
+                .world()
+                .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
+            harness.settle();
+            harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+            harness.mock_state.set_spaces_follow_focus(true);
+            focus_window(&mut harness, 1);
+            enter(&mut harness, 1);
+            run(&mut harness, "virtualadd");
+            run(&mut harness, "virtual west");
+            assert_view(&mut harness, Video(1));
+            focus_window(&mut harness, 10);
+            assert!(frames(&harness, [0])[0].min.y >= TEST_DISPLAY_HEIGHT - 40);
+
+            leave(&mut harness, 1, closes, steps);
+            assert_eq!(harness.mock_state.front_window(), Some(10));
+            assert_eq!(focused(&mut harness), Some(10));
+            let left = if closes { vec![0] } else { vec![0, 1] };
+            assert!(
+                frames(&harness, left.clone())
+                    .iter()
+                    .all(|frame| frame.min.y == 20 && frame.min.x < TEST_DISPLAY_WIDTH - 40),
+                "{:?}",
+                frames(&harness, left)
+            );
+            assert_eq!(row(&mut harness), "1 2");
+
+            // The next command goes on from that desktop.
+            focus_window(&mut harness, 0);
+            run(&mut harness, "virtual east");
+            assert!(
+                frames(&harness, left)
+                    .iter()
+                    .all(|frame| frame.min.y >= TEST_DISPLAY_HEIGHT - 40)
+            );
+            assert_eq!(harness.mock_state.front_window(), None);
+        }
+    }
+}

@@ -8,13 +8,14 @@ use bevy::ecs::component::Component;
 use bevy::ecs::entity::{Entity, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::MessageReader;
-use bevy::ecs::query::{Has, With, Without};
+use bevy::ecs::query::{With, Without};
 use bevy::ecs::system::{Commands, Populated, Query, Res};
 use bevy::ecs::world::World;
 use std::cmp::Reverse;
 use tracing::{debug, warn};
 
 use super::focus_hold::{FocusHold, focus_nothing};
+use super::full_screen::{Visit, others_of};
 use super::parking::Parked;
 use super::row::{Row, home_of, keep_rows};
 use super::space_switch::SpaceSwitch;
@@ -24,11 +25,10 @@ use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{Column, LayoutStrip};
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, FocusedMarker, NativeFullscreenMarker,
-    PointerFollowsFocus, Position, PreviousManagedStrip, RefreshWindowSizeOnFocus,
-    SelectedVirtualMarker, SpawnCommandsExt,
+    PointerFollowsFocus, Position, PreviousManagedStrip, SelectedVirtualMarker, SpawnCommandsExt,
 };
 use crate::events::Event;
-use crate::manager::{Display, Window, WindowManager};
+use crate::manager::{Display, WindowManager};
 use crate::platform::WorkspaceId;
 
 /// Which window has the focus of a desktop, and which ones have it next when
@@ -165,55 +165,6 @@ type HiddenDesktops<'w, 's> = Populated<
     ),
 >;
 
-/// Shows the desktop of a window that leaves full screen while the user looks at
-/// it, when that desktop is hidden. The window is back there at once, so that it
-/// keeps the focus. Until macOS says that the full-screen Space is gone, its
-/// strip stays, without a window.
-pub(super) fn return_from_fullscreen(
-    mut messages: MessageReader<Event>,
-    left: Query<(Entity, &NativeFullscreenMarker, &ChildOf), With<ActiveWorkspaceMarker>>,
-    mut strips: Query<(&mut LayoutStrip, Has<SelectedVirtualMarker>)>,
-    windows: Query<&Window>,
-    displays: Query<&Display>,
-    window_manager: Res<WindowManager>,
-    mut commands: Commands,
-) {
-    let changes = messages.read().filter(|event| {
-        matches!(
-            event,
-            Event::SpaceChanged | Event::SpaceCurrentChanged { .. }
-        )
-    });
-    if changes.count() > 0
-        && let Some((fullscreen, marker, display)) = left.iter().next()
-        && let Some(origin) = &marker.origin
-        && let Ok((strip, _)) = strips.get(fullscreen)
-        && let Some(window) = strip.first().ok().and_then(Column::top)
-        && let Ok((mut desktop, false)) = strips.get_mut(origin.layout_strip)
-        && let Ok(display) = displays.get(display.parent())
-        && window_manager
-            .active_display_space(display.id())
-            .is_ok_and(|space| space == desktop.id())
-        && let Ok(id) = windows.get(window).map(|window| window.id())
-        && window_manager
-            .windows_in_workspace(desktop.id())
-            .is_ok_and(|listed| listed.contains(&id))
-    {
-        debug!("window {id} leaves full screen for a hidden desktop");
-        desktop.insert_at(origin.index, window);
-        if let Ok((mut strip, _)) = strips.get_mut(fullscreen) {
-            strip.remove(window);
-        }
-        if let Ok(mut entity_commands) = commands.get_entity(window) {
-            entity_commands.try_insert(RefreshWindowSizeOnFocus);
-        }
-        if let Ok(mut entity_commands) = commands.get_entity(origin.layout_strip) {
-            entity_commands.try_insert(ActiveWorkspaceMarker);
-        }
-        commands.reshuffle_around(window);
-    }
-}
-
 /// Removes the empty desktops that are out of view, for users who chose that.
 pub(super) fn reap_empty_desktops(
     hidden: HiddenDesktops,
@@ -322,6 +273,7 @@ impl Desktops {
         let Some(target) = self.other(target) else {
             return;
         };
+        world.entity_mut(self.display).remove::<Visit>();
         if SpaceSwitch::is_needed(world, self.display, target) {
             SpaceSwitch::begin(world, self.display, target);
             return;
@@ -441,6 +393,8 @@ impl Desktops {
                 previous.virtual_index -= 1;
             }
         }
+        let mut strips = world.query::<(Entity, &LayoutStrip, Option<&NativeFullscreenMarker>)>();
+        let moved_by = moved_by + others_of(strips.iter(world), kept, kept).len();
         for mut marker in world.query::<&mut NativeFullscreenMarker>().iter_mut(world) {
             if let Some(origin) = marker.origin.as_mut()
                 && origin.layout_strip == gone

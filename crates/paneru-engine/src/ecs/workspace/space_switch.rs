@@ -15,12 +15,12 @@ use std::time::Duration;
 use tracing::{debug, warn};
 
 use super::desktops::focus_of;
-use super::focus_hold::{FocusHold, focus_nothing};
+use super::focus_hold::{FocusHold, focus_or_nothing};
+use super::full_screen::{Visit, show};
 use crate::ecs::focus::FocusWindow;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{
     ActiveWorkspaceMarker, NativeFullscreenMarker, PointerFollowsFocus, SelectedVirtualMarker,
-    SpawnCommandsExt,
 };
 use crate::events::Event;
 use crate::manager::{Application, Display, WindowManager};
@@ -45,6 +45,8 @@ struct Pending {
     /// The Spaces that macOS can show before the one of the target: the one
     /// that the user left, and those that were asked for and passed.
     on_the_way: Vec<WorkspaceId>,
+    /// The window in full screen, when that is the target.
+    visit: Option<Visit>,
     /// Whether the display has shown another Space than the target's.
     left: bool,
     since: Duration,
@@ -102,14 +104,15 @@ impl SpaceSwitch {
                 raise: true,
             });
         }
-        let since = world.resource::<Time>().elapsed();
-        world.resource_mut::<Self>().0 = Some(Pending {
+        let pending = Pending {
             display,
             target,
             on_the_way,
+            visit: Visit::to(world, target),
             left: shown != space,
-            since,
-        });
+            since: world.resource::<Time>().elapsed(),
+        };
+        world.resource_mut::<Self>().0 = Some(pending);
     }
 }
 
@@ -132,6 +135,15 @@ pub(super) fn finish_space_switch(world: &mut World) {
     let Some(mut pending) = world.resource_mut::<SpaceSwitch>().0.take() else {
         return;
     };
+    if pending.visit.is_some() && Visit::to(world, pending.target).is_none() {
+        // The window left full screen first. Its desktop shows instead.
+        world.resource::<WindowManager>().finish_space_switch();
+        FocusHold::end_wait(world);
+        if let Some(visit) = pending.visit {
+            world.entity_mut(pending.display).insert(visit.ends_at(now));
+        }
+        return;
+    }
     let waited = now.saturating_sub(pending.since);
     let shown = shown_on(world, pending.display).map(|(space, _)| space);
     let space = space_of(world, pending.target);
@@ -163,12 +175,9 @@ fn show_target(world: &mut World, target: Entity) {
     // A desktop that was hidden gets its focus back with its place.
     let was_hidden = world.get::<NativeFullscreenMarker>(target).is_none()
         && world.get::<SelectedVirtualMarker>(target).is_none();
-    world
-        .entity_mut(target)
-        .insert((ActiveWorkspaceMarker, PointerFollowsFocus));
-    let focus = focus_of(world, target);
-    FocusHold::begin(world, focus);
-    if !was_hidden {
+    world.entity_mut(target).insert(PointerFollowsFocus);
+    if show(world, target) && !was_hidden {
+        let focus = focus_of(world, target);
         focus_or_nothing(world, focus);
     }
 }
@@ -182,14 +191,6 @@ fn keep_shown(world: &mut World) {
     let focus = shown.and_then(|shown| focus_of(world, shown));
     FocusHold::begin(world, focus);
     focus_or_nothing(world, focus);
-}
-
-fn focus_or_nothing(world: &mut World, focus: Option<Entity>) {
-    match focus {
-        Some(window) => world.commands().focus_entity_for_command(window, true),
-        None => focus_nothing(world),
-    }
-    world.flush();
 }
 
 /// Asks the app in front for its focused window again. What it reported during

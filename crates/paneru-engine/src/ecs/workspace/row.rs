@@ -26,7 +26,7 @@ impl Row {
     }
 
     /// Puts each of the two in the place of the other.
-    pub(super) fn swap(&mut self, one: Entity, other: Entity) {
+    pub fn swap(&mut self, one: Entity, other: Entity) {
         for strip in &mut self.0 {
             if *strip == one {
                 *strip = other;

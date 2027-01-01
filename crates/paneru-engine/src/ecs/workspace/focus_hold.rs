@@ -179,6 +179,15 @@ impl FocusHold {
     }
 }
 
+/// Asks macOS to focus `focus`, or no window, also when the engine has it so.
+pub(super) fn focus_or_nothing(world: &mut World, focus: Option<Entity>) {
+    match focus {
+        Some(window) => world.commands().focus_entity_for_command(window, true),
+        None => focus_nothing(world),
+    }
+    world.flush();
+}
+
 /// Takes the focus from every window, as on an empty desktop.
 pub(crate) fn focus_nothing(world: &mut World) {
     let focused = world

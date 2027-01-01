@@ -1,0 +1,268 @@
+//! What a display shows once a window leaves full screen. Its desktop comes into
+//! view with it, if the user was watching it, and otherwise nothing changes.
+//!
+//! macOS reports that in several steps, in any order: the Space of the desktops
+//! comes into view, the window is in it, and the full-screen Space is gone. A
+//! closed window is only gone. A swipe to the desktops looks the same at first,
+//! but the window stays in full screen.
+
+use bevy::ecs::component::Component;
+use bevy::ecs::entity::Entity;
+use bevy::ecs::hierarchy::ChildOf;
+use bevy::ecs::query::{Or, With};
+use bevy::ecs::system::Query;
+use bevy::ecs::world::World;
+use bevy::time::Time;
+use std::time::Duration;
+use tracing::{debug, warn};
+
+use super::desktops::{DesktopFocus, focus_of};
+use super::focus_hold::FocusHold;
+use super::row::{Row, home_of, keep_rows};
+use super::show_beside_the_keyboard;
+use crate::ecs::focus::FocusWindow;
+use crate::ecs::layout::LayoutStrip;
+use crate::ecs::{
+    ActiveDisplayMarker, ActiveWorkspaceMarker, FullscreenOrigin, NativeFullscreenMarker,
+    RefreshWindowSizeOnFocus, SelectedVirtualMarker, SpawnCommandsExt,
+};
+use crate::manager::{Display, Window, WindowManager};
+use crate::platform::WorkspaceId;
+
+/// How long after the Space of the desktops came into view macOS can still
+/// report that the window left full screen.
+const LATE: Duration = Duration::from_secs(1);
+
+/// The full-screen window that a display shows, or showed until a moment ago.
+#[derive(Clone, Component, Debug)]
+pub(crate) struct Visit {
+    strip: Entity,
+    space: WorkspaceId,
+    window: Entity,
+    /// The desktop that it came from.
+    home: Entity,
+    /// When the desktops came into view again.
+    back: Option<Duration>,
+}
+
+impl Visit {
+    /// `None` when `strip` has no window in full screen.
+    pub(super) fn to(world: &World, strip: Entity) -> Option<Self> {
+        let marker = world.get::<NativeFullscreenMarker>(strip)?;
+        let layout = world.get::<LayoutStrip>(strip)?;
+        let display = world.get::<ChildOf>(strip)?.parent();
+        let home = home_of(world, world.get::<Row>(display)?.strips(), marker)?;
+        Some(Self {
+            strip,
+            space: layout.id(),
+            window: layout.first().ok()?.top()?,
+            home,
+            back: None,
+        })
+    }
+
+    pub(super) fn ends_at(self, now: Duration) -> Self {
+        Self {
+            back: Some(now),
+            ..self
+        }
+    }
+
+    pub(crate) fn needs_frame(&self) -> bool {
+        self.back.is_some()
+    }
+
+    /// Whether the window is no longer in full screen, now that its display
+    /// shows `space`.
+    fn is_over(&self, world: &World, space: WorkspaceId) -> bool {
+        let Some(window) = world.get::<Window>(self.window) else {
+            return true;
+        };
+        let in_strip = world
+            .get::<LayoutStrip>(self.strip)
+            .is_some_and(|strip| strip.contains(self.window));
+        !in_strip
+            || world
+                .resource::<WindowManager>()
+                .windows_in_workspace(space)
+                .is_ok_and(|listed| listed.contains(&window.id()))
+    }
+}
+
+type Visits<'w, 's> = Query<'w, 's, (), Or<(With<NativeFullscreenMarker>, With<Visit>)>>;
+
+pub(super) fn has_visits(visits: Visits) -> bool {
+    !visits.is_empty()
+}
+
+/// Notes which full-screen window each display shows, and shows its desktop when
+/// it leaves full screen there.
+pub(super) fn follow_visits(world: &mut World) {
+    let now = world.resource::<Time>().elapsed();
+    keep_rows(world);
+    let displays = world
+        .query::<(Entity, &Display)>()
+        .iter(world)
+        .map(|(entity, display)| (entity, display.id()))
+        .collect::<Vec<_>>();
+    for (display, id) in displays {
+        let Ok(space) = world.resource::<WindowManager>().active_display_space(id) else {
+            continue;
+        };
+        let shown = world
+            .query_filtered::<(Entity, &LayoutStrip), With<NativeFullscreenMarker>>()
+            .iter(world)
+            .find(|(_, strip)| strip.id() == space)
+            .map(|(strip, _)| strip);
+        if let Some(strip) = shown {
+            if let Some(visit) = Visit::to(world, strip) {
+                world.entity_mut(display).insert(visit);
+            }
+            continue;
+        }
+        // macOS can take the full-screen Space away while it still shows it.
+        let Some(mut visit) = world
+            .get_mut::<Visit>(display)
+            .filter(|visit| visit.space != space)
+        else {
+            continue;
+        };
+        let back = *visit.back.get_or_insert(now);
+        let visit = visit.clone();
+        if visit.is_over(world, space) {
+            world.entity_mut(display).remove::<Visit>();
+            return_home(world, &visit, space);
+        } else if now.saturating_sub(back) >= LATE {
+            world.entity_mut(display).remove::<Visit>();
+        }
+    }
+}
+
+/// Shows the desktop that the window of `visit` came from, when it is a hidden
+/// one of `space`. The window is there at once, so that it has the focus. Until
+/// macOS says that the full-screen Space is gone, its strip stays, without a
+/// window.
+fn return_home(world: &mut World, visit: &Visit, space: WorkspaceId) {
+    let &Visit {
+        strip,
+        window,
+        home,
+        ..
+    } = visit;
+    let is_hidden = world
+        .get::<LayoutStrip>(home)
+        .is_some_and(|home| home.id() == space)
+        && world.get::<SelectedVirtualMarker>(home).is_none();
+    if !is_hidden {
+        return;
+    }
+    debug!("window {window} leaves full screen for a hidden desktop");
+    let origin = world
+        .get::<NativeFullscreenMarker>(strip)
+        .and_then(|marker| marker.origin.clone());
+    let place = origin.map(|origin| {
+        let mut strips = world.query::<(Entity, &LayoutStrip, Option<&NativeFullscreenMarker>)>();
+        place_among(strips.iter(world), strip, &origin)
+    });
+    if let Some(mut full_screen) = world.get_mut::<LayoutStrip>(strip)
+        && full_screen.contains(window)
+    {
+        full_screen.remove(window);
+        if let Some(mut desktop) = world.get_mut::<LayoutStrip>(home) {
+            match place {
+                Some(index) => desktop.insert_at(index, window),
+                None => desktop.append(window),
+            }
+        }
+        world.entity_mut(window).insert(RefreshWindowSizeOnFocus);
+        world.commands().reshuffle_around(window);
+    }
+    if world
+        .get::<LayoutStrip>(home)
+        .is_some_and(|desktop| desktop.contains(window))
+    {
+        world.entity_mut(home).insert(DesktopFocus::on(window));
+    }
+    if show(world, home)
+        && let Some(entity) = focus_of(world, home)
+    {
+        // macOS can have another app in front, or a window that just closed.
+        world.trigger(FocusWindow {
+            entity,
+            raise: true,
+        });
+    }
+}
+
+/// The places of the other windows of `desktop` that are in full screen, in
+/// order. `strip` is the full-screen window that does not count.
+pub(super) fn others_of<'a>(
+    strips: impl Iterator<Item = (Entity, &'a LayoutStrip, Option<&'a NativeFullscreenMarker>)>,
+    strip: Entity,
+    desktop: Entity,
+) -> Vec<usize> {
+    let mut places = strips
+        .filter(|(entity, layout, _)| *entity != strip && !layout.is_empty())
+        .filter_map(|(_, _, marker)| marker?.origin.as_ref())
+        .filter(|origin| origin.layout_strip == desktop)
+        .map(|origin| origin.index)
+        .collect::<Vec<_>>();
+    places.sort_unstable();
+    places
+}
+
+/// Counts the windows of its desktop that were in full screen before the one of
+/// `strip`, so that their places stay apart.
+pub(super) fn count_others(world: &mut World, strip: Entity) {
+    let mut strips = world.query::<(Entity, &LayoutStrip, Option<&NativeFullscreenMarker>)>();
+    let Some(desktop) = world
+        .get::<NativeFullscreenMarker>(strip)
+        .and_then(|marker| Some(marker.origin.as_ref()?.layout_strip))
+    else {
+        return;
+    };
+    let others = others_of(strips.iter(world), strip, desktop);
+    if let Some(mut marker) = world.get_mut::<NativeFullscreenMarker>(strip)
+        && let Some(origin) = marker.origin.as_mut()
+    {
+        for other in others {
+            origin.index += usize::from(other <= origin.index);
+        }
+    }
+}
+
+/// Where the window of `strip` goes among the windows that are on its desktop
+/// now, without those that are still in full screen.
+pub(super) fn place_among<'a>(
+    strips: impl Iterator<Item = (Entity, &'a LayoutStrip, Option<&'a NativeFullscreenMarker>)>,
+    strip: Entity,
+    origin: &FullscreenOrigin,
+) -> usize {
+    let others = others_of(strips, strip, origin.layout_strip);
+    let before = others.iter().filter(|&&other| other < origin.index);
+    origin.index - before.count()
+}
+
+/// Shows `strip`, which is in the Space that its display shows. The keyboard goes
+/// there only if it is on that display. Returns whether it does.
+pub(super) fn show(world: &mut World, strip: Entity) -> bool {
+    let Some(display) = world.get::<ChildOf>(strip).map(ChildOf::parent) else {
+        return false;
+    };
+    let active = world
+        .query_filtered::<&ChildOf, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
+        .iter(world)
+        .next()
+        .map(ChildOf::parent);
+    let has_keyboard = active.map_or_else(
+        || world.get::<ActiveDisplayMarker>(display).is_some(),
+        |active| active == display,
+    );
+    if has_keyboard {
+        world.entity_mut(strip).insert(ActiveWorkspaceMarker);
+        FocusHold::begin(world, focus_of(world, strip));
+    } else if let Err(err) = world.run_system_cached_with(show_beside_the_keyboard, strip) {
+        warn!("can not show a desktop: {err}");
+    }
+    has_keyboard
+}
