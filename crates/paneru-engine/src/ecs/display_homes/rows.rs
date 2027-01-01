@@ -127,24 +127,16 @@ pub(crate) fn joined_row(world: &mut World, display: Entity) -> Option<Vec<Entit
 }
 
 impl HomeRow {
-    /// The row of `display` now. An empty Space out of view, which macOS leaves
-    /// behind, is no desktop of the user.
+    /// The row of `display` now.
     pub(super) fn of(world: &mut World, display: Entity, id: CGDirectDisplayID) -> Self {
         keep_rows(world);
         let in_view = world.resource::<WindowManager>().active_display_space(id);
         let in_view = in_view.ok();
+        let leftovers = empty_spaces(world);
         let stops = world.get::<Row>(display).map(Row::strips);
         let mut stops = stops.unwrap_or_default().to_vec();
+        stops.retain(|strip| !leftovers.contains(strip));
         let space = |strip: Entity| world.get::<LayoutStrip>(strip).map(LayoutStrip::id);
-        let all = stops.clone();
-        stops.retain(|&strip| {
-            let own = space(strip);
-            own == in_view
-                || world
-                    .get::<LayoutStrip>(strip)
-                    .is_some_and(|strip| !strip.is_empty())
-                || all.iter().filter(|&&other| space(other) == own).count() > 1
-        });
         let shown = stops
             .iter()
             .copied()
@@ -159,6 +151,38 @@ impl HomeRow {
             folded: false,
         }
     }
+}
+
+/// The strips of the empty Spaces out of view. macOS leaves them behind, and they
+/// are no desktops of the user. One that a window left for full screen is.
+fn empty_spaces(world: &mut World) -> EntityHashSet {
+    let window_manager = world.resource::<WindowManager>();
+    let in_view = window_manager
+        .present_displays()
+        .into_iter()
+        .filter_map(|(display, _)| window_manager.active_display_space(display.id()).ok())
+        .collect::<HashSet<_>>();
+    let origins = world
+        .query::<&NativeFullscreenMarker>()
+        .iter(world)
+        .filter_map(|marker| Some(marker.origin.as_ref()?.layout_strip))
+        .collect::<EntityHashSet>();
+    let mut strips =
+        world.query_filtered::<(Entity, &LayoutStrip), Without<NativeFullscreenMarker>>();
+    let mut number_in = HashMap::<WorkspaceId, usize>::new();
+    for (_, strip) in strips.iter(world) {
+        *number_in.entry(strip.id()).or_default() += 1;
+    }
+    strips
+        .iter(world)
+        .filter(|(entity, strip)| {
+            strip.is_empty()
+                && number_in[&strip.id()] == 1
+                && !in_view.contains(&strip.id())
+                && !origins.contains(entity)
+        })
+        .map(|(strip, _)| strip)
+        .collect()
 }
 
 /// Puts the row of each home on the display that `seats` gives it, or after the
@@ -179,6 +203,7 @@ pub(crate) fn seat_rows(
         warn!("can not merge the strips of one desktop: {err}");
     }
     world.flush();
+    drop_destroyed_spaces(world, homes, &displays);
     let mut strips = world
         .query_filtered::<(Entity, &LayoutStrip, Option<&ChildOf>), Without<NativeFullscreenMarker>>();
     let window_manager = world.resource::<WindowManager>();
@@ -210,20 +235,23 @@ pub(crate) fn seat_rows(
     let mut asked = false;
     for (index, display) in displays.iter().enumerate() {
         let home = (0..homes.len()).find(|&home| seats.seated[home] && seats.home[home] == index);
-        let Some(home) = home else {
-            continue;
-        };
         let own = |strip: &Entity| seats.owner.get(strip) == Some(&index);
         let row = world.get::<Row>(display.entity).map(Row::strips);
         let first = row.unwrap_or_default().iter().copied().find(&own);
-        let shown = homes[home].row.shown.filter(own);
-        let selected = |strip: Entity| world.get::<SelectedVirtualMarker>(strip).is_some();
-        // The user can have gone to another desktop since the first pass.
-        let now = strips.keys().copied().find(|strip| {
-            selected(*strip)
-                && own(strip)
-                && world.get::<LayoutStrip>(*strip).map(LayoutStrip::id) == display.shown
-        });
+        let shown = home.and_then(|home| homes[home].row.shown).filter(own);
+        // The user can have gone to another desktop since the first pass. Two
+        // Spaces that became one have a desktop in view each.
+        let now = row
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .filter(|strip| {
+                strips.contains_key(strip)
+                    && own(strip)
+                    && world.get::<SelectedVirtualMarker>(*strip).is_some()
+                    && world.get::<LayoutStrip>(*strip).map(LayoutStrip::id) == display.shown
+            })
+            .min_by_key(|strip| world.get::<ActiveWorkspaceMarker>(*strip).is_none());
         let Some(target) = shown.or(now).or(first) else {
             continue;
         };
@@ -232,8 +260,10 @@ pub(crate) fn seat_rows(
         }
         if world.get::<LayoutStrip>(target).map(LayoutStrip::id) == display.shown {
             select(world, target);
-            homes[home].row.shown = None;
-        } else if pass == Pass::Final && !std::mem::replace(&mut asked, true) {
+            if let Some(home) = home {
+                homes[home].row.shown = None;
+            }
+        } else if home.is_some() && pass == Pass::Final && !std::mem::replace(&mut asked, true) {
             debug!("asking for the Space of the desktop");
             SpaceSwitch::begin(world, display.entity, target);
         }
@@ -246,6 +276,19 @@ pub(crate) fn seat_rows(
         home.row.folded = !seated;
     }
     seats.seated
+}
+
+/// Removes the empty Spaces that macOS destroyed along with a display, or else
+/// they would become desktops.
+fn drop_destroyed_spaces(world: &mut World, homes: &[Home], displays: &[Live]) {
+    for strip in empty_spaces(world) {
+        let space = world.get::<LayoutStrip>(strip).map(LayoutStrip::id);
+        let mut spaces = displays.iter().flat_map(|display| &display.spaces);
+        let is_there = spaces.any(|other| Some(*other) == space);
+        if !is_there && !homes.iter().any(|home| home.row.stops.contains(&strip)) {
+            world.despawn(strip);
+        }
+    }
 }
 
 /// Lets the windows in a Space out of view jump to their places. On a slide from

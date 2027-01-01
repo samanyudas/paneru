@@ -26,7 +26,7 @@ pub(super) const EXT: u32 = 3;
 pub(super) const BUILTIN: u32 = TEST_DISPLAY_ID;
 pub(super) const EXT_SPACE: WorkspaceId = 515;
 pub(super) const BUILTIN_SPACE: WorkspaceId = 1214;
-const BUILTIN_EMPTY_SPACE: WorkspaceId = 1249;
+pub(super) const BUILTIN_EMPTY_SPACE: WorkspaceId = 1249;
 pub(super) const NEW_BUILTIN_SPACE: WorkspaceId = 1382;
 pub(super) const SETTLE: Duration = Duration::from_secs(5);
 const WIDTH: i32 = 600;
@@ -1387,8 +1387,8 @@ fn space_destroyed_before_display_removed_still_restores_external_home() {
 // and monitor A start as `two_displays` sets them up. Monitor B is a
 // different external monitor that can take monitor A's place.
 
-const MONITOR_B: u32 = 4;
-const B_SPACE: WorkspaceId = 2001;
+pub(super) const MONITOR_B: u32 = 4;
+pub(super) const B_SPACE: WorkspaceId = 2001;
 const BUILTIN_UUID: &str = "BUILTIN-UUID";
 const MONITOR_A_UUID: &str = "MONITOR-A-UUID";
 const ALL: [WinID; 7] = [10, 11, 12, 50, 51, 52, 53];
@@ -1423,7 +1423,11 @@ fn builtin_below_b() -> IRect {
 /// macOS starts reconfiguring, then adds monitor B as the main display with
 /// a new empty Space. The built-in display keeps `builtin_spaces` and moves
 /// below it, with every window it holds.
-fn plug_monitor_b(harness: &mut TestHarness, builtin_spaces: Vec<WorkspaceId>, carried: &[WinID]) {
+pub(super) fn plug_monitor_b(
+    harness: &mut TestHarness,
+    builtin_spaces: Vec<WorkspaceId>,
+    carried: &[WinID],
+) {
     harness.world().write_message(Event::DisplayConfigured {
         display_id: MONITOR_B,
     });
