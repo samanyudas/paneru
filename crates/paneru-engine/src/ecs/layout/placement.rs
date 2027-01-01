@@ -1293,6 +1293,13 @@ struct ReshuffleInput<'a> {
     resize_replaced: bool,
 }
 
+/// The left edge of a window at `x` that goes from `width` to `new_width` around
+/// its centre. Halving the coordinates of the centre would round towards zero, so
+/// left of the main display a window of an odd width would move.
+pub(super) fn centered_resize_x(x: i32, width: i32, new_width: i32) -> i32 {
+    x + (width - new_width) / 2
+}
+
 fn compute_reshuffled_origin(
     input: &ReshuffleInput<'_>,
     ctx: &StripScrollContext<'_>,
@@ -1329,8 +1336,7 @@ fn compute_reshuffled_origin(
         } else {
             input.frame.min
         };
-        let anchor_frame = IRect::from_corners(anchor_origin, anchor_origin + current_frame.size());
-        desired_min.x = IRect::from_center_size(anchor_frame.center(), size).min.x;
+        desired_min.x = centered_resize_x(anchor_origin.x, current_frame.width(), size.x);
     }
     let clamped_min = clamp_origin_to_viewport(desired_min, size, display_bounds);
     let mut strip_position = (clamped_min - input.slot).with_y(display_bounds.min.y);

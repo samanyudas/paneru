@@ -280,7 +280,7 @@ fn register_update_systems(app: &mut bevy::app::App) {
             systems::regroup_stray_native_tabs
                 .run_if(native_tabs_enabled)
                 .run_if(not(resource_exists::<Initializing>))
-                .run_if(not(resource_exists::<restore::SessionRestore>))
+                .run_if(not(restore::is_restoring))
                 .run_if(|reconcile: Option<Res<display::DisplayReconcileState>>| {
                     reconcile.is_none_or(|reconcile| !reconcile.is_reconciling())
                 })
@@ -340,6 +340,10 @@ fn register_update_systems(app: &mut bevy::app::App) {
                 .run_if(resource_exists::<state::StateFile>)
                 .run_if(not(resource_exists::<Initializing>))
                 .run_if(on_message::<state::SaveSession>.or_eager(on_timer(Duration::from_mins(5))))
+                .run_if(not(conflict::conflict_tripped)),
+            state::save_soon
+                .run_if(resource_exists::<state::StateFile>)
+                .run_if(not(resource_exists::<Initializing>).and_then(not(restore::is_restoring)))
                 .run_if(not(conflict::conflict_tripped)),
             state::cleanup_on_exit
                 .run_if(resource_exists::<state::StateFile>)

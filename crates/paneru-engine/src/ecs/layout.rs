@@ -1071,6 +1071,11 @@ impl LayoutStrip {
         self.id
     }
 
+    /// Makes the strip a desktop of another native Space.
+    pub(crate) fn move_to_space(&mut self, id: WorkspaceId) {
+        self.id = id;
+    }
+
     pub fn columns(&self) -> impl DoubleEndedIterator<Item = &Column> {
         self.columns.iter()
     }

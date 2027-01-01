@@ -133,6 +133,7 @@ fn test_startup_restore_rebuilds_a_saved_virtual_row_as_the_spaces_strip() {
             active: true,
             workspace_ids: vec![TEST_WORKSPACE_ID],
             display_uuid: None,
+            row: Vec::new(),
         }],
         workspaces: vec![SavedWorkspace {
             workspace_id: TEST_WORKSPACE_ID,
@@ -1220,11 +1221,10 @@ fn test_late_startup_window_with_floating_rule_is_not_restored() {
     );
 }
 
-/// A saved session can hold a second strip for a Space, a virtual workspace
-/// row from an older engine. Its windows join the Space's one strip after the
-/// windows of the first, and none is parked off screen (Miri #364).
+/// Each saved strip of a Space is a desktop, also in a file of an engine that
+/// saved no row. The one in view comes back in view.
 #[test]
-fn test_startup_restore_merges_a_second_saved_row_into_the_first() {
+fn test_startup_restore_brings_each_saved_strip_back_as_a_desktop() {
     let mut harness = TestHarness::new().with_windows(3);
     harness.world().insert_resource(PaneruState {
         version: 2,
@@ -1273,21 +1273,24 @@ fn test_startup_restore_merges_a_second_saved_row_into_the_first() {
             )
         })
         .collect::<Vec<_>>();
-    assert_eq!(strips, vec![(0, order.to_vec(), true, false)]);
+    assert_eq!(
+        strips,
+        [
+            (0, order[..1].to_vec(), false, true),
+            (1, order[1..].to_vec(), true, false)
+        ]
+    );
 
     let display = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
-    let parked = IVec2::new(
-        TEST_DISPLAY_WIDTH - crate::ecs::layout::PARKED_STRIP_SLIVER,
-        TEST_DISPLAY_HEIGHT - crate::ecs::layout::PARKED_STRIP_SLIVER,
-    );
-    for id in [2, 1, 0] {
+    for id in [1, 0] {
         let frame = harness.mock_state.ax_frame(id);
-        assert_ne!(frame.min, parked, "window {id} must not be parked");
         assert!(
             display.contains(frame.min),
             "window {id} must start on the display, not off screen: {frame:?}"
         );
     }
+    let hidden = harness.mock_state.ax_frame(2);
+    assert!(hidden.min.y >= TEST_DISPLAY_HEIGHT - 32, "{hidden:?}");
 }
 
 /// Restore consumes the windows of the strip the Space starts with, which
@@ -1522,6 +1525,7 @@ fn saved_display(display_id: u32, active: bool) -> SavedDisplay {
         active,
         workspace_ids: vec![TEST_WORKSPACE_ID],
         display_uuid: None,
+        row: Vec::new(),
     }
 }
 
@@ -2658,6 +2662,7 @@ fn test_startup_restore_respects_stack_width_limits_for_view_offset() {
         view: Some(SavedView {
             window_id: 2,
             x: 400,
+            unseen: false,
         }),
         virtual_index: 0,
         columns: vec![
@@ -2859,6 +2864,7 @@ fn startup_restore_unfocused_display_respects_asymmetric_padding_and_left_dock()
                     active: false,
                     workspace_ids: vec![EXT_WORKSPACE_ID],
                     display_uuid: None,
+                    row: Vec::new(),
                 },
             ],
             workspaces: vec![

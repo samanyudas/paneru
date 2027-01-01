@@ -13,7 +13,9 @@ use tracing::warn;
 
 use super::{Command, Operation};
 
+use crate::ecs::layout::LayoutStrip;
 use crate::ecs::layout_ops::LayoutOpsProcessed;
+use crate::ecs::overview::Overview;
 use crate::ecs::params::LayoutMotion;
 use crate::ecs::state::{
     PaneruActiveState, PaneruQueryState, PaneruVirtualWorkspaceState, PaneruWindowState,
@@ -21,7 +23,7 @@ use crate::ecs::state::{
 };
 use crate::ecs::{ActiveWorkspaceMarker, FocusedMarker, Unmanaged};
 use crate::events::Event;
-use crate::platform::WinID;
+use crate::platform::{WinID, WorkspaceId};
 use crate::types::wire::{self, Response};
 
 /// Minimum spacing between geometry-only `OnScreenChanged` broadcasts while
@@ -59,8 +61,11 @@ struct StateBroadcastCache {
     virtual_workspaces: Option<Vec<PaneruVirtualWorkspaceState>>,
     on_screen: Option<Vec<PaneruWindowState>>,
     titles: BTreeMap<WinID, String>,
+    overview_open: bool,
     last_on_screen_sent: Option<Instant>,
     pending_on_screen_flush: bool,
+    /// The Space and the number of every desktop when this last ran, in order.
+    desktops: Vec<(WorkspaceId, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -68,14 +73,20 @@ struct WorkspaceBroadcastSnapshot {
     display_id: Option<u32>,
     native_workspace_id: Option<u64>,
     virtual_workspace_number: Option<u32>,
+    /// The Space and the number of every desktop, in order.
+    desktops: Vec<(WorkspaceId, u32)>,
 }
 
-impl From<&PaneruActiveState> for WorkspaceBroadcastSnapshot {
-    fn from(active: &PaneruActiveState) -> Self {
+impl From<&PaneruQueryState> for WorkspaceBroadcastSnapshot {
+    fn from(state: &PaneruQueryState) -> Self {
+        let desktops = state.virtual_workspaces.iter();
         Self {
-            display_id: active.display_id,
-            native_workspace_id: active.native_workspace_id,
-            virtual_workspace_number: active.virtual_workspace_number,
+            display_id: state.active.display_id,
+            native_workspace_id: state.active.native_workspace_id,
+            virtual_workspace_number: state.active.virtual_workspace_number,
+            desktops: desktops
+                .map(|desktop| (desktop.native_workspace_id, desktop.number))
+                .collect(),
         }
     }
 }
@@ -121,6 +132,8 @@ struct StateBroadcastIntent {
     display_changes: Vec<Option<u32>>,
     active_display_changed: bool,
     cheat_sheet_holds: Vec<CheatSheetHoldPayload>,
+    /// The overview has opened or closed.
+    overview_changed: Option<bool>,
 }
 
 impl StateBroadcastIntent {
@@ -162,6 +175,7 @@ impl StateBroadcastIntent {
                         Command::Window(
                             Operation::VirtualMove(_, _)
                             | Operation::VirtualMoveNumber(_, _)
+                            | Operation::VirtualSendId(..)
                             | Operation::ToNextDisplay(_)
                             | Operation::ToDisplay(..)
                             | Operation::MoveToDisplay(_)
@@ -235,6 +249,7 @@ impl StateBroadcastIntent {
             && self.title_changes.is_empty()
             && self.display_changes.is_empty()
             && self.cheat_sheet_holds.is_empty()
+            && self.overview_changed.is_none()
     }
 
     fn is_on_screen_only(&self) -> bool {
@@ -246,6 +261,7 @@ impl StateBroadcastIntent {
             && self.title_changes.is_empty()
             && self.display_changes.is_empty()
             && self.cheat_sheet_holds.is_empty()
+            && self.overview_changed.is_none()
     }
 }
 
@@ -365,7 +381,7 @@ fn collect_state_broadcast_events_for_intent(
 
     if let Some(state) = state {
         if intent.signals.virtual_workspace_changed {
-            let workspace = WorkspaceBroadcastSnapshot::from(&state.active);
+            let workspace = WorkspaceBroadcastSnapshot::from(state);
             if cache.workspace.as_ref() != Some(&workspace)
                 && (workspace.native_workspace_id.is_some()
                     || workspace.virtual_workspace_number.is_some())
@@ -435,6 +451,11 @@ fn collect_state_broadcast_events_for_intent(
         });
     }
 
+    if let Some(open) = intent.overview_changed {
+        outgoing.push(StateEvent::OverviewChanged { open });
+        cache.overview_open = open;
+    }
+
     outgoing
 }
 
@@ -444,7 +465,9 @@ struct BroadcastEnv<'w, 's> {
     cache: ResMut<'w, StateBroadcastCache>,
     focused_changes: Query<'w, 's, Entity, Added<FocusedMarker>>,
     active_workspace_changes: Query<'w, 's, Entity, Added<ActiveWorkspaceMarker>>,
+    strips: Query<'w, 's, &'static LayoutStrip>,
     motion: LayoutMotion<'w, 's>,
+    overview: Option<Res<'w, Overview>>,
 }
 
 fn state_event_broadcast_handler(
@@ -460,8 +483,17 @@ fn state_event_broadcast_handler(
         return;
     }
 
+    // Desktops also come, go, and get another number without a switch.
+    let strips = env.strips.iter();
+    let mut desktops = strips
+        .map(|strip| (strip.id(), strip.virtual_index))
+        .collect::<Vec<_>>();
+    desktops.sort_unstable();
+    let desktops_changed = desktops != env.cache.desktops;
+    env.cache.desktops = desktops;
+
     let signals = StateBroadcastSignals {
-        virtual_workspace_changed: !env.active_workspace_changes.is_empty(),
+        virtual_workspace_changed: desktops_changed || !env.active_workspace_changes.is_empty(),
         windows_changed: layout_ops_processed
             || events.iter().any(|event| {
                 let Event::WindowMoved { window_id } = event else {
@@ -476,6 +508,8 @@ fn state_event_broadcast_handler(
         window_focused: !env.focused_changes.is_empty(),
     };
     let mut intent = StateBroadcastIntent::from_events(events, signals);
+    let overview_open = env.overview.as_deref().is_some_and(Overview::is_open);
+    intent.overview_changed = (overview_open != env.cache.overview_open).then_some(overview_open);
     let now = Instant::now();
     let moving = env.motion.is_moving();
     if apply_on_screen_motion_coalesce(&mut intent, &mut env.cache, moving, now) {
@@ -535,8 +569,11 @@ fn state_event_broadcast_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ecs::overview::{Motion, OverviewScreen, OverviewScreenHandle, Scene};
+    use crate::ecs::slice_photos::Photo;
     use crate::ecs::state::{Frame, PaneruVirtualWorkspaceState, PaneruWindowState};
     use crate::events::Event as PaneruEvent;
+    use bevy::math::IVec2;
 
     fn query_state_with_active_window(
         window_id: WinID,
@@ -589,10 +626,12 @@ mod tests {
         PaneruQueryState {
             version: 1,
             timestamp: 123,
+            overview_open: false,
             active,
             virtual_workspaces: vec![PaneruVirtualWorkspaceState {
                 number: virtual_workspace_number,
                 native_workspace_id: 10,
+                display_id: Some(1),
                 active: true,
                 shown: true,
                 windows,
@@ -615,13 +654,15 @@ mod tests {
         let snapshot = query.get(world).unwrap().extract();
         let (tx, rx) = std::sync::mpsc::channel();
         *world.resource_mut::<StateBroadcastCache>() = StateBroadcastCache {
-            workspace: Some(WorkspaceBroadcastSnapshot::from(&snapshot.active)),
+            workspace: Some(WorkspaceBroadcastSnapshot::from(&snapshot)),
             focus: Some(FocusBroadcastSnapshot::from(&snapshot.active)),
             virtual_workspaces: Some(snapshot.virtual_workspaces.clone()),
             on_screen: Some(snapshot.on_screen().into_iter().cloned().collect()),
             titles: BTreeMap::new(),
+            overview_open: false,
             last_on_screen_sent: None,
             pending_on_screen_flush: false,
+            desktops: Vec::new(),
         };
         world
             .resource_mut::<StateSubscribers>()
@@ -911,6 +952,48 @@ mod tests {
             );
             assert!(stack_intent.signals.windows_changed);
             assert!(stack_intent.on_screen_changed);
+        }
+    }
+
+    /// Going away, an empty desktop changes the number or the count of the others
+    /// without a switch. Mutant `reaping_is_silent`.
+    #[test]
+    fn removing_an_empty_desktop_notifies_subscribers() {
+        use crate::config::Config;
+        use crate::tests::TestHarness;
+
+        // The desktop in view has windows or is the last one, and desktop 2 is
+        // empty and out of view.
+        for (shown, number) in [(0, 1), (2, 2)] {
+            let mut harness = TestHarness::new().with_windows(2).with_finder();
+            harness.settle();
+            for operation in [
+                Operation::VirtualAdd,
+                Operation::VirtualAdd,
+                Operation::VirtualNumber(shown),
+            ] {
+                harness.run_cmd(operation);
+                harness.advance(Duration::from_secs(1));
+            }
+            let (state, rx) = attach_primed_subscriber(&mut harness);
+            assert_eq!(state.active.virtual_workspace_number, Some(shown + 1));
+            assert_eq!(state.virtual_workspaces.len(), 3);
+
+            let config = "[options]\nreap_empty_workspaces = true\n[bindings]\n";
+            harness
+                .world()
+                .insert_resource(Config::try_from(config).expect("config should parse"));
+            harness.advance(Duration::from_secs(1));
+
+            let events = drain_subscriber(&rx);
+            let numbers = events.iter().filter_map(|event| match event {
+                StateEvent::VirtualWorkspaceChanged { active } => active.virtual_workspace_number,
+                _ => None,
+            });
+            assert_eq!(numbers.collect::<Vec<_>>(), [number], "{events:?}");
+
+            harness.advance(Duration::from_secs(1));
+            assert_eq!(drain_subscriber(&rx), [], "nothing else changes");
         }
     }
 
@@ -1247,6 +1330,69 @@ mod tests {
                 command: true,
             }
         );
+    }
+
+    /// Draws nothing.
+    struct NoScreen;
+
+    impl OverviewScreen for NoScreen {
+        fn may_photograph(&self) -> bool {
+            false
+        }
+
+        fn reduces_motion(&self) -> bool {
+            true
+        }
+
+        fn take_keyboard(&mut self) {}
+
+        fn show(&mut self, _scene: &Scene, _motion: Motion) {}
+
+        fn hide(&mut self, _scene: &Scene, _motion: Motion) {}
+
+        fn has_panel(&self, _display: u32, _space: WorkspaceId) -> bool {
+            true
+        }
+
+        fn photograph(&mut self, _: WinID, _: IVec2, _display: u32, _generation: u32) {}
+
+        fn set_photo(&mut self, _window: WinID, _photo: &Photo) {}
+
+        fn set_live(&mut self, _windows: &[WinID]) {}
+
+        fn clear_photos(&mut self) {}
+
+        fn ready(&mut self) {}
+    }
+
+    /// The Mac app puts its own dock away while the overview is open.
+    #[test]
+    fn the_overview_is_told_once_when_it_opens_and_once_when_it_closes() {
+        let mut harness = crate::tests::TestHarness::new().with_windows(2);
+        let screen = OverviewScreenHandle(Box::new(NoScreen));
+        harness.world().insert_non_send(screen);
+        let (snapshot, rx) = attach_primed_subscriber(&mut harness);
+        assert!(!snapshot.overview_open);
+        let changes = |harness: &mut crate::tests::TestHarness| {
+            harness.advance(Duration::from_secs(1));
+            drain_subscriber(&rx)
+                .into_iter()
+                .filter_map(|event| match event {
+                    StateEvent::OverviewChanged { open } => Some(open),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for open in [true, false] {
+            let command = Command::Overview;
+            harness.world().write_message(Event::Command { command });
+            assert_eq!(changes(&mut harness), [open]);
+            assert!(changes(&mut harness).is_empty(), "nothing changed");
+            let world = harness.world();
+            let mut query = bevy::ecs::system::SystemState::<QueryStateParams>::new(world);
+            let state = query.get(world).expect("the state").extract();
+            assert_eq!(state.overview_open, open);
+        }
     }
 
     #[test]

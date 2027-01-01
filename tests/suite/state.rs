@@ -6,24 +6,24 @@ use crate::ecs::params::Windows;
 use crate::ecs::restore::CurrentWindowIdentity;
 use crate::ecs::state::{
     PaneruQueryState, PaneruState, SavedColumn, SavedDisplay, SavedMaximize, SavedRect,
-    SavedStackHome, SavedStackItem, SavedStrip, SavedWindow, SavedWorkspace,
+    SavedStackHome, SavedStackItem, SavedStop, SavedStrip, SavedStripKey, SavedWindow,
+    SavedWorkspace,
 };
-use crate::ecs::state::{QueryStateParams, SessionStrips};
+use crate::ecs::state::{QueryStateParams, SessionDisplays, SessionStrips};
 use crate::ecs::{ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, SelectedVirtualMarker};
 use crate::events::Event;
-use crate::manager::{Application, Display};
+use crate::manager::Application;
 use crate::platform::{Pid, ProcessSerialNumber, WinID};
 use crate::tests::{
     TEST_DISPLAY_HEIGHT, TEST_DISPLAY_ID, TEST_DISPLAY_WIDTH, TEST_MENUBAR_HEIGHT,
     TEST_WORKSPACE_ID, TestHarness, apply_reply_channel, find_window_entity, test_saved_state,
     test_saved_window_for, window_command,
 };
-use bevy::ecs::query::Has;
 use bevy::ecs::system::SystemState;
 
 type StateExtractionState<'w, 's> = SystemState<(
     SessionStrips<'w, 's>,
-    Query<'w, 's, (&'static Display, Entity, Has<ActiveDisplayMarker>)>,
+    SessionDisplays<'w, 's>,
     Query<'w, 's, &'static DockPosition>,
     Res<'w, Config>,
     Windows<'w, 's>,
@@ -66,6 +66,7 @@ fn test_state_serialization() {
             active: true,
             workspace_ids: vec![TEST_WORKSPACE_ID],
             display_uuid: None,
+            row: Vec::new(),
         }],
         workspaces: vec![SavedWorkspace {
             workspace_id: TEST_WORKSPACE_ID,
@@ -131,6 +132,7 @@ fn test_state_serialization_covers_all_variants() {
             active: true,
             workspace_ids: vec![TEST_WORKSPACE_ID],
             display_uuid: Some("UUID-DISPLAY-1".to_string()),
+            row: Vec::new(),
         }],
         workspaces: vec![SavedWorkspace {
             workspace_id: TEST_WORKSPACE_ID,
@@ -141,6 +143,7 @@ fn test_state_serialization_covers_all_variants() {
                 view: Some(SavedView {
                     window_id: 1,
                     x: -120,
+                    unseen: false,
                 }),
                 columns: vec![
                     SavedColumn::Single(maximized_window),
@@ -285,6 +288,14 @@ fn test_state_serializes_display_and_active_virtual_workspace() {
             active: true,
             workspace_ids: vec![TEST_WORKSPACE_ID],
             display_uuid: None,
+            row: vec![SavedStop {
+                strip: SavedStripKey {
+                    workspace_id: TEST_WORKSPACE_ID,
+                    virtual_index: 0,
+                },
+                shown: false,
+                came_from: None,
+            }],
         }]
     );
     assert_eq!(state.workspaces.len(), 1);
@@ -371,6 +382,7 @@ fn test_state_save_is_loadable_from_path() {
             active: true,
             workspace_ids: vec![TEST_WORKSPACE_ID],
             display_uuid: None,
+            row: Vec::new(),
         }],
         workspaces: vec![SavedWorkspace {
             workspace_id: TEST_WORKSPACE_ID,

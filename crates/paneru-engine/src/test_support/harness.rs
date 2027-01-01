@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::ecs::display::DisplayEventsPlugin;
 use crate::ecs::drag::DragEventsPlugin;
 use crate::ecs::focus::FocusEventsPlugin;
-use crate::ecs::layout::LayoutEventsPlugin;
+use crate::ecs::layout::{LayoutEventsPlugin, LayoutStrip};
 use crate::ecs::mouse::MouseEventsPlugin;
 use crate::ecs::pacing::ShownFrames;
 use crate::ecs::params::FrameActivity;
@@ -24,7 +24,7 @@ use crate::ecs::{
     SkipReshuffle, SpawnWindowTrigger, register_systems, register_triggers,
 };
 use crate::events::Event;
-use crate::manager::{Window, WindowManager, WindowManagerApi};
+use crate::manager::{Display, Window, WindowManager, WindowManagerApi};
 use crate::platform::{Pid, WinID, WorkspaceId};
 
 use super::*;
@@ -191,11 +191,18 @@ impl TestHarness {
     where
         F: FnOnce(&mut MockAppData),
     {
+        self.add_app(pid, bundle_id, name, f);
+        self
+    }
+
+    pub fn add_app<F>(&mut self, pid: Pid, bundle_id: &str, name: &str, f: F)
+    where
+        F: FnOnce(&mut MockAppData),
+    {
         self.mock_state.spawn_app(pid, bundle_id, name);
         self.mock_state.update_app(pid, f);
 
         spawn_existing_app(self.app.world_mut(), &self.mock_state, pid);
-        self
     }
 
     /// Runs Finder, and the process of macOS that shows the input language. See
@@ -454,6 +461,46 @@ pub fn focused_window_id(world: &mut World) -> Option<WinID> {
         .iter(world)
         .next()
         .map(|w| w.id())
+}
+
+/// The windows of each desktop of display `id`, in the order of its row, and which
+/// one is in view while the display shows native Space `shown`. An empty native
+/// Space out of view is no desktop.
+pub fn desktops_in_row(
+    world: &mut World,
+    id: u32,
+    shown: WorkspaceId,
+) -> (Vec<Vec<WinID>>, Option<usize>) {
+    use crate::ecs::workspace::row::Row;
+    use crate::ecs::{NativeFullscreenMarker, SelectedVirtualMarker};
+
+    let row = world
+        .query::<(&Display, &Row)>()
+        .iter(world)
+        .find(|(display, _)| display.id() == id)
+        .map(|(_, row)| row.strips().to_vec())
+        .expect("the display has a row");
+    let strips = row
+        .into_iter()
+        .filter(|&strip| world.get::<NativeFullscreenMarker>(strip).is_none())
+        .map(|strip| (strip, world.get::<LayoutStrip>(strip).expect("a strip")))
+        .collect::<Vec<_>>();
+    let is_desktop = |strip: &LayoutStrip| {
+        let in_space = strips.iter().filter(|(_, other)| other.id() == strip.id());
+        strip.id() == shown || !strip.is_empty() || in_space.count() > 1
+    };
+    let mut in_view = None;
+    let mut desktops = Vec::new();
+    for &(entity, strip) in strips.iter().filter(|(_, strip)| is_desktop(strip)) {
+        if strip.id() == shown && world.get::<SelectedVirtualMarker>(entity).is_some() {
+            let before = in_view.replace(desktops.len());
+            assert_eq!(before, None, "one desktop is in view");
+        }
+        let windows = strip.all_windows().into_iter();
+        let id = |window| world.get::<Window>(window).expect("a window").id();
+        desktops.push(windows.map(id).collect());
+    }
+    (desktops, in_view)
 }
 
 /// A 1x1 RGBA test image standing in for a captured window photo.

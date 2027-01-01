@@ -136,6 +136,7 @@ Returns only the active display, workspace, and focused-window state.
 | :--- | :--- | :--- |
 | `version` | number | State document format version. Currently `1`. |
 | `timestamp` | number | Unix timestamp in seconds when the response was built. |
+| `overview_open` | boolean | Whether the window overview is open. It opens on every display at once. |
 | `active` | object | Current active display/native workspace/virtual workspace/focused window. |
 | `display_id` | number or null | CoreGraphics display id for the active display, when known. |
 | `native_workspace_id` | number or null | macOS Space id for the active native workspace, when known. |
@@ -146,6 +147,7 @@ Returns only the active display, workspace, and focused-window state.
 | `focused_window_title` | string or null | Title of the focused window, when known. |
 | `virtual_workspaces` | array | Virtual workspace rows known to Paneru. |
 | `number` | number | One-based virtual workspace number. |
+| `virtual_workspaces[].display_id` | number or null | CoreGraphics display id of the display that has this row, also of an empty one and of a native fullscreen Space. |
 | `active` | boolean | Whether this virtual workspace is currently selected. |
 | `windows` | array | Managed windows in this virtual workspace row. |
 | `window_id` | number | Window id. |
@@ -188,7 +190,8 @@ Consumers should parse each line independently and then call
 Emitted after native Space changes and Paneru virtual workspace switches. Paneru
 derives this from both incoming workspace events and ECS active-workspace marker
 changes, so integrations receive the event when the visible workspace state
-changes.
+changes. It also comes when a virtual workspace is added, goes away, or gets
+another number without a switch.
 
 ```json
 {"event":"windows_changed","virtual_workspace_number":3,"active":{"display_id":1,"native_workspace_id":4,"virtual_workspace_number":3,"focused_window_id":321,"focused_bundle_id":"com.apple.Terminal","focused_app_name":"Terminal","focused_window_title":"paneru"}}
@@ -231,6 +234,12 @@ Emitted when holding Control+Option alone past the 500 ms hold delay shows,
 updates extra modifiers (`shift`, `command`) for, or hides the shortcut cheat
 sheet.
 
+```json
+{"event":"overview_changed","open":true}
+```
+
+Emitted once when the window overview opens, and once when it closes.
+
 ## Virtual Workspace Commands
 
 Absolute virtual workspace selection is addressed as a window command:
@@ -239,6 +248,12 @@ Absolute virtual workspace selection is addressed as a window command:
 paneru send-cmd window virtualnum 3
 paneru send-cmd window virtualmovenum 3
 paneru send-cmd window virtualsendnum 3
+```
+
+A script can send any window by its ID, also one without the focus or on a hidden row:
+
+```shell
+paneru send-cmd window virtualsendid 4242 3
 ```
 
 The matching config binding names are:

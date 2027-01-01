@@ -527,7 +527,7 @@ fn strip_width_ratios(world: &World, strip: &LayoutStrip) -> EntityHashMap<f64> 
 /// Remembers the width shares the windows of `strip_entity` were given before
 /// a reconcile pass changed their display. The next layout refresh gives them
 /// those same shares of the viewport the strip then has.
-fn remember_strip_widths(world: &mut World, strip_entity: Entity) {
+pub(crate) fn remember_strip_widths(world: &mut World, strip_entity: Entity) {
     // SpaceDestroyed and DisplayRemoved can both orphan a strip in one frame.
     if world.get::<OrphanedWindowWidths>(strip_entity).is_some() {
         return;
@@ -1335,14 +1335,21 @@ fn refresh_display_layout(world: &mut World, previous_parents: &HashMap<Entity, 
     }
 }
 
-/// Replays a strip that acquired a display after the initial reconciliation.
-/// macOS may publish the space ownership later than the display itself.
-pub(crate) fn refresh_reparented_strip(world: &mut World, strip_entity: Entity) {
+/// Lays out a strip that has moved here from display `from`, or from none, as
+/// when macOS names the display of a Space late. During a display pass,
+/// [`refresh_display_layout`] does so for every strip at the end.
+pub(crate) fn refresh_moved_strip(world: &mut World, strip_entity: Entity, from: Option<Entity>) {
+    if world.contains_resource::<ResetStripOrigins>() {
+        return;
+    }
+    let previous = from
+        .and_then(|from| display_bounds_and_viewport(world, from))
+        .map(|(bounds, viewport)| PreviousParent { bounds, viewport });
     let focused = world
         .query_filtered::<Entity, With<FocusedMarker>>()
         .iter(world)
         .next();
-    refresh_strip_layout(world, strip_entity, None, focused);
+    refresh_strip_layout(world, strip_entity, previous, focused);
 }
 
 /// Drops stale native-resize and deferred frame-read state for windows on a

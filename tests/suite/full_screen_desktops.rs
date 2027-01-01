@@ -7,6 +7,7 @@ use bevy::ecs::system::RunSystemOnce as _;
 use bevy::prelude::*;
 use objc2_core_foundation::CGPoint;
 
+use crate::commands::Operation;
 use crate::config::Config;
 use crate::ecs::NativeFullscreenMarker;
 use crate::ecs::layout::LayoutStrip;
@@ -19,7 +20,7 @@ use super::virtual_workspaces::{all_parked, desktops, focus_window, focused, fra
 use super::*;
 
 const OTHER_APP: Pid = 4242;
-const APPS: [Pid; 4] = [TEST_PROCESS_ID, OTHER_APP, FINDER, INPUT_HELPER];
+pub(super) const APPS: [Pid; 4] = [TEST_PROCESS_ID, OTHER_APP, FINDER, INPUT_HELPER];
 /// Window `id` in full screen is in Space `FULL_SCREEN + id`.
 const FULL_SCREEN: WorkspaceId = 100;
 
@@ -30,7 +31,7 @@ fn full_screen_space(id: WinID) -> WorkspaceId {
 /// Three desktops in one Space: windows 0, 1, and 2 on the first, 3 and 10 on
 /// the second, and the third is empty. Window 10 is of another app. The first is
 /// in view, with the keyboard on window 1.
-fn three_desktops() -> TestHarness {
+pub(super) fn three_desktops() -> TestHarness {
     three_desktops_with(TestHarness::new())
 }
 
@@ -68,7 +69,7 @@ fn three_desktops_with(harness: TestHarness) -> TestHarness {
 }
 
 /// Window `id` enters full screen, as with its green button.
-fn enter(harness: &mut TestHarness, id: WinID) {
+pub(super) fn enter(harness: &mut TestHarness, id: WinID) {
     let space = full_screen_space(id);
     harness.mock_state.update_window(id, |window| {
         window.workspace_id = space;
@@ -84,7 +85,7 @@ fn enter(harness: &mut TestHarness, id: WinID) {
 }
 
 /// macOS shows the Space of the desktops again, as after a swipe.
-fn swipe_to_the_desktops(harness: &mut TestHarness) {
+pub(super) fn swipe_to_the_desktops(harness: &mut TestHarness) {
     harness
         .mock_state
         .show_space(TEST_DISPLAY_ID, TEST_WORKSPACE_ID);
@@ -113,7 +114,7 @@ fn row_of(harness: &mut TestHarness, id: u32) -> String {
     names.collect::<Vec<_>>().join(" ")
 }
 
-fn row(harness: &mut TestHarness) -> String {
+pub(super) fn row(harness: &mut TestHarness) -> String {
     row_of(harness, TEST_DISPLAY_ID)
 }
 
@@ -212,14 +213,14 @@ fn a_closed_desktop_leaves_the_places_of_the_others() {
 /// What the screen shows: the full-screen window `id`, or desktop `number`
 /// with the windows that the user left there and the keyboard on `focus`.
 #[derive(Clone, Copy, Debug)]
-enum View {
+pub(super) enum View {
     FullScreen(WinID),
     Desktop(usize, Option<WinID>),
 }
 use View::{Desktop as On, FullScreen as Video};
 
 #[track_caller]
-fn assert_view(harness: &mut TestHarness, view: View) {
+pub(super) fn assert_view(harness: &mut TestHarness, view: View) {
     let space = harness.mock_state.shown_space(TEST_DISPLAY_ID);
     let front = harness.mock_state.front_window();
     match view {
@@ -253,7 +254,7 @@ fn start(harness: &mut TestHarness, argv: &str) {
 
 /// Two videos of the first desktop and one of the second are in full screen:
 /// `1 f0 f1 2 f10 3`. The first desktop is in view, scrolled to window 2.
-fn three_videos() -> TestHarness {
+pub(super) fn three_videos() -> TestHarness {
     let mut harness = three_desktops();
     for id in [1, 0] {
         enter(&mut harness, id);
@@ -440,7 +441,7 @@ fn another_space_that_the_user_goes_to_ends_the_switch() {
 
 /// In which order macOS tells that a window left full screen.
 #[derive(Clone, Copy, Debug)]
-enum Steps {
+pub(super) enum Steps {
     /// The full-screen Space is gone, and then the desktops come into view.
     SpaceFirst,
     /// The desktops come into view, with the window.
@@ -458,7 +459,7 @@ const ORDERS: [Steps; 4] = [
 
 /// Window `id` leaves full screen, or closes there. macOS shows the desktops if
 /// the window was in view.
-fn leave(harness: &mut TestHarness, id: WinID, closes: bool, steps: Steps) {
+pub(super) fn leave(harness: &mut TestHarness, id: WinID, closes: bool, steps: Steps) {
     const MOMENT: Duration = Duration::from_millis(300);
     let space = full_screen_space(id);
     let was_in_view = harness.mock_state.shown_space(TEST_DISPLAY_ID) == space;
@@ -601,6 +602,36 @@ fn a_window_that_closes_in_full_screen_gives_its_focus_to_its_neighbour() {
         harness.advance(Duration::from_secs(2));
         assert_eq!(desktops(&mut harness)[1], (vec![3, 10], true));
         assert_view(&mut harness, On(2, Some(10)));
+    }
+}
+
+/// The user was on the desktop after the window went to full screen, and used
+/// another one than its neighbour. That one has the keyboard when the full-screen
+/// window closes, also if the engine hears only later that it closed. Mutant
+/// `a_closed_video_gives_its_focus_to_its_neighbour`.
+#[test]
+fn a_window_that_closes_in_full_screen_leaves_the_keyboard_where_it_was() {
+    for space_gone_after in [0, 10, 20, 300] {
+        println!("the full-screen Space is gone after {space_gone_after} ms");
+        let mut harness = three_desktops();
+        enter(&mut harness, 1);
+        run(&mut harness, "virtualnum 1");
+        focus_window(&mut harness, 2);
+        run(&mut harness, "virtualnum 2");
+        run(&mut harness, "virtual west");
+        assert_view(&mut harness, Video(1));
+        harness.mock_state.os_close_window(1);
+        harness
+            .mock_state
+            .show_space(TEST_DISPLAY_ID, TEST_WORKSPACE_ID);
+        harness.world().write_message(Event::SpaceChanged);
+        harness.advance(Duration::from_millis(space_gone_after));
+        harness.world().write_message(Event::SpaceDestroyed {
+            space_id: full_screen_space(1),
+        });
+        harness.advance(Duration::from_secs(2));
+        assert_eq!(desktops(&mut harness)[0], (vec![0, 2], true));
+        assert_view(&mut harness, On(1, Some(2)));
     }
 }
 
@@ -804,6 +835,35 @@ fn a_click_while_a_window_leaves_full_screen_counts() {
             assert_view(&mut harness, On(1, Some(2)));
             let left: &[WinID] = if closes { &[0, 2] } else { &[0, 1, 2] };
             assert_eq!(desktops(&mut harness)[0].0, left);
+        }
+    }
+}
+
+/// While a window leaves full screen, macOS can name another window of its app
+/// for a moment. That is no choice of the user, also when macOS does not report
+/// that the first one has the keyboard again.
+#[test]
+fn a_moment_of_another_window_while_one_leaves_full_screen_does_not_count() {
+    for after in [50, 150, 300] {
+        for reports_return in [true, false] {
+            println!("after {after} ms, macOS reports the return: {reports_return}");
+            let mut harness = three_desktops();
+            enter(&mut harness, 1);
+            harness
+                .mock_state
+                .show_space(TEST_DISPLAY_ID, TEST_WORKSPACE_ID);
+            harness.world().write_message(Event::SpaceChanged);
+            harness.mock_state.focus_window(2);
+            harness.advance(Duration::from_millis(after));
+            harness.mock_state.focus_window_unreported(1);
+            if reports_return {
+                harness
+                    .world()
+                    .write_message(Event::WindowFocused { window_id: 1 });
+            }
+            leave(&mut harness, 1, false, Steps::Together);
+            assert_view(&mut harness, On(1, Some(1)));
+            assert_eq!(desktops(&mut harness)[0].0, [0, 1, 2]);
         }
     }
 }
@@ -1365,4 +1425,59 @@ fn a_window_is_as_wide_as_before_when_it_leaves_full_screen() {
             assert_eq!(frames(&harness, [1])[0].size(), before);
         }
     }
+}
+
+/// A full-screen window has no number to show, and neither has the desktop that
+/// comes back after it. Another desktop shows its own. Mutants
+/// `full_screen_shows_a_number` and `full_screen_is_the_last_desktop`.
+#[test]
+fn a_full_screen_window_shows_no_desktop_number() {
+    let numbers = |harness: &mut TestHarness| {
+        let world = harness.world();
+        let mut messages = world.query::<&crate::ecs::FlashMessage>();
+        let shown = messages.iter(world).map(|message| message.0.clone());
+        shown.collect::<Vec<_>>()
+    };
+    let mut harness = three_desktops_with(TestHarness::new().with_workspace_popup());
+    run(&mut harness, "virtualnum 2");
+    harness.advance(Duration::from_secs(2));
+    assert_eq!(numbers(&mut harness), [""; 0], "test setup");
+
+    let space = full_screen_space(3);
+    harness.mock_state.update_window(3, |window| {
+        window.workspace_id = space;
+        window.is_full_screen = true;
+        window.frame = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    });
+    harness
+        .mock_state
+        .activate_workspace(TEST_DISPLAY_ID, space, true);
+    harness.mock_state.focus_window(3);
+    harness.run_event(Event::SpaceChanged);
+    harness.advance(Duration::from_millis(100));
+    assert_eq!(numbers(&mut harness), [""; 0], "entering full screen");
+    harness.advance(Duration::from_secs(2));
+
+    harness
+        .mock_state
+        .show_space(TEST_DISPLAY_ID, TEST_WORKSPACE_ID);
+    harness.run_event(Event::SpaceChanged);
+    harness.advance(Duration::from_millis(100));
+    assert_eq!(
+        harness.mock_state.shown_space(TEST_DISPLAY_ID),
+        TEST_WORKSPACE_ID
+    );
+    assert_eq!(
+        numbers(&mut harness),
+        [""; 0],
+        "the same desktop comes back"
+    );
+    harness.advance(Duration::from_secs(2));
+
+    harness.mock_state.show_space(TEST_DISPLAY_ID, space);
+    harness.run_event(Event::SpaceChanged);
+    harness.advance(Duration::from_secs(2));
+    harness.run_cmd(Operation::VirtualNumber(0));
+    harness.advance(Duration::from_millis(500));
+    assert_eq!(numbers(&mut harness), ["1"], "another desktop comes");
 }

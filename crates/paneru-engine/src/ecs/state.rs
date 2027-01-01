@@ -1,28 +1,33 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bevy::app::AppExit;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::{Message, MessageReader};
-use bevy::ecs::query::Has;
+use bevy::ecs::query::{Added, Changed, Has, Or, With};
 use bevy::ecs::resource::Resource;
-use bevy::ecs::system::{Query, Res, SystemParam};
+use bevy::ecs::system::{Local, Query, Res, SystemParam};
 use bevy::math::IRect;
+use bevy::time::{Time, Virtual};
 use objc2_core_graphics::CGDirectDisplayID;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
+use crate::ecs::display::DisplayReconcileState;
+use crate::ecs::display_homes::DisplayHomes;
 use crate::ecs::layout::{Before, Column, LayoutStrip, StackItem, ViewportAnchor, ViewportShare};
+use crate::ecs::overview::Overview;
 use crate::ecs::params::Windows;
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::workspace::desktops::DesktopFocus;
+use crate::ecs::workspace::row::Row;
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, Initializing, Position,
-    SelectedVirtualMarker, Unmanaged,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, Initializing, NativeFullscreenMarker,
+    Position, SelectedVirtualMarker, Unmanaged,
 };
 use crate::manager::{Application, Display, Origin, WindowManager};
 use crate::platform::{Pid, ProcessSerialNumber, WinID, WorkspaceId};
@@ -49,6 +54,55 @@ pub struct SavedDisplay {
     pub workspace_ids: Vec<WorkspaceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_uuid: Option<String>,
+    /// The desktops and the full-screen windows of the display, in the order of
+    /// its [`Row`]. An engine that does not know the field puts all windows of a
+    /// Space on one desktop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row: Vec<SavedStop>,
+}
+
+impl SavedDisplay {
+    /// Whether another display had its row, which is then in the rows of both.
+    pub(crate) fn was_away(&self) -> bool {
+        self.workspace_ids.is_empty() && !self.row.is_empty()
+    }
+}
+
+/// One desktop or full-screen window in the row of a display.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedStop {
+    /// The strip of this desktop or window in the same file.
+    #[serde(flatten)]
+    pub strip: SavedStripKey,
+    /// The display shows it. A display that is away shows it when it is back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown: bool,
+    /// Where a full-screen window goes when it leaves full screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub came_from: Option<SavedPlace>,
+}
+
+/// A column of a desktop.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedPlace {
+    pub desktop: SavedStripKey,
+    pub column: usize,
+}
+
+/// Which strip of the file is meant.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SavedStripKey {
+    pub workspace_id: WorkspaceId,
+    pub virtual_index: u32,
+}
+
+impl SavedStripKey {
+    pub(crate) fn of(strip: &LayoutStrip) -> Self {
+        Self {
+            workspace_id: strip.id(),
+            virtual_index: strip.virtual_index,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,6 +137,10 @@ pub struct SavedStrip {
 pub struct SavedView {
     pub window_id: WinID,
     pub x: i32,
+    /// The user has not seen the focus of the row, as when its window went to full
+    /// screen. The row moves to show it when they come back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unseen: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -171,7 +229,7 @@ pub struct SavedStackHome {
     pub slot: usize,
 }
 
-/// Each row with its display and whether it is active, and where it is
+/// Each strip with its display and whether its Space shows it, and where it is
 /// scrolled: at its position while shown, or at its saved one while parked.
 pub type SessionStrips<'w, 's> = Query<
     'w,
@@ -179,10 +237,23 @@ pub type SessionStrips<'w, 's> = Query<
     (
         Option<&'static ChildOf>,
         &'static LayoutStrip,
-        Has<ActiveWorkspaceMarker>,
+        Has<SelectedVirtualMarker>,
         Option<&'static Position>,
         Option<&'static PreviousStripPosition>,
         &'static DesktopFocus,
+        Option<&'static NativeFullscreenMarker>,
+    ),
+>;
+
+/// Each display with whether it is the active one, and its row.
+pub type SessionDisplays<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Display,
+        Entity,
+        Has<ActiveDisplayMarker>,
+        &'static Row,
     ),
 >;
 
@@ -295,6 +366,25 @@ impl SavedMaximize {
     }
 }
 
+impl SavedStop {
+    pub(super) fn of(stop: Entity, strips: &SessionStrips) -> Option<Self> {
+        let (_, strip, .., marker) = strips.get(stop).ok()?;
+        let origin = marker.and_then(|marker| marker.origin.as_ref());
+        let came_from = origin.and_then(|origin| {
+            let (_, desktop, ..) = strips.get(origin.layout_strip).ok()?;
+            Some(SavedPlace {
+                desktop: SavedStripKey::of(desktop),
+                column: origin.index,
+            })
+        });
+        Some(Self {
+            strip: SavedStripKey::of(strip),
+            shown: false,
+            came_from,
+        })
+    }
+}
+
 impl SavedView {
     /// The view of `strip` with its origin at `origin` on `display`. The
     /// window kept in view is the focused one, else the one a parked row
@@ -313,44 +403,72 @@ impl SavedView {
             Some(right.min(display.max.x) - left.max(display.min.x))
         };
         let focused = windows.focused().map(|(_, entity)| entity);
-        let anchor = [focused, remembered]
+        let seen = [focused, remembered]
             .into_iter()
             .flatten()
-            .find(|entity| strip.contains(*entity))
-            .or_else(|| {
-                strip
-                    .columns()
-                    .filter_map(Column::top)
-                    .filter_map(|entity| Some((entity, shown(entity)?)))
-                    .max_by_key(|(_, shown)| *shown)
-                    .map(|(entity, _)| entity)
-            })?;
+            .find(|entity| strip.contains(*entity));
+        let anchor = seen.or_else(|| {
+            strip
+                .columns()
+                .filter_map(Column::top)
+                .filter_map(|entity| Some((entity, shown(entity)?)))
+                .max_by_key(|(_, shown)| *shown)
+                .map(|(entity, _)| entity)
+        })?;
         Some(Self {
             window_id: windows.get(anchor)?.id(),
             x: left(anchor)? - display.min.x,
+            unseen: seen.is_none(),
         })
     }
 }
 
+/// Where the names and roles of the windows come from.
+enum Names {
+    /// From the apps, which can take long to answer.
+    Apps,
+    /// From the last save, so that no app has to answer. A window that it does
+    /// not have is saved without them, and only its ID tells it.
+    LastSave(HashMap<WinID, SavedWindow>),
+}
+
 impl SavedWindow {
-    pub fn from_entity(
+    fn from_entity(
         entity: Entity,
         windows: &Windows,
         apps: &Query<&Application>,
+        names: &Names,
     ) -> Option<Self> {
         let window = windows.get(entity)?;
         let app_entity = windows.parent_of(entity)?;
         let app = apps.get(app_entity).ok()?;
 
+        let (window_id, pid) = (window.id(), window.pid().ok()?);
+        let bundle_id = app.bundle_id().unwrap_or_default();
+        let [title, identifier, role, subrole] = match names {
+            Names::Apps => [
+                window.title(),
+                window.identifier(),
+                window.role(),
+                window.subrole(),
+            ]
+            .map(Result::unwrap_or_default),
+            Names::LastSave(last) => last
+                .get(&window_id)
+                .filter(|last| last.hard_match(window_id, pid, &bundle_id))
+                .map_or_else(Default::default, |last| {
+                    [&last.title, &last.identifier, &last.role, &last.subrole].map(String::clone)
+                }),
+        };
         Some(Self {
-            window_id: window.id(),
-            pid: window.pid().ok()?,
+            window_id,
+            pid,
             psn: app.psn(),
-            bundle_id: app.bundle_id().unwrap_or_default(),
-            title: window.title().unwrap_or_default(),
-            identifier: window.identifier().unwrap_or_default(),
-            role: window.role().unwrap_or_default(),
-            subrole: window.subrole().unwrap_or_default(),
+            bundle_id,
+            title,
+            identifier,
+            role,
+            subrole,
             maximized: None,
             width: None,
         })
@@ -367,9 +485,10 @@ fn extract_saved_column(
     viewport_width: Option<i32>,
     windows: &Windows,
     apps: &Query<&Application>,
+    names: &Names,
 ) -> Option<SavedColumn> {
     let tiled = |entity: Entity| {
-        SavedWindow::from_entity(entity, windows, apps).map(|saved| SavedWindow {
+        SavedWindow::from_entity(entity, windows, apps, names).map(|saved| SavedWindow {
             width: viewport_width
                 .zip(windows.frame(entity))
                 .map(|(viewport, frame)| ViewportShare::of(frame.width(), viewport)),
@@ -396,12 +515,12 @@ fn extract_saved_column(
             (!saved_tabs.is_empty()).then_some(SavedColumn::Tabs(saved_tabs))
         }
         Column::Fullscreen(entity) => {
-            SavedWindow::from_entity(*entity, windows, apps).map(SavedColumn::Fullscreen)
+            SavedWindow::from_entity(*entity, windows, apps, names).map(SavedColumn::Fullscreen)
         }
         Column::Maximized(maximized) => {
             let mut saved: Vec<_> = col
                 .window_iter()
-                .filter_map(|e| SavedWindow::from_entity(e, windows, apps))
+                .filter_map(|e| SavedWindow::from_entity(e, windows, apps, names))
                 .collect();
             if let Some(top) = saved.first_mut() {
                 top.maximized = Some(SavedMaximize::of(maximized.before(), windows));
@@ -419,26 +538,46 @@ impl PaneruState {
     #[must_use]
     pub fn extract(
         workspaces: &SessionStrips,
-        displays: &Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
+        displays: &SessionDisplays,
         docks: &Query<&DockPosition>,
         config: &Config,
         windows: &Windows,
         apps: &Query<&Application>,
+    ) -> Self {
+        Self::extract_with(
+            workspaces,
+            displays,
+            docks,
+            config,
+            windows,
+            apps,
+            &Names::Apps,
+        )
+    }
+
+    fn extract_with(
+        workspaces: &SessionStrips,
+        displays: &SessionDisplays,
+        docks: &Query<&DockPosition>,
+        config: &Config,
+        windows: &Windows,
+        apps: &Query<&Application>,
+        names: &Names,
     ) -> Self {
         let mut display_entity_ids = HashMap::new();
         let mut display_workspace_ids: HashMap<Entity, Vec<WorkspaceId>> = HashMap::new();
         let mut workspace_map: HashMap<WorkspaceId, SavedWorkspaceBuilder> = HashMap::new();
         let active_display_id = displays
             .iter()
-            .find(|(_, _, active)| *active)
-            .map(|(display, _, _)| display.id());
+            .find(|(_, _, active, _)| *active)
+            .map(|(display, ..)| display.id());
 
-        for (display, entity, _) in displays {
+        for (display, entity, ..) in displays {
             display_entity_ids.insert(entity, display.id());
             display_workspace_ids.insert(entity, Vec::new());
         }
 
-        for (child, strip, active_workspace, position, parked, focus) in workspaces {
+        for (child, strip, selected, position, parked, focus, _) in workspaces {
             let display_entity = child.map(ChildOf::parent);
             let display_id =
                 display_entity.and_then(|entity| display_entity_ids.get(&entity).copied());
@@ -449,16 +588,15 @@ impl PaneruState {
                 workspace_ids.push(strip.id());
             }
 
-            let viewport_width = display_entity
+            let viewport = display_entity
                 .and_then(|entity| displays.get(entity).ok())
-                .map(|(display, entity, _)| {
-                    display
-                        .actual_display_bounds(docks.get(entity).ok(), config)
-                        .width()
+                .map(|(display, entity, ..)| {
+                    display.actual_display_bounds(docks.get(entity).ok(), config)
                 });
+            let viewport_width = viewport.map(|viewport| viewport.width());
             let saved_columns = strip
                 .columns()
-                .filter_map(|col| extract_saved_column(col, viewport_width, windows, apps))
+                .filter_map(|col| extract_saved_column(col, viewport_width, windows, apps, names))
                 .collect();
 
             let workspace =
@@ -472,15 +610,19 @@ impl PaneruState {
             if workspace.display_id.is_none() {
                 workspace.display_id = display_id;
             }
-            if active_workspace {
+            if selected {
                 workspace.active_virtual_index = Some(strip.virtual_index);
             }
             let view = display_entity
                 .and_then(|entity| displays.get(entity).ok())
-                .and_then(|(display, _, _)| {
+                .and_then(|(display, ..)| {
                     let (origin, remembered) = match parked {
-                        Some(previous) => (previous.origin, focus.window(strip)),
-                        None => (position?.0, None),
+                        Some(previous) => {
+                            let window = focus.window(strip);
+                            let exposed = window.and_then(|it| previous.has_to_show(it, windows));
+                            (previous.shown(exposed, viewport?, windows), window)
+                        }
+                        None => (position?.0, focus.seen(strip)),
                     };
                     SavedView::of(strip, origin, remembered, display.bounds(), windows)
                 });
@@ -491,7 +633,7 @@ impl PaneruState {
             });
         }
 
-        let workspaces = workspace_map
+        let mut saved_spaces = workspace_map
             .into_iter()
             .map(|(workspace_id, mut workspace)| {
                 workspace.strips.sort_by_key(|s| s.virtual_index);
@@ -502,15 +644,21 @@ impl PaneruState {
                     strips: workspace.strips,
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        saved_spaces.sort_by_key(|space| space.workspace_id);
         let displays = displays
             .iter()
-            .map(|(display, entity, active)| SavedDisplay {
+            .map(|(display, entity, active, row)| SavedDisplay {
                 display_id: display.id(),
                 bounds: display.bounds().into(),
                 active,
                 workspace_ids: display_workspace_ids.remove(&entity).unwrap_or_default(),
                 display_uuid: display.uuid().map(str::to_owned),
+                row: row
+                    .strips()
+                    .iter()
+                    .filter_map(|&stop| SavedStop::of(stop, workspaces))
+                    .collect(),
             })
             .collect();
 
@@ -519,8 +667,18 @@ impl PaneruState {
             timestamp: now_timestamp(),
             active_display_id,
             displays,
-            workspaces,
+            workspaces: saved_spaces,
         }
+    }
+
+    /// Whether `other` differs only in when it was saved.
+    fn has_same_desktops(&self, other: &Self) -> bool {
+        let timestamp = self.timestamp;
+        let other = Self {
+            timestamp,
+            ..other.clone()
+        };
+        *self == other
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), std::io::Error> {
@@ -597,6 +755,7 @@ pub struct QueryStateParams<'w, 's> {
     overrides: Option<Res<'w, crate::ecs::tile_overrides::TileOverrides>>,
     manual_overrides: Query<'w, 's, &'static crate::ecs::ManualPlacementOverride>,
     previous_strips: Query<'w, 's, &'static crate::ecs::PreviousManagedStrip>,
+    overview: Option<Res<'w, Overview>>,
 }
 
 impl QueryStateParams<'_, '_> {
@@ -913,7 +1072,7 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
         .find_map(|(_, strip, active, _)| active.then_some(strip.id()));
 
     let mut virtual_workspaces = Vec::new();
-    let mut workspace_max_numbers: HashMap<WorkspaceId, u32> = HashMap::new();
+    let mut spaces: HashMap<WorkspaceId, (u32, Option<CGDirectDisplayID>)> = HashMap::new();
     let mut active = PaneruActiveState {
         display_id: active_display.map(|(display_id, _)| display_id),
         ..PaneruActiveState::default()
@@ -962,10 +1121,12 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
             .collect::<Vec<_>>();
 
         let number = strip.virtual_index + 1;
-        workspace_max_numbers
+        let display = params.displays.get(child.parent()).ok();
+        let display_id = display.map(|(display, ..)| display.id());
+        spaces
             .entry(strip.id())
-            .and_modify(|max| *max = (*max).max(number))
-            .or_insert(number);
+            .and_modify(|(max, _)| *max = (*max).max(number))
+            .or_insert((number, display_id));
         if active_workspace {
             active.native_workspace_id = Some(strip.id());
             active.virtual_workspace_number = Some(number);
@@ -983,6 +1144,7 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
         virtual_workspaces.push(PaneruVirtualWorkspaceState {
             number,
             native_workspace_id: strip.id(),
+            display_id,
             active: active_workspace,
             shown: query_space,
             windows: row_windows,
@@ -996,12 +1158,13 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
         }
     }
 
-    fill_missing_virtual_workspaces(&mut virtual_workspaces, workspace_max_numbers);
+    fill_missing_virtual_workspaces(&mut virtual_workspaces, spaces);
     virtual_workspaces.sort_by_key(|workspace| (workspace.native_workspace_id, workspace.number));
 
     PaneruQueryState {
         version: 1,
         timestamp: now_timestamp(),
+        overview_open: params.overview.as_deref().is_some_and(Overview::is_open),
         active,
         virtual_workspaces,
     }
@@ -1009,18 +1172,19 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
 
 fn fill_missing_virtual_workspaces(
     virtual_workspaces: &mut Vec<PaneruVirtualWorkspaceState>,
-    workspace_max_numbers: HashMap<WorkspaceId, u32>,
+    spaces: HashMap<WorkspaceId, (u32, Option<CGDirectDisplayID>)>,
 ) {
     let present_numbers = virtual_workspaces
         .iter()
         .map(|workspace| (workspace.native_workspace_id, workspace.number))
         .collect::<HashSet<_>>();
-    for (workspace_id, max_number) in workspace_max_numbers {
+    for (workspace_id, (max_number, display_id)) in spaces {
         for number in 1..=max_number {
             if !present_numbers.contains(&(workspace_id, number)) {
                 virtual_workspaces.push(PaneruVirtualWorkspaceState {
                     number,
                     native_workspace_id: workspace_id,
+                    display_id,
                     active: false,
                     shown: false,
                     windows: Vec::new(),
@@ -1103,23 +1267,49 @@ fn now_timestamp() -> u64 {
 pub struct SessionSaveEnv<'w, 's> {
     file: Option<Res<'w, StateFile>>,
     workspaces: SessionStrips<'w, 's>,
-    displays: Query<'w, 's, (&'static Display, Entity, Has<ActiveDisplayMarker>)>,
+    displays: SessionDisplays<'w, 's>,
     docks: Query<'w, 's, &'static DockPosition>,
     config: Res<'w, Config>,
     windows: Windows<'w, 's>,
     apps: Query<'w, 's, &'static Application>,
+    window_manager: Res<'w, WindowManager>,
+    homes: Res<'w, DisplayHomes>,
+    reconciling: Option<Res<'w, DisplayReconcileState>>,
 }
 
 impl SessionSaveEnv<'_, '_> {
-    fn extract(&self) -> PaneruState {
-        PaneruState::extract(
+    /// Whether displays come or go. The desktops are between two displays then,
+    /// so the file from before the change stays.
+    fn displays_change(&self) -> bool {
+        let reconciling = self.reconciling.as_ref();
+        reconciling.is_some_and(|displays| displays.is_reconciling())
+    }
+
+    fn extract(&self, names: &Names) -> PaneruState {
+        let mut state = PaneruState::extract_with(
             &self.workspaces,
             &self.displays,
             &self.docks,
             &self.config,
             &self.windows,
             &self.apps,
-        )
+            names,
+        );
+        for display in &mut state.displays {
+            let space = self.window_manager.active_display_space(display.display_id);
+            let Some(space) = space.ok().and_then(|shown| {
+                let mut spaces = state.workspaces.iter();
+                spaces.find(|space| space.workspace_id == shown)
+            }) else {
+                continue;
+            };
+            for stop in &mut display.row {
+                stop.shown = stop.strip.workspace_id == space.workspace_id
+                    && Some(stop.strip.virtual_index) == space.active_virtual_index;
+            }
+        }
+        state.displays.extend(self.homes.away(&self.workspaces));
+        state
     }
 }
 
@@ -1127,11 +1317,86 @@ pub fn periodic_state_save(env: SessionSaveEnv) {
     let Some(StateFile(path)) = env.file.as_deref() else {
         return;
     };
-    let state = env.extract();
+    if env.displays_change() {
+        return;
+    }
+    let state = env.extract(&Names::Apps);
     if let Err(e) = state.save_to_file(path) {
         warn!("Failed to save state: {e}");
     } else {
         debug!("State saved to {}", path.display());
+    }
+}
+
+/// How long the desktops stay the same before they are saved.
+const QUIET: Duration = Duration::from_secs(1);
+/// How long a change waits at most, such as while the user scrolls.
+const LONGEST_WAIT: Duration = Duration::from_secs(5);
+
+/// What the user can change in the desktops: their windows, their places in the
+/// row, which one is in view, and the focus and the scroll place of each.
+type ChangedDesktops<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    Or<(
+        Changed<Row>,
+        Changed<LayoutStrip>,
+        Changed<DesktopFocus>,
+        Added<SelectedVirtualMarker>,
+        (Changed<Position>, With<LayoutStrip>),
+    )>,
+>;
+
+/// When to save a change, and how long it has waited.
+#[derive(Default)]
+pub(super) struct Unsaved {
+    since: Option<Duration>,
+    quiet_from: Duration,
+}
+
+/// Saves the desktops soon after they change, so that the next start has them
+/// after a crash or a yield, too. It asks no app, see [`Names::LastSave`].
+///
+/// A file from before a display change or before a start stays as it is until
+/// the engine has put the windows in their places.
+pub(super) fn save_soon(
+    changed: ChangedDesktops,
+    time: Res<Time<Virtual>>,
+    env: SessionSaveEnv,
+    mut unsaved: Local<Unsaved>,
+) {
+    let now = time.elapsed();
+    if !changed.is_empty() {
+        unsaved.since.get_or_insert(now);
+        unsaved.quiet_from = now;
+    }
+    let Some(since) = unsaved.since else {
+        return;
+    };
+    let due = now >= unsaved.quiet_from + QUIET || now >= since + LONGEST_WAIT;
+    let Some(StateFile(path)) = env.file.as_deref().filter(|_| due) else {
+        return;
+    };
+    if env.displays_change() {
+        return;
+    }
+    unsaved.since = None;
+    let last = PaneruState::load_from_file(path);
+    let names = last
+        .iter()
+        .flat_map(|last| &last.workspaces)
+        .flat_map(|space| &space.strips)
+        .flat_map(|strip| &strip.columns)
+        .flat_map(SavedColumn::windows)
+        .map(|window| (window.window_id, window.clone()))
+        .collect();
+    let state = env.extract(&Names::LastSave(names));
+    if last.is_some_and(|last| last.has_same_desktops(&state)) {
+        return;
+    }
+    if let Err(e) = state.save_to_file(path) {
+        warn!("Failed to save the desktops: {e}");
     }
 }
 
@@ -1168,9 +1433,13 @@ pub fn cleanup_on_exit(
         info!("Exiting before startup finished, keeping the saved session");
         return;
     }
+    if env.displays_change() {
+        info!("Exiting during a display change, keeping the saved session");
+        return;
+    }
     if let Some(StateFile(path)) = env.file.as_deref() {
         info!("Exiting, saving state...");
-        let state = env.extract();
+        let state = env.extract(&Names::Apps);
         if let Err(e) = state.save_to_file(path) {
             error!("Failed to save state on exit: {e}");
         }

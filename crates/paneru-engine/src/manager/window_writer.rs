@@ -493,6 +493,8 @@ struct Mailbox<W> {
     work: Condvar,
     /// Signalled when a batch has been written.
     landed: Condvar,
+    /// Counts the calls of [`Self::cancel`], and changes only under `queue`.
+    cancels: AtomicU64,
 }
 
 struct Queue<W> {
@@ -537,6 +539,12 @@ impl<W> Queue<W> {
     fn is_finished(&self) -> bool {
         self.is_empty() && !self.needs_finish
     }
+
+    fn discard(&mut self) {
+        self.pending.clear();
+        self.raise = None;
+        self.questions.clear();
+    }
 }
 
 /// What a writer does next.
@@ -546,6 +554,9 @@ enum Next<W> {
         raise: Option<W>,
         batch: HashMap<WriteKey, PendingWrite<W>>,
         questions: Vec<Question>,
+        /// [`Mailbox::cancels`] when they were taken. They are void once it
+        /// differs.
+        cancels: u64,
     },
     /// Finishes the sink.
     Finish,
@@ -568,6 +579,7 @@ impl<W> Mailbox<W> {
             }),
             work: Condvar::new(),
             landed: Condvar::new(),
+            cancels: AtomicU64::new(0),
         }
     }
 
@@ -591,6 +603,7 @@ impl<W> Mailbox<W> {
                     raise,
                     batch,
                     questions,
+                    cancels: self.cancels(),
                 };
             }
             if queue.needs_finish && queue.finish_now {
@@ -638,13 +651,25 @@ impl<W> Mailbox<W> {
         self.landed.notify_all();
     }
 
+    fn cancels(&self) -> u64 {
+        self.cancels.load(Ordering::Acquire)
+    }
+
+    /// Discards what is queued, and stops what the writer has taken before its
+    /// next AX call. What is queued after this goes out as usual.
+    fn cancel(&self) {
+        let mut queue = lock(&self.queue);
+        queue.discard();
+        self.cancels.fetch_add(1, Ordering::Release);
+        drop(queue);
+        self.landed.notify_all();
+    }
+
     /// Discards queued frame writes, raises, and questions, then asks the
     /// writer to finish its sink once any in-flight AX call returns.
     fn discard_and_finish(&self) {
         let mut queue = lock(&self.queue);
-        queue.pending.clear();
-        queue.raise = None;
-        queue.questions.clear();
+        queue.discard();
         if queue.needs_finish {
             queue.finish_now = true;
             drop(queue);
@@ -783,11 +808,13 @@ impl<S: WriteSink> Shared<S> {
                     raise,
                     batch,
                     questions,
+                    cancels,
                 } => {
+                    let stopped = || self.is_aborted() || mailbox.cancels() != cancels;
                     let questions_guard = (!questions.is_empty()).then(|| QuestionsGuard(mailbox));
                     objc2::rc::autoreleasepool(|_| {
                         if let Some(window) = &raise
-                            && !self.is_aborted()
+                            && !stopped()
                         {
                             sink.raise(window);
                         }
@@ -795,13 +822,12 @@ impl<S: WriteSink> Shared<S> {
                         writes.sort_by_key(|(_, write)| write.back_first());
                         let mut again = Vec::new();
                         for (key, mut write) in writes {
-                            if self.is_aborted() {
+                            if stopped() {
                                 break;
                             }
                             let limited = *lock(&write.size_limited);
                             let asked = Instant::now();
-                            let unanswered =
-                                Self::write_until(&mut sink, &mut write, &|| self.is_aborted());
+                            let unanswered = Self::write_until(&mut sink, &mut write, &stopped);
                             let took = asked.elapsed();
                             if took >= SLOW_WRITE {
                                 debug!(pid, to = ?write.to, ms = took.as_millis(), "slow write");
@@ -818,7 +844,7 @@ impl<S: WriteSink> Shared<S> {
                         // writing again at once held each of them for
                         // another timeout behind the app that was busy.
                         for (key, mut write, limited) in again {
-                            if self.is_aborted() {
+                            if stopped() {
                                 break;
                             }
                             // A newer frame for the window takes on this
@@ -835,7 +861,7 @@ impl<S: WriteSink> Shared<S> {
                                 continue;
                             }
                             debug!(pid, to = ?write.to, "writing a frame again that the app left unanswered");
-                            if Self::write_until(&mut sink, &mut write, &|| self.is_aborted()) {
+                            if Self::write_until(&mut sink, &mut write, &stopped) {
                                 // The retry went unanswered too: restore the
                                 // pre-write size limit and either merge into a
                                 // newer write that arrived mid-retry or record
@@ -861,7 +887,7 @@ impl<S: WriteSink> Shared<S> {
                     // Asked after the batch lands, so a wait on the writes
                     // never waits on a question as well.
                     for question in questions {
-                        if self.is_aborted() {
+                        if stopped() {
                             break;
                         }
                         objc2::rc::autoreleasepool(|_| question());
@@ -1124,6 +1150,14 @@ impl<S: WriteSink> WindowWriters<S> {
         mailboxes
             .iter()
             .all(|mailbox| mailbox.wait_until(deadline, Queue::is_finished))
+    }
+
+    /// Drops every frame write, raise, and question asked for so far, but for an
+    /// AX call that an app has already. The writers then take new ones.
+    pub fn cancel(&self) {
+        for mailbox in self.mailboxes() {
+            mailbox.cancel();
+        }
     }
 
     /// Latches shutdown for the pool, discards queued frame writes, raises,
@@ -4032,6 +4066,62 @@ mod writer_tests {
                 );
             }
         }
+    }
+
+    /// What waits at a cancel never reaches the app, whether the writer has taken
+    /// it or not. What comes after it does.
+    #[test]
+    fn a_cancel_drops_what_waits_and_takes_new_writes() {
+        struct HeldSink {
+            started: Arc<std::sync::Barrier>,
+            release: Arc<std::sync::Barrier>,
+            applied: Arc<Mutex<Vec<Origin>>>,
+        }
+
+        impl WriteSink for HeldSink {
+            type Window = ();
+
+            fn set_position(&mut self, (): &(), origin: Origin) {
+                lock(&self.applied).push(origin);
+            }
+
+            fn set_size(&mut self, (): &(), _size: Size) {}
+
+            fn read_frame(&mut self, (): &()) -> Option<IRect> {
+                None
+            }
+
+            fn raise(&mut self, (): &()) {
+                self.started.wait();
+                self.release.wait();
+            }
+
+            fn finish(&mut self) {}
+        }
+
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let sink = (started.clone(), release.clone(), applied.clone());
+        let pool = Arc::new(WindowWriters::new(SECOND, SECOND, move |_| HeldSink {
+            started: sink.0.clone(),
+            release: sink.1.clone(),
+            applied: sink.2.clone(),
+        }));
+        let mut windows = [(); 3].map(|()| FrameWrites::new(pool.clone()));
+
+        // The writer holds in the raise. Depending on when it woke, it has taken
+        // the first write with it or not.
+        pool.raise(1, ());
+        windows[0].reposition(Some(1), || (), Origin::new(10, 0));
+        started.wait();
+        windows[1].reposition(Some(1), || (), Origin::new(20, 0));
+        pool.cancel();
+        windows[2].reposition(Some(1), || (), Origin::new(30, 0));
+        release.wait();
+
+        assert!(pool.wait_writes_landed(SECOND));
+        assert_eq!(*lock(&applied), [Origin::new(30, 0)]);
     }
 
     #[test]

@@ -517,6 +517,8 @@ fn check_window_conflict(
         // final.
         if env.parked.is_empty() {
             env.window_manager.abort_window_writes(Duration::ZERO);
+        } else {
+            env.window_manager.cancel_window_writes();
         }
         write_conflict_exit(&mut env.exit);
         return true;

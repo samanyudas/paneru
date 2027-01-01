@@ -158,6 +158,14 @@ fn parse_operation(argv: &[&str]) -> Result<Operation> {
             parse_virtual_workspace_number(argument()?)?,
             MoveFocus::Stay,
         ),
+        "virtualsendid" if argv.len() == 3 => Operation::VirtualSendId(
+            argument()?
+                .parse::<i32>()
+                .ok()
+                .filter(|id| *id > 0)
+                .ok_or_else(err)?,
+            parse_virtual_workspace_number(argv[2])?,
+        ),
         _ => return Err(err()),
     })
 }
@@ -305,6 +313,11 @@ impl Operation {
             Operation::VirtualMoveNumber(index, MoveFocus::Stay) => {
                 vec!["virtualsendnum".to_string(), (index + 1).to_string()]
             }
+            Operation::VirtualSendId(id, index) => vec![
+                "virtualsendid".to_string(),
+                id.to_string(),
+                (index + 1).to_string(),
+            ],
             Operation::FocusUnmanaged => owned(&["focus", "unmanaged"]),
             Operation::FocusManaged => owned(&["focus", "managed"]),
             Operation::RaiseFloating => owned(&["raise", "floating"]),
@@ -431,6 +444,7 @@ mod tests {
             Operation::VirtualMove(Direction::East, MoveFocus::Stay),
             Operation::VirtualMoveNumber(0, MoveFocus::Follow),
             Operation::VirtualMoveNumber(0, MoveFocus::Stay),
+            Operation::VirtualSendId(42, 1),
             Operation::FocusUnmanaged,
             Operation::FocusManaged,
             Operation::FocusPrevious,

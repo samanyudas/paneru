@@ -7,10 +7,9 @@ use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::RemovedComponents;
-use bevy::ecs::query::{Added, Or};
+use bevy::ecs::query::{Added, Changed, Or, With};
 use bevy::ecs::system::Query;
 use bevy::ecs::world::World;
-use std::mem;
 
 use crate::ecs::NativeFullscreenMarker;
 use crate::ecs::layout::LayoutStrip;
@@ -21,6 +20,10 @@ use crate::manager::WindowManager;
 pub struct Row(Vec<Entity>);
 
 impl Row {
+    pub fn of(strips: Vec<Entity>) -> Self {
+        Self(strips)
+    }
+
     pub fn strips(&self) -> &[Entity] {
         &self.0
     }
@@ -37,9 +40,21 @@ impl Row {
     }
 }
 
-type NewStrips<'w, 's> = Query<'w, 's, (), Or<(Added<LayoutStrip>, Added<NativeFullscreenMarker>)>>;
+type NewStrips<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    (
+        With<LayoutStrip>,
+        Or<(
+            Added<LayoutStrip>,
+            Added<NativeFullscreenMarker>,
+            Changed<ChildOf>,
+        )>,
+    ),
+>;
 
-/// Whether a strip has come or gone.
+/// Whether a strip has come or gone, or is on another display.
 pub(super) fn has_changed(new: NewStrips, mut gone: RemovedComponents<LayoutStrip>) -> bool {
     gone.read().count() > 0 || !new.is_empty()
 }
@@ -50,7 +65,7 @@ pub(super) fn has_changed(new: NewStrips, mut gone: RemovedComponents<LayoutStri
 ///
 /// Two apps that share a full-screen Space are on an ordinary strip, which has
 /// no place. Nor has a full-screen window that the engine does not know yet.
-pub(super) fn keep_rows(world: &mut World) {
+pub(crate) fn keep_rows(world: &mut World) {
     let mut strips = world.query::<(
         Entity,
         &LayoutStrip,
@@ -71,7 +86,7 @@ pub(super) fn keep_rows(world: &mut World) {
     desktops.sort_unstable();
 
     for (display, mut row) in world.query::<(Entity, &mut Row)>().iter_mut(world) {
-        let mut order = mem::take(&mut row.0);
+        let mut order = row.0.clone();
         let here = desktops.iter().filter(|(.., parent)| *parent == display);
         order.retain(|&strip| {
             here.clone().any(|&(_, _, desktop, _)| desktop == strip)
@@ -100,7 +115,10 @@ pub(super) fn keep_rows(world: &mut World) {
                 order.insert(place + 1, window);
             }
         }
-        row.0 = order;
+        // Another order is a change to save.
+        if row.0 != order {
+            row.0 = order;
+        }
     }
 }
 

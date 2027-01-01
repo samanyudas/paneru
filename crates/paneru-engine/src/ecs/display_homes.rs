@@ -17,6 +17,8 @@
 //! Only the `restore` display layout policy keeps homes. `keep` leaves
 //! windows where macOS put them, and `rules` applies the `[windows]` rules.
 
+mod rows;
+
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
@@ -29,12 +31,15 @@ use bevy::math::IRect;
 use objc2_core_graphics::CGDirectDisplayID;
 use tracing::{debug, warn};
 
+use self::rows::{HomeRow, seat_rows, stops_away};
+pub(crate) use self::rows::{are_several, joined_row};
 use super::display::{
     compact_workspace_strips, forget_orphaned_widths, pending_size, size_for_arrival,
 };
 use super::layout::{DetachedColumn, LayoutStrip, ViewportShare};
 use super::native_membership::NativeMembership;
 use super::shown_space::ShownSpaceCheck;
+use super::state::{SavedDisplay, SavedStop, SessionStrips};
 use super::{
     Bounds, DockPosition, FocusedMarker, Initializing, NativeFullscreenMarker, ResizeMarker,
     SelectedVirtualMarker, SpawnCommandsExt, Unmanaged,
@@ -70,6 +75,8 @@ pub(crate) struct DisplayHomes {
     /// final pass so a mid-burst orphaning freeze cannot mark a newly arrived
     /// replacement monitor as pre-existing.
     present_at_freeze: Option<Vec<DisplayIdentity>>,
+    /// Each strip with the display it was on when the current burst began.
+    strips_at_freeze: Vec<(Entity, DisplayIdentity)>,
     /// Native Spaces macOS destroyed while their strips may still be retained
     /// as orphans. Kept until no remembered home references them.
     destroyed_spaces: HashSet<WorkspaceId>,
@@ -118,6 +125,7 @@ pub(crate) struct Home {
     identity: DisplayIdentity,
     /// In the order their columns go back, when several land in one strip.
     strips: Vec<RememberedStrip>,
+    row: HomeRow,
     /// A final pass found the display absent. A returning display gets its
     /// windows' widths back. A display that never left keeps the widths its
     /// windows have now.
@@ -139,6 +147,7 @@ impl Home {
 
 /// One strip, one virtual row of one Space, as it was.
 pub(crate) struct RememberedStrip {
+    strip: Entity,
     space: WorkspaceId,
     virtual_index: u32,
     /// Left to right.
@@ -151,7 +160,117 @@ pub(crate) struct RememberedColumn {
     width: ViewportShare,
 }
 
+/// A display of a saved session, with what the strips of its row are now.
+#[derive(Debug)]
+pub(crate) struct SavedHome {
+    identity: DisplayIdentity,
+    was_away: bool,
+    stops: Vec<Entity>,
+    shown: Option<Entity>,
+}
+
+impl SavedHome {
+    /// The homes of the `saved` displays. A display that was there had the
+    /// desktops of one that was away in its row, too. Only that one keeps them.
+    pub(crate) fn all(
+        saved: &[SavedDisplay],
+        strip: impl Fn(&SavedStop) -> Option<Entity>,
+    ) -> Vec<Self> {
+        let homes = saved.iter().map(|saved| Self::of(saved, &strip));
+        let (away, mut homes) = homes.partition::<Vec<_>, _>(|home| home.was_away);
+        let stops_away = away.iter().flat_map(|home| &home.stops);
+        let stops_away = stops_away.copied().collect::<EntityHashSet>();
+        for home in &mut homes {
+            home.stops.retain(|stop| !stops_away.contains(stop));
+            home.shown.take_if(|stop| stops_away.contains(stop));
+        }
+        homes.extend(away);
+        homes
+    }
+
+    fn of(saved: &SavedDisplay, strip: impl Fn(&SavedStop) -> Option<Entity>) -> Self {
+        let bounds = &saved.bounds;
+        Self {
+            identity: DisplayIdentity {
+                id: saved.display_id,
+                uuid: saved.display_uuid.clone(),
+                is_builtin: false,
+                bounds: IRect::new(bounds.min_x, bounds.min_y, bounds.max_x, bounds.max_y),
+            },
+            was_away: saved.was_away(),
+            stops: saved.row.iter().filter_map(&strip).collect(),
+            shown: saved.row.iter().find(|stop| stop.shown).and_then(strip),
+        }
+    }
+}
+
 impl DisplayHomes {
+    /// The displays that are away, for the saved session.
+    pub(super) fn away(&self, strips: &SessionStrips) -> impl Iterator<Item = SavedDisplay> {
+        let away = self.homes.iter().filter(|home| home.row.folded);
+        away.map(|home| {
+            let stops = home.row.stops.iter().filter_map(|&stop| {
+                let saved = SavedStop::of(stop, strips)?;
+                Some(SavedStop {
+                    shown: home.row.shown == Some(stop),
+                    ..saved
+                })
+            });
+            SavedDisplay {
+                display_id: home.identity.id,
+                bounds: home.identity.bounds.into(),
+                active: false,
+                workspace_ids: Vec::new(),
+                display_uuid: home.identity.uuid.clone(),
+                row: stops.collect(),
+            }
+        })
+    }
+
+    /// Gives each display its desktops of the `saved` session, as after a display
+    /// change: a display can have gone or come back while the engine was off.
+    pub(crate) fn resume(world: &mut World, saved: Vec<SavedHome>) {
+        let config = world.resource::<Config>();
+        let transfers = config.portable_display_transfer();
+        if config.display_layout_policy() != DisplayLayoutPolicy::Restore
+            || !(are_several(world) || saved.iter().any(|home| home.was_away))
+        {
+            return;
+        }
+        let past = saved
+            .iter()
+            .filter(|home| !home.was_away)
+            .map(|home| home.identity.clone())
+            .collect::<Vec<_>>();
+        world.resource_mut::<Self>().burst_seq += 1;
+        let homes = saved.into_iter().filter(|home| !home.stops.is_empty());
+        let homes = homes.map(|home| Home {
+            identity: home.identity,
+            strips: Vec::new(),
+            row: HomeRow {
+                stops: home.stops,
+                shown: home.shown,
+                folded: home.was_away,
+            },
+            returning: home.was_away,
+            displaced_burst: None,
+        });
+        let homes = homes.collect();
+        Self::settle_rows(world, Pass::Final, homes, transfers.then_some(&past));
+    }
+
+    /// Adds the strips of the `saved` session that came after [`Self::resume`] to
+    /// the rows of the displays that are still away.
+    pub(crate) fn complete(&mut self, saved: Vec<SavedHome>) {
+        for home in self.homes.iter_mut().filter(|home| home.row.folded) {
+            let mut saved = saved.iter();
+            if let Some(saved) = saved.find(|saved| saved.identity.matches(&home.identity)) {
+                home.row.stops.clone_from(&saved.stops);
+                home.row.shown = home.row.shown.or(saved.shown);
+            }
+        }
+    }
+
     /// Notes that macOS destroyed native `space`, if any remembered display
     /// home still references it, so restoration treats it as gone even while
     /// its orphan strip remains. Spaces outside any display home (such as
@@ -183,9 +302,20 @@ impl DisplayHomes {
             .iter(world)
             .map(|(entity, display)| (entity, DisplayIdentity::of(display)))
             .collect::<Vec<_>>();
+        let strips = world
+            .query_filtered::<(Entity, &ChildOf), With<LayoutStrip>>()
+            .iter(world)
+            .filter_map(|(strip, child)| {
+                let (_, on) = present
+                    .iter()
+                    .find(|(entity, _)| *entity == child.parent())?;
+                Some((strip, on.clone()))
+            })
+            .collect();
         {
             let mut resource = world.resource_mut::<Self>();
             if resource.present_at_freeze.is_none() {
+                resource.strips_at_freeze = strips;
                 resource.present_at_freeze = Some(
                     present
                         .iter()
@@ -239,13 +369,18 @@ impl DisplayHomes {
             .into_iter()
             .filter(|(_, identity)| !identities.iter().any(|home| home.matches(identity)))
             .collect::<Vec<_>>();
+        let several = are_several(world);
+        let away = stops_away(world);
         for (entity, identity) in unremembered {
-            let strips = remember(world, entity, identity.id, &held, &borrowed);
-            if !strips.is_empty() {
+            let mut strips = remember(world, entity, identity.id, &held, &borrowed);
+            strips.retain(|remembered| !away.contains(&remembered.strip));
+            if !strips.is_empty() || several {
                 debug!(display = identity.id, "Remembering the display's layout");
+                let row = HomeRow::of(world, entity, identity.id);
                 world.resource_mut::<Self>().homes.push(Home {
                     identity,
                     strips,
+                    row,
                     returning: false,
                     displaced_burst: None,
                 });
@@ -257,6 +392,7 @@ impl DisplayHomes {
     fn forget(&mut self) {
         self.homes.clear();
         self.present_at_freeze = None;
+        self.strips_at_freeze.clear();
         self.destroyed_spaces.clear();
     }
 
@@ -275,8 +411,12 @@ impl DisplayHomes {
         let config = world.resource::<Config>();
         let policy = config.display_layout_policy();
         let transfers = pass == Pass::Final && config.portable_display_transfer();
+        let several = are_several(world);
         if policy != DisplayLayoutPolicy::Restore {
             world.resource_mut::<Self>().forget();
+            if several {
+                seat_rows(world, &mut [], &[], pass);
+            }
             return;
         }
         let mut resource = world.resource_mut::<Self>();
@@ -290,6 +430,10 @@ impl DisplayHomes {
             resource.present_at_freeze.clone().unwrap_or_default()
         };
         let homes = std::mem::take(&mut resource.homes);
+        if several {
+            Self::settle_rows(world, pass, homes, transfers.then_some(&present_at_freeze));
+            return;
+        }
         if homes.is_empty() {
             return;
         }
@@ -298,7 +442,10 @@ impl DisplayHomes {
         let mut waiting = Vec::new();
         let mut claimed = HashSet::new();
         let mut emptied = HashSet::new();
-        let mut check = Vec::new();
+        let mut check = match pass {
+            Pass::First => Vec::new(),
+            Pass::Final => Self::took_a_space(world, &now),
+        };
         for mut home in homes {
             let Some(id) = now.present(&home.identity) else {
                 if pass == Pass::Final {
@@ -363,9 +510,74 @@ impl DisplayHomes {
         world.flush();
     }
 
+    /// The displays that have a strip now of a display that went away in the burst
+    /// that ends. They can show its Space without any window.
+    fn took_a_space(world: &mut World, now: &Topology) -> Vec<CGDirectDisplayID> {
+        std::mem::take(&mut world.resource_mut::<Self>().strips_at_freeze)
+            .into_iter()
+            .filter(|(_, was_on)| now.present(was_on).is_none())
+            .filter_map(|(strip, _)| now.strips.get(&strip)?.display)
+            .collect()
+    }
+
+    /// Puts each row of desktops on its display, or after the row of another one
+    /// while that is away. The windows of a desktop that is gone follow their
+    /// columns. With `transfer_past`, the displays from before the burst, a row
+    /// without its display goes to a new one.
+    fn settle_rows(
+        world: &mut World,
+        pass: Pass,
+        homes: Vec<Home>,
+        transfer_past: Option<&Vec<DisplayIdentity>>,
+    ) {
+        let now = Topology::read(world);
+        let (present, waiting) = homes
+            .into_iter()
+            .map(|home| (now.present(&home.identity), home))
+            .partition::<Vec<_>, _>(|(id, _)| id.is_some());
+        let claimed = present.iter().filter_map(|(id, _)| *id).collect();
+        let free = transfer_past.map_or_else(Vec::new, |past| now.free(&claimed, past));
+        let (pairs, waiting) = pair(free, waiting.into_iter().map(|(_, home)| home).collect());
+        let pairs = pairs.into_iter().map(|(id, home)| (Some(id), home));
+        let waiting = waiting.into_iter().map(|home| (None, home));
+        let (seats, mut homes): (Vec<_>, Vec<_>) =
+            present.into_iter().chain(pairs).chain(waiting).unzip();
+
+        let seated = seat_rows(world, &mut homes, &seats, pass);
+
+        let now = Topology::read(world);
+        let burst = world.resource::<Self>().burst_seq;
+        let mut kept = Vec::new();
+        let mut emptied = HashSet::new();
+        for ((mut home, seat), seated) in homes.into_iter().zip(seats).zip(seated) {
+            let Home { strips, row, .. } = &mut home;
+            strips.retain(|remembered| {
+                !(row.stops.contains(&remembered.strip)
+                    && now.strips.contains_key(&remembered.strip))
+            });
+            let Some(id) = seat.filter(|_| seated) else {
+                if pass == Pass::Final {
+                    home.returning = true;
+                    home.displaced_burst.get_or_insert(burst);
+                }
+                kept.push(home);
+                continue;
+            };
+            if let Plan::Apply(arrivals) = plan(id, &home, &now) {
+                emptied.extend(apply(world, arrivals));
+            }
+            if pass == Pass::First {
+                kept.push(home);
+            }
+        }
+        Self::finish_settle(world, kept, emptied);
+        world.flush();
+    }
+
     /// Settles any home that waited because its display was showing a native
     /// fullscreen Space, once that display shows a regular desktop strip.
     /// Leaves away displays and displays still in fullscreen untouched.
+    /// That display need not have the keyboard.
     pub(crate) fn settle_deferred(world: &mut World) {
         if world
             .get_resource::<super::display::DisplayReconcileState>()
@@ -382,6 +594,17 @@ impl DisplayHomes {
             return;
         }
         let now = Topology::read(world);
+        if homes.iter().any(|home| home.row.folded) {
+            if homes
+                .iter()
+                .any(|home| now.present(&home.identity).is_some())
+            {
+                Self::settle_rows(world, Pass::Final, homes, None);
+            } else {
+                world.resource_mut::<Self>().homes = homes;
+            }
+            return;
+        }
         let mut kept = Vec::new();
         let mut emptied = HashSet::new();
         for home in homes {
@@ -449,18 +672,7 @@ fn transfer(
     let (candidates, mut stay) = waiting
         .into_iter()
         .partition::<Vec<_>, _>(|home| home.has_live_windows(now));
-    let free = now
-        .displays
-        .iter()
-        .filter(|(id, display)| {
-            !claimed.contains(*id)
-                && !present_at_freeze
-                    .iter()
-                    .any(|prior| prior.matches(&display.identity))
-        })
-        .map(|(id, display)| (*id, &display.identity))
-        .collect::<Vec<_>>();
-    let (pairs, unpaired) = pair(free, candidates);
+    let (pairs, unpaired) = pair(now.free(claimed, present_at_freeze), candidates);
     stay.extend(unpaired);
     for (id, mut home) in pairs {
         debug!(
@@ -551,14 +763,15 @@ fn remember(
     };
     let mut strips = world
         .query::<(
+            Entity,
             &LayoutStrip,
             &ChildOf,
             Has<SelectedVirtualMarker>,
             Has<NativeFullscreenMarker>,
         )>()
         .iter(world)
-        .filter(|(_, child, _, fullscreen)| !fullscreen && child.parent() == display)
-        .map(|(strip, _, selected, _)| {
+        .filter(|(_, _, child, _, fullscreen)| !fullscreen && child.parent() == display)
+        .map(|(entity, strip, _, selected, _)| {
             let columns = (0..strip.len())
                 .filter_map(|index| strip.copy_column(index))
                 .filter_map(|column| column.retain(|window| managed(world, window)))
@@ -580,6 +793,7 @@ fn remember(
             (
                 order,
                 RememberedStrip {
+                    strip: entity,
                     space: strip.id(),
                     virtual_index: strip.virtual_index,
                     columns,
@@ -749,6 +963,21 @@ impl Topology {
             .iter()
             .find(|(_, display)| display.identity.matches(identity))
             .map(|(id, _)| *id)
+    }
+
+    /// The displays that no home `claimed` and that are none of `past`.
+    fn free(
+        &self,
+        claimed: &HashSet<CGDirectDisplayID>,
+        past: &[DisplayIdentity],
+    ) -> Vec<(CGDirectDisplayID, &DisplayIdentity)> {
+        self.displays
+            .iter()
+            .filter(|(id, display)| {
+                !claimed.contains(*id) && !past.iter().any(|past| past.matches(&display.identity))
+            })
+            .map(|(id, display)| (*id, &display.identity))
+            .collect()
     }
 
     fn showing_fullscreen(&self, id: CGDirectDisplayID) -> bool {
@@ -1013,6 +1242,7 @@ mod tests {
         Home {
             identity: identity(HOME),
             strips,
+            row: HomeRow::default(),
             returning: false,
             displaced_burst: None,
         }
@@ -1025,6 +1255,7 @@ mod tests {
 
     fn remembered(space: WorkspaceId, columns: &[&[Entity]]) -> RememberedStrip {
         RememberedStrip {
+            strip: Entity::PLACEHOLDER,
             space,
             virtual_index: 0,
             columns: columns
@@ -1330,6 +1561,7 @@ mod tests {
             strips: Vec::new(),
             returning: true,
             displaced_burst: Some(displaced_burst),
+            row: HomeRow::default(),
         }
     }
 

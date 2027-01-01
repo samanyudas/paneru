@@ -40,6 +40,7 @@ use crate::ecs::params::{GlobalState, WindowCtx, Windows};
 use crate::ecs::scroll::{PageGestureState, PageInFlight};
 use crate::ecs::systems::AnimationStep;
 use crate::ecs::workspace::RestoreFocusMarker;
+use crate::ecs::workspace::desktops::DesktopFocus;
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, DockPosition, LayoutPosition, Position, RaiseWindow,
     RefreshWindowSizeOnFocus, RepositionMarker, ReshuffleAroundMarker, ResizeMarker, Scrolling,
@@ -318,6 +319,13 @@ impl FocusHistory {
             Some(Unmanaged::Floating) => slot.last_floating = Some(entity),
             Some(_) => {}
         }
+    }
+
+    /// Notes that `entity` had the focus in `workspace` before the engine started,
+    /// unless a window of it has had the focus since.
+    pub(crate) fn resume(&mut self, workspace: WorkspaceId, entity: Entity) {
+        let slot = self.by_workspace.entry(workspace).or_default();
+        slot.last_managed.get_or_insert(entity);
     }
 
     pub fn last_managed(&self, workspace: WorkspaceId) -> Option<Entity> {
@@ -2415,19 +2423,27 @@ where
     })
 }
 
+/// Focuses a window when none has the focus: one of several desktops keeps its
+/// own, and a single one gets its first.
 #[instrument(level = Level::DEBUG, skip_all)]
 fn recover_lost_focus(
     windows: Windows,
-    active_workspace: Query<&LayoutStrip, With<ActiveWorkspaceMarker>>,
+    active_workspace: Query<(&LayoutStrip, &DesktopFocus), With<ActiveWorkspaceMarker>>,
+    strips: Query<&LayoutStrip>,
     mut commands: Commands,
 ) {
     if windows.focused().is_some() {
         return;
     }
-    if let Ok(strip) = active_workspace
+    let several = strips.iter().any(|strip| strip.virtual_index > 0);
+    if let Ok((strip, focus)) = active_workspace
         .single()
         .inspect_err(|err| error!("Unable to get current workspace: {err}"))
-        && let Some(entity) = strip.first().ok().and_then(crate::ecs::layout::Column::top)
+        && let Some(entity) = if several {
+            focus.window(strip)
+        } else {
+            strip.first().ok().and_then(Column::top)
+        }
     {
         error!("Lost focus marker, recovering!");
         commands.focus_entity(entity, false);

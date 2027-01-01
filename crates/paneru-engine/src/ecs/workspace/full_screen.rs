@@ -34,7 +34,7 @@ use crate::ecs::{
     NativeFullscreenMarker, RefreshWindowSizeOnFocus, SpawnCommandsExt,
 };
 use crate::events::Event;
-use crate::manager::{Display, Window, WindowManager};
+use crate::manager::{Application, Display, Window, WindowManager};
 use crate::platform::WorkspaceId;
 
 /// How long after the Space of the desktops came into view macOS can still
@@ -100,15 +100,12 @@ impl Visit {
     /// Whether the user has picked a focus since the desktops of `display` came
     /// into view, and which window that is, if macOS or a click named one.
     ///
-    /// A window that leaves full screen keeps the keyboard, so another one has
-    /// it only by a choice of the user. After a window that closed, macOS gives
+    /// A window that leaves full screen has the keyboard when it returns, so
+    /// another one has it then only by a choice of the user. On the way there
+    /// macOS can name another window for a moment. After a window that closed, macOS gives
     /// it to one by itself, and only a click is a choice.
     fn choice_of_the_user(&self, world: &mut World, display: Entity) -> (bool, Option<Entity>) {
-        let focused = world
-            .query_filtered::<Entity, With<FocusedMarker>>()
-            .iter(world)
-            .next()
-            .filter(|&focused| focused != self.window);
+        let focused = window_with_the_keyboard(world).filter(|&focused| focused != self.window);
         let is_here = world
             .query_filtered::<&ChildOf, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
             .iter(world)
@@ -132,6 +129,29 @@ impl Visit {
                 .windows_in_workspace(space)
                 .is_ok_and(|listed| listed.contains(&window.id()))
     }
+}
+
+/// The window that macOS names as focused now. The one of its last report, when
+/// the app in front does not answer at once.
+fn window_with_the_keyboard(world: &mut World) -> Option<Entity> {
+    let answer = world
+        .query::<&Application>()
+        .iter(world)
+        .find(|app| app.is_frontmost())
+        .and_then(|app| app.ask_focused_window_id().take());
+    let named = answer.and_then(Result::ok).and_then(|id| {
+        world
+            .query::<(Entity, &Window)>()
+            .iter(world)
+            .find(|(_, window)| window.id() == id)
+            .map(|(entity, _)| entity)
+    });
+    named.or_else(|| {
+        world
+            .query_filtered::<Entity, With<FocusedMarker>>()
+            .iter(world)
+            .next()
+    })
 }
 
 /// Notes a click elsewhere than on the window that leaves full screen.
@@ -316,6 +336,10 @@ fn return_home(world: &mut World, display: Entity, visit: &Visit, space: Workspa
             entity,
             raise: true,
         });
+        // The engine can hear only now that the window closed.
+        if let Some(heir) = heir {
+            world.resource_mut::<FocusHold>().falls_to(window, heir);
+        }
     }
 }
 
@@ -398,7 +422,7 @@ pub(super) fn place_among<'a>(
 
 /// Shows `strip`, which is in the Space that its display shows. The keyboard goes
 /// there only if it is on that display. Returns whether it does.
-pub(super) fn show(world: &mut World, strip: Entity) -> bool {
+pub(crate) fn show(world: &mut World, strip: Entity) -> bool {
     let Some(display) = world.get::<ChildOf>(strip).map(ChildOf::parent) else {
         return false;
     };

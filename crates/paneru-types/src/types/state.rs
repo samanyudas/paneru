@@ -76,6 +76,10 @@ impl StateQueryKind {
 pub struct QueryState {
     pub version: u32,
     pub timestamp: u64,
+    /// Whether the window overview is open. It opens on every display at once.
+    /// Missing from a daemon that predates it.
+    #[serde(default)]
+    pub overview_open: bool,
     pub active: ActiveState,
     pub virtual_workspaces: Vec<VirtualWorkspaceState>,
 }
@@ -97,6 +101,10 @@ pub struct ActiveState {
 pub struct VirtualWorkspaceState {
     pub number: u32,
     pub native_workspace_id: u64,
+    /// The display that has the row, also while it shows another one. Missing
+    /// from a daemon that predates it.
+    #[serde(default)]
+    pub display_id: Option<u32>,
     pub active: bool,
     /// Whether this is the row its space shows: the active workspace, or on
     /// a space without OS focus, the one selected there. At most one row per
@@ -310,6 +318,8 @@ pub enum StateEvent {
         shift: bool,
         command: bool,
     },
+    /// The window overview opened or closed, on every display at once.
+    OverviewChanged { open: bool },
 }
 
 impl StateEvent {
@@ -416,6 +426,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn overview_changed_round_trips_through_json_and_msgpack() {
+        for open in [true, false] {
+            let event = StateEvent::OverviewChanged { open };
+            let json = event.to_json().unwrap();
+            assert_eq!(json["event"], "overview_changed");
+            assert_eq!(json["open"], open);
+            let bytes = MessagePack.encode(&event).unwrap();
+            assert_eq!(MessagePack.decode::<StateEvent>(&bytes).unwrap(), event);
+        }
+    }
+
     /// A daemon from before `role`/`subrole` existed omits them; a newer client
     /// must still decode its windows, over both JSON and `MessagePack`.
     #[test]
@@ -498,10 +520,12 @@ mod tests {
         let state = QueryState {
             version: 1,
             timestamp: 0,
+            overview_open: false,
             active: ActiveState::default(),
             virtual_workspaces: vec![VirtualWorkspaceState {
                 number: 1,
                 native_workspace_id: 1,
+                display_id: Some(1),
                 active: true,
                 shown: true,
                 windows: vec![

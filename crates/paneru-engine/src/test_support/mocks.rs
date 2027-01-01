@@ -2025,6 +2025,11 @@ impl MockState {
         self.writers.flush(timeout)
     }
 
+    /// Drops every write that has not reached its app yet.
+    pub fn cancel_writes(&self) {
+        self.writers.cancel();
+    }
+
     /// Discards queued writes and finishes active writer sinks within `timeout`.
     pub fn abort_writes(&self, timeout: std::time::Duration) -> bool {
         self.writers.abort_and_finish(timeout)
@@ -3225,6 +3230,10 @@ impl WindowManagerApi for FakeWindowManager {
             self.state.engine_waits.fetch_add(1, Ordering::Relaxed);
         }
         self.state.flush_writes(timeout)
+    }
+
+    fn cancel_window_writes(&self) {
+        self.state.cancel_writes();
     }
 
     fn abort_window_writes(&self, timeout: Duration) -> bool {

@@ -170,7 +170,7 @@ pub(super) fn return_windows_to_their_places(
 }
 
 /// Whether more of `frame` shows than macOS shows of a window in the corner.
-fn is_in_sight(frame: IRect, displays: &[IRect]) -> bool {
+pub(crate) fn is_in_sight(frame: IRect, displays: &[IRect]) -> bool {
     displays
         .iter()
         .any(|display| display.intersect(frame).size().min_element() > NEAR)

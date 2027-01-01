@@ -382,6 +382,11 @@ pub enum Operation {
     VirtualMove(Direction, MoveFocus),
     /// Moves the focused window to a virtual strip by its zero-based index.
     VirtualMoveNumber(u32, MoveFocus),
+    /// Moves the window with this native window ID to a virtual strip of its own
+    /// display, by the zero-based index of the strip. What the display shows and
+    /// the focus stay. No-op if the window is on no strip, or in native
+    /// fullscreen.
+    VirtualSendId(i32, u32),
     /// Focuses the workspace's last-focused floating window.
     FocusUnmanaged,
     /// Focuses the workspace's last-focused managed (tiled) window.

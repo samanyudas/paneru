@@ -907,6 +907,7 @@ fn an_existing_app_busy_at_startup_restores_into_saved_session_without_stealing_
             active: true,
             workspace_ids: vec![TEST_WORKSPACE_ID],
             display_uuid: None,
+            row: Vec::new(),
         }],
         workspaces: vec![SavedWorkspace {
             workspace_id: TEST_WORKSPACE_ID,
