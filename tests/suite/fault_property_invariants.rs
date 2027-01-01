@@ -2521,7 +2521,7 @@ impl User {
                 }
                 return format!("open {:?}", self.mac.windows.last());
             }
-            3 | 13 => return self.use_the_bar(rng),
+            3 => return self.use_the_bar(rng),
             4 => Act::StopAnswering(pick),
             5 | 6 => {
                 self.mac.act(&Act::Recover(0));
