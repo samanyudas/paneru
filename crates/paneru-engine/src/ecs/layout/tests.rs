@@ -458,6 +458,16 @@ fn a_column_anchor_carries_to_another_viewport() {
 }
 
 #[test]
+fn a_resize_to_its_own_width_moves_no_window() {
+    for x in [-1920, -1919, 0, 1] {
+        for width in [399, 400] {
+            assert_eq!(centered_resize_x(x, width, width), x);
+        }
+        assert_eq!(centered_resize_x(x, 400, 600), x - 100);
+    }
+}
+
+#[test]
 fn stacking_next_to_a_fullscreen_column_keeps_every_window() {
     let (_world, mut strip, e) = strip_of(3);
     *strip.get_column_mut(1).unwrap() = Column::Fullscreen(e[1]);
