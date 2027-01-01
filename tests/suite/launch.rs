@@ -949,13 +949,14 @@ fn an_existing_app_busy_at_startup_restores_into_saved_session_without_stealing_
     );
     harness.existed_at_launch([STARTUP_BUSY_WINDOW_1]);
 
-    // Busy for 1 s (inside the 2 s default restore_startup_grace), then answers.
-    harness.advance(Duration::from_secs(1));
+    // Busy for half a second, then answers. The engine asks again each second,
+    // so well inside the 2 s default restore_startup_grace.
+    harness.advance(Duration::from_millis(500));
     assert!(!tiled(&mut harness, STARTUP_BUSY_WINDOW_1));
     assert_eq!(focused_window(&mut harness), Some(0));
 
     state.update_app(STARTUP_BUSY_APP, |app| app.ax.busy = false);
-    harness.advance(Duration::from_secs(1));
+    harness.advance(Duration::from_millis(1500));
 
     assert_eq!(
         strip_window_ids(&mut harness),
