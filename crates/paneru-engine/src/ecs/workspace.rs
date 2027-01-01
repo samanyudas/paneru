@@ -182,7 +182,9 @@ impl Plugin for WorkspaceEventsPlugin {
                 merge_strips_of_one_desktop,
                 (
                     space_switch::finish_space_switch.run_if(switches_space),
-                    full_screen::follow_visits.run_if(full_screen::has_visits),
+                    full_screen::follow_visits
+                        .run_if(full_screen::has_visits)
+                        .run_if(not(super::conflict::conflict_tripped)),
                     workspace_change_handler.run_if(on_message::<Event>),
                 )
                     .chain(),

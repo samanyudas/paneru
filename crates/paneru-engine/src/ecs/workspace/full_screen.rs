@@ -18,6 +18,7 @@ use tracing::{debug, warn};
 
 use super::desktops::{DesktopFocus, focus_of};
 use super::focus_hold::FocusHold;
+use super::parking::return_windows_to_their_places;
 use super::row::{Row, home_of, keep_rows};
 use super::show_beside_the_keyboard;
 use crate::ecs::focus::FocusWindow;
@@ -89,14 +90,40 @@ impl Visit {
     }
 }
 
-type Visits<'w, 's> = Query<'w, 's, (), Or<(With<NativeFullscreenMarker>, With<Visit>)>>;
+/// How long after the desktops came into view Miri looks at their hidden
+/// windows. Apps such as Chromium put theirs back in view then.
+const APPS_ANSWER: Duration = Duration::from_millis(80);
+
+/// On a display that shows a full-screen window, and after that until Miri has
+/// looked at the hidden windows. Has the time at which the desktops came into
+/// view.
+#[derive(Component)]
+pub(crate) struct HidesDesktops(Option<Duration>);
+
+impl HidesDesktops {
+    pub(crate) fn needs_frame(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+type Visits<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    Or<(
+        With<NativeFullscreenMarker>,
+        With<Visit>,
+        With<HidesDesktops>,
+    )>,
+>;
 
 pub(super) fn has_visits(visits: Visits) -> bool {
     !visits.is_empty()
 }
 
 /// Notes which full-screen window each display shows, and shows its desktop when
-/// it leaves full screen there.
+/// it leaves full screen there. Looks at the hidden windows once the display
+/// shows its desktops again.
 pub(super) fn follow_visits(world: &mut World) {
     let now = world.resource::<Time>().elapsed();
     keep_rows(world);
@@ -115,10 +142,19 @@ pub(super) fn follow_visits(world: &mut World) {
             .find(|(_, strip)| strip.id() == space)
             .map(|(strip, _)| strip);
         if let Some(strip) = shown {
+            world.entity_mut(display).insert(HidesDesktops(None));
             if let Some(visit) = Visit::to(world, strip) {
                 world.entity_mut(display).insert(visit);
             }
             continue;
+        }
+        if let Some(mut hides) = world.get_mut::<HidesDesktops>(display)
+            && now >= *hides.0.get_or_insert(now) + APPS_ANSWER
+        {
+            world.entity_mut(display).remove::<HidesDesktops>();
+            if let Err(err) = world.run_system_cached(return_windows_to_their_places) {
+                warn!("can not look at the hidden windows: {err}");
+            }
         }
         // macOS can take the full-screen Space away while it still shows it.
         let Some(mut visit) = world

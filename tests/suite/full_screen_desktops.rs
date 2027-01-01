@@ -778,3 +778,42 @@ fn a_window_that_leaves_full_screen_beside_the_keyboard_shows_its_desktop() {
         }
     }
 }
+
+/// Apps such as Chromium put their hidden windows back in view when a display
+/// leaves a full-screen window. Miri looks once, a moment after the desktops
+/// came into view, because the app is later than macOS. Mutant `check_at_once`.
+#[test]
+fn hidden_windows_that_apps_put_back_hide_again_after_a_full_screen_window() {
+    for (argv, strays, view) in [
+        (Some("virtual last"), &[2, 3][..], On(3, None)),
+        (Some("virtual east"), &[2], On(2, Some(3))),
+        (None, &[2], On(2, Some(3))),
+    ] {
+        // The look that runs each second must not be the one that helps.
+        for phase in (0..1000).step_by(125) {
+            let mut harness = three_videos();
+            run(&mut harness, "virtualnum 2");
+            run(&mut harness, "virtual west");
+            assert_view(&mut harness, Video(1));
+            harness.advance(Duration::from_millis(phase));
+            if let Some(argv) = argv {
+                start(&mut harness, argv);
+            } else {
+                harness
+                    .mock_state
+                    .show_space(TEST_DISPLAY_ID, TEST_WORKSPACE_ID);
+                harness.mock_state.focus_window(3);
+                harness.world().write_message(Event::SpaceChanged);
+            }
+            harness.advance(Duration::from_millis(50));
+            for &id in strays {
+                harness.mock_state.update_window(id, |window| {
+                    window.frame = IRect::new(300, 100, 300 + TEST_WINDOW_WIDTH, 700);
+                });
+            }
+            harness.advance(Duration::from_millis(100));
+            println!("{argv:?}, {phase} ms");
+            assert_view(&mut harness, view);
+        }
+    }
+}
