@@ -13,16 +13,18 @@ use crate::config::{Config, MainOptions};
 use crate::ecs::conflict::WindowConflictGuard;
 use crate::events::Event;
 use crate::manager::{Origin, WINDOW_CONFLICT_EXIT_CODE};
-use crate::platform::{Pid, WinID};
+use crate::platform::{Pid, WinID, WorkspaceId};
 use crate::types::argv::parse_command;
 
-use super::virtual_workspaces::{desktops, desktops_of, focus_window, frames, run};
+use super::virtual_workspaces::{all_parked, desktops, desktops_of, focus_window, frames, run};
 use super::*;
 
 const HERE: IRect = IRect {
     min: IVec2::ZERO,
     max: IVec2::new(TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT),
 };
+/// The Space of a window in full screen.
+const FULL_SCREEN: WorkspaceId = 101;
 const RIGHT: IRect = IRect {
     min: IVec2::new(TEST_DISPLAY_WIDTH, 0),
     max: IVec2::new(TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH, EXT_DISPLAY_HEIGHT),
@@ -265,6 +267,87 @@ fn a_request_to_yield_moves_only_the_hidden_windows() {
             within(&harness, HERE, [3]);
         }
     }
+}
+
+/// Window 0 on desktop 1, and window 1 on desktop 2, which came into view `ago`.
+fn switched(ago: Duration) -> TestHarness {
+    let mut harness = TestHarness::new().with_windows(2).with_finder();
+    harness.mock_state.queue_writes(TEST_PROCESS_ID);
+    harness.settle();
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtual first");
+    focus_window(&mut harness, 1);
+    run(&mut harness, "virtualsendnum 2");
+    harness.advance(Duration::from_secs(3));
+    let command = parse_command(&["window", "virtualnum", "2"]).expect("a command");
+    harness.world().write_message(Event::Command { command });
+    harness.advance(ago);
+    assert!(harness.mock_state.flush_writes(Duration::from_secs(5)));
+    assert_eq!(desktops(&mut harness), [(vec![0], false), (vec![1], true)]);
+    assert!(all_parked(&harness, [0]), "test setup");
+    within(&harness, HERE, [1]);
+    harness
+}
+
+const JUST_NOW: Duration = Duration::from_millis(150);
+const A_WHILE_AGO: Duration = Duration::from_secs(3);
+
+/// The windows of a desktop that has only just come into view stay, whether the
+/// other window manager has placed them or not.
+#[test]
+fn a_request_to_yield_after_a_switch_leaves_the_windows_in_view() {
+    for (ago, placed) in [
+        (A_WHILE_AGO, true),
+        (A_WHILE_AGO, false),
+        (JUST_NOW, true),
+        (JUST_NOW, false),
+    ] {
+        let mut harness = switched(ago);
+        if placed {
+            harness.mock_state.os_move_window(1, Origin::new(180, 20));
+        }
+        let shown = frames(&harness, [1]);
+
+        yield_now(&mut harness);
+        within(&harness, HERE, [0]);
+        assert_eq!(frames(&harness, [1]), shown, "{ago:?}, placed: {placed}");
+    }
+}
+
+/// The same for a window that went to full screen from there.
+#[test]
+fn a_request_to_yield_leaves_a_window_in_full_screen() {
+    for ago in [A_WHILE_AGO, JUST_NOW] {
+        let mut harness = switched(ago);
+        harness.mock_state.update_window(1, |window| {
+            window.workspace_id = FULL_SCREEN;
+            window.is_full_screen = true;
+            window.frame = HERE;
+        });
+        harness
+            .mock_state
+            .activate_workspace(TEST_DISPLAY_ID, FULL_SCREEN, true);
+        harness.mock_state.focus_window(1);
+        harness.run_event(Event::SpaceChanged);
+        harness.advance(Duration::from_secs(5));
+        let asked = harness.mock_state.place_calls(1);
+
+        yield_now(&mut harness);
+        within(&harness, HERE, [0]);
+        assert_eq!(frames(&harness, [1]), [HERE]);
+        assert_eq!(harness.mock_state.place_calls(1), asked, "{ago:?}");
+    }
+}
+
+/// Another window manager that has already taken a hidden window out of the
+/// corner keeps it where it put it.
+#[test]
+fn a_request_to_yield_leaves_a_hidden_window_that_the_other_one_took() {
+    let mut harness = switched(A_WHILE_AGO);
+    harness.mock_state.os_move_window(0, Origin::new(300, 60));
+    let taken = frames(&harness, [0]);
+    yield_now(&mut harness);
+    assert_eq!(frames(&harness, [0]), taken);
 }
 
 /// An app that hangs for the whole time keeps neither the engine nor the hidden
