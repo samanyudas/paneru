@@ -99,6 +99,11 @@ impl FocusHold {
         held.is_some_and(|held| held.waits_for_space)
     }
 
+    /// Whether no report counts, because another Space comes into view first.
+    pub(crate) fn waits_for_space(&self) -> bool {
+        self.0.as_ref().is_some_and(|held| held.waits_for_space)
+    }
+
     /// Takes a report that `window` has the focus. Returns whether it counts,
     /// and then the hold is over. `shares_tabs` tells whether two windows are
     /// tabs of one group.

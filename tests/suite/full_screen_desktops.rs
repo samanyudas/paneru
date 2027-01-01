@@ -5,6 +5,7 @@ use std::time::Duration;
 use bevy::app::AppExit;
 use bevy::ecs::system::RunSystemOnce as _;
 use bevy::prelude::*;
+use objc2_core_foundation::CGPoint;
 
 use crate::config::Config;
 use crate::ecs::NativeFullscreenMarker;
@@ -30,7 +31,11 @@ fn full_screen_space(id: WinID) -> WorkspaceId {
 /// the second, and the third is empty. Window 10 is of another app. The first is
 /// in view, with the keyboard on window 1.
 fn three_desktops() -> TestHarness {
-    let mut harness = TestHarness::new()
+    three_desktops_with(TestHarness::new())
+}
+
+fn three_desktops_with(harness: TestHarness) -> TestHarness {
+    let mut harness = harness
         .with_windows(4)
         .with_app(OTHER_APP, "other", "OtherApp", |_| {})
         .with_finder();
@@ -999,6 +1004,138 @@ fn a_crash_during_a_full_screen_window_brings_the_hidden_windows_back() {
         for id in [2, 3] {
             focus_window(&mut harness, id);
             assert_all_in_sight(&harness, &[id]);
+        }
+    }
+}
+
+/// macOS makes another display active for a moment on the way from one
+/// full-screen window to another, and the app reports its focus only then.
+/// Nothing of that display counts, also not for a command that comes meanwhile.
+#[test]
+fn another_display_that_is_active_on_the_way_takes_nothing() {
+    const LEFT: i32 = -EXT_DISPLAY_WIDTH;
+    let bounds = IRect::new(LEFT, 0, 0, EXT_DISPLAY_HEIGHT);
+    for (from, first, meanwhile, view) in [
+        (10, "virtual east", None, Video(1)),
+        (1, "virtual west", None, Video(10)),
+        (10, "virtual west", None, On(1, Some(2))),
+        (1, "virtual east", None, On(2, Some(3))),
+        (10, "virtual east", Some("virtual east"), On(2, Some(3))),
+        (1, "virtual west", Some("virtual west"), On(1, Some(2))),
+    ] {
+        for beside in [false, true] {
+            println!("{from}: {first}, {meanwhile:?}, a window beside it: {beside}");
+            let harness =
+                TestHarness::new().with_display(EXT_DISPLAY_ID, bounds, vec![EXT_WORKSPACE_ID]);
+            let mut harness = three_desktops_with(harness);
+            if beside {
+                let frame = IRect::new(LEFT, 20, LEFT + TEST_WINDOW_WIDTH, 768);
+                let window =
+                    harness
+                        .mock_state
+                        .spawn_window(TEST_PROCESS_ID, EXT_WORKSPACE_ID, 11, frame);
+                harness
+                    .world()
+                    .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
+                harness.settle();
+            }
+            focus_window(&mut harness, 1);
+            enter(&mut harness, 1);
+            run(&mut harness, "virtual east");
+            focus_window(&mut harness, 10);
+            run(&mut harness, "virtualsendnum 1");
+            run(&mut harness, "virtual first");
+            focus_window(&mut harness, 10);
+            enter(&mut harness, 10);
+            assert_eq!(row(&mut harness), "1 f10 f1 2 3");
+            if from == 1 {
+                run(&mut harness, "virtual east");
+            }
+            assert_view(&mut harness, Video(from));
+
+            let state = harness.mock_state.clone();
+            state.hold_space_switches(true);
+            start(&mut harness, first);
+            harness.advance(Duration::from_millis(50));
+            state.activate_display(EXT_DISPLAY_ID);
+            harness.advance(Duration::from_millis(200));
+            if let Some(command) = meanwhile {
+                start(&mut harness, command);
+            }
+            harness.advance(Duration::from_millis(200));
+            while state.os_show_asked_space() {}
+            harness.advance(Duration::from_millis(50));
+            state.activate_display(TEST_DISPLAY_ID);
+            state.hold_space_switches(false);
+            harness.advance(Duration::from_secs(3));
+            assert_view(&mut harness, view);
+        }
+    }
+}
+
+/// On the way to another full-screen window, the user goes to the other
+/// display. The focus stays there.
+#[test]
+fn the_user_can_go_to_another_display_during_a_switch() {
+    const LEFT: i32 = -EXT_DISPLAY_WIDTH;
+    let bounds = IRect::new(LEFT, 0, 0, EXT_DISPLAY_HEIGHT);
+    for clicks in [false, true] {
+        for passes in [false, true] {
+            println!("clicks: {clicks}, active on the way: {passes}");
+            let harness =
+                TestHarness::new().with_display(EXT_DISPLAY_ID, bounds, vec![EXT_WORKSPACE_ID]);
+            let mut harness = three_desktops_with(harness);
+            let frame = IRect::new(LEFT, 20, LEFT + TEST_WINDOW_WIDTH, 768);
+            let window =
+                harness
+                    .mock_state
+                    .spawn_window(TEST_PROCESS_ID, EXT_WORKSPACE_ID, 11, frame);
+            harness
+                .world()
+                .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
+            harness.settle();
+            focus_window(&mut harness, 1);
+            enter(&mut harness, 1);
+            run(&mut harness, "virtual west");
+            assert_view(&mut harness, On(1, Some(0)));
+
+            let state = harness.mock_state.clone();
+            state.hold_space_switches(true);
+            start(&mut harness, "virtual east");
+            harness.advance(Duration::from_millis(50));
+            if passes {
+                state.activate_display(EXT_DISPLAY_ID);
+                harness.advance(Duration::from_millis(50));
+            }
+            if clicks {
+                let point = CGPoint::new(-300.0, 300.0);
+                let modifiers = crate::platform::Modifiers::empty();
+                let button = crate::events::MouseButton::Left;
+                let down = Event::MouseDown {
+                    point,
+                    modifiers,
+                    button,
+                    window_id: Some(11),
+                    clicks: 1,
+                    hold: None,
+                };
+                harness.world().write_message(down);
+                harness.world().write_message(Event::MouseUp {
+                    point,
+                    modifiers,
+                    button,
+                });
+                state.focus_window(11);
+            } else {
+                start(&mut harness, "focusdisplay west");
+            }
+            harness.advance(Duration::from_millis(200));
+            while state.os_show_asked_space() {}
+            state.hold_space_switches(false);
+            harness.advance(Duration::from_secs(3));
+            assert_eq!(state.shown_space(TEST_DISPLAY_ID), full_screen_space(1));
+            assert_eq!(state.front_window(), Some(11));
+            assert_eq!(focused(&mut harness), Some(11));
         }
     }
 }

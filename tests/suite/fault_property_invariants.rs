@@ -2206,7 +2206,7 @@ impl User {
         let what = if minimized && rng.usize(6) == 0 {
             4
         } else if videos && rng.bool() {
-            13 + rng.usize(11)
+            13 + rng.usize(15)
         } else {
             rng.usize(13)
         };
@@ -2582,7 +2582,8 @@ impl User {
     }
 
     /// The user goes through the row, and macOS answers late or never.
-    /// Meanwhile a full-screen window can end.
+    /// Meanwhile a full-screen window can end, and macOS can make the other
+    /// display active until it shows the Space.
     fn switch_slowly(&mut self, direction: &Direction, answers: bool, pick: usize) -> String {
         let before = (self.desktops.clone(), self.shown, self.watching);
         let state = self.mac.harness.mock_state.clone();
@@ -2595,6 +2596,12 @@ impl User {
             (true, false) => "macOS does not answer",
         });
         let mut ended = None;
+        let passes = crosses && answers && pick % 4 >= 2;
+        if passes {
+            self.count("the other display is active on the way");
+            self.mac.wait(40);
+            state.os_activate_display([EXTERNAL, BUILTIN][self.display]);
+        }
         if answers {
             self.mac.wait([40, 300, 1200][pick % 3]);
             if pick >= 6
@@ -2607,6 +2614,9 @@ impl User {
             while state.os_show_asked_space() {
                 self.mac.wait(40);
             }
+            if passes {
+                state.os_activate_display([BUILTIN, EXTERNAL][self.display]);
+            }
         } else {
             self.mac.wait(4000);
             if crosses {
@@ -2615,7 +2625,9 @@ impl User {
             }
         }
         state.hold_space_switches(false);
-        format!("{direction:?}, macOS answers: {answers}, {ended:?} leaves full screen meanwhile")
+        format!(
+            "{direction:?}, macOS answers: {answers}, by the other display: {passes}, {ended:?} leaves full screen meanwhile"
+        )
     }
 
     /// The desktops come into view after a full-screen window, and apps put
@@ -2876,7 +2888,7 @@ fn prop_ecs_desktops_stay_as_the_user_left_them() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     println!("steps: {counts:#?}");
-    assert!(counts.len() == 22, "a step is missing: {counts:#?}");
+    assert!(counts.len() == 23, "a step is missing: {counts:#?}");
 }
 
 fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
