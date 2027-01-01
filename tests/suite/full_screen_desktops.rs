@@ -642,6 +642,36 @@ fn a_window_that_leaves_full_screen_out_of_view_changes_nothing() {
     }
 }
 
+/// A window that closes in full screen leaves no gap for the next one that
+/// returns, with one desktop, too. Mutant `closed_full_screen_window_keeps_its_place`.
+#[test]
+fn a_window_that_closed_in_full_screen_does_not_count_for_the_others() {
+    for steps in ORDERS {
+        println!("{steps:?}");
+        let mut harness = TestHarness::new().with_windows(4).with_finder();
+        harness.settle();
+        harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+        harness.mock_state.set_spaces_follow_focus(true);
+        for id in [1, 0, 2] {
+            focus_window(&mut harness, id);
+            enter(&mut harness, id);
+            swipe_to_the_desktops(&mut harness);
+        }
+        assert_eq!(desktops(&mut harness), [(vec![3], true)], "test setup");
+        for (id, closes, left) in [
+            (0, true, &[3][..]),
+            (2, false, &[2, 3]),
+            (1, false, &[1, 2, 3]),
+        ] {
+            harness.mock_state.focus_window(id);
+            harness.advance(Duration::from_secs(2));
+            assert_view(&mut harness, Video(id));
+            leave(&mut harness, id, closes, steps);
+            assert_eq!(desktops(&mut harness), [(left.to_vec(), true)]);
+        }
+    }
+}
+
 /// The first window that returns to an empty desktop has the focus there, also
 /// once others are on its left.
 #[test]

@@ -211,13 +211,16 @@ fn return_home(world: &mut World, visit: &Visit, space: WorkspaceId) {
         .get::<NativeFullscreenMarker>(strip)
         .and_then(|marker| marker.origin.clone());
     let place = origin.map(|origin| {
-        let mut strips = world.query::<(Entity, &LayoutStrip, Option<&NativeFullscreenMarker>)>();
+        let mut strips = world.query::<(Entity, &NativeFullscreenMarker)>();
         place_among(strips.iter(world), strip, &origin)
     });
     if let Some(mut full_screen) = world.get_mut::<LayoutStrip>(strip)
         && full_screen.contains(window)
     {
         full_screen.remove(window);
+        world
+            .entity_mut(strip)
+            .insert(NativeFullscreenMarker { origin: None });
         if let Some(mut desktop) = world.get_mut::<LayoutStrip>(home) {
             match place {
                 Some(index) => desktop.insert_at(index, window),
@@ -251,13 +254,13 @@ fn return_home(world: &mut World, visit: &Visit, space: WorkspaceId) {
 /// The places of the other windows of `desktop` that are in full screen, in
 /// order. `strip` is the full-screen window that does not count.
 pub(super) fn others_of<'a>(
-    strips: impl Iterator<Item = (Entity, &'a LayoutStrip, Option<&'a NativeFullscreenMarker>)>,
+    strips: impl Iterator<Item = (Entity, &'a NativeFullscreenMarker)>,
     strip: Entity,
     desktop: Entity,
 ) -> Vec<usize> {
     let mut places = strips
-        .filter(|(entity, layout, _)| *entity != strip && !layout.is_empty())
-        .filter_map(|(_, _, marker)| marker?.origin.as_ref())
+        .filter(|(entity, _)| *entity != strip)
+        .filter_map(|(_, marker)| marker.origin.as_ref())
         .filter(|origin| origin.layout_strip == desktop)
         .map(|origin| origin.index)
         .collect::<Vec<_>>();
@@ -268,7 +271,7 @@ pub(super) fn others_of<'a>(
 /// Counts the windows of its desktop that were in full screen before the one of
 /// `strip`, so that their places stay apart.
 pub(super) fn count_others(world: &mut World, strip: Entity) {
-    let mut strips = world.query::<(Entity, &LayoutStrip, Option<&NativeFullscreenMarker>)>();
+    let mut strips = world.query::<(Entity, &NativeFullscreenMarker)>();
     let Some(desktop) = world
         .get::<NativeFullscreenMarker>(strip)
         .and_then(|marker| Some(marker.origin.as_ref()?.layout_strip))
@@ -285,10 +288,38 @@ pub(super) fn count_others(world: &mut World, strip: Entity) {
     }
 }
 
+/// Takes the window that closed in column `index` of `strip` out of the places
+/// of those in full screen. `strip` is a desktop, or the window's own strip when
+/// it was in full screen itself.
+pub(crate) fn close_gap(world: &mut World, strip: Entity, index: usize) {
+    let (desktop, index) = if let Some(mut marker) = world.get_mut::<NativeFullscreenMarker>(strip)
+    {
+        let Some(origin) = marker.origin.take() else {
+            return;
+        };
+        (origin.layout_strip, origin.index)
+    } else {
+        let mut strips = world.query::<(Entity, &NativeFullscreenMarker)>();
+        let others = others_of(strips.iter(world), strip, strip);
+        let index = others
+            .into_iter()
+            .fold(index, |index, other| index + usize::from(other <= index));
+        (strip, index)
+    };
+    for mut marker in world.query::<&mut NativeFullscreenMarker>().iter_mut(world) {
+        if let Some(origin) = marker.origin.as_mut()
+            && origin.layout_strip == desktop
+            && origin.index > index
+        {
+            origin.index -= 1;
+        }
+    }
+}
+
 /// Where the window of `strip` goes among the windows that are on its desktop
 /// now, without those that are still in full screen.
 pub(super) fn place_among<'a>(
-    strips: impl Iterator<Item = (Entity, &'a LayoutStrip, Option<&'a NativeFullscreenMarker>)>,
+    strips: impl Iterator<Item = (Entity, &'a NativeFullscreenMarker)>,
     strip: Entity,
     origin: &FullscreenOrigin,
 ) -> usize {

@@ -56,6 +56,7 @@ use crate::ecs::params::{GlobalState, WindowCtx, Windows};
 use crate::ecs::systems::{app_listing_watch, launch_watch};
 use crate::ecs::tile_overrides::TileOverrides;
 use crate::ecs::workspace::focus_hold::FocusHold;
+use crate::ecs::workspace::full_screen::close_gap;
 use crate::ecs::workspace::{PreviousStripPosition, RestoreFocusMarker};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, DockPosition, Initializing, LaunchWindows, Position,
@@ -2665,9 +2666,19 @@ pub(super) fn window_removal_trigger(
                 ctx.windows.get(entity).map_or(0, |window| window.id()),
                 item.strip.id()
             );
+            let strip = item.entity;
+            if let Ok(index) = item.strip.index_of(entity)
+                && item
+                    .strip
+                    .get(index)
+                    .is_ok_and(|column| column.window_iter().count() == 1)
+            {
+                ctx.commands
+                    .queue(move |world: &mut World| close_gap(world, strip, index));
+            }
             item.remove_preserving_focus(entity, focused, &ctx.windows, &displays, &ctx.config);
             ctx.commands
-                .entity(item.entity)
+                .entity(strip)
                 .try_insert(ExposeFocusedSurvivorAfterRemoval);
         }
     }

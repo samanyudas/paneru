@@ -1871,6 +1871,9 @@ struct Desktop {
     windows: Vec<WinID>,
     /// Windows in the Dock that come back to this desktop.
     minimized: Vec<WinID>,
+    /// Its windows from left to right, with those in full screen at their places.
+    /// `None` after one came or went in another way than by closing.
+    order: Option<Vec<WinID>>,
     /// Windows in full screen that come back to this desktop.
     videos: Vec<WinID>,
     left: Left,
@@ -2036,6 +2039,7 @@ impl User {
         let desktop = &mut self.desktops[display][number];
         desktop.windows.retain(|&other| other != id);
         desktop.minimized.retain(|&other| other != id);
+        desktop.order = None;
         desktop.left.frames.clear();
         if desktop.left.focus == Some(id) {
             // macOS and the engine pick a window in view on a display without
@@ -2043,6 +2047,20 @@ impl User {
             desktop.left.focus = heir.filter(|_| display == here || shown[display] != number);
         }
         self.emptied |= display == here && shown[display] == number && desktop.windows.is_empty();
+    }
+
+    /// Window `id` closes, or goes to full screen for a while. The others keep
+    /// their order.
+    fn leaves_the_others(&mut self, id: WinID, closes: bool) {
+        let Some((display, number)) = self.desktop_of(id) else {
+            return;
+        };
+        let mut order = self.desktops[display][number].order.take();
+        self.takes_leave(id);
+        if closes && let Some(order) = &mut order {
+            order.retain(|&other| other != id);
+        }
+        self.desktops[display][number].order = order;
     }
 
     fn neighbour(&mut self, id: WinID) -> Option<WinID> {
@@ -2085,6 +2103,7 @@ impl User {
                 self.rows[self.display].remove(place);
                 self.shown[self.display] = here.saturating_sub(1);
                 let heir = self.in_view();
+                heir.order = None;
                 heir.minimized.append(&mut closed.minimized);
                 heir.videos.append(&mut closed.videos);
                 if heir.windows.is_empty() {
@@ -2105,6 +2124,7 @@ impl User {
                     self.takes_leave(id);
                     let desktop = &mut self.desktops[self.display][number];
                     desktop.windows.push(id);
+                    desktop.order = None;
                     if follow == MoveFocus::Follow {
                         desktop.left.focus = Some(id);
                         desktop.left.frames.clear();
@@ -2241,6 +2261,7 @@ impl User {
                     self.emptied = false;
                     let desktop = self.in_view();
                     desktop.windows.push(id);
+                    desktop.order = None;
                     desktop.left = Left {
                         focus: Some(id),
                         frames: vec![],
@@ -2338,7 +2359,7 @@ impl User {
                 let beside = self
                     .desktop_of(id)
                     .is_some_and(|(display, _)| display != self.display);
-                self.takes_leave(id);
+                self.leaves_the_others(id, true);
                 self.mac.close_window(id);
                 if beside {
                     // With any number of desktops, a click while the strip
@@ -2376,6 +2397,7 @@ impl User {
                 let id = self.desktops[display][number].minimized.pop()?;
                 self.count("restore a window");
                 self.desktops[display][number].windows.push(id);
+                self.desktops[display][number].order = None;
                 let state = self.mac.harness.mock_state.clone();
                 // macOS reports the focus first, or the window.
                 if pick.is_multiple_of(2) {
@@ -2535,7 +2557,7 @@ impl User {
     fn enter_full_screen(&mut self, id: WinID) {
         let number = self.shown[self.display];
         let place = self.place_in_row(number);
-        self.takes_leave(id);
+        self.leaves_the_others(id, false);
         self.desktops[self.display][number].videos.push(id);
         self.rows[self.display].insert(place + 1, Some(id));
         self.watch(id);
@@ -2555,7 +2577,9 @@ impl User {
         self.rows[display].retain(|&stop| stop != Some(id));
         let home = &mut self.desktops[display][number];
         home.videos.retain(|&other| other != id);
-        if !closes {
+        if closes && let Some(order) = &mut home.order {
+            order.retain(|&other| other != id);
+        } else if !closes {
             home.windows.push(id);
             home.left.frames.clear();
             if home.windows.len() == 1 {
@@ -2687,6 +2711,31 @@ impl User {
         Ok(())
     }
 
+    /// The windows of each desktop are in the order that the user knows, with no
+    /// gap for one that closed.
+    fn check_orders(&mut self) -> Result<(), String> {
+        for (display, space) in SPACES.into_iter().enumerate() {
+            for number in 0..self.desktops[display].len() {
+                let seen = order_of(self.mac.harness.world(), space, number);
+                let desktop = &mut self.desktops[display][number];
+                let Some(order) = &desktop.order else {
+                    desktop.order = desktop.videos.is_empty().then_some(seen);
+                    continue;
+                };
+                let here = order.iter().copied();
+                let here = here.filter(|id| !desktop.videos.contains(id));
+                if here.clone().ne(seen.iter().copied()) {
+                    let here = here.collect::<Vec<_>>();
+                    return Err(format!("desktop {number} has {seen:?}, not {here:?}"));
+                }
+                if order.len() > seen.len() + 1 {
+                    self.count("compare the places of windows in full screen");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// What the user sees once everything has come to rest.
     fn check(&mut self) -> Result<(), String> {
         for (display, space) in SPACES.into_iter().enumerate() {
@@ -2707,6 +2756,7 @@ impl User {
             }
         }
         self.check_rows()?;
+        self.check_orders()?;
         if !self.answers() {
             return Ok(());
         }
@@ -2892,6 +2942,19 @@ fn strips_of(world: &mut World, space: WorkspaceId) -> (Vec<Vec<WinID>>, usize) 
     (windows.collect(), number.expect("one is in view"))
 }
 
+/// The windows of desktop `number` of `space`, from left to right.
+fn order_of(world: &mut World, space: WorkspaceId, number: usize) -> Vec<WinID> {
+    let mut strips = world.query::<&LayoutStrip>();
+    let strip = strips
+        .iter(world)
+        .find(|strip| (strip.id(), strip.virtual_index as usize) == (space, number))
+        .expect("a desktop");
+    let windows = strip.columns().flat_map(Column::window_iter);
+    windows
+        .map(|window| world.get::<Window>(window).expect("a window").id())
+        .collect()
+}
+
 /// The user switches, sends, opens, closes, minimizes, floats and clicks while
 /// apps hang or move late and the engine crashes. Each desktop keeps its
 /// windows, its place and its focus, and a stop brings every window back.
@@ -2906,7 +2969,7 @@ fn prop_ecs_desktops_stay_as_the_user_left_them() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     println!("steps: {counts:#?}");
-    assert!(counts.len() == 23, "a step is missing: {counts:#?}");
+    assert!(counts.len() == 24, "a step is missing: {counts:#?}");
 }
 
 fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
@@ -2917,6 +2980,7 @@ fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
         user.maximize_every_window();
     }
     if seed % 4 >= 2 {
+        user.check_orders()?;
         for id in [1, 4] {
             user.pick(id);
             user.mac.wait(SETTLED);
