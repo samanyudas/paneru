@@ -1008,13 +1008,31 @@ fn a_crash_during_a_full_screen_window_brings_the_hidden_windows_back() {
     }
 }
 
+/// [`three_desktops`] with a display on the left, which shows window 11 if
+/// `beside`.
+fn three_desktops_and_a_display(beside: bool) -> TestHarness {
+    const LEFT: i32 = -EXT_DISPLAY_WIDTH;
+    let bounds = IRect::new(LEFT, 0, 0, EXT_DISPLAY_HEIGHT);
+    let harness = TestHarness::new().with_display(EXT_DISPLAY_ID, bounds, vec![EXT_WORKSPACE_ID]);
+    let mut harness = three_desktops_with(harness);
+    if beside {
+        let frame = IRect::new(LEFT, 20, LEFT + TEST_WINDOW_WIDTH, 768);
+        let window = harness
+            .mock_state
+            .spawn_window(TEST_PROCESS_ID, EXT_WORKSPACE_ID, 11, frame);
+        harness
+            .world()
+            .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
+        harness.settle();
+    }
+    harness
+}
+
 /// macOS makes another display active for a moment on the way from one
 /// full-screen window to another, and the app reports its focus only then.
 /// Nothing of that display counts, also not for a command that comes meanwhile.
 #[test]
 fn another_display_that_is_active_on_the_way_takes_nothing() {
-    const LEFT: i32 = -EXT_DISPLAY_WIDTH;
-    let bounds = IRect::new(LEFT, 0, 0, EXT_DISPLAY_HEIGHT);
     for (from, first, meanwhile, view) in [
         (10, "virtual east", None, Video(1)),
         (1, "virtual west", None, Video(10)),
@@ -1025,20 +1043,7 @@ fn another_display_that_is_active_on_the_way_takes_nothing() {
     ] {
         for beside in [false, true] {
             println!("{from}: {first}, {meanwhile:?}, a window beside it: {beside}");
-            let harness =
-                TestHarness::new().with_display(EXT_DISPLAY_ID, bounds, vec![EXT_WORKSPACE_ID]);
-            let mut harness = three_desktops_with(harness);
-            if beside {
-                let frame = IRect::new(LEFT, 20, LEFT + TEST_WINDOW_WIDTH, 768);
-                let window =
-                    harness
-                        .mock_state
-                        .spawn_window(TEST_PROCESS_ID, EXT_WORKSPACE_ID, 11, frame);
-                harness
-                    .world()
-                    .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
-                harness.settle();
-            }
+            let mut harness = three_desktops_and_a_display(beside);
             focus_window(&mut harness, 1);
             enter(&mut harness, 1);
             run(&mut harness, "virtual east");
@@ -1077,23 +1082,10 @@ fn another_display_that_is_active_on_the_way_takes_nothing() {
 /// display. The focus stays there.
 #[test]
 fn the_user_can_go_to_another_display_during_a_switch() {
-    const LEFT: i32 = -EXT_DISPLAY_WIDTH;
-    let bounds = IRect::new(LEFT, 0, 0, EXT_DISPLAY_HEIGHT);
     for clicks in [false, true] {
         for passes in [false, true] {
             println!("clicks: {clicks}, active on the way: {passes}");
-            let harness =
-                TestHarness::new().with_display(EXT_DISPLAY_ID, bounds, vec![EXT_WORKSPACE_ID]);
-            let mut harness = three_desktops_with(harness);
-            let frame = IRect::new(LEFT, 20, LEFT + TEST_WINDOW_WIDTH, 768);
-            let window =
-                harness
-                    .mock_state
-                    .spawn_window(TEST_PROCESS_ID, EXT_WORKSPACE_ID, 11, frame);
-            harness
-                .world()
-                .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
-            harness.settle();
+            let mut harness = three_desktops_and_a_display(true);
             focus_window(&mut harness, 1);
             enter(&mut harness, 1);
             run(&mut harness, "virtual west");
@@ -1136,6 +1128,34 @@ fn the_user_can_go_to_another_display_during_a_switch() {
             assert_eq!(state.shown_space(TEST_DISPLAY_ID), full_screen_space(1));
             assert_eq!(state.front_window(), Some(11));
             assert_eq!(focused(&mut harness), Some(11));
+        }
+    }
+}
+
+/// A window comes back from full screen as wide as it was, also after a key that
+/// does nothing there, and after a visit to the other display.
+#[test]
+fn a_window_is_as_wide_as_before_when_it_leaves_full_screen() {
+    for maximizes in [false, true] {
+        for steps in ORDERS {
+            println!("{steps:?}, maximizes: {maximizes}");
+            let mut harness = three_desktops_and_a_display(true);
+            focus_window(&mut harness, 1);
+            let before = frames(&harness, [1])[0].size();
+            enter(&mut harness, 1);
+            if maximizes {
+                run(&mut harness, "maximize");
+                harness.advance(Duration::from_secs(1));
+            } else {
+                focus_window(&mut harness, 11);
+                focus_window(&mut harness, 1);
+            }
+            assert_view(&mut harness, Video(1));
+
+            leave(&mut harness, 1, false, steps);
+            harness.advance(Duration::from_secs(4));
+            assert_view(&mut harness, On(1, Some(1)));
+            assert_eq!(frames(&harness, [1])[0].size(), before);
         }
     }
 }

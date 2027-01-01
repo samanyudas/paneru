@@ -807,10 +807,17 @@ fn shares_a_tab_group(
 pub(super) fn fix_window_size_on_focus(
     focused: Single<(Entity, Has<RefreshWindowSizeOnFocus>), Added<FocusedMarker>>,
     mut windows: Query<(&mut Window, &mut Bounds, Has<ResizeMarker>), Without<FloatingMaximized>>,
+    strips: Query<&LayoutStrip>,
     mut commands: Commands,
 ) {
     let (entity, verify_size) = *focused;
-    if !verify_size {
+    // A window in full screen keeps the size of its tile, for when it returns.
+    let is_full_screen = || {
+        strips
+            .iter()
+            .any(|strip| strip.is_fullscreen() && strip.contains(entity))
+    };
+    if !verify_size || is_full_screen() {
         return;
     }
     let window = windows.get_mut(entity).ok();

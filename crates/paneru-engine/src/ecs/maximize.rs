@@ -452,7 +452,12 @@ fn toggle_maximize(
     else {
         return;
     };
-    if matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden)) {
+    // macOS keeps the size of a full-screen window. Its tile keeps its own, too.
+    if matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden))
+        || strips
+            .iter()
+            .any(|(_, strip, _)| strip.is_fullscreen() && strip.contains(entity))
+    {
         return;
     }
     let Ok(mut entity_commands) = commands.get_entity(entity) else {
