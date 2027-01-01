@@ -1298,6 +1298,8 @@ fn cleanup_active_workspace_marker(
     }
 }
 
+/// Shows the number of the desktop that a display goes to. A full-screen window
+/// has none, and the desktop before it is still the last one of its display.
 fn flash_workspace_on_activation(
     active_display: Single<Entity, With<ActiveDisplayMarker>>,
     displays: Query<(Entity, &Display)>,
@@ -1315,6 +1317,9 @@ fn flash_workspace_on_activation(
         let Ok(space_id) = window_manager.active_display_space(display.id()) else {
             continue;
         };
+        if window_manager.space_is_fullscreen(space_id) {
+            continue;
+        }
         let selected = strips
             .iter()
             .filter(|(_, strip, parent, _, _, _)| {
@@ -1335,6 +1340,9 @@ fn flash_workspace_on_activation(
         // Focus can activate the destination strip before the OS notifies us
         // which display is active. Re-run when ActiveDisplayMarker moves so the
         // message is never rendered at the old display's coordinates.
+        return;
+    }
+    if window_manager.space_is_fullscreen(strip.id()) {
         return;
     }
 
