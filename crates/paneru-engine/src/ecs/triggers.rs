@@ -525,15 +525,16 @@ fn consume_focus_guards(entity: Entity, env: &WindowFocusEnv, commands: &mut Com
 }
 
 /// Whether `entity` is a window that has not been on screen since it opened, and
-/// there are several desktops. The user cannot have picked it. With its focus,
-/// an empty desktop would have a window for commands to act on, and it would
-/// look like one that closed in [`replaces_a_gone_window`].
+/// there are several desktops, or one and a window in full screen. The user
+/// cannot have picked it. With its focus, an empty desktop would have a window
+/// for commands to act on, and it would look like one that closed in
+/// [`replaces_a_gone_window`].
 fn was_never_in_view((entity, window): (Entity, &Window), env: &WindowFocusEnv) -> bool {
     env.opened_off_screen.contains(entity)
         && env
             .workspaces
             .iter()
-            .any(|(_, strip, _)| strip.virtual_index > 0)
+            .any(|(_, strip, _)| strip.virtual_index > 0 || strip.is_fullscreen())
         && matches!(env.window_manager.window_ordered_in(window.id()), Ok(false))
 }
 

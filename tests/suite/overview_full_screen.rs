@@ -330,6 +330,24 @@ fn a_desktop_closes_from_a_full_screen_window() {
     assert_view(&mut harness, On(1, Some(3)));
 }
 
+/// The only window is in full screen, and the user goes to the only desktop. No
+/// window has the focus there, also not the one of macOS's input helper.
+#[test]
+fn the_only_desktop_is_empty_beside_a_video() {
+    let mut harness = TestHarness::new().with_windows(1).with_finder();
+    harness.settle();
+    harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+    harness.mock_state.set_spaces_follow_focus(true);
+    enter(&mut harness, 0);
+    let (mut harness, log) = open(harness);
+    assert_eq!(bar(&log), "1 [f0]");
+    harness.run(vec![click_on(&log, "1")]);
+    harness.advance(SETTLE);
+    harness.run(vec![Event::Overview(Input::Close)]);
+    harness.advance(SETTLE);
+    assert_view(&mut harness, On(1, None));
+}
+
 /// The window of macOS's input helper, which nobody sees, has no card.
 #[test]
 fn the_input_helper_has_no_card() {
