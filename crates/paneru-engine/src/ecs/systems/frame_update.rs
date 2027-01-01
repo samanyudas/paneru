@@ -414,6 +414,7 @@ fn process_notified_window(
         new_frame,
         window.margins(),
         tiled && !parked && !swiping && !repositioning && resize.is_none(),
+        workspaces,
         env,
     ) {
         return;
@@ -489,6 +490,7 @@ fn check_window_conflict(
     new_frame: IRect,
     margins: crate::manager::Margins,
     eligible: bool,
+    workspaces: &NativeWorkspaces,
     env: &mut FrameUpdateEnv,
 ) -> bool {
     let user_interacting = *env.drag != DragState::Idle
@@ -512,7 +514,14 @@ fn check_window_conflict(
             macos_tile_hold,
         )
     {
-        env.window_manager.abort_window_writes(Duration::ZERO);
+        // The exit still has to bring the windows of hidden desktops back, and
+        // an abort is final.
+        if workspaces
+            .iter()
+            .all(|(_, strip, _, (_, shown))| shown || strip.is_empty())
+        {
+            env.window_manager.abort_window_writes(Duration::ZERO);
+        }
         write_conflict_exit(&mut env.exit);
         return true;
     }

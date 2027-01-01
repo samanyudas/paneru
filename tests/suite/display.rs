@@ -836,7 +836,7 @@ fn test_exit_keeps_hidden_windows_on_their_display() {
         vec![EXT_WORKSPACE_ID],
     );
 
-    harness.run_cmd(Operation::VirtualNumber(1));
+    harness.run_cmd(Operation::VirtualAdd);
     harness.settle();
 
     // Run the cleanup alone: a frame would also run the exit save,

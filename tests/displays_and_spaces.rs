@@ -21,4 +21,5 @@ mod tests {
     mod state;
     mod tabbed_display;
     mod virtual_workspaces;
+    mod ways_out;
 }
