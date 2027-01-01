@@ -32,13 +32,15 @@ pub(super) enum Way {
 }
 
 impl Way {
-    /// The way from stop `from` to stop `to` in `bar`. None when it is the same
-    /// one, or `from` is gone.
+    /// The way from desktop `from` to desktop `to` in `bar`. None when it is the
+    /// same one, or `from` is gone. Nor does a window in full screen slide:
+    /// macOS slides its whole Space.
     pub(super) fn between(bar: &Bar, from: Entity, to: Entity) -> Option<Self> {
         let place = |stop| {
-            bar.tabs
-                .iter()
-                .position(|tab| tab.picture.stop.strip == stop)
+            bar.tabs.iter().position(|tab| {
+                let here = tab.picture.stop;
+                here.strip == stop && here.full_screen.is_none()
+            })
         };
         let (from, to) = (place(from)?, place(to)?);
         (from != to).then_some(if to > from { Self::Left } else { Self::Right })

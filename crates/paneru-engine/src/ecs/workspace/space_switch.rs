@@ -10,6 +10,7 @@ use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::query::With;
 use bevy::ecs::resource::Resource;
 use bevy::ecs::world::World;
+use bevy::math::IRect;
 use bevy::time::Time;
 use std::time::Duration;
 use tracing::{debug, warn};
@@ -29,6 +30,9 @@ use crate::platform::WorkspaceId;
 /// How long macOS gets to show the Space. A busy app can take more than a
 /// second to come to the front.
 const WAIT: Duration = Duration::from_secs(3);
+/// How long the engine waits before it asks again. macOS can lose the request,
+/// as when another app comes to the front in the same moment.
+const ASK_AGAIN: Duration = Duration::from_secs(1);
 /// When the user turns back before macOS has left the Space, macOS can still
 /// leave it for what was asked first. It starts to do that within this time.
 const TURN_BACK: Duration = Duration::from_millis(500);
@@ -50,6 +54,8 @@ struct Pending {
     /// Whether the display has shown another Space than the target's.
     left: bool,
     since: Duration,
+    /// When the engine last asked.
+    asked: Duration,
 }
 
 impl SpaceSwitch {
@@ -58,7 +64,7 @@ impl SpaceSwitch {
     }
 
     /// Where `display` is going.
-    pub(super) fn target_on(&self, display: Entity) -> Option<Entity> {
+    pub(crate) fn target_on(&self, display: Entity) -> Option<Entity> {
         let pending = self.0.as_ref()?;
         (pending.display == display).then_some(pending.target)
     }
@@ -85,34 +91,42 @@ impl SpaceSwitch {
             on_the_way.extend(before.on_the_way);
             on_the_way.extend(space_of(world, before.target));
         }
-        debug!("asking macOS for Space {space}");
         FocusHold::wait_for_space(world);
-        if world.get::<NativeFullscreenMarker>(target).is_none() {
-            let window_manager = world.resource::<WindowManager>();
-            if let Err(err) = window_manager.switch_to_space(space, bounds) {
-                warn!("can not ask macOS for Space {space}: {err}");
-            }
-        } else if let Some(window) = focus_of(world, target) {
-            let app = world.get::<ChildOf>(window).map(ChildOf::parent);
-            if let Some(app) = app.and_then(|app| world.get::<Application>(app)) {
-                world
-                    .resource::<WindowManager>()
-                    .activate_application(app.pid());
-            }
-            world.trigger(FocusWindow {
-                entity: window,
-                raise: true,
-            });
-        }
+        ask(world, target, (space, bounds));
+        let now = world.resource::<Time>().elapsed();
         let pending = Pending {
             display,
             target,
             on_the_way,
             visit: Visit::to(world, target),
             left: shown != space,
-            since: world.resource::<Time>().elapsed(),
+            since: now,
+            asked: now,
         };
         world.resource_mut::<Self>().0 = Some(pending);
+    }
+}
+
+/// Asks macOS for `space`, the one of strip `target`, on the display with
+/// `bounds`.
+fn ask(world: &mut World, target: Entity, (space, bounds): (WorkspaceId, IRect)) {
+    debug!("asking macOS for Space {space}");
+    if world.get::<NativeFullscreenMarker>(target).is_none() {
+        let window_manager = world.resource::<WindowManager>();
+        if let Err(err) = window_manager.switch_to_space(space, bounds) {
+            warn!("can not ask macOS for Space {space}: {err}");
+        }
+    } else if let Some(window) = focus_of(world, target) {
+        let app = world.get::<ChildOf>(window).map(ChildOf::parent);
+        if let Some(app) = app.and_then(|app| world.get::<Application>(app)) {
+            world
+                .resource::<WindowManager>()
+                .activate_application(app.pid());
+        }
+        world.trigger(FocusWindow {
+            entity: window,
+            raise: true,
+        });
     }
 }
 
@@ -121,7 +135,7 @@ fn space_of(world: &World, strip: Entity) -> Option<WorkspaceId> {
 }
 
 /// The Space that `display` shows, and its bounds.
-fn shown_on(world: &World, display: Entity) -> Option<(WorkspaceId, bevy::math::IRect)> {
+fn shown_on(world: &World, display: Entity) -> Option<(WorkspaceId, IRect)> {
     let display = world.get::<Display>(display)?;
     let window_manager = world.resource::<WindowManager>();
     let space = window_manager.active_display_space(display.id()).ok()?;
@@ -165,6 +179,14 @@ pub(super) fn finish_space_switch(world: &mut World) {
     }
     let elsewhere = shown.is_none_or(|shown| !pending.on_the_way.contains(&shown));
     if arrived || (space.is_some() && !elsewhere && waited < WAIT) {
+        if !arrived
+            && now.saturating_sub(pending.asked) >= ASK_AGAIN
+            && let Some(space) = space
+            && let Some((_, bounds)) = shown_on(world, pending.display)
+        {
+            ask(world, pending.target, (space, bounds));
+            pending.asked = now;
+        }
         world.resource_mut::<SpaceSwitch>().0 = Some(pending);
         return;
     }

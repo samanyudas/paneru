@@ -19,7 +19,7 @@ use super::overview::{Log, SETTLE, is_open, on_card, overview, record, shown, tw
 use super::virtual_workspaces::{focus_window, focused, run};
 use super::*;
 
-const NO_WINDOWS: [WinID; 0] = [];
+pub(super) const NO_WINDOWS: [WinID; 0] = [];
 
 /// The name of a stop, as [`row`] writes it.
 fn name(tab: &Tab) -> String {
@@ -46,20 +46,20 @@ fn bar_of(row: &RowScene) -> String {
     stops.collect::<Vec<_>>().join(" ")
 }
 
-fn bar(log: &Log) -> String {
+pub(super) fn bar(log: &Log) -> String {
     let Scene { rows, .. } = shown(log);
     bar_of(&rows[0])
 }
 
 /// The overview of `harness`, open.
-fn open(mut harness: TestHarness) -> (TestHarness, Log) {
+pub(super) fn open(mut harness: TestHarness) -> (TestHarness, Log) {
     let log = record(&mut harness);
     harness.run(vec![overview()]);
     (harness, log)
 }
 
 /// The windows with a card on the first display.
-fn cards(log: &Log) -> Vec<WinID> {
+pub(super) fn cards(log: &Log) -> Vec<WinID> {
     let cards = shown(log).rows[0].cards.clone();
     cards.iter().map(|card| card.window).collect()
 }
@@ -78,12 +78,12 @@ fn tab(bar: &Bar, stop: &str) -> Tab {
 }
 
 /// A click on `stop` of the first display, where the bar shows it now.
-fn click_on(log: &Log, stop: &str) -> Event {
+pub(super) fn click_on(log: &Log, stop: &str) -> Event {
     click_at(log, |bar| Some(tab(bar, stop).thumb))
 }
 
 /// A click on the `x` of `stop`.
-fn close(log: &Log, stop: &str) -> Event {
+pub(super) fn close(log: &Log, stop: &str) -> Event {
     click_at(log, |bar| tab(bar, stop).close)
 }
 
@@ -93,7 +93,7 @@ fn add(log: &Log) -> Event {
 }
 
 /// Runs one frame, with `event`.
-fn next_frame(harness: &mut TestHarness, event: Event) {
+pub(super) fn next_frame(harness: &mut TestHarness, event: Event) {
     harness.world().write_message(event);
     harness.app.update();
 }

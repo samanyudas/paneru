@@ -21,6 +21,7 @@ mod tests {
     mod next_display;
     mod overview;
     mod overview_bar;
+    mod overview_full_screen;
     mod parking;
     mod reconnect;
     mod state;

@@ -11,7 +11,7 @@
 //! the keyboard, the pointer and the trackpad as [`Input`], and
 //! [`redirect`] turns window commands into steps between its cards.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use bevy::app::{App, PostUpdate, PreUpdate};
@@ -19,7 +19,7 @@ use bevy::ecs::change_detection::DetectChanges as _;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::MessageReader;
-use bevy::ecs::query::Has;
+use bevy::ecs::query::{Has, With};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::SystemCondition as _;
@@ -34,7 +34,6 @@ use tracing::debug;
 
 use crate::commands::{Command, Direction, Operation, visible_floating_entities};
 use crate::config::{Config, swipe::focus_direction};
-use crate::ecs::display::shown_strip;
 use crate::ecs::drag::DragState;
 use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{Column, LayoutStrip};
@@ -45,10 +44,11 @@ use crate::ecs::workspace::desktops::{
     DesktopFocus, add_desktop_to, change_desktops_of, close_desktop, go_to, return_keyboard,
 };
 use crate::ecs::workspace::focus_hold::FocusHold;
-use crate::ecs::workspace::space_switch::ask_for_the_focus;
+use crate::ecs::workspace::space_switch::{SpaceSwitch, ask_for_the_focus};
 use crate::ecs::{
-    ActiveDisplayMarker, DockPosition, Initializing, MissionControlActive, Position, PostUpdateSet,
-    PreUpdateSet, RepositionMarker, SelectedVirtualMarker, SendMessageTrigger,
+    ActiveDisplayMarker, DockPosition, Initializing, MissionControlActive, NativeFullscreenMarker,
+    Position, PostUpdateSet, PreUpdateSet, RepositionMarker, SelectedVirtualMarker,
+    SendMessageTrigger,
 };
 use crate::events::Event;
 use crate::manager::{Application, Display, WindowManager};
@@ -70,6 +70,9 @@ const COAST_END: f64 = 8.0;
 /// one by about 3 % at a time.
 const COAST_LEFT: f64 = 30.0;
 
+/// An app of macOS with a window that nobody sees.
+const INPUT_HELPER: &str = "com.apple.TextInputUI.xpc.CursorUIViewService";
+
 /// How long the focus of another desktop may take to come.
 const TURN: Duration = Duration::from_millis(800);
 /// How long after an event the desktops that are not shown may still change.
@@ -90,8 +93,11 @@ pub enum Input {
     Step(Direction),
     /// Focuses the selected window.
     Pick,
-    /// Focuses this window: `VoiceOver` pressed its card.
+    /// Focuses this window, on any desktop.
     PickWindow(WinID),
+    /// Focuses this window: `VoiceOver` pressed its card. Does nothing when the
+    /// card is gone.
+    Press(WinID),
     /// Selects this window: `VoiceOver` moved to its card.
     Select(WinID),
     /// Goes to another desktop, adds one, or closes the one in view, on the
@@ -422,6 +428,8 @@ type StripOrigin = (
 struct Desk<'w, 's> {
     displays: Displays<'w, 's>,
     strips: Strips<'w, 's>,
+    full_screen: Query<'w, 's, (), With<NativeFullscreenMarker>>,
+    switch: Res<'w, SpaceSwitch>,
     parents: Query<'w, 's, &'static ChildOf>,
     focus_history: Res<'w, FocusHistory>,
     origins: Query<'w, 's, StripOrigin>,
@@ -446,20 +454,27 @@ impl Desk<'_, '_> {
             && !self.window_manager.screen_locked()
     }
 
-    /// The windows of every display that shows a strip, left to right. A
-    /// display that shows a full-screen app is left alone.
+    /// What every display shows, left to right. One with two apps that share a
+    /// full-screen Space is left alone.
     fn contents(&self) -> Vec<Content> {
-        let mut contents = self
+        let contents = self
             .displays
             .iter()
-            .filter(|(_, display, ..)| !self.window_manager.is_fullscreen_space(display.id()))
-            .filter_map(|(_, display, dock, _)| {
-                match shown_strip(&self.window_manager, display.id(), self.strips.iter()) {
-                    Some(strip) => self.content(display, dock, strip),
-                    None => self.without_strip(display, dock),
+            .filter_map(|(entity, display, dock, _)| {
+                let space = self
+                    .window_manager
+                    .active_display_space(display.id())
+                    .ok()?;
+                // macOS takes its time for another Space. What the user asked for
+                // is there at once.
+                let target = self.switch.target_on(entity);
+                match target.or_else(|| self.stop_in(space, entity)) {
+                    Some(stop) => self.content(display, dock, stop, space),
+                    None if self.window_manager.space_is_fullscreen(space) => None,
+                    None => Some(self.without_strip(display, dock, space)),
                 }
-            })
-            .collect::<Vec<_>>();
+            });
+        let mut contents = contents.collect::<Vec<_>>();
         contents.sort_by_key(|content| {
             let min = content.bounds.min;
             (min.x, min.y, content.display)
@@ -467,9 +482,26 @@ impl Desk<'_, '_> {
         contents
     }
 
-    /// The windows of every desktop that is not shown. `contents`
-    /// says which are: macOS can have another one there when asked again, and
-    /// that one would then be in neither.
+    /// The desktop or the full-screen window that `display` shows when it shows
+    /// `space`.
+    fn stop_in(&self, space: WorkspaceId, display: Entity) -> Option<Entity> {
+        let full_screen = self.window_manager.space_is_fullscreen(space);
+        let mut strips = self.strips.iter();
+        let stop = strips.find(|&(strip, layout, selected)| {
+            let is_stop = if full_screen {
+                self.full_screen.contains(strip)
+            } else {
+                selected
+            };
+            let parent = self.parents.get(strip);
+            layout.id() == space && is_stop && parent.is_ok_and(|parent| parent.parent() == display)
+        });
+        stop.map(|(strip, ..)| strip)
+    }
+
+    /// What every other Space shows when its display goes there. `contents`
+    /// says which ones are shown: macOS can have another one there when asked
+    /// again, and that one would then be in neither.
     fn beside(&self, contents: &[Content]) -> Vec<Aside> {
         let mut beside = Vec::new();
         for (entity, display, dock, _) in &self.displays {
@@ -478,19 +510,14 @@ impl Desk<'_, '_> {
                 let space = self.window_manager.active_display_space(display.id());
                 space.ok()
             });
-            let Some(shown) = shown else {
-                continue;
-            };
-            let here = |strip| {
-                let parent = self.parents.get(strip);
-                parent.is_ok_and(|parent| parent.parent() == entity)
-            };
-            for (strip, layout, selected) in &self.strips {
-                if selected
-                    && layout.id() != shown
-                    && !self.window_manager.space_is_fullscreen(layout.id())
-                    && here(strip)
-                    && let Some(content) = self.content(display, dock, strip)
+            let target = self.switch.target_on(entity);
+            let target = target.and_then(|stop| Some((self.strips.get(stop).ok()?.1.id(), stop)));
+            let spaces = self.strips.iter().map(|(_, layout, _)| layout.id());
+            let spaces = spaces.filter(|space| Some(*space) != shown && shown.is_some());
+            for space in spaces.collect::<BTreeSet<_>>() {
+                let target = target.filter(|(of, _)| *of == space).map(|(_, stop)| stop);
+                if let Some(stop) = target.or_else(|| self.stop_in(space, entity))
+                    && let Some(content) = self.content(display, dock, stop, space)
                 {
                     let selected = self.selected_in(&content);
                     beside.push(Aside { content, selected });
@@ -518,42 +545,56 @@ impl Desk<'_, '_> {
         last.next().or_else(|| content.windows().next())
     }
 
-    /// The windows of `strip` and the floating ones of its desktop.
+    /// The windows of `stop` and the floating ones of its desktop, on a display
+    /// that shows `space`.
     fn content(
         &self,
         display: &Display,
         dock: Option<&DockPosition>,
         stop: Entity,
+        space: WorkspaceId,
     ) -> Option<Content> {
         let (_, strip, _) = self.strips.get(stop).ok()?;
-        if strip.is_fullscreen() {
-            return None;
-        }
-        let floating = self.floating(strip.id(), display);
+        let (columns, floating) = if self.full_screen.contains(stop) {
+            let window = self.in_full_screen(strip, display)?;
+            (vec![vec![window]], Vec::new())
+        } else {
+            let floating = self.floating(strip.id(), display);
+            (self.columns(stop), floating)
+        };
         Some(Content {
             display: display.id(),
-            space: strip.id(),
+            space,
             stop,
             stops: self.pictures(stop, strip.id(), display, &floating),
             bounds: display.physical_bounds(),
             area: display.actual_display_bounds(dock, &self.config),
-            columns: self.columns(stop),
+            columns,
             floating,
         })
     }
 
-    /// What `display` shows on a Space that macOS just made. The engine makes a
-    /// desktop for it once macOS tells of it.
-    fn without_strip(&self, display: &Display, dock: Option<&DockPosition>) -> Option<Content> {
-        let space = self
-            .window_manager
-            .active_display_space(display.id())
-            .ok()?;
+    /// The window of `strip`, which covers `display`.
+    fn in_full_screen(&self, strip: &LayoutStrip, display: &Display) -> Option<Placed> {
+        Some(Placed {
+            place: display.physical_bounds(),
+            ..self.placed(strip.first().ok()?.top()?)?
+        })
+    }
+
+    /// What `display` shows on `space`, which macOS just made. The engine makes
+    /// a desktop for it once macOS tells of it.
+    fn without_strip(
+        &self,
+        display: &Display,
+        dock: Option<&DockPosition>,
+        space: WorkspaceId,
+    ) -> Content {
         let stop = StopId {
             strip: Entity::PLACEHOLDER,
             full_screen: None,
         };
-        Some(Content {
+        Content {
             display: display.id(),
             space,
             stop: stop.strip,
@@ -567,7 +608,7 @@ impl Desk<'_, '_> {
             area: display.actual_display_bounds(dock, &self.config),
             columns: Vec::new(),
             floating: self.floating(space, display),
-        })
+        }
     }
 
     /// The windows of `strip` by column, where they are when it is in view.
@@ -617,7 +658,12 @@ impl Desk<'_, '_> {
     fn floating(&self, space: WorkspaceId, display: &Display) -> Vec<Placed> {
         visible_floating_entities(&self.windows, &self.window_manager, space, display.bounds())
             .into_iter()
-            .filter(|entity| !self.app_of(*entity).is_some_and(|app| app.is_hidden()))
+            .filter(|entity| {
+                let app = self.app_of(*entity);
+                !app.is_some_and(|app| {
+                    app.is_hidden() || app.bundle_id().as_deref() == Some(INPUT_HELPER)
+                })
+            })
             .filter_map(|entity| self.placed(entity))
             .collect()
     }
@@ -1045,7 +1091,8 @@ impl Overview {
             Input::Close | Input::Desktop(_) | Input::Swipe(_) => None,
             // On an empty desktop the user stays there.
             Input::Pick => session.scene.selected,
-            Input::PickWindow(window) => Some(*window),
+            Input::Press(window) if !session.rows.contains(*window) => return None,
+            Input::PickWindow(window) | Input::Press(window) => Some(*window),
             Input::Click(at) => session.rows.hit_with(point(at), |display, space, local| {
                 screen.hit_card(display, space, local)
             }),
@@ -1131,6 +1178,10 @@ impl Overview {
         let Some(session) = self.session.as_mut() else {
             return false;
         };
+        if desk.switch.is_pending() {
+            // It comes back once macOS shows the Space.
+            return true;
+        }
         let now = desk.time.elapsed();
         let turning = session.turned.is_some_and(|at| now < at + TURN);
         if turning && session.unkeyed.take().is_some() {
@@ -1223,7 +1274,7 @@ impl Session {
         // window that gets the focus there. An empty desktop has none.
         let known = |row: &Content| {
             let mut known = self.contents.iter();
-            known.any(|was| was.place() == row.place())
+            known.any(|was| (was.display, was.stop) == (row.display, row.stop))
         };
         let arrived = contents.iter().find(|row| !known(row));
         let arrived = arrived.map(|row| (row.display, desk.selected_in(row)));

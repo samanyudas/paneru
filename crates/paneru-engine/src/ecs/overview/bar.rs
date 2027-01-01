@@ -137,12 +137,8 @@ impl Desk<'_, '_> {
         let pictures = stops.iter().filter_map(|stop| {
             let (_, layout, _) = self.strips.get(stop.strip).ok()?;
             let Some(number) = stop.number else {
-                let window = layout.first().ok()?.top()?;
-                let placed = Placed {
-                    place: bounds,
-                    ..self.placed(window)?
-                };
-                let app = self.app_of(window);
+                let placed = self.in_full_screen(layout, display)?;
+                let app = self.app_of(layout.first().ok()?.top()?);
                 return Some(Picture {
                     stop: StopId {
                         strip: stop.strip,

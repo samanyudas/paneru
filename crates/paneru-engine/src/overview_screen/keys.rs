@@ -46,7 +46,7 @@ define_class!(
         #[unsafe(method(accessibilityPerformPress))]
         fn press(&self) -> bool {
             let ivars = self.ivars();
-            send(&ivars.events, Input::PickWindow(ivars.window));
+            send(&ivars.events, Input::Press(ivars.window));
             true
         }
 
@@ -197,7 +197,8 @@ impl Keys {
         panel.setCollectionBehavior(
             NSWindowCollectionBehavior::Transient
                 | NSWindowCollectionBehavior::IgnoresCycle
-                | NSWindowCollectionBehavior::CanJoinAllSpaces,
+                | NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
         );
         let view = KeyView::alloc(mtm).set_ivars(ViewIvars {
             events: events.clone(),

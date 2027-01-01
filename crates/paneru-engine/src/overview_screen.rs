@@ -467,7 +467,7 @@ impl Panel {
         window.setCollectionBehavior(
             NSWindowCollectionBehavior::Stationary
                 | NSWindowCollectionBehavior::IgnoresCycle
-                | NSWindowCollectionBehavior::FullScreenNone,
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
         );
         let id = WinID::try_from(window.windowNumber()).ok()?;
         if beside && !move_to_space(id, row.space) {
