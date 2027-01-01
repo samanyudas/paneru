@@ -7,16 +7,17 @@ use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 
 use crate::commands::{Direction, MoveFocus, Operation};
-use crate::ecs::SpawnWindowTrigger;
+use crate::ecs::{SpawnWindowTrigger, Unmanaged};
 use crate::events::Event;
-use crate::platform::{Pid, WinID};
+use crate::platform::{Pid, WinID, WorkspaceId};
 
 use super::virtual_workspaces::{
-    all_parked, desktops, focus_window, focused, frames, run, scrolled_desktop,
+    all_parked, desktops, desktops_of, focus_window, focused, frames, run, scrolled_desktop,
 };
 use super::*;
 
 const OTHER_APP: Pid = 4242;
+const OTHER_SPACE: WorkspaceId = 811;
 
 /// Two desktops, each with two windows of one app and one of another: 0, 1, and
 /// 10 on the first, and 2, 3, and 11 on the second. Each app answers a moment
@@ -570,4 +571,102 @@ fn an_empty_desktop_reached_from_another_display_has_no_focus() {
     run(&mut harness, "maximize");
     assert_eq!(harness.mock_state.ax_frame(10), before);
     assert_eq!(focused(&mut harness), None);
+}
+
+/// macOS shows native Space `space` on the only display, as after a swipe.
+fn show_native_space(harness: &mut TestHarness, space: WorkspaceId) {
+    harness
+        .mock_state
+        .activate_workspace(TEST_DISPLAY_ID, space, false);
+    harness.world().write_message(Event::SpaceChanged);
+    harness.advance(Duration::from_secs(1));
+}
+
+/// Two native Spaces on one display. The first has windows 0 and 1, and a second
+/// desktop, which is empty and in view. The other one has windows 10 and 11.
+fn empty_desktop_beside_another_space() -> TestHarness {
+    let bounds = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    let mut harness = TestHarness::new()
+        .with_display(
+            TEST_DISPLAY_ID,
+            bounds,
+            vec![TEST_WORKSPACE_ID, OTHER_SPACE],
+        )
+        .with_windows(2)
+        .with_workspace_window(10, OTHER_SPACE, |_| {})
+        .with_workspace_window(11, OTHER_SPACE, |_| {})
+        .with_finder();
+    harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+    harness.mock_state.set_spaces_follow_focus(true);
+    harness.settle();
+    focus_window(&mut harness, 0);
+    run(&mut harness, "virtualadd");
+    harness
+}
+
+/// The user uses window 10 in another native Space, and comes back to an empty
+/// desktop. The window has its frame on the same display, but it is not in view,
+/// so no command changes it, whether it is tiled or floats.
+#[test]
+fn commands_on_an_empty_desktop_leave_a_window_of_another_native_space_alone() {
+    let look = |harness: &mut TestHarness| {
+        let window = harness.window_entity(10);
+        (
+            frames(harness, [10, 11]),
+            desktops_of(harness, TEST_WORKSPACE_ID),
+            desktops_of(harness, OTHER_SPACE),
+            harness.world().get::<Unmanaged>(window).is_some(),
+        )
+    };
+    for floats in [false, true] {
+        for command in [
+            "maximize",
+            "center",
+            "resize grow",
+            "swap east",
+            "swap west",
+            "stack east",
+            "stack west",
+            "virtualsendnum 1",
+            "virtualmovenum 1",
+            "manage",
+        ] {
+            println!("window 10 floats: {floats}, `{command}`");
+            let mut harness = empty_desktop_beside_another_space();
+            show_native_space(&mut harness, OTHER_SPACE);
+            harness.mock_state.focus_window(10);
+            harness.advance(Duration::from_secs(2));
+            assert_eq!(focused(&mut harness), Some(10), "test setup");
+            if floats {
+                run(&mut harness, "manage");
+            }
+
+            show_native_space(&mut harness, TEST_WORKSPACE_ID);
+            harness.mock_state.os_click_desktop();
+            harness.advance(Duration::from_secs(3));
+            assert_eq!(desktops(&mut harness)[1], (vec![], true));
+            assert_eq!(harness.mock_state.front_window(), None);
+            let before = look(&mut harness);
+            run(&mut harness, command);
+            assert_eq!(look(&mut harness), before);
+            assert_eq!(focused(&mut harness), None);
+        }
+    }
+}
+
+/// A floating window of the Space that comes into view is on every desktop of
+/// it, so it keeps the focus.
+#[test]
+fn a_floating_window_keeps_the_focus_on_an_empty_desktop_that_comes_into_view() {
+    let mut harness = empty_desktop_beside_another_space();
+    run(&mut harness, "virtual first");
+    focus_window(&mut harness, 1);
+    run(&mut harness, "manage");
+    run(&mut harness, "virtual last");
+    show_native_space(&mut harness, OTHER_SPACE);
+    harness.mock_state.focus_window(1);
+    harness.advance(Duration::from_secs(1));
+    show_native_space(&mut harness, TEST_WORKSPACE_ID);
+    assert_eq!(desktops(&mut harness)[1], (vec![], true));
+    assert_eq!(focused(&mut harness), Some(1));
 }
