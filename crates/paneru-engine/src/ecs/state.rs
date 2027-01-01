@@ -137,6 +137,10 @@ pub struct SavedStrip {
 pub struct SavedView {
     pub window_id: WinID,
     pub x: i32,
+    /// The user has not seen the focus of the row, as when its window went to full
+    /// screen. The row moves to show it when they come back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unseen: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -399,21 +403,22 @@ impl SavedView {
             Some(right.min(display.max.x) - left.max(display.min.x))
         };
         let focused = windows.focused().map(|(_, entity)| entity);
-        let anchor = [focused, remembered]
+        let seen = [focused, remembered]
             .into_iter()
             .flatten()
-            .find(|entity| strip.contains(*entity))
-            .or_else(|| {
-                strip
-                    .columns()
-                    .filter_map(Column::top)
-                    .filter_map(|entity| Some((entity, shown(entity)?)))
-                    .max_by_key(|(_, shown)| *shown)
-                    .map(|(entity, _)| entity)
-            })?;
+            .find(|entity| strip.contains(*entity));
+        let anchor = seen.or_else(|| {
+            strip
+                .columns()
+                .filter_map(Column::top)
+                .filter_map(|entity| Some((entity, shown(entity)?)))
+                .max_by_key(|(_, shown)| *shown)
+                .map(|(entity, _)| entity)
+        })?;
         Some(Self {
             window_id: windows.get(anchor)?.id(),
             x: left(anchor)? - display.min.x,
+            unseen: seen.is_none(),
         })
     }
 }
