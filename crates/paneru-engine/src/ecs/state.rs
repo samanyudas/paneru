@@ -19,6 +19,7 @@ use crate::config::Config;
 use crate::ecs::layout::{Before, Column, LayoutStrip, StackItem, ViewportAnchor, ViewportShare};
 use crate::ecs::params::Windows;
 use crate::ecs::workspace::PreviousStripPosition;
+use crate::ecs::workspace::desktops::DesktopFocus;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, Initializing, Position,
     SelectedVirtualMarker, Unmanaged,
@@ -181,6 +182,7 @@ pub type SessionStrips<'w, 's> = Query<
         Has<ActiveWorkspaceMarker>,
         Option<&'static Position>,
         Option<&'static PreviousStripPosition>,
+        &'static DesktopFocus,
     ),
 >;
 
@@ -436,7 +438,7 @@ impl PaneruState {
             display_workspace_ids.insert(entity, Vec::new());
         }
 
-        for (child, strip, active_workspace, position, parked) in workspaces {
+        for (child, strip, active_workspace, position, parked, focus) in workspaces {
             let display_entity = child.map(ChildOf::parent);
             let display_id =
                 display_entity.and_then(|entity| display_entity_ids.get(&entity).copied());
@@ -477,7 +479,7 @@ impl PaneruState {
                 .and_then(|entity| displays.get(entity).ok())
                 .and_then(|(display, _, _)| {
                     let (origin, remembered) = match parked {
-                        Some(previous) => (previous.origin, previous.focus_in(strip)),
+                        Some(previous) => (previous.origin, focus.window(strip)),
                         None => (position?.0, None),
                     };
                     SavedView::of(strip, origin, remembered, display.bounds(), windows)

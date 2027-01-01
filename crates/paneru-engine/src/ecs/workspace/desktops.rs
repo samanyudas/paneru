@@ -3,17 +3,17 @@
 //! from 0 by its `virtual_index`, and the Space shows the one that has
 //! `SelectedVirtualMarker`.
 
-use bevy::ecs::change_detection::DetectChangesMut as _;
+use bevy::ecs::change_detection::{DetectChanges as _, DetectChangesMut as _, Ref};
+use bevy::ecs::component::Component;
 use bevy::ecs::entity::{Entity, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Has, With, Without};
-use bevy::ecs::system::{Commands, Populated, Query};
+use bevy::ecs::system::{Commands, Populated, Query, Res};
 use bevy::ecs::world::World;
 use std::cmp::Reverse;
 use tracing::{debug, warn};
 
-use super::PreviousStripPosition;
 use super::focus_hold::{FocusHold, focus_nothing};
 use crate::commands::{Direction, MoveFocus, Operation, filter_window_operations};
 use crate::config::Config;
@@ -27,15 +27,64 @@ use crate::events::Event;
 use crate::manager::{Display, WindowManager};
 use crate::platform::WorkspaceId;
 
-/// The windows of `strip` in the order in which they take the focus when
-/// `focused` has it and the windows before them are gone: the rest of its
-/// column, then the columns on its left, nearest first, then those on its right.
-/// Empty when `focused` is not in `strip`.
-pub(crate) fn focus_order(
-    strip: &LayoutStrip,
-    focused: Entity,
-    history: &FocusHistory,
-) -> Vec<Entity> {
+/// Which window has the focus of a desktop, and which ones have it next when
+/// that one leaves: the rest of its column, then the columns on its left,
+/// nearest first, then those on its right. A desktop keeps this while another
+/// one has the keyboard. Empty until a window has had the focus.
+#[derive(Component, Clone, Debug, Default)]
+pub struct DesktopFocus {
+    order: Vec<Entity>,
+    /// The first window is there because others left, and has not had the
+    /// keyboard since.
+    inherited: bool,
+}
+
+impl DesktopFocus {
+    pub(crate) fn on(window: Entity) -> Self {
+        Self {
+            order: vec![window],
+            inherited: false,
+        }
+    }
+
+    fn known(&self, strip: &LayoutStrip) -> Option<Entity> {
+        let mut order = self.order.iter().copied();
+        order.find(|&window| strip.contains(window))
+    }
+
+    /// The window of `strip` with the focus, if the user has seen it there.
+    pub(super) fn seen(&self, strip: &LayoutStrip) -> Option<Entity> {
+        self.known(strip).filter(|_| !self.inherited)
+    }
+
+    /// The window of `strip`, the desktop that this is the focus of, that has
+    /// the focus there.
+    pub(crate) fn window(&self, strip: &LayoutStrip) -> Option<Entity> {
+        self.known(strip).or_else(|| strip.first().ok()?.top())
+    }
+}
+
+/// Follows the focus in each desktop, and the windows that leave it.
+pub(super) fn keep_desktop_focus(
+    focused: Query<(Entity, Ref<FocusedMarker>)>,
+    mut strips: Query<(Ref<LayoutStrip>, &mut DesktopFocus)>,
+    history: Res<FocusHistory>,
+) {
+    for (strip, mut focus) in &mut strips {
+        let here = focused.iter().find(|(window, _)| strip.contains(*window));
+        let gained = here.as_ref().is_some_and(|(_, marker)| marker.is_added());
+        if !gained && !strip.is_changed() {
+            continue;
+        }
+        let here = here.map(|(window, _)| window);
+        let window = here.or_else(|| focus.known(&strip));
+        focus.inherited =
+            here.is_none() && (focus.inherited || focus.order.first() != window.as_ref());
+        focus.order = window.map_or_else(Vec::new, |window| focus_order(&strip, window, &history));
+    }
+}
+
+fn focus_order(strip: &LayoutStrip, focused: Entity, history: &FocusHistory) -> Vec<Entity> {
     let Ok(index) = strip.index_of(focused) else {
         return Vec::new();
     };
@@ -206,11 +255,7 @@ impl Desktops {
     /// gives the focus to the window that had it on `target`.
     fn show(&self, world: &mut World, target: Option<Entity>) {
         if let Some(target) = self.other(target) {
-            let focus = world
-                .get::<LayoutStrip>(target)
-                .zip(world.get::<PreviousStripPosition>(target))
-                .and_then(|(strip, previous)| previous.focus_in(strip));
-            FocusHold::begin(world, focus);
+            FocusHold::begin(world, focus_of(world, target));
             world
                 .entity_mut(target)
                 .insert((ActiveWorkspaceMarker, PointerFollowsFocus));
@@ -358,16 +403,13 @@ impl Desktops {
             .unwrap_or_else(|| vec![window])
             .into_iter()
             .collect::<EntityHashSet>();
-        let next = focus_order(strip, window, world.resource::<FocusHistory>())
-            .into_iter()
-            .find(|window| !members.contains(window));
 
         let mut sent = LayoutStrip::new(self.space, 0);
         if let Some(mut strip) = world.get_mut::<LayoutStrip>(shown) {
             strip.extract_windows_into(&members, &mut sent);
         }
         join(world, sent, target);
-        match (focus, next) {
+        match (focus, focus_of(world, shown)) {
             (MoveFocus::Follow, _) => {
                 self.show(world, Some(target));
                 FocusHold::begin(world, Some(window));
@@ -402,14 +444,8 @@ fn join(world: &mut World, mut columns: LayoutStrip, to: Entity) -> usize {
     before
 }
 
-impl PreviousStripPosition {
-    /// The window of `strip`, the strip that has this memory, that gets the
-    /// focus when it shows.
-    pub(crate) fn focus_in(&self, strip: &LayoutStrip) -> Option<Entity> {
-        self.focus
-            .iter()
-            .copied()
-            .find(|window| strip.contains(*window))
-            .or_else(|| strip.first().ok()?.top())
-    }
+/// The window that has the focus of the desktop `strip`, if it has windows.
+fn focus_of(world: &World, strip: Entity) -> Option<Entity> {
+    let focus = world.get::<DesktopFocus>(strip)?;
+    focus.window(world.get::<LayoutStrip>(strip)?)
 }

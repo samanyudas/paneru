@@ -966,7 +966,7 @@ fn place_column(
     {
         let previous = PreviousStripPosition {
             origin: position.0,
-            focus: Vec::new(),
+            focus: None,
         };
         position.0 = plan.target_display_bounds.max - PARKED_STRIP_SLIVER;
         if let Ok(mut entity_commands) = ctx.commands.get_entity(target.entity) {

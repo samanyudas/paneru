@@ -326,13 +326,6 @@ impl FocusHistory {
             .and_then(|t| t.last_managed)
     }
 
-    /// Notes that no managed window has the focus in `workspace` any more.
-    pub fn leave_managed(&mut self, workspace: WorkspaceId) {
-        if let Some(slot) = self.by_workspace.get_mut(&workspace) {
-            slot.last_managed = None;
-        }
-    }
-
     pub fn last_floating(&self, workspace: WorkspaceId) -> Option<Entity> {
         self.by_workspace
             .get(&workspace)

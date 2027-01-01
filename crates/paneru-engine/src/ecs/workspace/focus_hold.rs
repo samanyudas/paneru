@@ -24,7 +24,7 @@ use std::time::Duration;
 use tracing::{debug, warn};
 
 use super::desktops::Desktops;
-use crate::ecs::focus::{FocusHistory, PendingSameAppFocus};
+use crate::ecs::focus::PendingSameAppFocus;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{
     ActiveWorkspaceMarker, FocusedMarker, FrontSwitchQuestion, SpawnCommandsExt,
@@ -160,15 +160,14 @@ pub(crate) fn focus_nothing(world: &mut World) {
         world.entity_mut(window).remove::<FocusedMarker>();
     }
     world.remove_resource::<PendingSameAppFocus>();
-    let Some((space, display)) = world
-        .query_filtered::<(&LayoutStrip, &ChildOf), With<ActiveWorkspaceMarker>>()
+    let Some(display) = world
+        .query_filtered::<&ChildOf, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
         .iter(world)
         .next()
-        .map(|(strip, child)| (strip.id(), child.parent()))
+        .map(ChildOf::parent)
     else {
         return;
     };
-    world.resource_mut::<FocusHistory>().leave_managed(space);
     let Some(bounds) = world.get::<Display>(display).map(Display::bounds) else {
         return;
     };

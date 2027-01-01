@@ -23,7 +23,7 @@ pub(crate) mod desktops;
 pub(crate) mod focus_hold;
 pub(crate) mod parking;
 
-use self::desktops::focus_order;
+use self::desktops::DesktopFocus;
 use self::focus_hold::{FocusHold, focus_nothing};
 use super::ActiveDisplayMarker;
 use crate::config::Config;
@@ -62,6 +62,7 @@ type RestorableStrips<'w, 's> = Query<
         &'static ChildOf,
         Option<&'static PreviousStripPosition>,
         Option<&'static RepositionMarker>,
+        &'static DesktopFocus,
     ),
     Without<Window>,
 >;
@@ -174,7 +175,11 @@ impl Plugin for WorkspaceEventsPlugin {
         );
         app.add_systems(
             Update,
-            (recognize_fullscreen_spaces, show_active_workspace)
+            (
+                recognize_fullscreen_spaces,
+                desktops::keep_desktop_focus,
+                show_active_workspace,
+            )
                 .chain()
                 .in_set(super::UpdateSet::Workspace),
         );
@@ -200,9 +205,10 @@ impl Plugin for WorkspaceEventsPlugin {
 #[derive(Component, Debug)]
 pub struct PreviousStripPosition {
     pub origin: Origin,
-    /// The windows in the order in which they get the focus: the first one that
-    /// is still in the strip. See [`desktops::focus_order`].
-    pub focus: Vec<Entity>,
+    /// The window with its focus, and how far right that was in the strip. The
+    /// strip comes back at `origin` even if the user had scrolled this window
+    /// out of view. It moves for another one, or when this one is elsewhere now.
+    pub focus: Option<(Entity, i32)>,
 }
 
 /// Guard spawned alongside the re-focus of a restored strip's remembered
@@ -1281,26 +1287,6 @@ fn cleanup_selected_space_marker(
     }
 }
 
-/// The column of `strip` whose window sits nearest the display's horizontal
-/// centre. Stands in for the focus a strip never had when it is parked, so
-/// that returning to it lands on whatever the user was looking at.
-fn column_closest_to_center(
-    strip: &LayoutStrip,
-    display: &Display,
-    windows: &Windows,
-) -> Option<Entity> {
-    let display_center = display.bounds().center().x;
-    strip
-        .all_columns()
-        .into_iter()
-        .filter_map(|candidate| {
-            let center = windows.moving_frame(candidate)?.center().x;
-            Some((candidate, (center - display_center).abs()))
-        })
-        .min_by_key(|(_, distance)| *distance)
-        .map(|(candidate, _)| candidate)
-}
-
 #[derive(SystemParam)]
 pub(crate) struct ShowWorkspaceEnv<'w, 's> {
     displays: Query<'w, 's, (&'static Display, Option<&'static DockPosition>)>,
@@ -1308,7 +1294,6 @@ pub(crate) struct ShowWorkspaceEnv<'w, 's> {
     scrollings: Query<'w, 's, &'static Scrolling>,
     slides: Query<'w, 's, &'static CoverSlide>,
     pointer_follows: Query<'w, 's, (), With<PointerFollowsFocus>>,
-    focus_history: Res<'w, FocusHistory>,
     config: Res<'w, Config>,
 }
 
@@ -1354,27 +1339,19 @@ fn park_other_strips(
     commands: &mut Commands,
 ) -> bool {
     let mut parked = false;
-    let current_focus = windows.focused();
     let current_workspace = workspaces
         .iter_mut()
-        .filter(|(entity, _, strip, _, _, _)| strip.id() == workspace_id && *entity != activated);
+        .filter(|(entity, _, strip, ..)| strip.id() == workspace_id && *entity != activated);
 
-    for (entity, mut position, strip, child, previous, moving) in current_workspace {
+    for (entity, mut position, strip, child, previous, moving, focus) in current_workspace {
         let Ok((active_display, _)) = env.displays.get(child.parent()) else {
             continue;
         };
         if previous.is_none() {
             parked = true;
-            let focus = [
-                current_focus.map(|(_, entity)| entity),
-                env.focus_history.last_managed(workspace_id),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|entity| strip.contains(*entity))
-            .or_else(|| column_closest_to_center(strip, active_display, windows))
-            .map(|focused| focus_order(strip, focused, &env.focus_history))
-            .unwrap_or_default();
+            let focus = focus
+                .seen(strip)
+                .and_then(|window| Some((window, windows.layout_position(window)?.0.x)));
             let origin = env.headed_for(entity, strip, child, position.0, moving, windows);
             if let Ok(mut entity_commands) = commands.get_entity(entity) {
                 entity_commands.try_insert(PreviousStripPosition { origin, focus });
@@ -1406,7 +1383,7 @@ pub(crate) fn show_active_workspace(
 
     let Some(workspace_id) = workspaces
         .iter()
-        .find_map(|(entity, _, strip, _, _, _)| (entity == *activated).then_some(strip.id()))
+        .find_map(|(entity, _, strip, ..)| (entity == *activated).then_some(strip.id()))
     else {
         return;
     };
@@ -1421,7 +1398,12 @@ pub(crate) fn show_active_workspace(
         &mut commands,
     );
 
-    let Ok((_, mut position, strip, child, previous_position, _)) = workspaces.get_mut(*activated)
+    let focused = windows.focused().map(|(_, entity)| entity);
+    let several = workspaces
+        .iter()
+        .any(|(entity, _, strip, ..)| entity != *activated && strip.id() == workspace_id);
+    let Ok((_, mut position, strip, child, previous_position, _, desktop_focus)) =
+        workspaces.get_mut(*activated)
     else {
         return;
     };
@@ -1429,6 +1411,18 @@ pub(crate) fn show_active_workspace(
 
     if switched && strip.is_empty() {
         commands.queue(focus_nothing);
+    } else if several
+        && strip.is_empty()
+        && let Some(focused) = focused
+        && let Ok((display, _)) = env.displays.get(child.parent())
+        && windows
+            .frame(focused)
+            .is_some_and(|frame| !display.bounds().contains(frame.center()))
+        && let Ok(mut entity_commands) = commands.get_entity(focused)
+    {
+        // The user came from another display or Space. macOS takes the keyboard
+        // from that window by itself. A floating window in view can keep it.
+        entity_commands.try_remove::<FocusedMarker>();
     }
 
     // If no previous strip position exists, then the workspace was not hidden.
@@ -1441,11 +1435,7 @@ pub(crate) fn show_active_workspace(
         // the first place - a Cmd-Tab straight into one of its windows. The
         // remembered focus is a fallback for a plain workspace switch, so it
         // must not pull focus away from that window.
-        let focused = windows
-            .focused()
-            .map(|(_, entity)| entity)
-            .filter(|entity| strip.contains(*entity));
-        let keeps_focus = focused.is_some();
+        let focused = focused.filter(|entity| strip.contains(*entity));
 
         // Only a focus that arrived with this activation gets the strip moved
         // for it. A window that held focus all along - switching back from an
@@ -1457,13 +1447,21 @@ pub(crate) fn show_active_workspace(
                 .is_ok_and(|marker| marker.is_added())
         });
 
+        // The same goes for a window that got the focus while the strip was
+        // hidden, or that has another place in it now.
+        let exposed = arriving_focus.or_else(|| {
+            let window = focused.or_else(|| desktop_focus.window(strip))?;
+            let place = windows.layout_position(window)?.0.x;
+            (previous.focus != Some((window, place))).then_some(window)
+        });
+
         // The saved origin describes where the strip sat when it was parked,
-        // which says nothing about the window that just took focus: it can
-        // easily land mostly off-screen. Scroll the strip the minimum amount
-        // needed to expose it, the same correction `ensure_visible_in_strip`
-        // makes - it cannot do it here, because it skips a strip on the frame
-        // its `ActiveWorkspaceMarker` is added.
-        let origin = arriving_focus
+        // which says nothing about such a window: it can easily land mostly
+        // off-screen. Scroll the strip the minimum amount needed to expose it,
+        // the same correction `ensure_visible_in_strip` makes - it cannot do it
+        // here, because it skips a strip on the frame its
+        // `ActiveWorkspaceMarker` is added.
+        let origin = exposed
             .and_then(|focus_entity| {
                 let layout = windows.layout_position(focus_entity)?.0;
                 let size = windows.size(focus_entity)?;
@@ -1481,24 +1479,23 @@ pub(crate) fn show_active_workspace(
         // restore-driven, see `SnapStripMarker`.
         spawn_snap_strip_guard(*activated, &mut commands);
 
-        if keeps_focus {
-            // The layout of a strip that has just been unparked can still
-            // settle over the next frames (widths recomputed, windows the
-            // workspace picked up while it was hidden). Re-check the arriving
-            // window then: `ensure_visible_in_strip` only scrolls if the slot
-            // it ends up in really falls off an edge. That correction fires a
-            // tick after this one (its own `is_added` guard skips the
-            // activation tick), so it must snap: otherwise the strip (and
-            // everything in it) visibly slides on top of the restore this
-            // function just did instantly.
-            if let Some(focus_entity) = arriving_focus {
-                commands.ensure_visible_snap(focus_entity, true);
-            }
+        // The layout of a strip that has just been unparked can still settle
+        // over the next frames (widths recomputed, windows the workspace picked
+        // up while it was hidden). Re-check the exposed window then:
+        // `ensure_visible_in_strip` only scrolls if the slot it ends up in
+        // really falls off an edge. That correction fires a tick after this one
+        // (its own `is_added` guard skips the activation tick), so it must
+        // snap: otherwise the strip (and everything in it) visibly slides on
+        // top of the restore this function just did instantly.
+        if let Some(focus_entity) = exposed {
+            commands.ensure_visible_snap(focus_entity, true);
+        }
+        if focused.is_some() {
             return;
         }
 
         // Focus on the previous window
-        if let Some(focus) = previous.focus_in(strip) {
+        if let Some(focus) = desktop_focus.window(strip) {
             spawn_restore_focus_guard(focus, &mut commands);
 
             if from_command {

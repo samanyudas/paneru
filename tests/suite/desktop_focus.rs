@@ -396,3 +396,109 @@ fn a_disturbance_during_a_switch_changes_nothing() {
         }
     }
 }
+
+/// Three windows of one app, with the focus on window 0, and a second desktop.
+fn one_app() -> TestHarness {
+    let mut harness = TestHarness::new().with_windows(3);
+    harness.settle();
+    harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtual first");
+    focus_window(&mut harness, 0);
+    harness
+}
+
+/// Command-Tab, or a click in the Dock, goes to a window of the same app on
+/// another desktop. On the way back the window that the user left has the focus
+/// again, as after a switch by command.
+#[test]
+fn a_desktop_left_through_an_app_switch_keeps_its_focus() {
+    for app_switch in [false, true] {
+        let mut harness = one_app();
+        focus_window(&mut harness, 2);
+        run(&mut harness, "virtualsendnum 2");
+        focus_window(&mut harness, 0);
+        let before = frames(&harness, 0..2);
+        if app_switch {
+            harness.mock_state.focus_window(2);
+        } else {
+            run(&mut harness, "virtual last");
+        }
+        assert_in_view(&mut harness, 1, Some(2));
+        run(&mut harness, "virtual first");
+        assert_in_view(&mut harness, 0, Some(0));
+        assert_eq!(frames(&harness, 0..2), before, "app switch {app_switch}");
+    }
+}
+
+/// The user takes the window with the focus along to another desktop. Its
+/// neighbour has the focus on the way back, and is in view.
+#[test]
+fn a_window_taken_along_leaves_the_focus_to_its_neighbour() {
+    let mut harness = one_app();
+    focus_window(&mut harness, 2);
+    run(&mut harness, "maximize");
+    run(&mut harness, "virtualmovenum 2");
+    assert_in_view(&mut harness, 1, Some(2));
+    run(&mut harness, "virtual first");
+    assert_eq!(harness.mock_state.front_window(), Some(1));
+    assert_in_sight(&harness, 1);
+}
+
+/// The same when the window with the focus closes out of sight.
+#[test]
+fn the_neighbour_of_a_window_that_closed_out_of_sight_comes_into_view() {
+    let mut harness = one_app();
+    for id in [1, 2] {
+        focus_window(&mut harness, id);
+        run(&mut harness, "maximize");
+    }
+    run(&mut harness, "virtual last");
+    harness.mock_state.os_close_window(2);
+    harness.advance(Duration::from_secs(2));
+    run(&mut harness, "virtual first");
+    assert_eq!(harness.mock_state.front_window(), Some(1));
+    assert_in_sight(&harness, 1);
+}
+
+#[track_caller]
+fn assert_in_sight(harness: &TestHarness, id: WinID) {
+    let frame = harness.mock_state.ax_frame(id);
+    assert!(
+        frame.max.x > 50 && frame.min.x < TEST_DISPLAY_WIDTH - 50,
+        "window {id} has the keyboard at {frame:?}"
+    );
+}
+
+/// The user comes back from another display to an empty desktop. Commands then
+/// do nothing, as after a switch to it, instead of changing the window on the
+/// other display.
+#[test]
+fn an_empty_desktop_reached_from_another_display_has_no_focus() {
+    let right = TEST_DISPLAY_WIDTH;
+    let bounds = IRect::new(right, 0, right + EXT_DISPLAY_WIDTH, EXT_DISPLAY_HEIGHT);
+    let mut harness = TestHarness::new()
+        .with_windows(2)
+        .with_display(EXT_DISPLAY_ID, bounds, vec![EXT_WORKSPACE_ID])
+        .with_workspace_window(10, EXT_WORKSPACE_ID, |window| {
+            window.frame = IRect::new(right, 20, right + 400, 600);
+        });
+    harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+    harness.mock_state.set_spaces_follow_focus(true);
+    harness.settle();
+    focus_window(&mut harness, 0);
+    run(&mut harness, "virtualadd");
+    harness.run_cmd(Operation::FocusDisplay(Direction::East));
+    harness.advance(Duration::from_secs(2));
+    assert_eq!(harness.mock_state.front_window(), Some(10));
+
+    harness.run_cmd(Operation::FocusDisplay(Direction::West));
+    harness.advance(Duration::from_secs(2));
+    assert_eq!(desktops(&mut harness)[1], (vec![], true));
+    assert_eq!(harness.mock_state.front_window(), None);
+    assert_eq!(harness.mock_state.active_display(), TEST_DISPLAY_ID);
+    let before = harness.mock_state.ax_frame(10);
+    run(&mut harness, "maximize");
+    assert_eq!(harness.mock_state.ax_frame(10), before);
+    assert_eq!(focused(&mut harness), None);
+}
