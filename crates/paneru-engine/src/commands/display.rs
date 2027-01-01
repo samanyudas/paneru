@@ -476,6 +476,7 @@ pub(super) fn focus_display(
         return;
     }
     commands.remove_resource::<crate::ecs::focus::PendingSameAppFocus>();
+    commands.insert_resource(crate::ecs::workspace::focus_hold::FocusHold::default());
     match env.window_manager.focus_desktop(target_bounds) {
         Ok(()) => {
             env.desktop_check.0 = Some(PendingDesktopFocus {

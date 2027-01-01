@@ -352,6 +352,41 @@ mod lua_frame_commit_tests {
     }
 }
 
+mod pump_batch_tests {
+    use super::super::split_batch;
+    use crate::commands::{Command, Operation};
+    use crate::events::Event;
+
+    fn command(operation: Operation) -> Event {
+        Event::Command {
+            command: Command::Window(operation),
+        }
+    }
+
+    /// A report from before a desktop switch never shares its frame, and
+    /// neither does a click after it.
+    #[test]
+    fn a_desktop_command_gets_a_frame_of_its_own() {
+        let report = || Event::WindowFocused { window_id: 1 };
+        let switch = || command(Operation::VirtualNumber(1));
+        let mut held = None;
+
+        let (taken, ends) = split_batch(report(), true, &mut held);
+        assert!(taken.is_some() && !ends && held.is_none());
+
+        let (taken, ends) = split_batch(switch(), false, &mut held);
+        assert!(taken.is_none() && ends, "it waits for the next frame");
+
+        let waiting = held.take().expect("the held command");
+        let (taken, ends) = split_batch(waiting, true, &mut held);
+        assert!(taken.is_some() && ends, "and it is alone there");
+        assert!(held.is_none());
+
+        let (taken, ends) = split_batch(command(Operation::Equalize), false, &mut held);
+        assert!(taken.is_some() && !ends, "other commands share a frame");
+    }
+}
+
 mod pump_timeout_tests {
     use super::super::{
         LOOP_MAX_TIMEOUT_FRAME_ACTIVE_MS, LOOP_MAX_TIMEOUT_LOWPOWER_MS, LOOP_MAX_TIMEOUT_MS,

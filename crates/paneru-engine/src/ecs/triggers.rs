@@ -54,6 +54,7 @@ use crate::ecs::native_membership::{NativeMembership, NativeScope};
 use crate::ecs::params::{GlobalState, WindowCtx, Windows};
 use crate::ecs::systems::{app_listing_watch, launch_watch};
 use crate::ecs::tile_overrides::TileOverrides;
+use crate::ecs::workspace::focus_hold::FocusHold;
 use crate::ecs::workspace::{PreviousStripPosition, RestoreFocusMarker};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, DockPosition, Initializing, LaunchWindows, Position,
@@ -363,11 +364,15 @@ pub(super) struct WindowFocusEnv<'w, 's> {
     focus_history: ResMut<'w, FocusHistory>,
     global_state: GlobalState<'w>,
     confirmed_focus: Option<ResMut<'w, ConfirmedAppFocus>>,
+    hold: ResMut<'w, FocusHold>,
+    window_manager: Res<'w, WindowManager>,
 }
 
 struct FocusBatchState {
     current_focused: Option<(Entity, WinID)>,
     suppressed_visit_entity: Option<Entity>,
+    /// Whether macOS has the focus on a window that the hold refused.
+    refused: bool,
 }
 
 /// Resolves the window the app actually reports focused, following tab-group
@@ -497,6 +502,27 @@ fn consume_focus_guards(entity: Entity, env: &WindowFocusEnv, commands: &mut Com
     restored_focus || drag_released_focus || held_focus
 }
 
+/// Whether macOS gave `entity` the focus because the focused window went away:
+/// `entity` is on a hidden desktop of the Space in view, and the focused window
+/// is gone already. The engine hears that it closed a moment later, and then
+/// picks the window to focus on the desktop in view.
+fn replaces_a_gone_window(entity: Entity, env: &WindowFocusEnv, windows: &Windows) -> bool {
+    let space_of = |shown: bool, holds: Option<Entity>| {
+        env.workspaces
+            .iter()
+            .find(|(_, strip, active)| {
+                *active == shown && holds.is_none_or(|window| strip.contains(window))
+            })
+            .map(|(_, strip, _)| strip.id())
+    };
+    let hidden = space_of(false, Some(entity));
+    hidden.is_some()
+        && hidden == space_of(true, None)
+        && windows.focused().is_some_and(|(window, _)| {
+            matches!(env.window_manager.window_ordered_in(window.id()), Ok(false))
+        })
+}
+
 /// Applies one `WindowFocused` notification once the app's `focused_window_id`
 /// answer has arrived (or failed).
 fn apply_window_focus(
@@ -517,6 +543,23 @@ fn apply_window_focus(
     ) else {
         return;
     };
+
+    let strips = env.workspaces.iter().map(|(_, strip, _)| strip);
+    if !env.hold.accepts(entity, |focus, window| {
+        super::focus::shares_a_tab_group_in_strips(strips, &ctx.windows, focus, window)
+    }) {
+        debug!("window {window_id} ({entity}) did not get the focus from the user");
+        batch.refused = true;
+        return;
+    }
+    batch.refused = false;
+    if replaces_a_gone_window(entity, env, &ctx.windows) {
+        debug!("window {window_id} ({entity}) is hidden and follows a window that closed");
+        let gone = ctx.windows.focused().map(|(_, gone)| gone);
+        ctx.commands
+            .queue(move |world: &mut World| FocusHold::begin(world, gone));
+        return;
+    }
 
     // Always keep passthrough in sync. An internal focus_entity call races
     // with the OS WindowFocused event; without this the passthrough keys
@@ -616,16 +659,21 @@ fn apply_window_focus(
     batch.current_focused = Some((entity, window_id));
 }
 
+/// The focus notifications that count, each with its app and whether it comes
+/// after a choice of the user. Also returns whether one was for a window that
+/// the engine does not know, and whether the user made a choice at all.
 fn collect_eligible_focus_events(
     messages: &mut MessageReader<Event>,
     applications: &Query<&Application>,
     ctx: &mut WindowCtx,
-) -> (Vec<(WinID, Entity)>, bool) {
+) -> (Vec<(WinID, Entity, bool)>, bool, bool) {
     const STRAY_FOCUS_RETRY_SEC: u64 = 2;
 
     let mut eligible = Vec::new();
     let mut saw_untracked = false;
+    let mut chosen = false;
     for event in messages.read() {
+        chosen |= FocusHold::is_choice(event);
         let Event::WindowFocused { window_id } = *event else {
             continue;
         };
@@ -654,9 +702,9 @@ fn collect_eligible_focus_events(
             continue;
         }
 
-        eligible.push((window_id, parent));
+        eligible.push((window_id, parent, chosen));
     }
-    (eligible, saw_untracked)
+    (eligible, saw_untracked, chosen)
 }
 
 fn process_pending_focus_questions(
@@ -772,11 +820,15 @@ pub(super) fn window_focused_trigger(
     let mut batch = FocusBatchState {
         current_focused: initial_focused,
         suppressed_visit_entity: None,
+        refused: false,
     };
+
+    let shown = env.workspaces.iter().find(|(_, _, active)| *active);
+    env.hold.stay_in(shown.map(|(_, strip, _)| strip.id()));
 
     // Collect newer eligible focus notifications before applying any deferred
     // answers so a newer notification supersedes even a ready deferred answer.
-    let (eligible, saw_untracked) =
+    let (eligible, saw_untracked, chosen) =
         collect_eligible_focus_events(&mut messages, &applications, &mut ctx);
     process_pending_focus_questions(
         &questions,
@@ -788,10 +840,13 @@ pub(super) fn window_focused_trigger(
     );
 
     let mut spawned: Option<Entity> = None;
-    for (window_id, parent) in eligible {
+    for (window_id, parent, chosen) in eligible {
         let Ok(app) = applications.get(parent) else {
             continue;
         };
+        if chosen {
+            env.hold.release();
+        }
         if let Some(q_entity) = spawned.take()
             && let Ok(mut entity_commands) = ctx.commands.get_entity(q_entity)
         {
@@ -829,6 +884,12 @@ pub(super) fn window_focused_trigger(
                 window_id, parent, answer, &mut env, &mut ctx,
             ));
         }
+    }
+
+    if chosen {
+        env.hold.release();
+    } else if batch.refused {
+        ctx.commands.queue(FocusHold::ask_again);
     }
 
     // Apply `FocusedMarker` at most once for the final target in this frame's
@@ -1457,6 +1518,7 @@ pub(super) fn window_minimized_trigger(
                 is_app_hidden,
                 &mut svc,
             );
+            hold_focus_after_departure(&departing, svc.commands);
         }
         if item.strip.contains(entity) {
             remember_managed_strip(entity, &item.strip, Rejoin::AnyRow, &mut ctx.commands);
@@ -2287,7 +2349,15 @@ fn hand_off_departing_focus(
         .map(Display::bounds);
     let gave_focus =
         give_away_focus_for_departing(anchor, departing, strip, display_bounds, is_app_hidden, svc);
+    hold_focus_after_departure(departing, svc.commands);
     (focused_departing, gave_focus)
+}
+
+/// Keeps macOS from moving the focus somewhere else, once the focus given away
+/// for `departing` is set.
+fn hold_focus_after_departure(departing: &EntityHashSet, commands: &mut Commands) {
+    let departing = departing.clone();
+    commands.queue(move |world: &mut World| FocusHold::after_departure(world, &departing));
 }
 
 /// Returns true when the currently focused window is still visible (tiled or floating)

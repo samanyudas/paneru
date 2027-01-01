@@ -16,11 +16,14 @@ use crate::types::argv::parse_command;
 use super::*;
 
 /// Every strip of the Space with its windows and whether it is active, in order.
-fn desktops(harness: &mut TestHarness) -> Vec<(Vec<WinID>, bool)> {
+pub(super) fn desktops(harness: &mut TestHarness) -> Vec<(Vec<WinID>, bool)> {
     desktops_of(harness, TEST_WORKSPACE_ID)
 }
 
-fn desktops_of(harness: &mut TestHarness, space: WorkspaceId) -> Vec<(Vec<WinID>, bool)> {
+pub(super) fn desktops_of(
+    harness: &mut TestHarness,
+    space: WorkspaceId,
+) -> Vec<(Vec<WinID>, bool)> {
     let world = harness.world();
     let mut strips = world
         .query::<(&LayoutStrip, Has<ActiveWorkspaceMarker>)>()
@@ -40,7 +43,7 @@ fn desktops_of(harness: &mut TestHarness, space: WorkspaceId) -> Vec<(Vec<WinID>
 }
 
 /// Runs a command as a client sends it, and lets everything settle.
-fn run(harness: &mut TestHarness, argv: &str) {
+pub(super) fn run(harness: &mut TestHarness, argv: &str) {
     let words = format!("window {argv}");
     let words = words.split(' ').collect::<Vec<_>>();
     let command = parse_command(&words).expect("a command");
@@ -48,11 +51,11 @@ fn run(harness: &mut TestHarness, argv: &str) {
     harness.advance(Duration::from_secs(1));
 }
 
-fn focused(harness: &mut TestHarness) -> Option<WinID> {
+pub(super) fn focused(harness: &mut TestHarness) -> Option<WinID> {
     focused_window_id(harness.world())
 }
 
-fn focus_window(harness: &mut TestHarness, id: WinID) {
+pub(super) fn focus_window(harness: &mut TestHarness, id: WinID) {
     harness.run_cmd(Operation::FocusId(id));
     harness.advance(Duration::from_secs(1));
     assert_eq!(focused(harness), Some(id), "the focus goes to window {id}");
@@ -378,7 +381,7 @@ const CORNER: IVec2 = IVec2::new(
     TEST_DISPLAY_HEIGHT - crate::ecs::layout::PARKED_STRIP_SLIVER,
 );
 
-fn strip_entity(harness: &mut TestHarness, number: u32) -> Entity {
+pub(super) fn strip_entity(harness: &mut TestHarness, number: u32) -> Entity {
     let world = harness.world();
     world
         .query::<(Entity, &LayoutStrip)>()
@@ -412,14 +415,17 @@ fn show_desktop(harness: &mut TestHarness, number: u32) {
     harness.advance(Duration::from_millis(48));
 }
 
-fn frames(harness: &TestHarness, windows: impl IntoIterator<Item = WinID>) -> Vec<IRect> {
+pub(super) fn frames(
+    harness: &TestHarness,
+    windows: impl IntoIterator<Item = WinID>,
+) -> Vec<IRect> {
     windows
         .into_iter()
         .map(|id| harness.mock_state.ax_frame(id))
         .collect()
 }
 
-fn all_parked(harness: &TestHarness, windows: impl IntoIterator<Item = WinID>) -> bool {
+pub(super) fn all_parked(harness: &TestHarness, windows: impl IntoIterator<Item = WinID>) -> bool {
     frames(harness, windows)
         .iter()
         .all(|frame| frame.min.y == CORNER.y && frame.min.x >= CORNER.x)
@@ -430,7 +436,6 @@ fn sliding_config() -> Config {
         MainOptions {
             swipe_gesture_fingers: Some(3),
             animation_speed: Some(14.0),
-            reap_empty_workspaces: Some(true),
             ..Default::default()
         },
         vec![],
@@ -440,7 +445,7 @@ fn sliding_config() -> Config {
 
 /// Five windows in columns that do not fit the display, with the strip
 /// scrolled to the third, and an empty second desktop.
-fn scrolled_desktop() -> TestHarness {
+pub(super) fn scrolled_desktop() -> TestHarness {
     let mut harness = TestHarness::new()
         .with_config(sliding_config())
         .with_windows(5);
@@ -481,8 +486,7 @@ fn an_empty_desktop_hides_the_windows_and_going_back_restores_them() {
     assert_eq!(frames(&harness, 0..5), before, "and it stays there");
 }
 
-/// An empty desktop stays when the user leaves it, also with the option that
-/// once removed empty workspaces.
+/// An empty desktop stays when the user leaves it.
 #[test]
 fn an_empty_desktop_stays_until_it_is_closed() {
     let mut harness = scrolled_desktop();
@@ -494,6 +498,53 @@ fn an_empty_desktop_stays_until_it_is_closed() {
         desktops(&mut harness),
         [(vec![0, 1, 2, 3, 4], true), (vec![], false)]
     );
+}
+
+/// With `reap_empty_workspaces`, an empty desktop goes once the user leaves it,
+/// or once a hidden one loses its last window. The last desktop stays.
+#[test]
+fn an_empty_desktop_goes_when_the_user_asked_for_that() {
+    let mut harness = TestHarness::new()
+        .with_config(
+            (
+                MainOptions {
+                    reap_empty_workspaces: Some(true),
+                    ..Default::default()
+                },
+                vec![],
+            )
+                .into(),
+        )
+        .with_windows(2);
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    run(&mut harness, "virtualadd");
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1], false), (vec![], true)],
+        "it stays while it is in view"
+    );
+    run(&mut harness, "virtual first");
+    assert_eq!(desktops(&mut harness), [(vec![0, 1], true)]);
+
+    run(&mut harness, "virtualadd");
+    let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let window = harness
+        .mock_state
+        .spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 2, frame);
+    harness
+        .world()
+        .trigger(crate::ecs::SpawnWindowTrigger(vec![window]));
+    harness.mock_state.focus_window(2);
+    harness.advance(Duration::from_secs(1));
+    for id in [0, 1] {
+        harness.mock_state.os_close_window(id);
+        harness.advance(Duration::from_secs(1));
+    }
+    assert_eq!(desktops(&mut harness), [(vec![2], true)]);
+
+    harness.mock_state.os_close_window(2);
+    harness.advance(Duration::from_secs(1));
+    assert_eq!(desktops(&mut harness), [(vec![], true)]);
 }
 
 /// A strip that is on its way when its desktop hides comes back where it was

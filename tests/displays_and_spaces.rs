@@ -12,6 +12,7 @@ pub(crate) use paneru_engine::{
 mod tests {
     pub(crate) use paneru_engine::test_support::*;
 
+    mod desktop_focus;
     mod display;
     mod mission_control;
     mod next_display;

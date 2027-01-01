@@ -8,7 +8,7 @@ use bevy::ecs::message::MessageReader;
 use bevy::ecs::observer::On;
 use bevy::ecs::query::{Added, Has, With, Without};
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
-use bevy::ecs::schedule::common_conditions::on_message;
+use bevy::ecs::schedule::common_conditions::{not, on_message, resource_exists};
 use bevy::ecs::system::{
     Commands, Local, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
 };
@@ -20,8 +20,10 @@ use std::time::Duration;
 use tracing::{Level, debug, info, instrument, warn};
 
 pub(crate) mod desktops;
+pub(crate) mod focus_hold;
 
 use self::desktops::focus_order;
+use self::focus_hold::{FocusHold, focus_nothing};
 use super::ActiveDisplayMarker;
 use crate::config::Config;
 use crate::ecs::focus::FocusHistory;
@@ -127,6 +129,24 @@ impl Plugin for WorkspaceEventsPlugin {
                 .run_if(on_message::<Event>)
                 .in_set(super::PreUpdateSet::Dispatch),
         );
+        app.init_resource::<FocusHold>();
+        app.add_systems(
+            Update,
+            desktops::reap_empty_desktops
+                .run_if(|config: Option<Res<Config>>| {
+                    config.is_some_and(|config| config.reap_empty_workspaces())
+                })
+                .run_if(not(resource_exists::<super::Initializing>))
+                .run_if(not(resource_exists::<super::restore::SessionRestore>))
+                .in_set(super::UpdateSet::Housekeeping),
+        );
+        // After the reports of this frame, which can be as old as the hold.
+        app.add_systems(
+            Update,
+            focus_hold::end_unanswered_hold
+                .after(super::triggers::window_focused_trigger)
+                .in_set(super::UpdateSet::Focus),
+        );
         app.add_systems(
             PreUpdate,
             find_orphaned_workspaces
@@ -162,7 +182,8 @@ impl Plugin for WorkspaceEventsPlugin {
             ),
         );
         app.add_observer(cleanup_active_workspace_marker)
-            .add_observer(cleanup_selected_space_marker);
+            .add_observer(cleanup_selected_space_marker)
+            .add_observer(focus_hold::follow_own_focus);
     }
 }
 
@@ -1313,6 +1334,8 @@ impl ShowWorkspaceEnv<'_, '_> {
     }
 }
 
+/// Parks the other strips of the Space, and returns whether one of them was
+/// shown until now.
 fn park_other_strips(
     workspace_id: WorkspaceId,
     activated: Entity,
@@ -1320,7 +1343,8 @@ fn park_other_strips(
     workspaces: &mut RestorableStrips,
     env: &ShowWorkspaceEnv,
     commands: &mut Commands,
-) {
+) -> bool {
+    let mut parked = false;
     let current_focus = windows.focused();
     let current_workspace = workspaces
         .iter_mut()
@@ -1331,6 +1355,7 @@ fn park_other_strips(
             continue;
         };
         if previous.is_none() {
+            parked = true;
             let focus = [
                 current_focus.map(|(_, entity)| entity),
                 env.focus_history.last_managed(workspace_id),
@@ -1355,6 +1380,7 @@ fn park_other_strips(
 
         position.0 = active_display.bounds().max - PARKED_STRIP_SLIVER;
     }
+    parked
 }
 
 #[instrument(level = Level::DEBUG, skip_all)]
@@ -1377,7 +1403,7 @@ pub(crate) fn show_active_workspace(
     };
 
     // Hide other strips on the current workspace
-    park_other_strips(
+    let switched = park_other_strips(
         workspace_id,
         *activated,
         &windows,
@@ -1391,6 +1417,10 @@ pub(crate) fn show_active_workspace(
         return;
     };
     debug!("showing virtual workspace {} ({})", strip.id(), *activated);
+
+    if switched && strip.is_empty() {
+        commands.queue(focus_nothing);
+    }
 
     // If no previous strip position exists, then the workspace was not hidden.
     if let Some(previous) = previous_position {
@@ -1463,7 +1493,7 @@ pub(crate) fn show_active_workspace(
             spawn_restore_focus_guard(focus, &mut commands);
 
             if from_command {
-                commands.focus_entity_for_command(focus, false);
+                commands.focus_entity_for_command(focus, true);
             } else {
                 commands.focus_entity(focus, false);
             }

@@ -7,20 +7,21 @@ use bevy::ecs::change_detection::DetectChangesMut as _;
 use bevy::ecs::entity::{Entity, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::MessageReader;
-use bevy::ecs::query::{Has, With};
-use bevy::ecs::system::Commands;
+use bevy::ecs::query::{Has, With, Without};
+use bevy::ecs::system::{Commands, Populated, Query};
 use bevy::ecs::world::World;
 use std::cmp::Reverse;
 use tracing::{debug, warn};
 
 use super::PreviousStripPosition;
+use super::focus_hold::{FocusHold, focus_nothing};
 use crate::commands::{Direction, MoveFocus, Operation, filter_window_operations};
 use crate::config::Config;
 use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{Column, LayoutStrip};
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, FocusedMarker, NativeFullscreenMarker,
-    PointerFollowsFocus, Position, PreviousManagedStrip, SpawnCommandsExt,
+    PointerFollowsFocus, Position, PreviousManagedStrip, SelectedVirtualMarker, SpawnCommandsExt,
 };
 use crate::events::Event;
 use crate::manager::{Display, WindowManager};
@@ -100,8 +101,37 @@ pub(super) fn change_desktops(mut messages: MessageReader<Event>, mut commands: 
     }
 }
 
+type HiddenDesktops<'w, 's> = Populated<
+    'w,
+    's,
+    (Entity, &'static LayoutStrip),
+    (
+        Without<SelectedVirtualMarker>,
+        Without<NativeFullscreenMarker>,
+    ),
+>;
+
+/// Removes the empty desktops that are out of view, for users who chose that.
+pub(super) fn reap_empty_desktops(
+    hidden: HiddenDesktops,
+    shown: Query<(Entity, &LayoutStrip), With<SelectedVirtualMarker>>,
+    mut commands: Commands,
+) {
+    for (empty, strip) in hidden.iter().filter(|(_, strip)| strip.is_empty()) {
+        let Some((shown, _)) = shown.iter().find(|(_, other)| other.id() == strip.id()) else {
+            continue;
+        };
+        commands.queue(move |world: &mut World| {
+            if let Some(desktops) = Desktops::with_shown(world, shown) {
+                debug!("removing an empty desktop of Space {}", desktops.space);
+                desktops.reap(world, empty);
+            }
+        });
+    }
+}
+
 /// The desktops of the Space that the focused display shows.
-struct Desktops {
+pub(super) struct Desktops {
     space: WorkspaceId,
     display: Entity,
     /// In order, so each has its own number as its index.
@@ -112,17 +142,21 @@ struct Desktops {
 
 impl Desktops {
     /// `None` when that display shows a full-screen Space.
-    fn in_view(world: &mut World) -> Option<Self> {
-        let (shown, space, display) = world
-            .query_filtered::<(Entity, &LayoutStrip, &ChildOf), With<ActiveWorkspaceMarker>>()
+    pub(super) fn in_view(world: &mut World) -> Option<Self> {
+        let (shown, _) = world
+            .query_filtered::<(Entity, &LayoutStrip), With<ActiveWorkspaceMarker>>()
             .iter(world)
-            .find(|(_, strip, _)| !strip.is_fullscreen())
-            .map(|(entity, strip, child)| (entity, strip.id(), child.parent()))?;
-        let id = world.get::<Display>(display)?.id();
+            .find(|(_, strip)| !strip.is_fullscreen())?;
+        let desktops = Self::with_shown(world, shown)?;
+        let id = world.get::<Display>(desktops.display)?.id();
         let manager = world.resource::<WindowManager>();
-        if manager.active_display_space(id).ok()? != space {
-            return None;
-        }
+        (manager.active_display_space(id).ok()? == desktops.space).then_some(desktops)
+    }
+
+    /// The desktops of the Space whose shown one is `shown`.
+    fn with_shown(world: &mut World, shown: Entity) -> Option<Self> {
+        let space = world.get::<LayoutStrip>(shown)?.id();
+        let display = world.get::<ChildOf>(shown)?.parent();
         let mut strips = world
             .query::<(Entity, &LayoutStrip, Has<NativeFullscreenMarker>)>()
             .iter(world)
@@ -140,6 +174,11 @@ impl Desktops {
             shown: strips.iter().position(|&strip| strip == shown)?,
             strips,
         })
+    }
+
+    /// The shown desktop, when the Space has more than one.
+    pub(super) fn shown_of_several(&self) -> Option<Entity> {
+        (self.strips.len() > 1).then(|| self.strips[self.shown])
     }
 
     /// The desktop in `direction` from the shown one, if there is one.
@@ -167,6 +206,11 @@ impl Desktops {
     /// gives the focus to the window that had it on `target`.
     fn show(&self, world: &mut World, target: Option<Entity>) {
         if let Some(target) = self.other(target) {
+            let focus = world
+                .get::<LayoutStrip>(target)
+                .zip(world.get::<PreviousStripPosition>(target))
+                .and_then(|(strip, previous)| previous.focus_in(strip));
+            FocusHold::begin(world, focus);
             world
                 .entity_mut(target)
                 .insert((ActiveWorkspaceMarker, PointerFollowsFocus));
@@ -186,6 +230,7 @@ impl Desktops {
         }) else {
             return;
         };
+        FocusHold::begin(world, None);
         world.commands().spawn_layout_strip(
             LayoutStrip::new(self.space, number),
             origin,
@@ -206,7 +251,8 @@ impl Desktops {
         };
         let shown = self.strips[self.shown];
         // The two become one. Without a window on the heir, that is the one in
-        // view, so nothing moves.
+        // view, so nothing moves. Nothing tells the two apart yet. Once
+        // desktops have names, the heir's name has to stay.
         let keeps_view = world
             .get::<LayoutStrip>(heir_strip)
             .is_none_or(LayoutStrip::is_empty);
@@ -219,8 +265,12 @@ impl Desktops {
             .get_mut::<LayoutStrip>(gone)
             .map(|mut strip| std::mem::replace(&mut *strip, LayoutStrip::new(self.space, 0)));
         let moved_by = columns.map_or(0, |columns| join(world, columns, kept));
-        let gone_index = if keeps_view { heir } else { self.shown };
-        self.forget(world, (gone, gone_index), kept, moved_by);
+        let (gone_index, kept_index) = if keeps_view {
+            (heir, self.shown)
+        } else {
+            (self.shown, heir)
+        };
+        self.forget(world, gone_index, kept_index, moved_by);
         if !keeps_view {
             // The heir has a window of its own to focus.
             let focused = world
@@ -235,16 +285,22 @@ impl Desktops {
         world.despawn(gone);
     }
 
-    /// Numbers the desktops as they are without `gone`, which `kept` takes over
-    /// with its columns `moved_by` further right. A window that is minimized or
-    /// in full screen comes back to `kept`, too.
-    fn forget(
-        &self,
-        world: &mut World,
-        (gone, gone_index): (Entity, usize),
-        kept: Entity,
-        moved_by: usize,
-    ) {
+    /// Removes the hidden desktop `empty`. Its neighbour on the left, or else on
+    /// the right, takes over what still comes back to it.
+    fn reap(&self, world: &mut World, empty: Entity) {
+        let Some(index) = self.strips.iter().position(|&strip| strip == empty) else {
+            return;
+        };
+        self.forget(world, index, if index == 0 { 1 } else { index - 1 }, 0);
+        world.despawn(empty);
+    }
+
+    /// Numbers the desktops as they are without the one at `gone_index`, which
+    /// the one beside it at `kept_index` takes over, with its columns `moved_by`
+    /// further right. A window that is minimized or in full screen comes back
+    /// there, too.
+    fn forget(&self, world: &mut World, gone_index: usize, kept_index: usize, moved_by: usize) {
+        let (gone, kept) = (self.strips[gone_index], self.strips[kept_index]);
         let rest = self.strips.iter().filter(|&&strip| strip != gone);
         for (number, &strip) in (0..).zip(rest) {
             if let Some(mut strip) = world.get_mut::<LayoutStrip>(strip)
@@ -253,7 +309,7 @@ impl Desktops {
                 strip.virtual_index = number;
             }
         }
-        let merged = u32::try_from(self.shown.min(gone_index)).unwrap_or(0);
+        let merged = u32::try_from(kept_index.min(gone_index)).unwrap_or(0);
         for mut previous in world.query::<&mut PreviousManagedStrip>().iter_mut(world) {
             if previous.workspace_id != self.space {
                 continue;
@@ -314,12 +370,17 @@ impl Desktops {
         match (focus, next) {
             (MoveFocus::Follow, _) => {
                 self.show(world, Some(target));
+                FocusHold::begin(world, Some(window));
                 world.commands().ensure_visible_snap(window, true);
             }
             (MoveFocus::Stay, Some(next)) => {
+                FocusHold::begin(world, Some(next));
                 world.commands().focus_entity_for_command(next, true);
             }
-            (MoveFocus::Stay, None) => {}
+            (MoveFocus::Stay, None) => {
+                FocusHold::begin(world, None);
+                focus_nothing(world);
+            }
         }
         world.flush();
     }

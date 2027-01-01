@@ -992,6 +992,16 @@ impl MockState {
             .and_then(|app| app.focused_window_id)
     }
 
+    /// The window that has the keyboard: the focused one of the only frontmost
+    /// app. See [`Self::lag_like_macos`].
+    pub fn front_window(&self) -> Option<WinID> {
+        let inner = self.inner.force_read();
+        let mut front = inner.apps.values().filter(|app| app.is_frontmost);
+        let app = front.next()?;
+        assert!(front.next().is_none(), "one app is in front");
+        app.focused_window_id
+    }
+
     pub fn set_cursor_position(&self, position: IVec2) {
         self.inner.force_write().cursor_position = position;
     }
@@ -2823,6 +2833,13 @@ impl WindowManagerApi for FakeWindowManager {
     fn focus_desktop(&self, bounds: IRect) -> Result<()> {
         let mut inner = self.state.inner.force_write();
         inner.focused_desktop = Some(bounds);
+        if inner.behavior.lags {
+            // Finder comes to the front, without a window.
+            inner.pending_activations.clear();
+            for app in inner.apps.values_mut() {
+                app.is_frontmost = false;
+            }
+        }
         let shown = inner
             .displays
             .values()
