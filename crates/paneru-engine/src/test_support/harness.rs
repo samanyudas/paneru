@@ -198,16 +198,20 @@ impl TestHarness {
         self
     }
 
-    /// Runs the process of macOS that shows the input language. See
-    /// [`MockState::set_input_helper`].
-    pub fn with_input_helper(self) -> Self {
-        let harness = self.with_app(
-            INPUT_HELPER,
-            "com.apple.TextInputUI.xpc.CursorUIViewService",
-            "CursorUIViewService",
-            |app| app.is_frontmost = false,
-        );
-        harness.mock_state.set_input_helper(INPUT_HELPER);
+    /// Runs Finder, and the process of macOS that shows the input language. See
+    /// [`MockState::set_finder`].
+    pub fn with_finder(self) -> Self {
+        let harness = self
+            .with_app(FINDER, "com.apple.finder", "Finder", |app| {
+                app.is_frontmost = false;
+            })
+            .with_app(
+                INPUT_HELPER,
+                "com.apple.TextInputUI.xpc.CursorUIViewService",
+                "CursorUIViewService",
+                |app| app.is_frontmost = false,
+            );
+        harness.mock_state.set_finder(FINDER, INPUT_HELPER);
         harness
     }
 

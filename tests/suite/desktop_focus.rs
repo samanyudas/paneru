@@ -25,7 +25,7 @@ fn two_desktops() -> TestHarness {
     let mut harness = TestHarness::new()
         .with_windows(4)
         .with_app(OTHER_APP, "other", "OtherApp", |_| {})
-        .with_input_helper();
+        .with_finder();
     harness.settle();
     // A new window opens beside the one with the focus.
     run(&mut harness, "focus last");
@@ -193,7 +193,7 @@ fn no_window_has_the_focus_on_an_empty_desktop() {
 /// opened an invisible window by then, which is no window that closed.
 #[test]
 fn a_switch_to_an_app_from_finder_shows_the_desktop_of_its_window() {
-    for wait in [500, 3000] {
+    for wait in [100, 600, 1200, 3000] {
         for (empty, picked) in [(true, 1), (true, 10), (false, 2), (false, 11)] {
             let mut harness = two_desktops();
             if empty {
@@ -208,12 +208,34 @@ fn a_switch_to_an_app_from_finder_shows_the_desktop_of_its_window() {
     }
 }
 
+/// The same for a window of Finder itself. It does not take the user back to its
+/// desktop when Finder comes to the front for an empty one.
+#[test]
+fn a_hidden_finder_window_shows_its_desktop_only_when_the_user_picks_it() {
+    for wait in [100, 600, 3000] {
+        let mut harness = two_desktops();
+        let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+        let window = harness
+            .mock_state
+            .spawn_window(FINDER, TEST_WORKSPACE_ID, 20, frame);
+        harness.world().trigger(SpawnWindowTrigger(vec![window]));
+        harness.settle();
+        focus_window(&mut harness, 20);
+        start(&mut harness, Operation::VirtualAdd);
+        harness.advance(Duration::from_millis(wait));
+        assert_eq!(desktops(&mut harness)[2], (vec![], true));
+        assert_eq!(focused(&mut harness), None);
+        harness.mock_state.focus_window(20);
+        assert_in_view(&mut harness, 0, Some(20));
+    }
+}
+
 /// With one desktop, the invisible window of macOS has the focus of the engine,
 /// as ever. With several, the window that had it keeps it.
 #[test]
 fn an_invisible_window_gets_no_focus_with_several_desktops() {
     for several in [false, true] {
-        let mut harness = TestHarness::new().with_windows(2).with_input_helper();
+        let mut harness = TestHarness::new().with_windows(2).with_finder();
         harness.settle();
         harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
         if several {
@@ -446,7 +468,7 @@ fn a_disturbance_during_a_switch_changes_nothing() {
 
 /// Three windows of one app, with the focus on window 0, and a second desktop.
 fn one_app() -> TestHarness {
-    let mut harness = TestHarness::new().with_windows(3).with_input_helper();
+    let mut harness = TestHarness::new().with_windows(3).with_finder();
     harness.settle();
     harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
     run(&mut harness, "virtualadd");

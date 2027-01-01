@@ -345,9 +345,11 @@ struct MockBehaviorFlags {
     lags: bool,
 }
 
-/// See [`MockState::set_input_helper`].
-struct MockInputHelper {
+/// See [`MockState::set_finder`].
+struct MockFinder {
     pid: Pid,
+    input_helper: Pid,
+    /// The window that the input helper has open.
     window: Option<WinID>,
     next_window: WinID,
     /// Finder came to the front, and the window for that is not open yet.
@@ -382,7 +384,7 @@ struct MockStateInner {
     cursor_position: Origin,
     /// The display bounds whose desktop the engine last focused.
     focused_desktop: Option<IRect>,
-    input_helper: Option<MockInputHelper>,
+    finder: Option<MockFinder>,
     os: MockOsState,
     behavior: MockBehaviorFlags,
     /// The presses the engine posted, oldest first, each where it posted it.
@@ -446,11 +448,17 @@ type WaitWritesLandedHook = Box<dyn FnOnce(&MockState, Duration) + Send + Sync>;
 impl MockStateInner {
     /// Finder comes to the front without a window, as on an empty desktop.
     fn bring_finder_to_front(&mut self) {
-        for app in self.apps.values_mut() {
-            app.is_frontmost = false;
-        }
-        if let Some(helper) = &mut self.input_helper {
-            helper.due = true;
+        let finder = self.finder.as_mut().map(|finder| {
+            finder.due = true;
+            finder.pid
+        });
+        for (pid, app) in &mut self.apps {
+            app.is_frontmost = Some(*pid) == finder;
+            if app.is_frontmost {
+                app.focused_window_id = None;
+                self.event_queue
+                    .push_back(Event::ApplicationFrontSwitched { psn: app.psn });
+            }
         }
     }
 
@@ -865,7 +873,7 @@ impl MockState {
             active_display_id: 0,
             cursor_position: Origin::ZERO,
             focused_desktop: None,
-            input_helper: None,
+            finder: None,
             os: MockOsState {
                 screen_locked: false,
                 screen_locked_fresh: None,
@@ -1080,13 +1088,17 @@ impl MockState {
         }
     }
 
-    /// Makes app `pid` the process of macOS that shows the input language. Each
-    /// time Finder comes to the front without a window, it closes its window
-    /// and opens another, which has no size and never comes on screen. The
-    /// engine takes the process for the front app while no other app is.
-    pub fn set_input_helper(&self, pid: Pid) {
-        self.inner.force_write().input_helper = Some(MockInputHelper {
+    /// Makes app `pid` Finder, which comes to the front on an empty desktop. It
+    /// has no focused window then, so it answers that question with an error.
+    ///
+    /// App `input_helper` is the process of macOS that shows the input language.
+    /// Each time Finder comes to the front, it closes its window and opens
+    /// another, which has no size and never comes on screen. The engine takes
+    /// the process for the front app while Finder is.
+    pub fn set_finder(&self, pid: Pid, input_helper: Pid) {
+        self.inner.force_write().finder = Some(MockFinder {
             pid,
+            input_helper,
             window: None,
             next_window: 9000,
             due: false,
@@ -1102,19 +1114,19 @@ impl MockState {
     /// The window that the input helper has open.
     pub fn input_helper_window(&self) -> Option<WinID> {
         let inner = self.inner.force_read();
-        inner.input_helper.as_ref()?.window
+        inner.finder.as_ref()?.window
     }
 
     /// The window that the input helper opens now, if it opens one. See
-    /// [`Self::set_input_helper`].
+    /// [`Self::set_finder`].
     pub fn open_input_helper(&self) -> Option<Window> {
         let (pid, old, id) = {
             let mut inner = self.inner.force_write();
-            let helper = inner.input_helper.as_mut().filter(|helper| helper.due)?;
-            helper.due = false;
-            let id = helper.next_window;
-            helper.next_window += 1;
-            (helper.pid, helper.window.replace(id), id)
+            let finder = inner.finder.as_mut().filter(|finder| finder.due)?;
+            finder.due = false;
+            let id = finder.next_window;
+            finder.next_window += 1;
+            (finder.input_helper, finder.window.replace(id), id)
         };
         if let Some(old) = old {
             self.os_close_window(old);
@@ -2802,11 +2814,11 @@ impl ApplicationApi for FakeApplication {
 
     fn is_frontmost(&self) -> bool {
         let inner = self.state.inner.force_read();
-        let helper = inner.input_helper.as_ref().map(|helper| helper.pid);
-        if helper == Some(self.pid) {
-            return !inner.apps.values().any(|app| app.is_frontmost);
-        }
-        inner.apps.get(&self.pid).is_some_and(|a| a.is_frontmost)
+        let finder = inner.finder.as_ref();
+        let pid = finder
+            .filter(|finder| finder.input_helper == self.pid)
+            .map_or(self.pid, |finder| finder.pid);
+        inner.apps.get(&pid).is_some_and(|app| app.is_frontmost)
     }
 
     fn is_hidden(&self) -> bool {

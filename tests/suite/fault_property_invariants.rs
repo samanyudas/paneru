@@ -273,7 +273,7 @@ impl Mac {
             .with_app(SECOND_APP, "com.example.second", "SecondApp", |app| {
                 app.ax.busy = start.second_app_busy;
             })
-            .with_input_helper();
+            .with_finder();
         let state = harness.mock_state.clone();
         state.set_display_metadata(BUILTIN, Some("FAULT-BUILTIN"), Some("Built-in"), true);
         state.set_display_metadata(EXTERNAL, Some("FAULT-EXTERNAL"), Some("External"), false);
@@ -1249,7 +1249,7 @@ impl Mac {
         if session.is_some() {
             self.count("engine crashes with a saved session");
         }
-        let pids = [APPS[0], APPS[1], INPUT_HELPER];
+        let pids = [APPS[0], APPS[1], FINDER, INPUT_HELPER];
         self.harness
             .restart_engine(&pids, self.config.clone(), session);
         self.harness
@@ -2168,12 +2168,27 @@ impl User {
         format!("{act:?}")
     }
 
+    /// The user goes to an empty desktop, if there is one out of view, and stays
+    /// there only for a moment.
+    fn visit_an_empty_desktop(&mut self, pick: usize) {
+        let mut desktops = self.desktops[self.display].iter();
+        let empty = desktops.position(|desktop| desktop.windows.is_empty());
+        if let Some(empty) = empty.filter(|&empty| empty != self.shown[self.display])
+            && self.choose(pick, |_, _| true).is_some()
+        {
+            let empty = u32::try_from(empty).expect("a small number");
+            self.press(&Operation::VirtualNumber(empty));
+            self.mac.wait([100, 600, 1200][pick % 3]);
+        }
+    }
+
     /// The `what`th thing to do with one window, when a window fits. Everything
     /// has come to rest.
     fn act_on_a_window(&mut self, what: usize, pick: usize) -> Option<String> {
         let many = self.mac.windows.len() > 3;
         match what {
             0 | 8 | 9 => {
+                self.visit_an_empty_desktop(pick);
                 // macOS says least about a switch between two windows of one app.
                 let app = self.front().map(|front| self.mac.owner(front));
                 let same_app = self.choose(pick, |user, id| {

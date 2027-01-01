@@ -182,6 +182,7 @@ pub(super) fn front_switched_trigger(
     }
     let answer = app.ask_focused_window_id();
     // An app that answers at once is followed in this frame.
+    let mut no_window = false;
     let retry = match answer.take() {
         Some(Ok(focused_id)) => {
             if let Some(confirmed) = env.confirmed_focus.as_mut() {
@@ -200,6 +201,7 @@ pub(super) fn front_switched_trigger(
             // Transient AX error (e.g. kAXErrorCannotComplete during app
             // transitions): ask again once the app is ready.
             warn!("can not get current focus: {err}");
+            no_window = names_no_window(&err);
             true
         }
         None => false,
@@ -217,6 +219,7 @@ pub(super) fn front_switched_trigger(
             app: app_entity,
             answer: (!retry).then_some(answer),
             retry,
+            no_window,
         },
     ));
 }
@@ -246,6 +249,12 @@ fn focus_front_window(
     commands.trigger(SendMessageTrigger(Event::WindowFocused {
         window_id: focused_id,
     }));
+}
+
+/// Whether an app that failed to name its focused window with `err` did answer,
+/// so that it has none.
+fn names_no_window(err: &crate::errors::Error) -> bool {
+    !matches!(err, crate::errors::Error::CannotComplete(_))
 }
 
 /// How long an app in front has to name its focused window.
@@ -310,6 +319,7 @@ pub(super) fn answer_front_switch(
             Err(err) => {
                 // Transient AX error (e.g. kAXErrorCannotComplete during app
                 // transitions): ask again once the app is ready.
+                question.no_window = names_no_window(&err);
                 if !question.retry {
                     warn!("can not get current focus: {err}");
                     question.retry = true;

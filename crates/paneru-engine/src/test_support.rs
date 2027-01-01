@@ -32,7 +32,8 @@ pub use mocks::*;
 pub use property::*;
 
 pub const TEST_PROCESS_ID: i32 = 1;
-/// The process of [`MockState::set_input_helper`].
+/// The processes of [`MockState::set_finder`].
+pub const FINDER: i32 = 751;
 pub const INPUT_HELPER: i32 = 752;
 pub const TEST_DISPLAY_ID: u32 = 1;
 pub const TEST_WORKSPACE_ID: u64 = 2;

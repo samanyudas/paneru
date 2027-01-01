@@ -7,9 +7,10 @@
 //! older one, or macOS' own choice: the engine drops it and asks again.
 //!
 //! The first report that counts ends the hold. A click, a change of the native
-//! Space, and a focus command end it or move it, too. The time limit is only
-//! for an answer that never comes, such as on an empty desktop, which has no
-//! window to report.
+//! Space, and a focus command end it or move it, too. On an empty desktop the
+//! answer is Finder in front without a focused window: a report counts only
+//! while its app is in front, so from then on the user must have picked it. The
+//! time limit is only for an answer that never comes.
 
 use bevy::ecs::entity::{Entity, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
@@ -31,7 +32,7 @@ use crate::ecs::{
     WindowFocusQuestion,
 };
 use crate::events::Event;
-use crate::manager::{Display, Window, WindowManager};
+use crate::manager::{Application, Display, Window, WindowManager};
 use crate::platform::WorkspaceId;
 
 /// How long macOS gets to report the focus. It takes well under this.
@@ -185,6 +186,28 @@ pub(super) fn follow_own_focus(focused: On<Add<FocusedMarker>>, mut hold: ResMut
 
 type FocusQuestions<'w, 's> =
     Query<'w, 's, (), Or<(With<FrontSwitchQuestion>, With<WindowFocusQuestion>)>>;
+
+/// Ends the hold of an empty desktop once Finder is in front and says that it
+/// has no focused window.
+pub(super) fn end_hold_at_finder(
+    mut hold: ResMut<FocusHold>,
+    questions: Query<&FrontSwitchQuestion>,
+    apps: Query<&Application>,
+) {
+    if !matches!(hold.0, Some(Held { focus: None, .. })) {
+        return;
+    }
+    let at_finder = questions.iter().any(|question| {
+        question.no_window
+            && apps.get(question.app).is_ok_and(|app| {
+                app.is_frontmost() && app.bundle_id().as_deref() == Some("com.apple.finder")
+            })
+    });
+    if at_finder {
+        debug!("no window has the focus, as on an empty desktop");
+        hold.0 = None;
+    }
+}
 
 /// Ends a hold that macOS does not answer. An app that still owes an answer, or
 /// that has not moved the window yet, gets longer.

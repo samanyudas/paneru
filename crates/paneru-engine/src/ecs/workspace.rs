@@ -153,7 +153,11 @@ impl Plugin for WorkspaceEventsPlugin {
         // After the reports of this frame, which can be as old as the hold.
         app.add_systems(
             Update,
-            focus_hold::end_unanswered_hold
+            (
+                focus_hold::end_hold_at_finder,
+                focus_hold::end_unanswered_hold,
+            )
+                .chain()
                 .after(super::triggers::window_focused_trigger)
                 .in_set(super::UpdateSet::Focus),
         );
