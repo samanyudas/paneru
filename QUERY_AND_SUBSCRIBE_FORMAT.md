@@ -190,7 +190,8 @@ Consumers should parse each line independently and then call
 Emitted after native Space changes and Paneru virtual workspace switches. Paneru
 derives this from both incoming workspace events and ECS active-workspace marker
 changes, so integrations receive the event when the visible workspace state
-changes.
+changes. It also comes when a virtual workspace is added, goes away, or gets
+another number without a switch.
 
 ```json
 {"event":"windows_changed","virtual_workspace_number":3,"active":{"display_id":1,"native_workspace_id":4,"virtual_workspace_number":3,"focused_window_id":321,"focused_bundle_id":"com.apple.Terminal","focused_app_name":"Terminal","focused_window_title":"paneru"}}
