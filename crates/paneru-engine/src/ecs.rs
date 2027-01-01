@@ -667,8 +667,6 @@ pub struct Scrolling {
     /// ends a window-landing swipe.
     pub fingers_down: bool,
     /// When the trackpad last reported the fingers lifted during this swipe.
-    /// A touch-down soon after it, before the settle starts, continues this
-    /// swipe; see `scroll::continues_swipe`.
     pub lifted_at: Option<Duration>,
     /// Where the strip showed when fingers touched down on its settle, in
     /// this frame. A settle's `position` is where the strip shows, so

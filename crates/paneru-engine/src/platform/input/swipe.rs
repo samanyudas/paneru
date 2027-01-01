@@ -1,3 +1,11 @@
+//! Follows every contact on the trackpad by its identity, and tells the
+//! fingers of a swipe from one finger too many and from a palm or a thumb
+//! that rests.
+//!
+//! [`Contacts`] holds what is known about each contact. [`Swipe`] decides from
+//! that alone. Both the strip and the overview follow a [`Swipe`] of their own
+//! over the same contacts.
+
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
@@ -5,17 +13,14 @@ use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSTouch, NSTouchPhase};
 use objc2_foundation::NSSet;
 
-use super::SWIPE_THRESHOLD;
+use super::gesture::{GestureInput, TouchFrame};
+use super::{GESTURE_MINIMAL_FINGERS, SWIPE_THRESHOLD};
+use crate::ecs::scroll::RETOUCH_WINDOW;
 
-/// How soon after an active swipe ends a retouch still continues that swipe
-/// without re-arming (matches `RETOUCH_WINDOW` in `ecs::scroll` for miri#494).
-pub(super) const SWIPE_RETOUCH_WINDOW: Duration = Duration::from_millis(40);
-
-/// Physical arming thresholds for multi-finger swipe recognition.
-///
-/// Requiring coordinated movement across all active fingers before committing
-/// prevents a resting or lightly drifting thumb plus two scrolling fingers from
-/// triggering a three-finger strip swipe.
+/// How far the fingers move together before they are a swipe. Requiring
+/// coordinated movement across all of them prevents a resting or lightly
+/// drifting thumb plus two scrolling fingers from triggering a three-finger
+/// strip swipe.
 pub(super) const ARM_DISTANCE_MM: f64 = 2.2;
 pub(super) const MIN_FINGER_ARM_MM: f64 = 0.8;
 pub(super) const MIN_COMMIT_FRAME_MM: f64 = 0.15;
@@ -24,73 +29,55 @@ pub(super) const COHERENCE_RATIO: f64 = 0.25;
 pub(super) const AXIS_DOMINANCE: f64 = 1.5;
 pub(super) const REJECT_DISAGREE_MM: f64 = 8.0;
 
+/// The share of the fingers' way that another contact goes along with them
+/// when it is a finger too. The slowest fourth finger seen goes 1.5 mm while
+/// the others go 8.5 mm (18%), and a palm drifts 2.2 mm along 38 mm (6%).
+pub(super) const ALONG_RATIO: f64 = 0.15;
+/// The share of the whole swipe that a contact must go along to undo it, so a
+/// thumb that touches near the end of a long swipe does not. A contact that
+/// goes along less than this while the swipe passes it rests.
+pub(super) const UNDO_RATIO: f64 = 0.1;
+/// Less than this is no creep but noise.
+const CREEP_MM: f64 = 0.25;
+
 /// Fallback normalized travel per millimetre when `deviceSize` is unavailable
 /// (roughly a 135 mm x 85 mm laptop trackpad).
-pub(super) const FALLBACK_MM_PER_NORM_X: f64 = 135.0;
-pub(super) const FALLBACK_MM_PER_NORM_Y: f64 = 85.0;
+const FALLBACK_MM_PER_NORM: (f64, f64) = (135.0, 85.0);
 
-/// One active, non-resting finger as a single gesture event saw it.
-pub(super) struct Touch {
-    pub(super) identity: Retained<AnyObject>,
-    pub(super) x: f64,
-    pub(super) y: f64,
-    pub(super) device_width_points: f64,
-    pub(super) device_height_points: f64,
-    /// Whether the finger landed this event.
-    pub(super) began: bool,
-}
-
-/// Result of sampling an `NSEvent`'s touches while separating empty raw events
-/// from events whose touches were all resting or lifted.
-pub(super) struct SampledTouches {
-    /// Total contacts in `allTouches()` before filtering.
-    pub(super) raw_count: usize,
-    /// Active (`Touching`) and non-resting contacts.
-    pub(super) active: Vec<Touch>,
-    /// Whether any non-resting contact ended or was cancelled on this event.
-    pub(super) any_lifted: bool,
-}
-
-impl Touch {
-    /// Samples active, non-resting touches in one pass while tracking lifts
-    /// and the raw touch count.
-    pub(super) fn sample(touches: &NSSet<NSTouch>) -> SampledTouches {
-        let raw_count = touches.count();
-        let mut active = Vec::with_capacity(raw_count);
-        let mut any_lifted = false;
-        for touch in touches {
-            if touch.isResting() {
-                continue;
-            }
-            let phase = touch.phase();
-            if phase.intersects(NSTouchPhase::Ended | NSTouchPhase::Cancelled) {
-                any_lifted = true;
-                continue;
-            }
-            if !phase.intersects(NSTouchPhase::Touching) {
-                continue;
-            }
+/// Reads the contacts of a gesture event. An event without any touch comes
+/// between two samples and says nothing about them.
+pub(super) fn read_touches(touches: &NSSet<NSTouch>) -> GestureInput<Retained<AnyObject>> {
+    let count = touches.count();
+    if count == 0 {
+        return GestureInput::Empty;
+    }
+    let mut frame = TouchFrame {
+        touches: Vec::with_capacity(count),
+        any_lifted: false,
+    };
+    for touch in touches {
+        let phase = touch.phase();
+        let resting = touch.isResting();
+        if phase.intersects(NSTouchPhase::Ended | NSTouchPhase::Cancelled) {
+            frame.any_lifted |= !resting;
+        } else if phase.intersects(NSTouchPhase::Touching) {
             let position = touch.normalizedPosition();
             let size = touch.deviceSize();
-            active.push(Self {
+            frame.touches.push(SwipeSample {
                 identity: touch.identity(),
                 x: position.x,
                 y: position.y,
                 device_width_points: size.width,
                 device_height_points: size.height,
-                began: phase.contains(NSTouchPhase::Began),
+                resting,
             });
         }
-        SampledTouches {
-            raw_count,
-            active,
-            any_lifted,
-        }
     }
+    GestureInput::Touches(frame)
 }
 
-/// An anchor for a finger's unconsumed travel. Touch identity matters because
-/// `NSSet` does not preserve iteration order between events.
+/// Where one contact touches. Touch identity matters because `NSSet` does not
+/// preserve iteration order between events.
 #[derive(Clone)]
 pub(super) struct SwipeSample<I> {
     pub(super) identity: I,
@@ -98,24 +85,27 @@ pub(super) struct SwipeSample<I> {
     pub(super) y: f64,
     pub(super) device_width_points: f64,
     pub(super) device_height_points: f64,
-}
-
-impl From<Touch> for SwipeSample<Retained<AnyObject>> {
-    fn from(touch: Touch) -> Self {
-        Self {
-            identity: touch.identity,
-            x: touch.x,
-            y: touch.y,
-            device_width_points: touch.device_width_points,
-            device_height_points: touch.device_height_points,
-        }
-    }
+    /// macOS says that it is a thumb or a palm that rests.
+    pub(super) resting: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SwipeAxis {
     Horizontal,
     Vertical,
+}
+
+impl SwipeAxis {
+    fn of(self, (horizontal, vertical): (f64, f64)) -> f64 {
+        match self {
+            Self::Horizontal => horizontal,
+            Self::Vertical => vertical,
+        }
+    }
+
+    fn across(self, way: (f64, f64)) -> f64 {
+        self.of((way.1, way.0))
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -134,11 +124,15 @@ pub(super) enum SwipeSampleOutcome {
     /// Gesture was disqualified (vertical scroll when vertical is disabled, or
     /// non-coherent motion such as two scrolling fingers plus a resting thumb).
     Rejected,
-    /// Resumed an active swipe within `SWIPE_RETOUCH_WINDOW` without re-arming.
+    /// The fingers of the swipe that just ended were back within
+    /// `RETOUCH_WINDOW`, so it goes on. With another contact beside them, this
+    /// comes once they move.
     Resumed,
-    /// An active swipe ended because a committed finger lifted or an extra
-    /// contact started participating.
+    /// An active swipe ended because one of its fingers lifted.
     Ended,
+    /// The hand has more fingers than the swipe takes, so this is not one, and
+    /// an active one never was.
+    Outnumbered,
     /// Committed on this sample or continuing an already-committed swipe.
     Movement {
         movement: SwipeMovement,
@@ -146,91 +140,399 @@ pub(super) enum SwipeSampleOutcome {
     },
 }
 
-pub(super) enum SwipeState<I> {
-    Idle,
-    /// Tracking finger travel from `start_anchors` until all fingers move
-    /// coherently past the physical arming threshold. `prev_frame` holds a
-    /// recent reference (bounded by `RECENT_MOTION_WINDOW`) so the commit
-    /// frame checks recent motion and emits smooth velocity.
-    Arming {
-        start_anchors: Vec<SwipeSample<I>>,
-        prev_frame: Vec<SwipeSample<I>>,
-        prev_frame_at: Instant,
-    },
-    /// Committed to `axis` for the remainder of the touch session, while
-    /// watching `resting_anchors` so an extra finger joining mid-swipe ends it.
-    Active {
-        axis: SwipeAxis,
-        anchors: Vec<SwipeSample<I>>,
-        resting_anchors: Vec<SwipeSample<I>>,
-    },
-    /// Disqualified for the remainder of this touch set.
-    Rejected {
-        identities: Vec<I>,
-    },
+/// What a contact is to the hand on the trackpad. Every question about the
+/// hand is a question about roles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    /// It touches, and it can still become a finger.
+    New,
+    /// It seems to rest: macOS says so, or it lies where the trackpad just
+    /// lost a palm. It is not in the hand until that is no longer so.
+    Resting,
+    /// It moved with the hand, so it is a finger until it lifts.
+    Finger,
+    /// It stayed behind while the hand swiped. It is never a finger of a
+    /// swipe, so the hand has one too many if it goes along later.
+    Beside,
 }
 
-pub(super) struct SwipeAccumulator<I> {
-    pub(super) state: SwipeState<I>,
-    /// When an `Active` swipe ended, so an edge-flicker retouch within
-    /// `SWIPE_RETOUCH_WINDOW` can resume immediately without re-arming.
-    last_active_ended: Option<(Instant, SwipeAxis)>,
+/// What a contact did, or what became of the hand around it.
+#[derive(Clone, Copy)]
+enum Sign {
+    NewHand,
+    Touches,
+    Rests,
+    WentAlong,
+    StayedBehind,
 }
 
-impl<I> Default for SwipeAccumulator<I> {
-    fn default() -> Self {
-        Self {
-            state: SwipeState::Idle,
-            last_active_ended: None,
+impl Role {
+    /// The only place where a role changes.
+    fn after(self, sign: Sign) -> Self {
+        match (self, sign) {
+            (_, Sign::WentAlong) => Self::Finger,
+            (_, Sign::StayedBehind) => Self::Beside,
+            (_, Sign::NewHand) => Self::New,
+            (Self::Finger | Self::Beside, _) => self,
+            (_, Sign::Touches) => Self::New,
+            (_, Sign::Rests) => Self::Resting,
         }
     }
 }
 
-fn normalized_to_mm(delta: f64, device_points: f64, fallback_mm: f64) -> f64 {
-    if device_points.is_finite() && device_points > 0.0 {
-        delta * device_points * 25.4 / 72.0
-    } else {
-        delta * fallback_mm
+/// One contact, from landing to lifting.
+struct Contact<I> {
+    touch: SwipeSample<I>,
+    role: Role,
+    /// Where it was when a contact last joined or left the hand.
+    start: (f64, f64),
+    /// How far it went from there, in mm. In a frame where a contact joins or
+    /// leaves, this is how far it went until the frame before.
+    travel: (f64, f64),
+    /// Where it was a moment ago, at most `RECENT_MOTION_WINDOW`.
+    recent: (f64, f64),
+    /// Where it was when the active swipe last sent its movement.
+    sent: (f64, f64),
+    landed_at: Instant,
+    left_at: Option<Instant>,
+}
+
+impl<I> Contact<I> {
+    fn land(touch: SwipeSample<I>, sign: Sign, now: Instant) -> Self {
+        let at = (touch.x, touch.y);
+        Self {
+            touch,
+            role: Role::New.after(sign),
+            start: at,
+            travel: (0.0, 0.0),
+            recent: at,
+            sent: at,
+            landed_at: now,
+            left_at: None,
+        }
+    }
+
+    fn touches(&self) -> bool {
+        self.left_at.is_none()
+    }
+
+    fn can_be_finger(&self) -> bool {
+        matches!(self.role, Role::New | Role::Finger)
+    }
+
+    fn in_hand(&self) -> bool {
+        self.touches() && self.can_be_finger()
+    }
+
+    fn is_finger(&self) -> bool {
+        self.touches() && self.role == Role::Finger
+    }
+
+    /// The normalized way from `from` to where it is now.
+    fn way(&self, from: (f64, f64)) -> (f64, f64) {
+        (from.0 - self.touch.x, from.1 - self.touch.y)
+    }
+
+    /// The same in mm.
+    fn way_mm(&self, from: (f64, f64)) -> (f64, f64) {
+        let (horiz, vert) = self.way(from);
+        let mm = |points: f64, fallback: f64| {
+            if points.is_finite() && points > 0.0 {
+                points * 25.4 / 72.0
+            } else {
+                fallback
+            }
+        };
+        (
+            horiz * mm(self.touch.device_width_points, FALLBACK_MM_PER_NORM.0),
+            vert * mm(self.touch.device_height_points, FALLBACK_MM_PER_NORM.1),
+        )
+    }
+
+    /// Whether it is one more finger of a hand that went `swipe` mm while it
+    /// went `along` mm the same way. One that stayed behind once must go as
+    /// far as a swipe.
+    fn goes_along(&self, along: f64, swipe: f64, whole: f64, least: f64) -> bool {
+        let least = if self.role == Role::Beside {
+            ARM_DISTANCE_MM
+        } else {
+            least
+        };
+        along.min(swipe) >= least && along >= ALONG_RATIO * swipe && along >= UNDO_RATIO * whole
     }
 }
 
-fn len_as_f64(len: usize) -> f64 {
-    f64::from(u32::try_from(len).unwrap_or(u32::MAX))
+/// How the last frame changed the hand.
+#[derive(Clone, Copy, Default)]
+struct Change {
+    /// A contact joined or left the hand.
+    any: bool,
+    finger_left: bool,
 }
 
-/// Selects the indices of touches moving coherently together along `primary_mm`.
-///
-/// A touch belongs to the moving group when it has moved at least
-/// `MIN_FINGER_ARM_MM` in the dominant direction and at least
-/// `COHERENCE_RATIO` of the farthest-moving touch. Stationary or passively
-/// drifting palms/thumbs stay out of this group.
-fn coherent_moving_indices(primary_mm: &[f64]) -> Vec<usize> {
-    let Some((max_idx, &max_val)) = primary_mm.iter().enumerate().max_by(|(_, a), (_, b)| {
-        a.abs()
-            .partial_cmp(&b.abs())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    }) else {
-        return Vec::new();
-    };
-    let max_abs = max_val.abs();
-    if max_abs < MIN_FINGER_ARM_MM {
-        return Vec::new();
+/// Every contact on the trackpad, and those that left it a moment ago.
+pub(super) struct Contacts<I> {
+    list: Vec<Contact<I>>,
+    change: Change,
+    seen_at: Option<Instant>,
+    recent_at: Option<Instant>,
+    /// How far its fingers went before a contact last joined or left, in mm.
+    travel: f64,
+}
+
+impl<I> Default for Contacts<I> {
+    fn default() -> Self {
+        Self {
+            list: Vec::new(),
+            change: Change::default(),
+            seen_at: None,
+            recent_at: None,
+            travel: 0.0,
+        }
     }
-    let sign = primary_mm[max_idx].signum();
-    let floor = MIN_FINGER_ARM_MM.max(COHERENCE_RATIO * max_abs);
-    primary_mm
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, &d)| (d * sign > 0.0 && d.abs() >= floor).then_some(idx))
-        .collect()
+}
+
+fn since(now: Instant, at: Option<Instant>) -> Duration {
+    at.map_or(Duration::MAX, |at| now.saturating_duration_since(at))
+}
+
+impl<I> Contacts<I> {
+    fn hand(&self) -> impl Iterator<Item = &Contact<I>> {
+        self.list.iter().filter(|contact| contact.in_hand())
+    }
+
+    /// The contacts that touch, and those that lifted in this frame.
+    fn until_now(&self) -> impl Iterator<Item = &Contact<I>> {
+        self.list
+            .iter()
+            .filter(|contact| contact.touches() || contact.left_at == self.seen_at)
+    }
+
+    /// How many fingers are down, as far as one can tell.
+    pub(super) fn count(&self) -> usize {
+        self.hand().count()
+    }
+
+    /// Whether a finger that was there at `at` still touches.
+    pub(super) fn any_since(&self, at: Option<Instant>) -> bool {
+        self.list
+            .iter()
+            .any(|contact| contact.is_finger() && Some(contact.landed_at) <= at)
+    }
+
+    /// Whether `touches` can only be another hand than the one that was here:
+    /// something lands, and no finger of a hand that is down still touches.
+    pub(super) fn are_replaced(
+        &self,
+        touches: &[SwipeSample<I>],
+        same_identity: &impl Fn(&I, &I) -> bool,
+    ) -> bool {
+        let find = |touch: &SwipeSample<I>| {
+            self.list.iter().find(|contact| {
+                contact.touches() && same_identity(&contact.touch.identity, &touch.identity)
+            })
+        };
+        let down = self.count() >= GESTURE_MINIMAL_FINGERS;
+        touches.iter().any(|touch| find(touch).is_none())
+            && !(down && touches.iter().filter_map(find).any(Contact::is_finger))
+    }
+
+    /// Forgets what the contacts did, for a new hand.
+    pub(super) fn forget(&mut self) {
+        self.list.retain(Contact::touches);
+        self.tell(Sign::NewHand, |_| true);
+        self.change.any = true;
+        self.travel = 0.0;
+    }
+
+    /// Follows every contact to `touches`.
+    pub(super) fn follow(
+        &mut self,
+        mut touches: Vec<SwipeSample<I>>,
+        now: Instant,
+        same_identity: &impl Fn(&I, &I) -> bool,
+    ) {
+        touches.retain(|touch| touch.x.is_finite() && touch.y.is_finite());
+        self.list
+            .retain(|contact| contact.touches() || since(now, contact.left_at) <= RETOUCH_WINDOW);
+        self.start_afresh();
+        self.seen_at = Some(now);
+
+        let mut change = Change::default();
+        for contact in &mut self.list {
+            let was_in_hand = contact.in_hand();
+            let touch = touches
+                .iter()
+                .position(|touch| same_identity(&contact.touch.identity, &touch.identity));
+            if let Some(touch) = touch {
+                let rested = contact.touch.resting;
+                contact.touch = touches.swap_remove(touch);
+                contact.left_at = None;
+                if contact.touch.resting {
+                    contact.role = contact.role.after(Sign::Rests);
+                } else if rested || since(now, Some(contact.landed_at)) > RETOUCH_WINDOW {
+                    contact.role = contact.role.after(Sign::Touches);
+                }
+            } else if contact.touches() {
+                contact.left_at = Some(now);
+                change.finger_left |= contact.role == Role::Finger;
+            }
+            change.any |= was_in_hand != contact.in_hand();
+        }
+        // What did not go along while the hand was complete is not of it.
+        let fingers = self.list.iter().filter(|c| c.role == Role::Finger);
+        let left = fingers.filter_map(|finger| finger.left_at).max();
+        self.tell(Sign::StayedBehind, |contact| {
+            contact.role == Role::New && contact.touches() && Some(contact.landed_at) < left
+        });
+        for touch in touches {
+            change.any |= self.land(touch, now);
+        }
+        self.change = change;
+        for contact in self.list.iter_mut().filter(|_| !change.any) {
+            // What rests goes nowhere with the hand.
+            if contact.role != Role::Resting {
+                contact.travel = contact.way_mm(contact.start);
+            }
+        }
+    }
+
+    /// Lets the way of every contact count from where it is, once a contact
+    /// has joined or left the hand, and the recent way every now and then.
+    fn start_afresh(&mut self) {
+        let stirred = self.hand().any(|contact| {
+            let (horiz, vert) = contact.way_mm(contact.recent);
+            horiz.abs().max(vert.abs()) >= MIN_COMMIT_FRAME_MM
+        });
+        let Some(seen_at) = self.seen_at.filter(|seen_at| {
+            self.change.any || stirred || since(*seen_at, self.recent_at) >= RECENT_MOTION_WINDOW
+        }) else {
+            return;
+        };
+        self.recent_at = Some(seen_at);
+        if self.change.any {
+            let fingers = self.list.iter().filter(|c| c.role == Role::Finger);
+            let way = mean_way(fingers);
+            self.travel += way.0.hypot(way.1);
+        }
+        for contact in &mut self.list {
+            contact.recent = (contact.touch.x, contact.touch.y);
+            if self.change.any {
+                contact.start = contact.recent;
+                contact.travel = (0.0, 0.0);
+            }
+        }
+    }
+
+    /// Adds a contact. Returns whether it joins the hand.
+    ///
+    /// The trackpad can lose a palm for a moment and then gives it a new
+    /// identity. So one that lands where a palm just was may be that palm.
+    fn land(&mut self, touch: SwipeSample<I>, now: Instant) -> bool {
+        let contacts = self.list.len();
+        self.list.retain(|contact| {
+            let (horiz, vert) = contact.way_mm((touch.x, touch.y));
+            contact.touches()
+                || contact.role != Role::Beside
+                || horiz.hypot(vert) >= ARM_DISTANCE_MM
+        });
+        let rests = touch.resting || self.list.len() < contacts;
+        let sign = if rests { Sign::Rests } else { Sign::Touches };
+        self.list.push(Contact::land(touch, sign, now));
+        !rests
+    }
+
+    fn fingers(&self) -> impl Iterator<Item = &Contact<I>> {
+        self.list.iter().filter(|contact| contact.is_finger())
+    }
+
+    /// How the fingers moved: how far they pulled since `from`, and how far
+    /// they went on the trackpad since `start`.
+    fn movement(
+        &self,
+        axis: SwipeAxis,
+        from: fn(&Contact<I>) -> (f64, f64),
+        start: fn(&Contact<I>) -> (f64, f64),
+    ) -> SwipeMovement {
+        let delta = self.fingers().map(|c| axis.of(c.way(from(c)))).sum();
+        match axis {
+            SwipeAxis::Horizontal => SwipeMovement::Horizontal {
+                delta,
+                distance_cm: physical_swipe_distance_cm(
+                    self.fingers()
+                        .map(|c| (c.way(start(c)).0, c.touch.device_width_points)),
+                ),
+            },
+            SwipeAxis::Vertical => SwipeMovement::Vertical(delta),
+        }
+    }
+
+    fn note_sent(&mut self) {
+        for contact in &mut self.list {
+            contact.sent = (contact.touch.x, contact.touch.y);
+        }
+    }
+
+    /// Whether more than `fingers` contacts are fingers, or a contact that an
+    /// earlier swipe of this hand left behind goes along with a finger now.
+    fn is_outnumbered(&mut self, fingers: usize) -> bool {
+        // A contact that lifts or rests now has shown all that it will, so any
+        // way that it went with the others makes it a finger. One that never
+        // moved was none, and the hand is as if it had not touched.
+        let least = if self.change.any {
+            CREEP_MM
+        } else {
+            MIN_FINGER_ARM_MM
+        };
+        // Along the one axis that it goes, a palm that drifts across it is not
+        // taken for its lead.
+        let horiz = Lead::of(self, SwipeAxis::Horizontal);
+        let vert = Lead::of(self, SwipeAxis::Vertical);
+        let sideways = horiz.mm.abs() >= vert.mm.abs();
+        let lead = if sideways { horiz } else { vert };
+        let (swipe, whole) = (lead.mm.abs(), self.travel + lead.mm.abs());
+        let is_one = |contact: &Contact<I>| {
+            contact.role == Role::Finger
+                || contact.goes_along(lead.along(contact), swipe, whole, least)
+        };
+        let late = |contact: &Contact<I>| contact.role == Role::Beside && is_one(contact);
+        let too_many = self.until_now().filter(|contact| is_one(contact)).count() > fingers
+            || self.fingers().next().is_some() && self.until_now().any(late);
+        if too_many {
+            self.tell(Sign::WentAlong, is_one);
+        }
+        too_many
+    }
+
+    /// Tells the contacts for which `is` holds what they did.
+    fn tell(&mut self, sign: Sign, is: impl Fn(&Contact<I>) -> bool) {
+        for contact in &mut self.list {
+            if is(contact) {
+                contact.role = contact.role.after(sign);
+            }
+        }
+    }
+}
+
+/// How far `contacts` went on average.
+fn mean_way<'a, I: 'a>(contacts: impl Iterator<Item = &'a Contact<I>>) -> (f64, f64) {
+    let (mut horiz, mut vert, mut count) = (0.0, 0.0, 0_u32);
+    for Contact { travel, .. } in contacts {
+        horiz += travel.0;
+        vert += travel.1;
+        count += 1;
+    }
+    let count = f64::from(count.max(1));
+    (horiz / count, vert / count)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommitCheck {
     /// All cumulative, excluded-contact, and recent-motion checks passed.
     Ready,
-    /// Cumulative and excluded-contact checks passed; only recent commit-frame
-    /// coherence failed, so arming should remain pending rather than rejecting.
+    /// The fingers have gone far enough, but one of them, or an excluded
+    /// contact that creeps along, may still change the count, so arming should
+    /// remain pending rather than rejecting.
     NeedsRecentMotion,
     /// An excluded (non-selected) contact moved past `MIN_FINGER_ARM_MM`.
     ExcludedMoved,
@@ -238,586 +540,254 @@ enum CommitCheck {
     NotReady,
 }
 
-/// Evaluates whether the selected `indices` of per-finger physical
-/// displacements (in mm) qualify to commit a swipe for `configured_fingers`.
-fn subset_commits(
-    indices: &[usize],
-    configured_fingers: usize,
-    primary_mm: &[f64],
-    cross_mm: &[f64],
-    frame_primary_mm: &[f64],
-) -> CommitCheck {
-    if indices.len() != configured_fingers || indices.is_empty() {
-        return CommitCheck::NotReady;
+/// Where a hand goes along one axis: as far as its farthest contact.
+#[derive(Clone, Copy)]
+struct Lead {
+    axis: SwipeAxis,
+    mm: f64,
+}
+
+impl Lead {
+    fn of<I>(hand: &Contacts<I>, axis: SwipeAxis) -> Self {
+        let farthest = |lead: f64, way: f64| if way.abs() > lead.abs() { way } else { lead };
+        let mm = hand
+            .until_now()
+            .filter(|contact| contact.can_be_finger())
+            .map(|contact| axis.of(contact.travel))
+            .fold(0.0, farthest);
+        Self { axis, mm }
     }
-    for (idx, (&p, &c)) in primary_mm.iter().zip(cross_mm).enumerate() {
-        if !indices.contains(&idx) && (p.abs() >= MIN_FINGER_ARM_MM || c.abs() >= MIN_FINGER_ARM_MM)
+
+    fn along<I>(self, contact: &Contact<I>) -> f64 {
+        self.axis.of(contact.travel) * self.mm.signum()
+    }
+
+    /// Whether `contact` moves with the hand: at least `MIN_FINGER_ARM_MM` and
+    /// at least `COHERENCE_RATIO` of the farthest one. A stationary or
+    /// passively drifting palm or thumb does not.
+    fn holds<I>(self, contact: &Contact<I>) -> bool {
+        contact.in_hand()
+            && self.along(contact) >= MIN_FINGER_ARM_MM.max(COHERENCE_RATIO * self.mm.abs())
+    }
+
+    fn members<I>(self, hand: &Contacts<I>) -> impl Iterator<Item = &Contact<I>> {
+        hand.hand().filter(move |contact| self.holds(contact))
+    }
+
+    /// How far the members go along and across, on average.
+    fn mean<I>(self, hand: &Contacts<I>) -> (f64, f64) {
+        let way = mean_way(self.members(hand));
+        (self.axis.of(way).abs(), self.axis.across(way).abs())
+    }
+
+    /// Whether the members are a swipe with `fingers`.
+    fn check<I>(self, hand: &Contacts<I>, fingers: usize) -> CommitCheck {
+        if self.members(hand).count() != fingers {
+            return CommitCheck::NotReady;
+        }
+        let others = || hand.hand().filter(|contact| !self.holds(contact));
+        if others()
+            .any(|contact| contact.travel.0.abs().max(contact.travel.1.abs()) >= MIN_FINGER_ARM_MM)
         {
             return CommitCheck::ExcludedMoved;
         }
-    }
-    let count = len_as_f64(indices.len());
-    let mean_primary = indices.iter().map(|&i| primary_mm[i]).sum::<f64>() / count;
-    let mean_cross = indices.iter().map(|&i| cross_mm[i]).sum::<f64>() / count;
-    if mean_primary.abs() < ARM_DISTANCE_MM
-        || mean_primary.abs() < AXIS_DOMINANCE * mean_cross.abs()
-    {
-        return CommitCheck::NotReady;
-    }
-    let sign = mean_primary.signum();
-    let max_frame = indices
-        .iter()
-        .map(|&i| frame_primary_mm[i].abs())
-        .fold(0.0_f64, f64::max);
-    let frame_floor = MIN_COMMIT_FRAME_MM.max(COHERENCE_RATIO * max_frame);
-    if indices
-        .iter()
-        .any(|&i| frame_primary_mm[i] * sign <= 0.0 || frame_primary_mm[i].abs() < frame_floor)
-    {
-        return CommitCheck::NeedsRecentMotion;
-    }
-    CommitCheck::Ready
-}
-
-struct ArmingMetrics {
-    horiz_mm: Vec<f64>,
-    vert_mm: Vec<f64>,
-    horiz_norm: Vec<(f64, f64)>,
-    frame_horiz: Vec<f64>,
-    frame_vert: Vec<f64>,
-    frame_horiz_mm: Vec<f64>,
-    frame_vert_mm: Vec<f64>,
-}
-
-impl ArmingMetrics {
-    fn measure<I>(
-        start_anchors: &[SwipeSample<I>],
-        reference: &[SwipeSample<I>],
-        touches: &[SwipeSample<I>],
-        same_identity: impl Fn(&I, &I) -> bool,
-    ) -> Option<Self> {
-        let mut horiz_mm = Vec::with_capacity(touches.len());
-        let mut vert_mm = Vec::with_capacity(touches.len());
-        let mut horiz_norm = Vec::with_capacity(touches.len());
-        let mut frame_horiz = Vec::with_capacity(touches.len());
-        let mut frame_vert = Vec::with_capacity(touches.len());
-        let mut frame_horiz_mm = Vec::with_capacity(touches.len());
-        let mut frame_vert_mm = Vec::with_capacity(touches.len());
-
-        for current in touches {
-            let start = start_anchors
-                .iter()
-                .find(|p| same_identity(&p.identity, &current.identity))?;
-            let prev = reference
-                .iter()
-                .find(|p| same_identity(&p.identity, &current.identity))
-                .unwrap_or(start);
-
-            let horiz = start.x - current.x;
-            let vert = start.y - current.y;
-            let step_horiz = prev.x - current.x;
-            let step_vert = prev.y - current.y;
-            horiz_norm.push((horiz, current.device_width_points));
-            horiz_mm.push(normalized_to_mm(
-                horiz,
-                current.device_width_points,
-                FALLBACK_MM_PER_NORM_X,
-            ));
-            vert_mm.push(normalized_to_mm(
-                vert,
-                current.device_height_points,
-                FALLBACK_MM_PER_NORM_Y,
-            ));
-            frame_horiz.push(step_horiz);
-            frame_vert.push(step_vert);
-            frame_horiz_mm.push(normalized_to_mm(
-                step_horiz,
-                current.device_width_points,
-                FALLBACK_MM_PER_NORM_X,
-            ));
-            frame_vert_mm.push(normalized_to_mm(
-                step_vert,
-                current.device_height_points,
-                FALLBACK_MM_PER_NORM_Y,
-            ));
+        let (along, across) = self.mean(hand);
+        if along < ARM_DISTANCE_MM || along < AXIS_DOMINANCE * across {
+            return CommitCheck::NotReady;
         }
-
-        Some(Self {
-            horiz_mm,
-            vert_mm,
-            horiz_norm,
-            frame_horiz,
-            frame_vert,
-            frame_horiz_mm,
-            frame_vert_mm,
-        })
-    }
-}
-
-fn partition_touches<I>(
-    touches: Vec<SwipeSample<I>>,
-    indices: &[usize],
-) -> (Vec<SwipeSample<I>>, Vec<SwipeSample<I>>) {
-    let mut selected = Vec::with_capacity(indices.len());
-    let mut resting = Vec::with_capacity(touches.len().saturating_sub(indices.len()));
-    for (idx, touch) in touches.into_iter().enumerate() {
-        if indices.contains(&idx) {
-            selected.push(touch);
-        } else {
-            resting.push(touch);
+        let still = |now| since(now, hand.recent_at) >= RECENT_MOTION_WINDOW;
+        let still = hand.seen_at.is_none_or(still);
+        let recent = |contact: &Contact<I>| {
+            let way = self.axis.of(contact.way_mm(contact.recent)) * self.mm.signum();
+            if still { 0.0 } else { way }
+        };
+        let creep = CREEP_MM.max(UNDO_RATIO * along);
+        let creeps = others()
+            .any(|contact| self.along(contact) >= creep || recent(contact) >= MIN_COMMIT_FRAME_MM);
+        let fastest = self
+            .members(hand)
+            .map(|c| recent(c).abs())
+            .fold(0.0, f64::max);
+        let floor = MIN_COMMIT_FRAME_MM.max(COHERENCE_RATIO * fastest);
+        if creeps || self.members(hand).any(|contact| recent(contact) < floor) {
+            return CommitCheck::NeedsRecentMotion;
         }
+        CommitCheck::Ready
     }
-    (selected, resting)
 }
 
-fn extra_contact_participated<I>(
-    resting_anchors: &mut Vec<SwipeSample<I>>,
-    touches: &[SwipeSample<I>],
-    committed_anchors: &[SwipeSample<I>],
-    same_identity: &impl Fn(&I, &I) -> bool,
-) -> bool
-where
-    I: Clone,
-{
-    for touch in touches {
-        if committed_anchors
-            .iter()
-            .any(|c| same_identity(&c.identity, &touch.identity))
-        {
-            continue;
-        }
-        if let Some(anchor) = resting_anchors
-            .iter()
-            .find(|r| same_identity(&r.identity, &touch.identity))
-        {
-            let horiz = normalized_to_mm(
-                anchor.x - touch.x,
-                touch.device_width_points,
-                FALLBACK_MM_PER_NORM_X,
-            );
-            let vert = normalized_to_mm(
-                anchor.y - touch.y,
-                touch.device_height_points,
-                FALLBACK_MM_PER_NORM_Y,
-            );
-            if horiz.abs() >= ARM_DISTANCE_MM || vert.abs() >= ARM_DISTANCE_MM {
-                return true;
-            }
-        } else {
-            resting_anchors.push(touch.clone());
-        }
-    }
-    resting_anchors.retain(|r| {
-        touches
-            .iter()
-            .any(|t| same_identity(&r.identity, &t.identity))
-    });
-    false
+#[derive(Clone, Copy, Default)]
+enum SwipeState {
+    /// Watches how far the contacts travel until enough of them move together
+    /// past `ARM_DISTANCE_MM`.
+    #[default]
+    Arming,
+    /// Committed to `axis` until one of its `fingers` leaves.
+    Active { axis: SwipeAxis, fingers: usize },
+    /// Disqualified until a contact lands or leaves.
+    Rejected,
 }
 
-fn max_abs(values: &[f64]) -> f64 {
-    values.iter().map(|d| d.abs()).fold(0.0_f64, f64::max)
+/// Decides when the contacts of a hand are a swipe.
+#[derive(Default)]
+pub(super) struct Swipe {
+    state: SwipeState,
+    /// When the last one ended, so a retouch soon after goes on with it. It
+    /// stays until a contact lands or leaves later than that.
+    ended: Option<(Instant, SwipeAxis)>,
 }
 
-fn mean_selected(values: &[f64], indices: &[usize]) -> f64 {
-    if indices.is_empty() {
-        return 0.0;
-    }
-    indices.iter().map(|&i| values[i]).sum::<f64>() / len_as_f64(indices.len())
-}
-
-impl<I: Clone> SwipeAccumulator<I> {
+impl Swipe {
     pub(super) fn is_active(&self) -> bool {
         matches!(self.state, SwipeState::Active { .. })
     }
 
-    pub(super) fn is_active_along(&self, wanted: SwipeAxis) -> bool {
-        matches!(self.state, SwipeState::Active { axis, .. } if axis == wanted)
-    }
-
-    pub(super) fn is_active_compatible(
-        &self,
-        configured_fingers: usize,
-        vertical_enabled: bool,
-    ) -> bool {
-        match &self.state {
-            SwipeState::Active { axis, anchors, .. } => {
-                anchors.len() == configured_fingers
-                    && (*axis == SwipeAxis::Horizontal || vertical_enabled)
-            }
-            _ => true,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn reset(&mut self) {
-        self.state = SwipeState::Idle;
-        self.last_active_ended = None;
-    }
-
-    pub(super) fn clear_retouch(&mut self) {
-        self.last_active_ended = None;
-    }
-
-    /// Ends the current gesture. If it was `Active`, remembers when it ended
-    /// so an edge-flicker retouch within `SWIPE_RETOUCH_WINDOW` can resume
-    /// immediately.
-    pub(super) fn end(&mut self, now: Instant) -> bool {
-        let was_active = match self.state {
-            SwipeState::Active { axis, .. } => {
-                self.last_active_ended = Some((now, axis));
-                true
-            }
-            _ => false,
-        };
-        self.state = SwipeState::Idle;
-        was_active
-    }
-
-    /// Starts a fresh touch set. If an `Active` swipe ended within
-    /// `SWIPE_RETOUCH_WINDOW` and the touch count matches `configured_fingers`,
-    /// resumes `Active` immediately and returns `true` so the caller can emit
-    /// `TouchpadDown` for `scroll::continues_swipe`.
-    pub(super) fn begin_or_retouch(
-        &mut self,
-        touches: Vec<SwipeSample<I>>,
-        configured_fingers: usize,
-        now: Instant,
-    ) -> bool {
-        if touches.len() == configured_fingers
-            && let Some((ended_at, axis)) = self.last_active_ended
-            && now.saturating_duration_since(ended_at) <= SWIPE_RETOUCH_WINDOW
-        {
-            self.last_active_ended = None;
-            self.state = SwipeState::Active {
-                axis,
-                anchors: touches,
-                resting_anchors: Vec::new(),
-            };
+    /// Whether an active swipe is still one with these settings.
+    pub(super) fn fits(&self, wanted: usize, vertical: bool) -> bool {
+        let SwipeState::Active { axis, fingers } = self.state else {
             return true;
-        }
-        self.state = SwipeState::Arming {
-            start_anchors: touches,
-            prev_frame: Vec::new(),
-            prev_frame_at: now,
         };
-        false
+        fingers == wanted && (axis == SwipeAxis::Horizontal || vertical)
     }
 
-    pub(super) fn sample(
+    /// Follows the swipe to where `hand` is now. It goes along one of `axes`.
+    pub(super) fn sample<I>(
         &mut self,
-        touches: Vec<SwipeSample<I>>,
-        configured_fingers: usize,
-        vertical_enabled: bool,
+        hand: &mut Contacts<I>,
+        fingers: usize,
+        axes: &[SwipeAxis],
         now: Instant,
-        same_identity: impl Fn(&I, &I) -> bool,
     ) -> SwipeSampleOutcome {
-        let touches: Vec<SwipeSample<I>> = touches
-            .into_iter()
-            .filter(|t| t.x.is_finite() && t.y.is_finite())
-            .collect();
-        if touches.is_empty() {
-            let was_active = self.end(now);
-            return if was_active {
-                SwipeSampleOutcome::Ended
-            } else {
-                SwipeSampleOutcome::Pending
+        let change = hand.change;
+        match self.state {
+            SwipeState::Active { axis, .. } if change.finger_left => {
+                self.state = SwipeState::Arming;
+                self.ended = Some((now, axis));
+                return SwipeSampleOutcome::Ended;
+            }
+            SwipeState::Active { axis, .. } if change.any => return Self::go_on(hand, axis),
+            SwipeState::Rejected if !change.any => return SwipeSampleOutcome::Rejected,
+            _ => {}
+        }
+        // Whether the fingers of the swipe that just ended are back.
+        let back = |(at, _): &_| since(now, Some(*at)) <= RETOUCH_WINDOW;
+        self.ended = self.ended.filter(|ended| !change.any || back(ended));
+        if self.ended.is_some() && change.any && hand.count() > fingers {
+            // Which of them they are shows once they move, however far the
+            // swipe went before.
+            hand.travel = 0.0;
+        }
+        if hand.is_outnumbered(fingers) {
+            // What is left of it is no swipe until a contact lands or leaves.
+            *self = Self {
+                state: SwipeState::Rejected,
+                ended: None,
             };
+            return SwipeSampleOutcome::Outnumbered;
         }
-
-        match &mut self.state {
-            SwipeState::Idle => {
-                if self.begin_or_retouch(touches, configured_fingers, now) {
-                    SwipeSampleOutcome::Resumed
-                } else {
-                    SwipeSampleOutcome::Pending
-                }
-            }
-            SwipeState::Rejected { identities } => {
-                let same_set = identities.len() == touches.len()
-                    && touches.iter().all(|t| {
-                        identities
-                            .iter()
-                            .any(|prev| same_identity(prev, &t.identity))
-                    });
-                if same_set {
-                    SwipeSampleOutcome::Rejected
-                } else {
-                    self.state = SwipeState::Arming {
-                        start_anchors: touches,
-                        prev_frame: Vec::new(),
-                        prev_frame_at: now,
-                    };
-                    SwipeSampleOutcome::Pending
-                }
-            }
-            SwipeState::Arming { .. } => self.sample_arming(
-                touches,
-                configured_fingers,
-                vertical_enabled,
-                now,
-                same_identity,
-            ),
-            SwipeState::Active { .. } => self.sample_active(touches, now, same_identity),
+        if let SwipeState::Active { axis, .. } = self.state {
+            return Self::go_on(hand, axis);
         }
+        if let Some((_, axis)) = self.ended.filter(|_| change.any && hand.count() == fingers) {
+            self.activate(hand, axis);
+            return SwipeSampleOutcome::Resumed;
+        }
+        if change.any {
+            self.state = SwipeState::Arming;
+        }
+        if change.any || hand.count() < fingers {
+            return SwipeSampleOutcome::Pending;
+        }
+        self.arm(hand, fingers, axes)
     }
 
-    fn reject_touches(&mut self, touches: Vec<SwipeSample<I>>) -> SwipeSampleOutcome {
-        self.state = SwipeState::Rejected {
-            identities: touches.into_iter().map(|t| t.identity).collect(),
-        };
-        SwipeSampleOutcome::Rejected
+    fn activate<I>(&mut self, hand: &mut Contacts<I>, axis: SwipeAxis) {
+        hand.tell(Sign::WentAlong, Contact::in_hand);
+        hand.note_sent();
+        let fingers = hand.count();
+        self.state = SwipeState::Active { axis, fingers };
+        self.ended = None;
     }
 
-    fn advance_arming_reference(
-        prev_frame: &mut Vec<SwipeSample<I>>,
-        prev_frame_at: &mut Instant,
-        touches: Vec<SwipeSample<I>>,
-        metrics: &ArmingMetrics,
-        now: Instant,
-    ) {
-        if max_abs(&metrics.frame_horiz_mm) >= MIN_COMMIT_FRAME_MM
-            || max_abs(&metrics.frame_vert_mm) >= MIN_COMMIT_FRAME_MM
-            || now.saturating_duration_since(*prev_frame_at) >= RECENT_MOTION_WINDOW
-        {
-            *prev_frame = touches;
-            *prev_frame_at = now;
-        }
-    }
-
-    fn commit_axis(
+    fn arm<I>(
         &mut self,
-        axis: SwipeAxis,
-        touches: Vec<SwipeSample<I>>,
-        indices: &[usize],
-        metrics: &ArmingMetrics,
+        hand: &mut Contacts<I>,
+        fingers: usize,
+        axes: &[SwipeAxis],
     ) -> SwipeSampleOutcome {
-        let movement = match axis {
-            SwipeAxis::Horizontal => SwipeMovement::Horizontal {
-                delta: indices.iter().map(|&i| metrics.frame_horiz[i]).sum(),
-                distance_cm: physical_swipe_distance_cm(
-                    indices.iter().map(|&i| metrics.horiz_norm[i]),
-                ),
-            },
-            SwipeAxis::Vertical => {
-                SwipeMovement::Vertical(indices.iter().map(|&i| metrics.frame_vert[i]).sum())
+        let horiz = Lead::of(hand, SwipeAxis::Horizontal);
+        let vert = Lead::of(hand, SwipeAxis::Vertical);
+        let strays = |lead: Lead, check| {
+            lead.mm.abs() >= REJECT_DISAGREE_MM
+                && (lead.members(hand).count() != fingers || check == CommitCheck::ExcludedMoved)
+        };
+        let sideways = axes.contains(&SwipeAxis::Horizontal);
+        let vertical = axes.contains(&SwipeAxis::Vertical);
+        let check = horiz.check(hand, fingers);
+        match check {
+            CommitCheck::Ready if sideways => return self.commit(hand, horiz),
+            CommitCheck::NeedsRecentMotion => return SwipeSampleOutcome::Pending,
+            _ => {}
+        }
+        let mut stray = check == CommitCheck::Ready || strays(horiz, check);
+        let (up_or_down, across) = vert.mean(hand);
+        if vert.members(hand).count() >= 2 && up_or_down >= ARM_DISTANCE_MM && up_or_down > across {
+            let check = vert.check(hand, fingers);
+            match check {
+                CommitCheck::Ready if vertical => return self.commit(hand, vert),
+                CommitCheck::NeedsRecentMotion if vertical => return SwipeSampleOutcome::Pending,
+                _ => stray |= !vertical || strays(vert, check),
             }
-        };
-        let (anchors, resting_anchors) = partition_touches(touches, indices);
-        self.state = SwipeState::Active {
-            axis,
-            anchors,
-            resting_anchors,
-        };
+        }
+        if stray {
+            self.state = SwipeState::Rejected;
+            return SwipeSampleOutcome::Rejected;
+        }
+        SwipeSampleOutcome::Pending
+    }
+
+    fn commit<I>(&mut self, hand: &mut Contacts<I>, lead: Lead) -> SwipeSampleOutcome {
+        let goes_on = self.ended.is_some_and(|(_, axis)| axis == lead.axis);
+        hand.tell(Sign::StayedBehind, |contact| {
+            contact.touches() && !lead.holds(contact)
+        });
+        self.activate(hand, lead.axis);
+        if goes_on {
+            // The next frame sends the way of this one too.
+            for contact in &mut hand.list {
+                contact.sent = contact.recent;
+            }
+            return SwipeSampleOutcome::Resumed;
+        }
         SwipeSampleOutcome::Movement {
-            movement,
+            movement: hand.movement(lead.axis, |contact| contact.recent, |contact| contact.start),
             just_committed: true,
         }
     }
 
-    fn reset_arming(&mut self, touches: Vec<SwipeSample<I>>, now: Instant) -> SwipeSampleOutcome {
-        self.state = SwipeState::Arming {
-            start_anchors: touches,
-            prev_frame: Vec::new(),
-            prev_frame_at: now,
-        };
-        SwipeSampleOutcome::Pending
-    }
-
-    fn sample_arming(
-        &mut self,
-        touches: Vec<SwipeSample<I>>,
-        configured_fingers: usize,
-        vertical_enabled: bool,
-        now: Instant,
-        same_identity: impl Fn(&I, &I) -> bool,
-    ) -> SwipeSampleOutcome {
-        let SwipeState::Arming {
-            start_anchors,
-            prev_frame,
-            prev_frame_at,
-        } = &mut self.state
-        else {
-            return SwipeSampleOutcome::Pending;
-        };
-
-        if start_anchors.len() != touches.len() {
-            return self.reset_arming(touches, now);
+    /// Follows an active swipe. What stays behind it is no finger of it.
+    fn go_on<I>(hand: &mut Contacts<I>, axis: SwipeAxis) -> SwipeSampleOutcome {
+        let lead = Lead::of(hand, axis);
+        if !hand.change.any && lead.mm.abs() >= ARM_DISTANCE_MM {
+            hand.tell(Sign::StayedBehind, |contact| {
+                contact.touches()
+                    && !contact.is_finger()
+                    && lead.along(contact) < UNDO_RATIO * lead.mm.abs()
+            });
         }
-
-        let reference_expired =
-            now.saturating_duration_since(*prev_frame_at) >= RECENT_MOTION_WINDOW;
-        let reference = if reference_expired {
-            &touches
-        } else if prev_frame.len() == touches.len() {
-            &*prev_frame
-        } else {
-            &*start_anchors
-        };
-        let Some(metrics) =
-            ArmingMetrics::measure(start_anchors, reference, &touches, same_identity)
-        else {
-            return self.reset_arming(touches, now);
-        };
-
-        let horiz_moving = coherent_moving_indices(&metrics.horiz_mm);
-        let mut horiz_excluded_moved = false;
-        match subset_commits(
-            &horiz_moving,
-            configured_fingers,
-            &metrics.horiz_mm,
-            &metrics.vert_mm,
-            &metrics.frame_horiz_mm,
-        ) {
-            CommitCheck::Ready => {
-                return self.commit_axis(SwipeAxis::Horizontal, touches, &horiz_moving, &metrics);
-            }
-            CommitCheck::NeedsRecentMotion => {
-                Self::advance_arming_reference(prev_frame, prev_frame_at, touches, &metrics, now);
-                return SwipeSampleOutcome::Pending;
-            }
-            CommitCheck::ExcludedMoved => horiz_excluded_moved = true,
-            CommitCheck::NotReady => {}
-        }
-
-        let vert_moving = coherent_moving_indices(&metrics.vert_mm);
-        if vert_moving.len() >= 2 {
-            let mean_vert = mean_selected(&metrics.vert_mm, &vert_moving).abs();
-            let mean_horiz = mean_selected(&metrics.horiz_mm, &vert_moving).abs();
-            if mean_vert >= ARM_DISTANCE_MM && mean_vert > mean_horiz {
-                let mut vert_excluded_moved = false;
-                if vertical_enabled {
-                    match subset_commits(
-                        &vert_moving,
-                        configured_fingers,
-                        &metrics.vert_mm,
-                        &metrics.horiz_mm,
-                        &metrics.frame_vert_mm,
-                    ) {
-                        CommitCheck::Ready => {
-                            return self.commit_axis(
-                                SwipeAxis::Vertical,
-                                touches,
-                                &vert_moving,
-                                &metrics,
-                            );
-                        }
-                        CommitCheck::NeedsRecentMotion => {
-                            Self::advance_arming_reference(
-                                prev_frame,
-                                prev_frame_at,
-                                touches,
-                                &metrics,
-                                now,
-                            );
-                            return SwipeSampleOutcome::Pending;
-                        }
-                        CommitCheck::ExcludedMoved => vert_excluded_moved = true,
-                        CommitCheck::NotReady => {}
-                    }
-                }
-                if !vertical_enabled
-                    || (max_abs(&metrics.vert_mm) >= REJECT_DISAGREE_MM
-                        && (vert_moving.len() != configured_fingers || vert_excluded_moved))
-                {
-                    return self.reject_touches(touches);
-                }
-            }
-        }
-
-        if max_abs(&metrics.horiz_mm) >= REJECT_DISAGREE_MM
-            && (horiz_moving.len() != configured_fingers || horiz_excluded_moved)
-        {
-            return self.reject_touches(touches);
-        }
-
-        Self::advance_arming_reference(prev_frame, prev_frame_at, touches, &metrics, now);
-        SwipeSampleOutcome::Pending
-    }
-
-    fn sample_active(
-        &mut self,
-        touches: Vec<SwipeSample<I>>,
-        now: Instant,
-        same_identity: impl Fn(&I, &I) -> bool,
-    ) -> SwipeSampleOutcome {
-        let SwipeState::Active {
-            axis,
-            anchors,
-            resting_anchors,
-        } = &mut self.state
-        else {
-            return SwipeSampleOutcome::Pending;
-        };
-
-        if extra_contact_participated(resting_anchors, &touches, anchors, &same_identity) {
-            self.last_active_ended = None;
-            self.state = SwipeState::Rejected {
-                identities: touches.into_iter().map(|t| t.identity).collect(),
-            };
-            return SwipeSampleOutcome::Ended;
-        }
-
-        // Track only the committed swipe identities so a stationary resting
-        // palm landing or lifting beside them does not interrupt the swipe.
-        let mut matched_touches = Vec::with_capacity(anchors.len());
-        let mut deltas = Vec::with_capacity(anchors.len());
-        for previous in anchors.iter() {
-            let Some(current) = touches
-                .iter()
-                .find(|t| same_identity(&previous.identity, &t.identity))
-            else {
-                self.end(now);
-                return SwipeSampleOutcome::Ended;
-            };
-            deltas.push((
-                previous.x - current.x,
-                previous.y - current.y,
-                current.device_width_points,
-            ));
-        }
-
         // Once committed, stay locked to the winning axis and allow any finger
         // to continue driving the strip (so a lagging finger mid-swipe stays smooth).
-        let movement = match *axis {
-            SwipeAxis::Horizontal => {
-                let horiz_sum: f64 = deltas.iter().map(|(x, _, _)| x).sum();
-                let moved = deltas
-                    .iter()
-                    .filter(|(x, _, _)| x.abs() > SWIPE_THRESHOLD)
-                    .count();
-                (moved > 0).then(|| SwipeMovement::Horizontal {
-                    delta: horiz_sum,
-                    distance_cm: physical_swipe_distance_cm(
-                        deltas.iter().map(|(x, _, width)| (*x, *width)),
-                    ),
-                })
-            }
-            SwipeAxis::Vertical => {
-                let vert_sum: f64 = deltas.iter().map(|(_, y, _)| y).sum();
-                let moved = deltas
-                    .iter()
-                    .filter(|(_, y, _)| y.abs() > SWIPE_THRESHOLD)
-                    .count();
-                (moved > 0).then_some(SwipeMovement::Vertical(vert_sum))
-            }
-        };
-        if let Some(movement) = movement {
-            for touch in touches {
-                if anchors
-                    .iter()
-                    .any(|prev| same_identity(&prev.identity, &touch.identity))
-                {
-                    matched_touches.push(touch);
-                }
-            }
-            *anchors = matched_touches;
-            SwipeSampleOutcome::Movement {
-                movement,
-                just_committed: false,
-            }
-        } else {
-            SwipeSampleOutcome::Pending
+        if !hand
+            .fingers()
+            .any(|contact| axis.of(contact.way(contact.sent)).abs() > SWIPE_THRESHOLD)
+        {
+            return SwipeSampleOutcome::Pending;
+        }
+        let movement = hand.movement(axis, |contact| contact.sent, |contact| contact.sent);
+        hand.note_sent();
+        SwipeSampleOutcome::Movement {
+            movement,
+            just_committed: false,
         }
     }
 }

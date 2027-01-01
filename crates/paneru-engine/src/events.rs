@@ -226,10 +226,21 @@ pub enum Event {
     /// forward through the strip).
     Scroll { delta: f64 },
 
-    /// Fingers have been placed on the touchpad.
+    /// Fingers have been placed on the touchpad for a new swipe.
     TouchpadDown,
     /// All fingers are up from the touchpad.
     TouchpadUp,
+    /// Another hand is on the touchpad, and macOS did not report when the
+    /// fingers of the swipe lifted. That was when they last moved.
+    TouchpadLost,
+    /// The trackpad lost the fingers of the swipe for a moment and has them
+    /// back, so the swipe goes on. Comes soon after [`Event::TouchpadUp`], or
+    /// once the fingers move if another contact lies beside them.
+    TouchpadRetouch,
+    /// The fingers that moved the strip were part of a gesture with more
+    /// fingers. The strip goes back to where it was headed before they moved
+    /// it. Comes in place of [`Event::TouchpadUp`], or after it.
+    SwipeCancel,
 
     /// A new space (virtual desktop) has been created.
     SpaceCreated { space_id: WorkspaceId },
@@ -400,6 +411,9 @@ impl Event {
                 | Event::Scroll { .. }
                 | Event::TouchpadDown
                 | Event::TouchpadUp
+                | Event::TouchpadLost
+                | Event::TouchpadRetouch
+                | Event::SwipeCancel
         )
     }
 }

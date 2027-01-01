@@ -1,6 +1,41 @@
 use super::*;
 use crate::test_support::{prop_multiplier, prop_seed};
 
+/// One swipe and the contacts that it follows.
+struct SwipeAccumulator<I> {
+    contacts: Contacts<I>,
+    swipe: Swipe,
+}
+
+impl<I> Default for SwipeAccumulator<I> {
+    fn default() -> Self {
+        Self {
+            contacts: Contacts::default(),
+            swipe: Swipe::default(),
+        }
+    }
+}
+
+impl<I> SwipeAccumulator<I> {
+    fn sample(
+        &mut self,
+        touches: Vec<SwipeSample<I>>,
+        fingers: usize,
+        vertical: bool,
+        now: Instant,
+        same_identity: impl Fn(&I, &I) -> bool,
+    ) -> SwipeSampleOutcome {
+        self.contacts.follow(touches, now, &same_identity);
+        let axes = [SwipeAxis::Horizontal, SwipeAxis::Vertical];
+        let axes = &axes[..=usize::from(vertical)];
+        self.swipe.sample(&mut self.contacts, fingers, axes, now)
+    }
+
+    fn is_active(&self) -> bool {
+        self.swipe.is_active()
+    }
+}
+
 fn three_fingers(x: f64) -> Vec<SwipeSample<usize>> {
     // 360 pt wide (~127 mm), 240 pt tall (~84.7 mm): typical MacBook trackpad.
     (0..3)
@@ -10,6 +45,7 @@ fn three_fingers(x: f64) -> Vec<SwipeSample<usize>> {
             y: 0.0,
             device_width_points: 360.0,
             device_height_points: 240.0,
+            resting: false,
         })
         .collect()
 }
@@ -23,6 +59,7 @@ fn three_fingers_144(x: f64) -> Vec<SwipeSample<usize>> {
             y: 0.0,
             device_width_points: 144.0,
             device_height_points: 144.0,
+            resting: false,
         })
         .collect()
 }
@@ -149,7 +186,7 @@ fn new_gesture_discards_unconsumed_motion() {
         swipe.sample(three_fingers_144(0.04), 3, false, now, |a, b| a == b),
         SwipeSampleOutcome::Pending
     );
-    swipe.reset();
+    swipe = SwipeAccumulator::default();
     assert_eq!(
         swipe.sample(three_fingers_144(0.04), 3, false, now, |a, b| a == b),
         SwipeSampleOutcome::Pending
@@ -301,6 +338,7 @@ fn resting_palm_plus_three_moving_fingers_commits_and_ignores_palm() {
         y: 0.05,
         device_width_points: 360.0,
         device_height_points: 240.0,
+        resting: false,
     });
     assert_eq!(
         swipe.sample(start.clone(), 3, false, now, |a, b| a == b),
@@ -348,13 +386,14 @@ fn four_coherent_moving_fingers_do_not_trigger_three_finger_swipe() {
                 y: 0.5,
                 device_width_points: 360.0,
                 device_height_points: 240.0,
+                resting: false,
             })
             .collect::<Vec<_>>()
     };
     swipe.sample(four(0.5), 3, false, now, |a, b| a == b);
     assert_eq!(
         swipe.sample(four(0.5 + 4.0 / 127.0), 3, false, now, |a, b| a == b),
-        SwipeSampleOutcome::Pending
+        SwipeSampleOutcome::Outnumbered
     );
     assert!(!swipe.is_active());
     assert_eq!(
@@ -369,11 +408,23 @@ fn edge_flicker_retouch_within_window_recommits_immediately() {
     let t0 = Instant::now();
     let mut swipe = SwipeAccumulator::default();
     commit_horizontal(&mut swipe, t0);
-    assert!(swipe.end(t0 + Duration::from_millis(10)));
+    assert_eq!(
+        swipe.sample(
+            Vec::new(),
+            3,
+            false,
+            t0 + Duration::from_millis(10),
+            |a, b| a == b
+        ),
+        SwipeSampleOutcome::Ended
+    );
 
-    // Fingers return 20 ms later (within 40 ms SWIPE_RETOUCH_WINDOW).
+    // Fingers return 20 ms later (within 40 ms RETOUCH_WINDOW).
     let t_retouch = t0 + Duration::from_millis(30);
-    assert!(swipe.begin_or_retouch(three_fingers_144(0.2), 3, t_retouch));
+    assert_eq!(
+        swipe.sample(three_fingers_144(0.2), 3, false, t_retouch, |a, b| a == b),
+        SwipeSampleOutcome::Resumed
+    );
     assert!(swipe.is_active());
     assert_horizontal(
         swipe.sample(three_fingers_144(0.201), 3, false, t_retouch, |a, b| a == b),
@@ -386,11 +437,17 @@ fn retouch_after_window_requires_arming_again() {
     let t0 = Instant::now();
     let mut swipe = SwipeAccumulator::default();
     commit_horizontal(&mut swipe, t0);
-    assert!(swipe.end(t0));
+    assert_eq!(
+        swipe.sample(Vec::new(), 3, false, t0, |a, b| a == b),
+        SwipeSampleOutcome::Ended
+    );
 
-    // Fingers return 100 ms later (past 40 ms SWIPE_RETOUCH_WINDOW).
+    // Fingers return 100 ms later (past 40 ms RETOUCH_WINDOW).
     let t_later = t0 + Duration::from_millis(100);
-    assert!(!swipe.begin_or_retouch(three_fingers_144(0.2), 3, t_later));
+    assert_eq!(
+        swipe.sample(three_fingers_144(0.2), 3, false, t_later, |a, b| a == b),
+        SwipeSampleOutcome::Pending
+    );
     assert!(!swipe.is_active());
 }
 
@@ -406,6 +463,7 @@ fn fast_vertical_motion_commits_when_vertical_enabled() {
                 y,
                 device_width_points: 144.0,
                 device_height_points: 144.0,
+                resting: false,
             })
             .collect()
     };
@@ -497,6 +555,7 @@ fn fourth_contact_moving_vertically_blocks_three_finger_horizontal_commit() {
         y: 0.5,
         device_width_points: 360.0,
         device_height_points: 240.0,
+        resting: false,
     });
     swipe.sample(start.clone(), 3, false, now, |a, b| a == b);
 
@@ -523,6 +582,7 @@ fn extra_contact_joining_mid_swipe_ends_active_swipe() {
         y: 0.05,
         device_width_points: 360.0,
         device_height_points: 240.0,
+        resting: false,
     });
     swipe.sample(start.clone(), 3, false, now, |a, b| a == b);
 
@@ -542,7 +602,7 @@ fn extra_contact_joining_mid_swipe_ends_active_swipe() {
     moved[3].x += 3.0 / 127.0;
     assert_eq!(
         swipe.sample(moved.clone(), 3, false, now, |a, b| a == b),
-        SwipeSampleOutcome::Ended
+        SwipeSampleOutcome::Outnumbered
     );
     assert!(!swipe.is_active());
 
@@ -562,7 +622,16 @@ fn retouch_without_began_flag_emits_resumed() {
     let t0 = Instant::now();
     let mut swipe = SwipeAccumulator::default();
     commit_horizontal(&mut swipe, t0);
-    assert!(swipe.end(t0 + Duration::from_millis(10)));
+    assert_eq!(
+        swipe.sample(
+            Vec::new(),
+            3,
+            false,
+            t0 + Duration::from_millis(10),
+            |a, b| a == b
+        ),
+        SwipeSampleOutcome::Ended
+    );
 
     let t_retouch = t0 + Duration::from_millis(25);
     assert_eq!(
@@ -583,6 +652,7 @@ fn uneven_vertical_frame_stays_pending_and_commits_on_next_coherent_frame() {
         y: 0.05,
         device_width_points: 360.0,
         device_height_points: 240.0,
+        resting: false,
     });
     swipe.sample(start.clone(), 3, true, now, |a, b| a == b);
 
@@ -634,6 +704,7 @@ fn participating_fourth_contact_rejects_vertical_swipe_even_if_it_returns() {
         y: 0.5,
         device_width_points: 360.0,
         device_height_points: 240.0,
+        resting: false,
     });
     swipe.sample(start.clone(), 3, true, now, |a, b| a == b);
 
@@ -676,6 +747,7 @@ fn ambiguous_diagonal_vertical_candidate_stays_pending_then_commits() {
         y: 0.05,
         device_width_points: 360.0,
         device_height_points: 240.0,
+        resting: false,
     });
     swipe.sample(start.clone(), 3, true, now, |a, b| a == b);
 
@@ -716,6 +788,7 @@ fn participating_fourth_contact_rejects_horizontal_swipe_even_if_it_returns() {
         y: 0.5,
         device_width_points: 360.0,
         device_height_points: 240.0,
+        resting: false,
     });
     swipe.sample(start.clone(), 3, false, now, |a, b| a == b);
 
@@ -741,197 +814,6 @@ fn participating_fourth_contact_rejects_horizontal_swipe_even_if_it_returns() {
         SwipeSampleOutcome::Rejected
     );
     assert!(!swipe.is_active());
-}
-
-#[test]
-fn scroll_suppression_scopes_to_active_swipe_grace_and_momentum() {
-    let t0 = Instant::now();
-    let mut last = Some(t0);
-    let mut suppressing_momentum = false;
-
-    // Discrete mouse wheel always passes through.
-    assert!(!should_suppress_scroll_wheel(
-        true,
-        &mut last,
-        &mut suppressing_momentum,
-        false,
-        0,
-        0,
-        t0 + Duration::from_millis(10)
-    ));
-
-    // Active swipe suppresses continuous trackpad scroll.
-    assert!(should_suppress_scroll_wheel(
-        true,
-        &mut last,
-        &mut suppressing_momentum,
-        true,
-        CG_SCROLL_PHASE_BEGAN,
-        0,
-        t0 + Duration::from_millis(20)
-    ));
-
-    // Within 120 ms grace after lift, non-momentum scroll (e.g. Began) is suppressed.
-    assert!(should_suppress_scroll_wheel(
-        false,
-        &mut last,
-        &mut suppressing_momentum,
-        true,
-        CG_SCROLL_PHASE_BEGAN,
-        0,
-        t0 + Duration::from_millis(50)
-    ));
-
-    // Non-momentum Changed at 150 ms (after grace) passes without clearing momentum guard.
-    assert!(!should_suppress_scroll_wheel(
-        false,
-        &mut last,
-        &mut suppressing_momentum,
-        true,
-        2,
-        0,
-        t0 + Duration::from_millis(150)
-    ));
-    assert!(last.is_some());
-
-    // Momentum tail from prior swipe at 200 ms is still suppressed inside the 1200 ms window.
-    assert!(should_suppress_scroll_wheel(
-        false,
-        &mut last,
-        &mut suppressing_momentum,
-        true,
-        0,
-        2,
-        t0 + Duration::from_millis(200)
-    ));
-
-    // A fresh non-momentum Began at 250 ms (after grace) clears the guard so its own
-    // momentum at 400 ms passes through.
-    assert!(!should_suppress_scroll_wheel(
-        false,
-        &mut last,
-        &mut suppressing_momentum,
-        true,
-        CG_SCROLL_PHASE_BEGAN,
-        0,
-        t0 + Duration::from_millis(250)
-    ));
-    assert!(last.is_none());
-    assert!(!suppressing_momentum);
-    assert!(!should_suppress_scroll_wheel(
-        false,
-        &mut last,
-        &mut suppressing_momentum,
-        true,
-        0,
-        2,
-        t0 + Duration::from_millis(400)
-    ));
-
-    // Without prior momentum or a fresh Began, scroll stops suppressing after 1200 ms expiry.
-    let mut last2 = Some(t0);
-    let mut suppressing2 = false;
-    assert!(!should_suppress_scroll_wheel(
-        false,
-        &mut last2,
-        &mut suppressing2,
-        true,
-        0,
-        2,
-        t0 + Duration::from_millis(1250)
-    ));
-    assert!(last2.is_none());
-    assert!(!suppressing2);
-}
-
-#[test]
-fn scroll_suppression_carries_momentum_tail_past_fixed_window() {
-    let t0 = Instant::now();
-    let mut last = Some(t0);
-    let mut suppressing_momentum = false;
-
-    // Momentum begins inside the fixed 1200 ms window and arms carry-over.
-    assert!(should_suppress_scroll_wheel(
-        false,
-        &mut last,
-        &mut suppressing_momentum,
-        true,
-        0,
-        2,
-        t0 + Duration::from_millis(200)
-    ));
-    assert!(suppressing_momentum);
-
-    // Continuation past 1200 ms is still suppressed.
-    assert!(should_suppress_scroll_wheel(
-        false,
-        &mut last,
-        &mut suppressing_momentum,
-        true,
-        0,
-        2,
-        t0 + Duration::from_millis(1250)
-    ));
-    assert!(suppressing_momentum);
-
-    // Final momentum event (End) is suppressed and clears both guards.
-    assert!(should_suppress_scroll_wheel(
-        false,
-        &mut last,
-        &mut suppressing_momentum,
-        true,
-        0,
-        CG_MOMENTUM_PHASE_END,
-        t0 + Duration::from_millis(1265)
-    ));
-    assert!(!suppressing_momentum);
-    assert!(last.is_none());
-
-    // Subsequent fresh scroll passes through immediately.
-    assert!(!should_suppress_scroll_wheel(
-        false,
-        &mut last,
-        &mut suppressing_momentum,
-        true,
-        CG_SCROLL_PHASE_BEGAN,
-        0,
-        t0 + Duration::from_millis(1300)
-    ));
-}
-
-#[test]
-fn deliberate_scroll_interrupts_momentum_tail_and_cap_bounds_stale_flag() {
-    let t0 = Instant::now();
-    let mut last = Some(t0);
-    let mut suppressing_momentum = true;
-
-    // Fresh non-momentum Began past 1200 ms passes immediately and clears both flags.
-    assert!(!should_suppress_scroll_wheel(
-        false,
-        &mut last,
-        &mut suppressing_momentum,
-        true,
-        CG_SCROLL_PHASE_BEGAN,
-        0,
-        t0 + Duration::from_millis(1250)
-    ));
-    assert!(!suppressing_momentum);
-    assert!(last.is_none());
-
-    // Without MomentumPhaseEnd, suppression stops at GESTURE_MOMENTUM_MAX_SUPPRESS (2500 ms).
-    let mut last_capped = Some(t0);
-    let mut suppressing_capped = true;
-    assert!(!should_suppress_scroll_wheel(
-        false,
-        &mut last_capped,
-        &mut suppressing_capped,
-        true,
-        0,
-        2,
-        t0 + GESTURE_MOMENTUM_MAX_SUPPRESS
-    ));
-    assert!(!suppressing_capped);
-    assert!(last_capped.is_none());
 }
 
 fn horizontal_key(verb: &str, side: crate::commands::Side, repeat: bool) -> Event {
@@ -1114,7 +996,7 @@ fn horizontal_scroll_delta_matches_swipe_sign_across_macos_direction_settings() 
     // Trackpad fingers moving left:
     // - macOS Natural scrolling ON (`inverted = true`): CGEvent reports h_delta < 0.
     // - macOS Natural scrolling OFF (`inverted = false`): CGEvent reports h_delta > 0.
-    // Both must normalize to positive, matching `SwipeAccumulator` (previous.x - current.x > 0).
+    // Both must normalize to positive, matching `Event::Swipe` (previous.x - current.x > 0).
     assert!((horizontal_scroll_delta(-2.5, 0.0, true, true) - 2.5).abs() < f64::EPSILON);
     assert!((horizontal_scroll_delta(2.5, 0.0, true, false) - 2.5).abs() < f64::EPSILON);
 
@@ -1144,6 +1026,7 @@ fn horizontal_scroll_and_swipe_step_in_the_same_direction() {
                 y: 0.5,
                 device_width_points: 144.0,
                 device_height_points: 100.0,
+                resting: false,
             })
             .collect::<Vec<_>>()
     };
@@ -1487,7 +1370,10 @@ fn finger_count_change_ends_active_swipe() {
     let mut swipe = SwipeAccumulator::default();
     commit_horizontal(&mut swipe, now);
     assert!(swipe.is_active());
-    assert!(swipe.end(now));
+    assert_eq!(
+        swipe.sample(Vec::new(), 3, false, now, |a, b| a == b),
+        SwipeSampleOutcome::Ended
+    );
     assert!(!swipe.is_active());
 }
 
@@ -1612,6 +1498,7 @@ fn next_prop_swipe_samples(
                 y,
                 device_width_points: 360.0,
                 device_height_points: 240.0,
+                resting: false,
             })
             .collect()
     };
@@ -1676,6 +1563,7 @@ fn next_prop_swipe_samples(
                         360.0
                     },
                     device_height_points: 240.0,
+                    resting: false,
                 })
                 .collect()
         }
@@ -1697,7 +1585,7 @@ fn assert_prop_swipe_outcome(
             just_committed,
         } => {
             assert!(swipe.is_active());
-            assert!(swipe.is_active_compatible(configured_fingers, vertical_enabled));
+            assert!(swipe.swipe.fits(configured_fingers, vertical_enabled));
             let (axis, delta) = match movement {
                 SwipeMovement::Horizontal { delta, distance_cm } => {
                     if let Some(cm) = distance_cm {
@@ -1730,11 +1618,15 @@ fn assert_prop_swipe_outcome(
         }
         SwipeSampleOutcome::Resumed => {
             assert!(swipe.is_active());
-            if let SwipeState::Active { axis, .. } = &swipe.state {
-                *locked_axis = Some(*axis);
-            }
+            *locked_axis = Some(if swipe.swipe.fits(configured_fingers, false) {
+                SwipeAxis::Horizontal
+            } else {
+                SwipeAxis::Vertical
+            });
         }
-        SwipeSampleOutcome::Ended | SwipeSampleOutcome::Rejected => {
+        SwipeSampleOutcome::Ended
+        | SwipeSampleOutcome::Outnumbered
+        | SwipeSampleOutcome::Rejected => {
             assert!(!swipe.is_active());
             *locked_axis = None;
         }
@@ -1781,12 +1673,11 @@ fn prop_swipe_accumulator_invariants() {
                     !swipe.is_active(),
                     "seed={seed} step={step}: empty touches must leave accumulator inactive"
                 );
-                let expected = if was_active {
-                    SwipeSampleOutcome::Ended
-                } else {
-                    SwipeSampleOutcome::Pending
-                };
-                assert_eq!(outcome, expected);
+                assert_eq!(
+                    outcome == SwipeSampleOutcome::Ended,
+                    was_active,
+                    "seed={seed} step={step}: it ends an active swipe, and only that"
+                );
                 locked_axis = None;
                 continue;
             }
@@ -2637,6 +2528,64 @@ mod overview_tests {
         assert!(scroll(&mut handler, -30, 0, 2, 0));
         assert!(scroll(&mut handler, -30, 0, 0, 2));
         assert!(!scroll(&mut handler, -30, 0, CG_SCROLL_PHASE_BEGAN, 0));
+    }
+
+    /// macOS makes a scroll out of four fingers that Miri does not use. The
+    /// apps get it, but it neither moves the strip nor pans the overview,
+    /// whatever modifier is down.
+    #[test]
+    fn a_four_finger_scroll_moves_neither_the_strip_nor_the_overview() {
+        use objc2::runtime::NSObject;
+
+        let (mut handler, receiver) = handler();
+        handler.config = Config::try_from(
+            "[bindings]\n[swipe.gesture]\nfingers_count = 3\n[swipe.scroll]\nmodifier = 'alt'\n",
+        )
+        .expect("valid test config");
+        let scroll = |handler: &mut InputHandler, phase, momentum| {
+            let event =
+                CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, 0, 30, 0)
+                    .expect("an event");
+            CGEvent::set_flags(Some(&event), CGEventFlags::MaskAlternate);
+            for (field, value) in [
+                (CGEventField::ScrollWheelEventScrollPhase, phase),
+                (CGEventField::ScrollWheelEventMomentumPhase, momentum),
+            ] {
+                CGEvent::set_integer_value_field(Some(&event), field, value);
+            }
+            handler.input_handler(CGEventType::ScrollWheel, &event)
+        };
+        assert!(scroll(&mut handler, CG_SCROLL_PHASE_BEGAN, 0));
+        assert!(matches!(receiver.try_recv(), Ok(Event::Scroll { .. })));
+
+        let touches = (0..4)
+            .map(|_| SwipeSample {
+                identity: NSObject::new().into_super(),
+                x: 0.5,
+                y: 0.5,
+                device_width_points: 360.0,
+                device_height_points: 240.0,
+                resting: false,
+            })
+            .collect();
+        let frame = super::super::gesture::TouchFrame {
+            touches,
+            any_lifted: false,
+        };
+        let settings = GestureSettings::read(&handler.config);
+        handler.gestures.step(
+            GestureInput::Touches(frame),
+            &settings,
+            &mut handler.overview,
+            Instant::now(),
+            same_touch,
+            &mut |event| panic!("four fingers made {event:?}"),
+        );
+        assert!(!scroll(&mut handler, CG_SCROLL_PHASE_BEGAN, 0));
+        assert!(!scroll(&mut handler, 0, 2));
+        let _open = Open::new();
+        assert!(scroll(&mut handler, 0, 2), "the apps below get nothing");
+        assert!(receiver.try_recv().is_err());
     }
 
     fn vertical(distance: f64, just_committed: bool) -> SwipeSampleOutcome {

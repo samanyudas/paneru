@@ -64,36 +64,31 @@ pub fn focused_passthrough() -> Vec<(u8, Modifiers)> {
     TEST_FOCUSED_PASSTHROUGH.with(|cell| cell.borrow().clone())
 }
 
-/// How long to suppress momentum scroll wheel events after a swipe gesture,
-/// covering macOS momentum scroll that continues after finger lift.
-const VERTICAL_GESTURE_SCROLL_SUPPRESS: Duration = Duration::from_millis(1200);
-
-/// Hard upper bound for carrying an already-active momentum coast past
-/// `VERTICAL_GESTURE_SCROLL_SUPPRESS` in case macOS never sends `End`.
-const GESTURE_MOMENTUM_MAX_SUPPRESS: Duration = Duration::from_millis(2500);
-
-/// Short grace period after a swipe ends to absorb staggered finger-liftoff
-/// scroll events before allowing a fresh two-finger scroll through.
-const POST_SWIPE_SCROLL_GRACE: Duration = Duration::from_millis(120);
-
 mod cheat_sheet_hold;
+mod gesture;
 mod overview;
 mod swipe;
 #[cfg(test)]
 mod tests;
 
 use self::cheat_sheet_hold::{CHEAT_SHEET_HOLD_DELAY, CheatSheetHoldTracker, HoldAction};
+use self::gesture::{GestureInput, GestureSettings, Gestures, ScrollClaim, ScrollSample};
 use self::overview::{OverviewTap, Verdict as OverviewVerdict};
 pub(crate) use self::overview::{key_input as overview_key_input, set_overview_open};
-use self::swipe::{
-    SwipeAccumulator, SwipeAxis, SwipeMovement, SwipeSample, SwipeSampleOutcome, Touch,
-};
+use self::swipe::read_touches;
 #[cfg(test)]
-use self::swipe::{SwipeState, physical_swipe_distance_cm};
-/// `kCGScrollPhaseBegan` and `kCGScrollPhaseMayBegin` from `CGEventTypes.h`.
+use self::swipe::{
+    Contacts, Swipe, SwipeAxis, SwipeMovement, SwipeSample, SwipeSampleOutcome,
+    physical_swipe_distance_cm,
+};
+/// `CGScrollPhase` from `CGEventTypes.h`.
 const CG_SCROLL_PHASE_BEGAN: i64 = 1;
+const CG_SCROLL_PHASE_ENDED: i64 = 4;
+const CG_SCROLL_PHASE_CANCELLED: i64 = 8;
 const CG_SCROLL_PHASE_MAY_BEGIN: i64 = 128;
-/// `kCGMomentumScrollPhaseEnd`: the final event of a macOS momentum coast.
+/// `CGMomentumScrollPhase`: the first and the last event of a macOS momentum
+/// coast.
+const CG_MOMENTUM_PHASE_BEGIN: i64 = 1;
 const CG_MOMENTUM_PHASE_END: i64 = 3;
 
 /// Limit repeated wheel inputs while the next window moves into view.
@@ -285,11 +280,9 @@ pub(super) struct InputHandler {
     /// The application `Config` for looking up keybindings.
     config: Config,
     slice_tap: SliceTap,
-    /// Tracks finger motion since the last swipe sent to the ECS.
-    swipe_accumulator: SwipeAccumulator<Retained<AnyObject>>,
+    /// Decides what the fingers on the trackpad do.
+    gestures: Gestures<Retained<AnyObject>>,
     overview: OverviewTap,
-    /// Tracks the fingers of the swipe that opens and closes the overview.
-    overview_swipe: SwipeAccumulator<Retained<AnyObject>>,
     /// Tracks clean Control+Option holds for the shortcut cheat sheet.
     cheat_sheet_hold: CheatSheetHoldTracker,
     /// Active one-shot hold timer while waiting for the 500 ms hold delay.
@@ -298,16 +291,7 @@ pub(super) struct InputHandler {
     /// with tap and one-shot timer callbacks.
     pinned_self: Option<NonNull<InputHandler>>,
     taps: Option<[EventTap; 2]>,
-    /// Timestamp of the last swipe gesture event. Scroll wheel events
-    /// are suppressed for a short window after this to prevent the OS from
-    /// scrolling windows underneath (including momentum scroll after finger lift).
-    last_swipe_time: Option<Instant>,
-    /// Whether a macOS momentum coast started inside `VERTICAL_GESTURE_SCROLL_SUPPRESS`
-    /// and should keep being dropped until `CG_MOMENTUM_PHASE_END`, a fresh user scroll,
-    /// or `GESTURE_MOMENTUM_MAX_SUPPRESS`.
-    suppressing_momentum: bool,
     last_window_scroll: Option<(Instant, Direction)>,
-    invalid_device_size_warned: bool,
     trust: crate::manager::AccessibilityTrust,
     // Prevents from being Unpin automatically
     _pin: PhantomPinned,
@@ -337,17 +321,13 @@ impl InputHandler {
             events: Some(events),
             config,
             slice_tap: SliceTap::default(),
-            swipe_accumulator: SwipeAccumulator::default(),
+            gestures: Gestures::default(),
             overview: OverviewTap::default(),
-            overview_swipe: SwipeAccumulator::default(),
             cheat_sheet_hold: CheatSheetHoldTracker::default(),
             cheat_sheet_hold_timer: None,
             pinned_self: None,
             taps: None,
-            last_swipe_time: None,
-            suppressing_momentum: false,
             last_window_scroll: None,
-            invalid_device_size_warned: false,
             trust,
             _pin: PhantomPinned,
         }
@@ -425,9 +405,8 @@ impl InputHandler {
     fn reset_tap_state(&mut self) {
         self.slice_tap.reset();
         double_click_tap::reset();
-        self.clear_swipe_on_tap_reset();
+        self.gestures.reset(&mut sender(self.events.as_ref()));
         self.overview = OverviewTap::default();
-        self.overview_swipe = SwipeAccumulator::default();
         self.reset_cheat_sheet_hold();
     }
 
@@ -569,55 +548,6 @@ impl InputHandler {
             error!("error sending overview input: {err}");
         }
         true
-    }
-
-    fn overview_swipe_fingers(&self) -> Option<usize> {
-        self.config
-            .overview_swipe_fingers()
-            .filter(|fingers| *fingers >= GESTURE_MINIMAL_FINGERS)
-    }
-
-    /// Follows the swipe that opens and closes the overview. Returns true to
-    /// keep the event from macOS and the apps, once the swipe is one.
-    fn handle_overview_swipe(&mut self, event: &CGEvent) -> bool {
-        let Some(fingers) = self.overview_swipe_fingers() else {
-            self.overview_swipe = SwipeAccumulator::default();
-            return false;
-        };
-        let now = Instant::now();
-        objc2::rc::autoreleasepool(|_| {
-            let Some(event) = NSEvent::eventWithCGEvent(event)
-                .filter(|event| event.r#type() == NSEventType::Gesture)
-            else {
-                return false;
-            };
-            if event
-                .phase()
-                .intersects(NSEventPhase::Ended | NSEventPhase::Cancelled)
-            {
-                self.overview_swipe.end(now);
-                return false;
-            }
-            let touches = Touch::sample(&event.allTouches());
-            // As in `handle_swipe`, no touches at all is a phase event between
-            // two samples and not a lift.
-            if touches.raw_count == 0 {
-                return self.overview_swipe.is_active_along(SwipeAxis::Vertical);
-            }
-            let ours = self.overview_swipe.is_active_along(SwipeAxis::Vertical);
-            if touches.active.len() < fingers {
-                self.overview_swipe.end(now);
-                return ours && touches.any_lifted;
-            }
-            let samples = touches.active.into_iter().map(SwipeSample::from).collect();
-            let outcome = self
-                .overview_swipe
-                .sample(samples, fingers, true, now, same_touch);
-            if let Some(input) = self.overview.swiped(&outcome, fingers) {
-                self.send_overview(input);
-            }
-            self.overview_swipe.is_active_along(SwipeAxis::Vertical)
-        })
     }
 
     fn reset_cheat_sheet_hold(&mut self) {
@@ -808,6 +738,12 @@ impl InputHandler {
             return false;
         }
 
+        let claim = self.claim_scroll(event_type, event);
+        if claim.is_some_and(|claim| claim == ScrollClaim::Nobody || overview::is_open()) {
+            // An app under the open overview can still wait for the end.
+            return claim == Some(ScrollClaim::Nobody);
+        }
+
         match self.overview.pointer(event_type, event) {
             OverviewVerdict::Swallow => return true,
             OverviewVerdict::Pass => return false,
@@ -892,8 +828,8 @@ impl InputHandler {
             }
             // KeyDown, ScrollWheel, and swipe return their own intercept flag directly.
             CGEventType::KeyDown => return self.handle_key_down(event, flags),
-            CGEventType::ScrollWheel => return self.handle_scroll_wheel(event),
-            _ => return self.handle_overview_swipe(event) || self.handle_swipe(event, flags),
+            CGEventType::ScrollWheel => return claim.is_none() && self.handle_scroll_wheel(event),
+            _ => return self.handle_gesture(event, flags),
         };
         if let Err(err) = result {
             error!("error sending event: {err}");
@@ -907,6 +843,15 @@ impl InputHandler {
         hold.is_some()
     }
 
+    /// What becomes of a scroll that macOS made out of a swipe.
+    fn claim_scroll(&mut self, kind: CGEventType, event: &CGEvent) -> Option<ScrollClaim> {
+        if kind != CGEventType::ScrollWheel {
+            return None;
+        }
+        self.gestures
+            .scroll(scroll_sample(event), overview::is_open(), Instant::now())
+    }
+
     fn handle_other_mouse(&mut self, event_type: CGEventType, event: &CGEvent) -> bool {
         match event_type {
             CGEventType::OtherMouseDown => {
@@ -918,66 +863,11 @@ impl InputHandler {
         }
     }
 
-    fn configured_swipe_fingers(&self) -> Option<usize> {
-        self.config
-            .swipe_gesture_fingers()
-            .filter(|fingers| *fingers >= GESTURE_MINIMAL_FINGERS)
-    }
-
-    fn cancel_disabled_swipe(&mut self, now: Instant) {
-        if self.swipe_accumulator.end(now) {
-            self.send_touchpad_up();
-        }
-        self.swipe_accumulator.clear_retouch();
-        self.last_swipe_time = None;
-        self.suppressing_momentum = false;
-    }
-
-    fn clear_swipe_on_tap_reset(&mut self) {
-        if self.swipe_accumulator.end(Instant::now()) {
-            self.send_touchpad_up();
-        }
-        self.swipe_accumulator.clear_retouch();
-        self.suppressing_momentum = false;
-    }
-
-    fn ensure_active_swipe_compatible(&mut self, now: Instant) {
-        let Some(configured_fingers) = self.configured_swipe_fingers() else {
-            self.cancel_disabled_swipe(now);
-            return;
-        };
-        if !self
-            .swipe_accumulator
-            .is_active_compatible(configured_fingers, self.config.swipe_vertical())
-        {
-            self.cancel_disabled_swipe(now);
-        }
-    }
-
     /// Use the configured modifier to scroll the strip or select an adjacent window.
     fn handle_scroll_wheel(&mut self, event: &CGEvent) -> bool {
-        let now = Instant::now();
-        self.ensure_active_swipe_compatible(now);
-
         let is_continuous =
             CGEvent::integer_value_field(Some(event), CGEventField::ScrollWheelEventIsContinuous)
                 != 0;
-        let scroll_phase =
-            CGEvent::integer_value_field(Some(event), CGEventField::ScrollWheelEventScrollPhase);
-        let momentum_phase =
-            CGEvent::integer_value_field(Some(event), CGEventField::ScrollWheelEventMomentumPhase);
-
-        if should_suppress_scroll_wheel(
-            self.swipe_accumulator.is_active(),
-            &mut self.last_swipe_time,
-            &mut self.suppressing_momentum,
-            is_continuous,
-            scroll_phase,
-            momentum_phase,
-            now,
-        ) {
-            return true;
-        }
 
         let flags = CGEvent::flags(Some(event));
         let modifiers = get_binding_modifiers(flags);
@@ -1050,203 +940,33 @@ impl InputHandler {
         false
     }
 
-    fn send_touchpad_down(&self) {
-        if let Some(events) = &self.events {
-            _ = events.send(Event::TouchpadDown);
-        }
-    }
-
-    fn send_touchpad_up(&self) {
-        if let Some(events) = &self.events {
-            _ = events.send(Event::TouchpadUp);
-        }
-    }
-
-    fn finish_active_swipe(&mut self, now: Instant) -> bool {
-        let was_active = self.swipe_accumulator.end(now);
-        if was_active {
-            self.send_touchpad_up();
-            self.last_swipe_time = Some(now);
-        }
-        was_active
-    }
-
-    /// Handles swipe gesture events. Routes to horizontal `Swipe` or vertical
-    /// `VerticalSwipe` based on coordinated multi-finger arming. Returns true
-    /// to intercept the event once the gesture has committed.
-    fn handle_swipe(&mut self, event: &CGEvent, flags: CGEventFlags) -> bool {
-        const NS_EVENT_PHASE_ENDED: usize = 1 << 3; // 8
-        const NS_EVENT_PHASE_CANCELLED: usize = 1 << 4; // 16
-
+    /// Reads the fingers from a gesture event and does what they ask for.
+    /// Returns true to keep the event from macOS and the apps.
+    fn handle_gesture(&mut self, event: &CGEvent, flags: CGEventFlags) -> bool {
         let now = Instant::now();
-        let fingers = self.configured_swipe_fingers();
-        let Some(configured_fingers) = fingers.filter(|_| !overview::is_open()) else {
-            // No valid gesture is configured, or the overview covers the
-            // strip, so cancel any stale active swipe and leave native macOS
-            // gestures alone.
-            self.cancel_disabled_swipe(now);
+        let settings = GestureSettings::read(&self.config);
+        if settings.strip.is_none() && settings.overview.is_none() {
+            // Leaves native macOS gestures alone.
+            self.gestures.reset(&mut sender(self.events.as_ref()));
+            return false;
+        }
+        let Some(input) = objc2::rc::autoreleasepool(|_| read_gesture(event)) else {
             return false;
         };
-        if !self
-            .swipe_accumulator
-            .is_active_compatible(configured_fingers, self.config.swipe_vertical())
-        {
-            self.cancel_disabled_swipe(now);
-        }
-
-        objc2::rc::autoreleasepool(|_| {
-            let Some(ns_event) = NSEvent::eventWithCGEvent(event) else {
-                error!("{}: Unable to convert CGEvent to NSEvent", function_name!());
-                return false;
-            };
-            if ns_event.r#type() != NSEventType::Gesture {
-                return false;
-            }
-
-            // Fingers lifted off touchpad or gesture cancelled.
-            let phase = ns_event.phase();
-            let cancelled = phase.0 & NS_EVENT_PHASE_CANCELLED != 0;
-            if cancelled || phase.0 & NS_EVENT_PHASE_ENDED != 0 {
-                self.finish_active_swipe(now);
-                if cancelled {
-                    self.swipe_accumulator.clear_retouch();
-                }
-                self.invalid_device_size_warned = false;
-                return false;
-            }
-
-            let touch_batch = Touch::sample(&ns_event.allTouches());
-            // AppKit interleaves phase events with an empty raw touch set
-            // between usable samples. They do not mean the fingers lifted;
-            // swallow them while a swipe is active so macOS does not see
-            // stray gesture phases mid-swipe. A non-empty raw set whose
-            // contacts all filtered out (resting or ended) is NOT an empty
-            // intermediate frame and must end the swipe.
-            if touch_batch.raw_count == 0 {
-                return self.swipe_accumulator.is_active();
-            }
-
-            if touch_batch.active.len() < configured_fingers {
-                let was_active = self.finish_active_swipe(now);
-                return was_active && touch_batch.any_lifted;
-            }
-
-            // Interrupt only for configured multi-finger gestures; two-finger
-            // scrolls are already covered by `ScrollWheel`, and a single
-            // resting/moving finger must not cancel a Control+Option hold.
+        let keep = self.gestures.step(
+            input,
+            &settings,
+            &mut self.overview,
+            now,
+            same_touch,
+            &mut sender(self.events.as_ref()),
+        );
+        // Only for a multi-finger gesture: a single resting or moving finger
+        // must not cancel a Control+Option hold.
+        if self.gestures.can_move_strip(&settings) {
             self.interrupt_cheat_sheet_hold(flags);
-
-            let any_began = touch_batch.active.iter().any(|finger| finger.began);
-            let any_lifted = touch_batch.any_lifted;
-            let samples = touch_batch
-                .active
-                .into_iter()
-                .map(SwipeSample::from)
-                .collect();
-
-            if !self.swipe_accumulator.is_active() && any_began {
-                self.invalid_device_size_warned = false;
-                let outcome =
-                    if self
-                        .swipe_accumulator
-                        .begin_or_retouch(samples, configured_fingers, now)
-                    {
-                        SwipeSampleOutcome::Resumed
-                    } else {
-                        SwipeSampleOutcome::Pending
-                    };
-                return self.dispatch_swipe_outcome(
-                    outcome,
-                    configured_fingers,
-                    self.config.swipe_vertical(),
-                    any_lifted,
-                    now,
-                );
-            }
-
-            let vertical_enabled = self.config.swipe_vertical();
-            let outcome = self.swipe_accumulator.sample(
-                samples,
-                configured_fingers,
-                vertical_enabled,
-                now,
-                same_touch,
-            );
-            self.dispatch_swipe_outcome(
-                outcome,
-                configured_fingers,
-                vertical_enabled,
-                any_lifted,
-                now,
-            )
-        })
-    }
-
-    fn dispatch_swipe_outcome(
-        &mut self,
-        outcome: SwipeSampleOutcome,
-        configured_fingers: usize,
-        vertical_enabled: bool,
-        any_lifted: bool,
-        now: Instant,
-    ) -> bool {
-        match outcome {
-            SwipeSampleOutcome::Resumed => {
-                self.suppressing_momentum = false;
-                self.send_touchpad_down();
-                true
-            }
-            SwipeSampleOutcome::Movement {
-                movement: SwipeMovement::Horizontal { delta, distance_cm },
-                just_committed,
-            } => {
-                if just_committed {
-                    self.suppressing_momentum = false;
-                    self.send_touchpad_down();
-                }
-                if distance_cm.is_none() && !self.invalid_device_size_warned {
-                    warn!("trackpad did not provide a valid device size for paging");
-                    self.invalid_device_size_warned = true;
-                }
-                if let Some(events) = &self.events {
-                    let _ = events.send(Event::Swipe {
-                        delta,
-                        fingers: configured_fingers,
-                        distance_cm: distance_cm.unwrap_or(0.0),
-                    });
-                    self.last_swipe_time = Some(now);
-                }
-                true
-            }
-            SwipeSampleOutcome::Movement {
-                movement: SwipeMovement::Vertical(delta),
-                just_committed,
-            } if vertical_enabled => {
-                if just_committed {
-                    self.suppressing_momentum = false;
-                    self.send_touchpad_down();
-                }
-                if let Some(events) = &self.events {
-                    let _ = events.send(Event::VerticalSwipe {
-                        delta,
-                        fingers: configured_fingers,
-                    });
-                    self.last_swipe_time = Some(now);
-                }
-                true
-            }
-            SwipeSampleOutcome::Ended => {
-                self.send_touchpad_up();
-                self.last_swipe_time = Some(now);
-                any_lifted
-            }
-            SwipeSampleOutcome::Movement {
-                movement: SwipeMovement::Vertical(_),
-                ..
-            }
-            | SwipeSampleOutcome::Rejected => false,
-            SwipeSampleOutcome::Pending => self.swipe_accumulator.is_active(),
         }
+        keep
     }
 
     /// Handles key press events. It determines the modifier mask and attempts to find a matching keybinding in the configuration.
@@ -1320,6 +1040,44 @@ impl InputHandler {
     }
 }
 
+/// Sends the events of a gesture to the engine.
+fn sender(events: Option<&EventSender>) -> impl FnMut(Event) {
+    move |event| {
+        if let Some(events) = events
+            && let Err(err) = events.send(event)
+        {
+            error!("error sending gesture event: {err}");
+        }
+    }
+}
+
+/// Reads the fingers of a gesture event. `None` for every other event.
+fn read_gesture(event: &CGEvent) -> Option<GestureInput<Retained<AnyObject>>> {
+    let Some(event) = NSEvent::eventWithCGEvent(event) else {
+        error!("{}: Unable to convert CGEvent to NSEvent", function_name!());
+        return None;
+    };
+    if event.r#type() != NSEventType::Gesture {
+        return None;
+    }
+    let phase = event.phase();
+    if phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
+        return Some(GestureInput::Ended {
+            cancelled: phase.contains(NSEventPhase::Cancelled),
+        });
+    }
+    Some(read_touches(&event.allTouches()))
+}
+
+fn scroll_sample(event: &CGEvent) -> ScrollSample {
+    let field = |field| CGEvent::integer_value_field(Some(event), field);
+    ScrollSample {
+        continuous: field(CGEventField::ScrollWheelEventIsContinuous) != 0,
+        phase: field(CGEventField::ScrollWheelEventScrollPhase),
+        momentum: field(CGEventField::ScrollWheelEventMomentumPhase),
+    }
+}
+
 /// Whether two touches are the same finger.
 fn same_touch(previous: &Retained<AnyObject>, current: &Retained<AnyObject>) -> bool {
     // SAFETY: NSTouch identities conform to NSObject and answer isEqual:.
@@ -1342,63 +1100,6 @@ fn should_interrupt_hold_on_pointer(event_type: CGEventType, event: &CGEvent) ->
         }
         _ => false,
     }
-}
-
-/// Decides whether to suppress a `ScrollWheel` event while or after a strip
-/// swipe is active. Discrete mouse wheels always pass through; trackpad
-/// momentum tails are suppressed for `VERTICAL_GESTURE_SCROLL_SUPPRESS` unless
-/// a fresh non-momentum scroll sequence (`Began` / `MayBegin`) starts after
-/// `POST_SWIPE_SCROLL_GRACE`; and non-momentum `Changed` events pass after
-/// grace while preserving momentum suppression for the prior swipe.
-fn should_suppress_scroll_wheel(
-    swipe_active: bool,
-    last_swipe_time: &mut Option<Instant>,
-    suppressing_momentum: &mut bool,
-    is_continuous: bool,
-    scroll_phase: i64,
-    momentum_phase: i64,
-    now: Instant,
-) -> bool {
-    if !is_continuous {
-        return false;
-    }
-    if swipe_active {
-        *suppressing_momentum = false;
-        return true;
-    }
-    let Some(last) = *last_swipe_time else {
-        *suppressing_momentum = false;
-        return false;
-    };
-    let elapsed = now.saturating_duration_since(last);
-    if elapsed >= VERTICAL_GESTURE_SCROLL_SUPPRESS {
-        if *suppressing_momentum
-            && elapsed < GESTURE_MOMENTUM_MAX_SUPPRESS
-            && scroll_phase == 0
-            && momentum_phase != 0
-        {
-            if momentum_phase == CG_MOMENTUM_PHASE_END {
-                *suppressing_momentum = false;
-                *last_swipe_time = None;
-            }
-            return true;
-        }
-        *suppressing_momentum = false;
-        *last_swipe_time = None;
-        return false;
-    }
-    if momentum_phase != 0 {
-        *suppressing_momentum = momentum_phase != CG_MOMENTUM_PHASE_END;
-        return true;
-    }
-    if elapsed < POST_SWIPE_SCROLL_GRACE {
-        return true;
-    }
-    if scroll_phase == CG_SCROLL_PHASE_BEGAN || scroll_phase == CG_SCROLL_PHASE_MAY_BEGIN {
-        *last_swipe_time = None;
-        *suppressing_momentum = false;
-    }
-    false
 }
 
 // Automation and remote input can send group flags without left or right flags.
@@ -1463,7 +1164,7 @@ fn get_modifiers(eventflags: CGEventFlags) -> Modifiers {
 }
 
 /// Converts macOS `CGEvent` scroll-wheel deltas into Paneru's horizontal
-/// gesture sign convention (matching [`SwipeAccumulator`]: positive = fingers
+/// gesture sign convention (matching [`Event::Swipe`]: positive = fingers
 /// moving left / advancing forward through the strip, negative = right).
 ///
 /// For continuous trackpad horizontal scrolls, macOS already applies its system
