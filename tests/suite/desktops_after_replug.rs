@@ -12,7 +12,7 @@ use super::desktops_after_restart::Session;
 use super::reconnect::{
     BUILTIN, EXT, SETTLE, builtin_alone_bounds, builtin_bounds, carry, ext_bounds, two_displays,
 };
-use super::virtual_workspaces::{focus_window, focused, run};
+use super::virtual_workspaces::{focus_window, focused, query_state, run};
 use super::*;
 
 /// What macOS does with the Spaces when the external display goes away. See
@@ -320,4 +320,18 @@ fn the_desktops_come_back_when_macos_mixed_the_spaces_while_no_engine_ran() {
         assert_eq!(row(&mut harness, EXT), (ext_row(), 1));
         assert_no_strays(&mut harness);
     }
+}
+
+/// The state document has the display of every row, also of an empty one.
+#[test]
+fn a_query_has_the_display_of_every_desktop() {
+    let mut harness = several_desktops(1);
+    let state = query_state(&mut harness);
+    let rows = |id| {
+        let rows = state.virtual_workspaces.iter();
+        rows.filter(|row| row.display_id == Some(id)).count()
+    };
+    // The built-in display also has an empty native Space.
+    assert_eq!((rows(BUILTIN), rows(EXT)), (4, 5));
+    assert_eq!(state.virtual_workspaces.len(), 9);
 }

@@ -136,6 +136,7 @@ Returns only the active display, workspace, and focused-window state.
 | :--- | :--- | :--- |
 | `version` | number | State document format version. Currently `1`. |
 | `timestamp` | number | Unix timestamp in seconds when the response was built. |
+| `overview_open` | boolean | Whether the window overview is open. It opens on every display at once. |
 | `active` | object | Current active display/native workspace/virtual workspace/focused window. |
 | `display_id` | number or null | CoreGraphics display id for the active display, when known. |
 | `native_workspace_id` | number or null | macOS Space id for the active native workspace, when known. |
@@ -146,6 +147,7 @@ Returns only the active display, workspace, and focused-window state.
 | `focused_window_title` | string or null | Title of the focused window, when known. |
 | `virtual_workspaces` | array | Virtual workspace rows known to Paneru. |
 | `number` | number | One-based virtual workspace number. |
+| `virtual_workspaces[].display_id` | number or null | CoreGraphics display id of the display that has this row, also of an empty one and of a native fullscreen Space. |
 | `active` | boolean | Whether this virtual workspace is currently selected. |
 | `windows` | array | Managed windows in this virtual workspace row. |
 | `window_id` | number | Window id. |
@@ -230,6 +232,12 @@ active display id.
 Emitted when holding Control+Option alone past the 500 ms hold delay shows,
 updates extra modifiers (`shift`, `command`) for, or hides the shortcut cheat
 sheet.
+
+```json
+{"event":"overview_changed","open":true}
+```
+
+Emitted once when the window overview opens, and once when it closes.
 
 ## Virtual Workspace Commands
 

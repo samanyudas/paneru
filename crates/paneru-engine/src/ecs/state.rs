@@ -20,6 +20,7 @@ use crate::config::Config;
 use crate::ecs::display::DisplayReconcileState;
 use crate::ecs::display_homes::DisplayHomes;
 use crate::ecs::layout::{Before, Column, LayoutStrip, StackItem, ViewportAnchor, ViewportShare};
+use crate::ecs::overview::Overview;
 use crate::ecs::params::Windows;
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::workspace::desktops::DesktopFocus;
@@ -749,6 +750,7 @@ pub struct QueryStateParams<'w, 's> {
     overrides: Option<Res<'w, crate::ecs::tile_overrides::TileOverrides>>,
     manual_overrides: Query<'w, 's, &'static crate::ecs::ManualPlacementOverride>,
     previous_strips: Query<'w, 's, &'static crate::ecs::PreviousManagedStrip>,
+    overview: Option<Res<'w, Overview>>,
 }
 
 impl QueryStateParams<'_, '_> {
@@ -1065,7 +1067,7 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
         .find_map(|(_, strip, active, _)| active.then_some(strip.id()));
 
     let mut virtual_workspaces = Vec::new();
-    let mut workspace_max_numbers: HashMap<WorkspaceId, u32> = HashMap::new();
+    let mut spaces: HashMap<WorkspaceId, (u32, Option<CGDirectDisplayID>)> = HashMap::new();
     let mut active = PaneruActiveState {
         display_id: active_display.map(|(display_id, _)| display_id),
         ..PaneruActiveState::default()
@@ -1114,10 +1116,12 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
             .collect::<Vec<_>>();
 
         let number = strip.virtual_index + 1;
-        workspace_max_numbers
+        let display = params.displays.get(child.parent()).ok();
+        let display_id = display.map(|(display, ..)| display.id());
+        spaces
             .entry(strip.id())
-            .and_modify(|max| *max = (*max).max(number))
-            .or_insert(number);
+            .and_modify(|(max, _)| *max = (*max).max(number))
+            .or_insert((number, display_id));
         if active_workspace {
             active.native_workspace_id = Some(strip.id());
             active.virtual_workspace_number = Some(number);
@@ -1135,6 +1139,7 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
         virtual_workspaces.push(PaneruVirtualWorkspaceState {
             number,
             native_workspace_id: strip.id(),
+            display_id,
             active: active_workspace,
             shown: query_space,
             windows: row_windows,
@@ -1148,12 +1153,13 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
         }
     }
 
-    fill_missing_virtual_workspaces(&mut virtual_workspaces, workspace_max_numbers);
+    fill_missing_virtual_workspaces(&mut virtual_workspaces, spaces);
     virtual_workspaces.sort_by_key(|workspace| (workspace.native_workspace_id, workspace.number));
 
     PaneruQueryState {
         version: 1,
         timestamp: now_timestamp(),
+        overview_open: params.overview.as_deref().is_some_and(Overview::is_open),
         active,
         virtual_workspaces,
     }
@@ -1161,18 +1167,19 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
 
 fn fill_missing_virtual_workspaces(
     virtual_workspaces: &mut Vec<PaneruVirtualWorkspaceState>,
-    workspace_max_numbers: HashMap<WorkspaceId, u32>,
+    spaces: HashMap<WorkspaceId, (u32, Option<CGDirectDisplayID>)>,
 ) {
     let present_numbers = virtual_workspaces
         .iter()
         .map(|workspace| (workspace.native_workspace_id, workspace.number))
         .collect::<HashSet<_>>();
-    for (workspace_id, max_number) in workspace_max_numbers {
+    for (workspace_id, (max_number, display_id)) in spaces {
         for number in 1..=max_number {
             if !present_numbers.contains(&(workspace_id, number)) {
                 virtual_workspaces.push(PaneruVirtualWorkspaceState {
                     number,
                     native_workspace_id: workspace_id,
+                    display_id,
                     active: false,
                     shown: false,
                     windows: Vec::new(),

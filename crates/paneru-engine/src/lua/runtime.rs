@@ -648,6 +648,7 @@ mod tests {
         PaneruQueryState {
             version: 1,
             timestamp: 0,
+            overview_open: false,
             active: PaneruActiveState {
                 focused_window_id: Some(7),
                 focused_app_name: Some("Test App".to_string()),
@@ -656,6 +657,7 @@ mod tests {
             virtual_workspaces: vec![PaneruVirtualWorkspaceState {
                 number: 1,
                 native_workspace_id: 10,
+                display_id: Some(1),
                 active: true,
                 shown: true,
                 windows: vec![PaneruWindowState {

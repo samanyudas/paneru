@@ -14,6 +14,7 @@ use tracing::warn;
 use super::{Command, Operation};
 
 use crate::ecs::layout_ops::LayoutOpsProcessed;
+use crate::ecs::overview::Overview;
 use crate::ecs::params::LayoutMotion;
 use crate::ecs::state::{
     PaneruActiveState, PaneruQueryState, PaneruVirtualWorkspaceState, PaneruWindowState,
@@ -59,6 +60,7 @@ struct StateBroadcastCache {
     virtual_workspaces: Option<Vec<PaneruVirtualWorkspaceState>>,
     on_screen: Option<Vec<PaneruWindowState>>,
     titles: BTreeMap<WinID, String>,
+    overview_open: bool,
     last_on_screen_sent: Option<Instant>,
     pending_on_screen_flush: bool,
 }
@@ -121,6 +123,8 @@ struct StateBroadcastIntent {
     display_changes: Vec<Option<u32>>,
     active_display_changed: bool,
     cheat_sheet_holds: Vec<CheatSheetHoldPayload>,
+    /// The overview has opened or closed.
+    overview_changed: Option<bool>,
 }
 
 impl StateBroadcastIntent {
@@ -236,6 +240,7 @@ impl StateBroadcastIntent {
             && self.title_changes.is_empty()
             && self.display_changes.is_empty()
             && self.cheat_sheet_holds.is_empty()
+            && self.overview_changed.is_none()
     }
 
     fn is_on_screen_only(&self) -> bool {
@@ -247,6 +252,7 @@ impl StateBroadcastIntent {
             && self.title_changes.is_empty()
             && self.display_changes.is_empty()
             && self.cheat_sheet_holds.is_empty()
+            && self.overview_changed.is_none()
     }
 }
 
@@ -436,6 +442,11 @@ fn collect_state_broadcast_events_for_intent(
         });
     }
 
+    if let Some(open) = intent.overview_changed {
+        outgoing.push(StateEvent::OverviewChanged { open });
+        cache.overview_open = open;
+    }
+
     outgoing
 }
 
@@ -446,6 +457,7 @@ struct BroadcastEnv<'w, 's> {
     focused_changes: Query<'w, 's, Entity, Added<FocusedMarker>>,
     active_workspace_changes: Query<'w, 's, Entity, Added<ActiveWorkspaceMarker>>,
     motion: LayoutMotion<'w, 's>,
+    overview: Option<Res<'w, Overview>>,
 }
 
 fn state_event_broadcast_handler(
@@ -477,6 +489,8 @@ fn state_event_broadcast_handler(
         window_focused: !env.focused_changes.is_empty(),
     };
     let mut intent = StateBroadcastIntent::from_events(events, signals);
+    let overview_open = env.overview.as_deref().is_some_and(Overview::is_open);
+    intent.overview_changed = (overview_open != env.cache.overview_open).then_some(overview_open);
     let now = Instant::now();
     let moving = env.motion.is_moving();
     if apply_on_screen_motion_coalesce(&mut intent, &mut env.cache, moving, now) {
@@ -536,8 +550,12 @@ fn state_event_broadcast_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ecs::overview::{Motion, OverviewScreen, OverviewScreenHandle, Scene};
+    use crate::ecs::slice_photos::Photo;
     use crate::ecs::state::{Frame, PaneruVirtualWorkspaceState, PaneruWindowState};
     use crate::events::Event as PaneruEvent;
+    use crate::platform::WorkspaceId;
+    use bevy::math::IVec2;
 
     fn query_state_with_active_window(
         window_id: WinID,
@@ -590,10 +608,12 @@ mod tests {
         PaneruQueryState {
             version: 1,
             timestamp: 123,
+            overview_open: false,
             active,
             virtual_workspaces: vec![PaneruVirtualWorkspaceState {
                 number: virtual_workspace_number,
                 native_workspace_id: 10,
+                display_id: Some(1),
                 active: true,
                 shown: true,
                 windows,
@@ -621,6 +641,7 @@ mod tests {
             virtual_workspaces: Some(snapshot.virtual_workspaces.clone()),
             on_screen: Some(snapshot.on_screen().into_iter().cloned().collect()),
             titles: BTreeMap::new(),
+            overview_open: false,
             last_on_screen_sent: None,
             pending_on_screen_flush: false,
         };
@@ -1248,6 +1269,69 @@ mod tests {
                 command: true,
             }
         );
+    }
+
+    /// Draws nothing.
+    struct NoScreen;
+
+    impl OverviewScreen for NoScreen {
+        fn may_photograph(&self) -> bool {
+            false
+        }
+
+        fn reduces_motion(&self) -> bool {
+            true
+        }
+
+        fn take_keyboard(&mut self) {}
+
+        fn show(&mut self, _scene: &Scene, _motion: Motion) {}
+
+        fn hide(&mut self, _scene: &Scene, _motion: Motion) {}
+
+        fn has_panel(&self, _display: u32, _space: WorkspaceId) -> bool {
+            true
+        }
+
+        fn photograph(&mut self, _: WinID, _: IVec2, _display: u32, _generation: u32) {}
+
+        fn set_photo(&mut self, _window: WinID, _photo: &Photo) {}
+
+        fn set_live(&mut self, _windows: &[WinID]) {}
+
+        fn clear_photos(&mut self) {}
+
+        fn ready(&mut self) {}
+    }
+
+    /// The Mac app puts its own dock away while the overview is open.
+    #[test]
+    fn the_overview_is_told_once_when_it_opens_and_once_when_it_closes() {
+        let mut harness = crate::tests::TestHarness::new().with_windows(2);
+        let screen = OverviewScreenHandle(Box::new(NoScreen));
+        harness.world().insert_non_send(screen);
+        let (snapshot, rx) = attach_primed_subscriber(&mut harness);
+        assert!(!snapshot.overview_open);
+        let changes = |harness: &mut crate::tests::TestHarness| {
+            harness.advance(Duration::from_secs(1));
+            drain_subscriber(&rx)
+                .into_iter()
+                .filter_map(|event| match event {
+                    StateEvent::OverviewChanged { open } => Some(open),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for open in [true, false] {
+            let command = Command::Overview;
+            harness.world().write_message(Event::Command { command });
+            assert_eq!(changes(&mut harness), [open]);
+            assert!(changes(&mut harness).is_empty(), "nothing changed");
+            let world = harness.world();
+            let mut query = bevy::ecs::system::SystemState::<QueryStateParams>::new(world);
+            let state = query.get(world).expect("the state").extract();
+            assert_eq!(state.overview_open, open);
+        }
     }
 
     #[test]

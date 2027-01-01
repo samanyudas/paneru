@@ -219,6 +219,7 @@ mod tests {
         let ws = VirtualWorkspaceState {
             number: 1,
             native_workspace_id: 10,
+            display_id: Some(1),
             active: true,
             shown: true,
             windows: vec![window.clone()],
@@ -226,6 +227,7 @@ mod tests {
         let state = QueryState {
             version: 1,
             timestamp: 123,
+            overview_open: false,
             active: active.clone(),
             virtual_workspaces: vec![ws.clone()],
         };

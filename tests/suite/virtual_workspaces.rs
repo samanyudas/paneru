@@ -2,12 +2,14 @@
 
 use std::time::Duration;
 
+use bevy::ecs::system::SystemState;
 use bevy::prelude::*;
 
 use crate::commands::{Direction, Operation};
 use crate::config::{Config, MainOptions};
 use crate::ecs::ActiveWorkspaceMarker;
 use crate::ecs::layout::LayoutStrip;
+use crate::ecs::state::{PaneruQueryState, QueryStateParams};
 use crate::events::Event;
 use crate::manager::{Origin, Window};
 use crate::platform::{WinID, WorkspaceId};
@@ -49,6 +51,12 @@ pub(super) fn run(harness: &mut TestHarness, argv: &str) {
     let command = parse_command(&words).expect("a command");
     harness.run(vec![Event::Command { command }]);
     harness.advance(Duration::from_secs(1));
+}
+
+pub(super) fn query_state(harness: &mut TestHarness) -> PaneruQueryState {
+    let world = harness.world();
+    let mut query = SystemState::<QueryStateParams>::new(world);
+    query.get(world).expect("the state").extract()
 }
 
 pub(super) fn focused(harness: &mut TestHarness) -> Option<WinID> {
