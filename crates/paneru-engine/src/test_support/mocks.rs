@@ -362,6 +362,7 @@ pub enum MockFocusOp {
     Deactivate(WinID),
     FocusWithoutRaise { id: WinID, activate: bool },
     FocusWithRaise(WinID),
+    ActivateApp(Pid),
 }
 
 /// The internal state of our "Virtual macOS".
@@ -427,6 +428,9 @@ struct MockStateInner {
     /// shows the window's Space there, as macOS does when an app activates
     /// with a window in a hidden Space.
     spaces_follow_focus: bool,
+    /// The Spaces that macOS was asked for and has not shown yet, oldest first,
+    /// each with its display. See [`MockState::hold_space_switches`].
+    held_spaces: Option<VecDeque<(u32, WorkspaceId)>>,
     /// Every write that changes a frame is followed by the app's own report
     /// of the change, as Accessibility sends it. Off, writes are silent.
     writes_are_reported: bool,
@@ -522,18 +526,31 @@ impl MockStateInner {
                 .values_mut()
                 .find(|display| display.workspaces.contains(&space))
         {
-            let switched = display.workspaces.first() != Some(&space);
-            display.workspaces.retain(|&other| other != space);
-            display.workspaces.insert(0, space);
             let id = display.id;
             let moved = self.active_display_id != id;
             self.active_display_id = id;
             if moved {
                 self.event_queue.push_back(Event::DisplayChanged);
             }
-            if switched {
-                self.event_queue.push_back(Event::SpaceChanged);
+            self.go_to_space(id, space);
+        }
+    }
+
+    /// Makes display `id` show `space`, or only notes it while
+    /// [`MockState::hold_space_switches`] asks for that.
+    fn go_to_space(&mut self, id: u32, space: WorkspaceId) {
+        let Some(display) = self.displays.get_mut(&id) else {
+            return;
+        };
+        let shown = display.workspaces.first() == Some(&space);
+        if let Some(held) = &mut self.held_spaces {
+            if !shown || !held.is_empty() {
+                held.push_back((id, space));
             }
+        } else if !shown {
+            display.workspaces.retain(|&other| other != space);
+            display.workspaces.insert(0, space);
+            self.event_queue.push_back(Event::SpaceChanged);
         }
     }
 }
@@ -899,6 +916,7 @@ impl MockState {
             pending_raises: Vec::new(),
             spaces_follow_frames: false,
             spaces_follow_focus: false,
+            held_spaces: None,
             writes_are_reported: false,
             bottom_keep: None,
             shown_late: HashMap::new(),
@@ -1174,6 +1192,27 @@ impl MockState {
     /// display active, as macOS does when an app activates.
     pub fn set_spaces_follow_focus(&self, follow: bool) {
         self.inner.force_write().spaces_follow_focus = follow;
+    }
+
+    /// Makes macOS show each Space that it is asked for only at the next
+    /// [`Self::os_show_asked_space`].
+    pub fn hold_space_switches(&self, hold: bool) {
+        self.inner.force_write().held_spaces = hold.then(VecDeque::new);
+    }
+
+    /// Shows the oldest Space that macOS was asked for and has not shown.
+    /// Returns whether there was one.
+    pub fn os_show_asked_space(&self) -> bool {
+        let mut inner = self.inner.force_write();
+        let Some(mut held) = inner.held_spaces.take() else {
+            return false;
+        };
+        let next = held.pop_front();
+        if let Some((id, space)) = next {
+            inner.go_to_space(id, space);
+        }
+        inner.held_spaces = Some(held);
+        next.is_some()
     }
 
     /// Makes apps report the frame changes that writes cause.
@@ -2957,6 +2996,37 @@ impl WindowManagerApi for FakeWindowManager {
         }
         Ok(())
     }
+
+    fn activate_application(&self, pid: Pid) {
+        // The window that the engine focuses next brings its Space.
+        self.state
+            .inner
+            .force_write()
+            .focus_ops
+            .push(MockFocusOp::ActivateApp(pid));
+    }
+
+    fn switch_to_space(&self, space_id: WorkspaceId, bounds: IRect) -> Result<()> {
+        let mut inner = self.state.inner.force_write();
+        // The engine is in front now, and not one of its apps.
+        inner.pending_activations.clear();
+        if inner.behavior.lags {
+            for app in inner.apps.values_mut() {
+                app.is_frontmost = false;
+            }
+        }
+        let display = inner
+            .displays
+            .values()
+            .find(|display| display.bounds.contains(bounds.center()))
+            .map(|display| display.id);
+        if let Some(id) = display {
+            inner.go_to_space(id, space_id);
+        }
+        Ok(())
+    }
+
+    fn finish_space_switch(&self) {}
 
     fn find_existing_application_windows(
         &self,

@@ -93,16 +93,36 @@ pub(super) fn keep_rows(world: &mut World) {
             if parent != display || order.contains(&window) {
                 continue;
             }
-            // One that was in full screen before the engine started belongs to
-            // the first desktop.
             let is_desktop = |strip| here.clone().any(|&(_, _, desktop, _)| desktop == strip);
-            let home = home
-                .and_then(|home| order.iter().position(|&strip| strip == home))
-                .or_else(|| order.iter().position(|&strip| is_desktop(strip)));
-            if let Some(home) = home {
-                order.insert(home + 1, window);
+            if let Some(home) = home_in(&order, home, is_desktop)
+                && let Some(place) = order.iter().position(|&strip| strip == home)
+            {
+                order.insert(place + 1, window);
             }
         }
         row.0 = order;
     }
+}
+
+/// The desktop in the row `strips` that a full-screen window belongs to: the one
+/// it came from, or the first when the engine never saw it on a desktop.
+pub(super) fn home_of(
+    world: &World,
+    strips: &[Entity],
+    marker: &NativeFullscreenMarker,
+) -> Option<Entity> {
+    let origin = marker.origin.as_ref().map(|origin| origin.layout_strip);
+    home_in(strips, origin, |strip| {
+        world.get::<NativeFullscreenMarker>(strip).is_none()
+    })
+}
+
+fn home_in(
+    strips: &[Entity],
+    origin: Option<Entity>,
+    is_desktop: impl Fn(Entity) -> bool,
+) -> Option<Entity> {
+    origin
+        .filter(|origin| strips.contains(origin))
+        .or_else(|| strips.iter().copied().find(|&strip| is_desktop(strip)))
 }

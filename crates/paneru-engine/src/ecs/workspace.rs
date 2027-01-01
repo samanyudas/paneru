@@ -23,9 +23,11 @@ pub(crate) mod desktops;
 pub(crate) mod focus_hold;
 pub(crate) mod parking;
 pub mod row;
+pub(crate) mod space_switch;
 
 use self::desktops::DesktopFocus;
 use self::focus_hold::{FocusHold, focus_nothing};
+use self::space_switch::SpaceSwitch;
 use super::ActiveDisplayMarker;
 use crate::config::Config;
 use crate::ecs::focus::FocusHistory;
@@ -119,6 +121,7 @@ type DestroyableStrips<'w, 's> = Populated<
 impl Plugin for WorkspaceEventsPlugin {
     fn build(&self, app: &mut App) {
         const DISPLAY_CHANGE_CHECK_FREQ: Duration = Duration::from_secs(1);
+        let switches_space = |switch: Res<SpaceSwitch>| switch.is_pending();
 
         let workspace_or_display_activated =
             |workspace_activated: Query<(), Added<ActiveWorkspaceMarker>>,
@@ -133,6 +136,7 @@ impl Plugin for WorkspaceEventsPlugin {
                 .in_set(super::PreUpdateSet::Dispatch),
         );
         app.init_resource::<FocusHold>();
+        app.init_resource::<SpaceSwitch>();
         app.register_required_components::<Display, row::Row>();
         app.add_systems(
             Update,
@@ -160,6 +164,7 @@ impl Plugin for WorkspaceEventsPlugin {
                 focus_hold::end_unanswered_hold,
             )
                 .chain()
+                .run_if(not(switches_space))
                 .after(super::triggers::window_focused_trigger)
                 .in_set(super::UpdateSet::Focus),
         );
@@ -174,6 +179,9 @@ impl Plugin for WorkspaceEventsPlugin {
             Update,
             (
                 merge_strips_of_one_desktop,
+                space_switch::finish_space_switch
+                    .run_if(switches_space)
+                    .before(workspace_change_handler),
                 (desktops::return_from_fullscreen, workspace_change_handler)
                     .chain()
                     .run_if(on_message::<Event>),

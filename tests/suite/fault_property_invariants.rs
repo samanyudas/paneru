@@ -711,9 +711,10 @@ impl Mac {
     }
 
     fn show_space(&mut self, display: u32, space: WorkspaceId) {
+        let full_screen = self.is_full_screen_space(space);
         self.harness
             .mock_state
-            .activate_workspace(display, space, true);
+            .activate_workspace(display, space, full_screen);
         self.send(Event::SpaceChanged);
         self.wait(ANIMATED);
     }

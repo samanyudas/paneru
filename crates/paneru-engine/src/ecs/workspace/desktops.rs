@@ -16,7 +16,8 @@ use tracing::{debug, warn};
 
 use super::focus_hold::{FocusHold, focus_nothing};
 use super::parking::Parked;
-use super::row::{Row, keep_rows};
+use super::row::{Row, home_of, keep_rows};
+use super::space_switch::SpaceSwitch;
 use crate::commands::{Direction, MoveFocus, Operation, filter_window_operations};
 use crate::config::Config;
 use crate::ecs::focus::FocusHistory;
@@ -136,13 +137,14 @@ pub(super) fn change_desktops(mut messages: MessageReader<Event>, mut commands: 
                 Operation::VirtualAdd => desktops.add(world),
                 Operation::VirtualClose => desktops.close(world),
                 Operation::Virtual(direction) => {
-                    desktops.show(world, desktops.towards(&direction));
+                    desktops.show(world, desktops.towards(&desktops.stops, &direction));
                 }
                 Operation::VirtualNumber(number) => {
                     desktops.show(world, desktops.numbered(number));
                 }
                 Operation::VirtualMove(direction, focus) => {
-                    desktops.send(world, desktops.towards(&direction), focus);
+                    let target = desktops.towards(&desktops.strips, &direction);
+                    desktops.send(world, target, focus);
                 }
                 Operation::VirtualMoveNumber(number, focus) => {
                     desktops.send(world, desktops.numbered(number), focus);
@@ -231,84 +233,103 @@ pub(super) fn reap_empty_desktops(
     }
 }
 
-/// The desktops of the Space that the focused display shows.
+/// The stops in the row of the focused display: the desktops of one Space, and
+/// the full-screen windows that came from them.
 pub(super) struct Desktops {
     space: WorkspaceId,
     display: Entity,
-    /// In order, so each has its own number as its index.
+    /// The desktops in order, so each has its own number as its index.
     strips: Vec<Entity>,
-    /// The index of the shown one.
-    shown: usize,
+    /// The desktops and the full-screen windows in order.
+    stops: Vec<Entity>,
+    /// The one that the display shows, or that it is on its way to.
+    shown: Entity,
 }
 
 impl Desktops {
-    /// `None` when that display shows a full-screen Space.
+    /// `None` when that display shows something that is no stop.
     pub(super) fn in_view(world: &mut World) -> Option<Self> {
-        let (shown, _) = world
-            .query_filtered::<(Entity, &LayoutStrip), With<ActiveWorkspaceMarker>>()
+        let (active, display) = world
+            .query_filtered::<(Entity, &ChildOf), (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>(
+            )
             .iter(world)
-            .find(|(_, strip)| !strip.is_fullscreen())?;
-        let desktops = Self::with_shown(world, shown)?;
-        let id = world.get::<Display>(desktops.display)?.id();
+            .next()
+            .map(|(active, display)| (active, display.parent()))?;
+        if let Some(target) = world.resource::<SpaceSwitch>().target_on(display) {
+            return Self::with_shown(world, target);
+        }
+        let space = world.get::<LayoutStrip>(active)?.id();
+        let id = world.get::<Display>(display)?.id();
         let manager = world.resource::<WindowManager>();
-        (manager.active_display_space(id).ok()? == desktops.space).then_some(desktops)
+        (manager.active_display_space(id).ok()? == space)
+            .then(|| Self::with_shown(world, active))
+            .flatten()
     }
 
-    /// The desktops of the Space whose shown one is `shown`.
+    /// The stops around `shown`.
     fn with_shown(world: &mut World, shown: Entity) -> Option<Self> {
-        let space = world.get::<LayoutStrip>(shown)?.id();
         let display = world.get::<ChildOf>(shown)?.parent();
         keep_rows(world);
-        let of_space = |&strip: &Entity| {
-            world
-                .get::<LayoutStrip>(strip)
-                .is_some_and(|strip| strip.id() == space)
-        };
-        let row = world.get::<Row>(display)?.strips().iter().copied();
-        let strips = row.filter(of_space).collect::<Vec<_>>();
-        Some(Self {
+        let row = world.get::<Row>(display)?.strips().to_vec();
+        let space = space_of_desktop(world, &row, shown)?;
+        let is_desktop = |&strip: &Entity| world.get::<NativeFullscreenMarker>(strip).is_none();
+        let stops = row
+            .iter()
+            .copied()
+            .filter(|&strip| space_of_desktop(world, &row, strip) == Some(space))
+            .collect::<Vec<_>>();
+        stops.contains(&shown).then(|| Self {
             space,
             display,
-            shown: strips.iter().position(|&strip| strip == shown)?,
-            strips,
+            strips: stops.iter().copied().filter(is_desktop).collect(),
+            stops,
+            shown,
         })
     }
 
     /// The shown desktop, when the Space has more than one.
     pub(super) fn shown_of_several(&self) -> Option<Entity> {
-        (self.strips.len() > 1).then(|| self.strips[self.shown])
+        (self.strips.len() > 1 && self.strips.contains(&self.shown)).then_some(self.shown)
     }
 
-    /// The desktop in `direction` from the shown one, if there is one.
-    fn towards(&self, direction: &Direction) -> Option<Entity> {
+    /// The one of `stops` in `direction` from the shown one, if there is one.
+    fn towards(&self, stops: &[Entity], direction: &Direction) -> Option<Entity> {
+        let shown = stops.iter().position(|&stop| stop == self.shown)?;
         let index = match direction {
-            Direction::East | Direction::South => self.shown + 1,
-            Direction::West | Direction::North => self.shown.checked_sub(1)?,
+            Direction::East | Direction::South => shown + 1,
+            Direction::West | Direction::North => shown.checked_sub(1)?,
             Direction::First => 0,
-            Direction::Last => self.strips.len() - 1,
-            Direction::Nth(index) => *index,
+            Direction::Last => stops.len() - 1,
+            Direction::Nth(index) => return self.strips.get(*index).copied(),
         };
-        self.strips.get(index).copied()
+        stops.get(index).copied()
     }
 
+    /// The desktop with this number. A full-screen window has none.
     fn numbered(&self, number: u32) -> Option<Entity> {
         self.strips.get(usize::try_from(number).ok()?).copied()
     }
 
     /// The desktop `target`, unless there is none or it is the shown one.
     fn other(&self, target: Option<Entity>) -> Option<Entity> {
-        target.filter(|&target| target != self.strips[self.shown])
+        target.filter(|&target| target != self.shown)
     }
 
     /// Shows `target`. `show_active_workspace` parks the desktop it replaces and
-    /// gives the focus to the window that had it on `target`.
+    /// gives the focus to the window that had it on `target`. In another native
+    /// Space, all that waits until macOS shows it.
     fn show(&self, world: &mut World, target: Option<Entity>) {
-        if let Some(target) = self.other(target) {
-            FocusHold::begin(world, focus_of(world, target));
-            world
-                .entity_mut(target)
-                .insert((ActiveWorkspaceMarker, PointerFollowsFocus));
+        let Some(target) = self.other(target) else {
+            return;
+        };
+        if SpaceSwitch::is_needed(world, self.display, target) {
+            SpaceSwitch::begin(world, self.display, target);
+            return;
         }
+        FocusHold::begin(world, focus_of(world, target));
+        world
+            .entity_mut(target)
+            .insert((ActiveWorkspaceMarker, PointerFollowsFocus));
     }
 
     /// Adds an empty desktop after the last one and shows it.
@@ -324,26 +345,28 @@ impl Desktops {
         }) else {
             return;
         };
-        FocusHold::begin(world, None);
-        world.commands().spawn_layout_strip(
-            LayoutStrip::new(self.space, number),
-            origin,
-            self.display,
-            true,
-        );
+        let strip = LayoutStrip::new(self.space, number);
+        let added = world
+            .commands()
+            .spawn_parked_strip(strip, origin, self.display)
+            .id();
         world.flush();
+        self.show(world, Some(added));
     }
 
     /// Closes the shown desktop. Its windows go to the right end of the one on
     /// its left, or on its right when it is the first, and that one shows as the
     /// user left it. The only desktop stays.
     fn close(&self, world: &mut World) {
-        let heir = if self.shown == 0 { 1 } else { self.shown - 1 };
+        let shown = self.shown;
+        let Some(index) = self.strips.iter().position(|&strip| strip == shown) else {
+            return;
+        };
+        let heir = if index == 0 { 1 } else { index - 1 };
         let Some(&heir_strip) = self.strips.get(heir) else {
             debug!("the only desktop of Space {} stays", self.space);
             return;
         };
-        let shown = self.strips[self.shown];
         // The two become one. Without a window on the heir, that is the one in
         // view, so nothing moves. Nothing tells the two apart yet. Once
         // desktops have names, the heir's name has to stay.
@@ -360,9 +383,9 @@ impl Desktops {
             .map(|mut strip| std::mem::replace(&mut *strip, LayoutStrip::new(self.space, 0)));
         let moved_by = columns.map_or(0, |columns| join(world, columns, kept));
         let (gone_index, kept_index) = if keeps_view {
-            (heir, self.shown)
+            (heir, index)
         } else {
-            (self.shown, heir)
+            (index, heir)
         };
         self.forget(world, gone_index, kept_index, moved_by);
         if keeps_view && let Some(mut row) = world.get_mut::<Row>(self.display) {
@@ -435,7 +458,11 @@ impl Desktops {
         let Some(target) = self.other(target) else {
             return;
         };
-        let shown = self.strips[self.shown];
+        if !self.strips.contains(&self.shown) {
+            debug!("a full-screen window goes to no other desktop");
+            return;
+        }
+        let shown = self.shown;
         let Some(window) = world
             .query_filtered::<Entity, With<FocusedMarker>>()
             .iter(world)
@@ -499,8 +526,19 @@ fn join(world: &mut World, mut columns: LayoutStrip, to: Entity) -> usize {
     before
 }
 
-/// The window that has the focus of the desktop `strip`, if it has windows.
-fn focus_of(world: &World, strip: Entity) -> Option<Entity> {
+/// The Space of desktop `strip`, or of the desktop that full-screen window
+/// `strip` came from. `row` is the row that it is in.
+fn space_of_desktop(world: &World, row: &[Entity], strip: Entity) -> Option<WorkspaceId> {
+    let desktop = match world.get::<NativeFullscreenMarker>(strip) {
+        None => strip,
+        Some(marker) => home_of(world, row, marker)?,
+    };
+    world.get::<LayoutStrip>(desktop).map(LayoutStrip::id)
+}
+
+/// The window that has the focus of the desktop `strip`, if it has windows. A
+/// full-screen window is the only one of its own.
+pub(super) fn focus_of(world: &World, strip: Entity) -> Option<Entity> {
     let focus = world.get::<DesktopFocus>(strip)?;
     focus.window(world.get::<LayoutStrip>(strip)?)
 }
