@@ -2410,15 +2410,15 @@ enum MultiDisplayAction {
 }
 
 fn extract_paneru_state(world: &mut World) -> crate::ecs::state::PaneruState {
+    use crate::ecs::DockPosition;
     use crate::ecs::params::Windows;
-    use crate::ecs::state::{PaneruState, SessionStrips};
-    use crate::ecs::{ActiveDisplayMarker, DockPosition};
+    use crate::ecs::state::{PaneruState, SessionDisplays, SessionStrips};
     use crate::manager::Application;
     use bevy::ecs::system::SystemState;
 
     type Extraction<'w, 's> = SystemState<(
         SessionStrips<'w, 's>,
-        Query<'w, 's, (&'static Display, Entity, Has<ActiveDisplayMarker>)>,
+        SessionDisplays<'w, 's>,
         Query<'w, 's, &'static DockPosition>,
         Res<'w, Config>,
         Windows<'w, 's>,

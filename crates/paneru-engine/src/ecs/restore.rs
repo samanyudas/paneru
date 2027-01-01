@@ -1,3 +1,5 @@
+mod desktops;
+
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -12,17 +14,18 @@ use bevy::time::{Time, Timer, TimerMode, Virtual};
 use objc2_core_graphics::CGDirectDisplayID;
 use tracing::{Level, info, instrument, warn};
 
+use self::desktops::{LiveSpaces, SavedDesktops};
 use crate::config::{Config, MissingWindowBehavior};
 use crate::ecs::layout::{
     Column, ColumnWidthSource, LayoutStrip, PARKED_STRIP_SLIVER, StackItem, ViewportShare,
 };
 use crate::ecs::params::{WindowCtx, Windows};
 use crate::ecs::state::{
-    PaneruState, SavedColumn, SavedMaximize, SavedStackItem, SavedStrip, SavedView, SavedWindow,
-    SavedWorkspace,
+    PaneruState, SavedColumn, SavedMaximize, SavedStackItem, SavedStrip, SavedStripKey, SavedView,
+    SavedWindow, SavedWorkspace,
 };
 use crate::ecs::tile_overrides::TileOverrides;
-use crate::ecs::workspace::desktops::DesktopFocus;
+use crate::ecs::workspace::desktops::{DesktopFocus, keep_keyboard_in_view};
 use crate::ecs::workspace::{PreviousStripPosition, RestoredActivation};
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, AwaitsTitleMatch, DockPosition, Position,
@@ -50,6 +53,7 @@ pub struct SessionRestore {
     /// Workspaces whose active row was already restored by an earlier pass,
     /// so late windows merge into their strip without clobbering user edits.
     activated_workspaces: HashSet<WorkspaceId>,
+    desktops: SavedDesktops,
 }
 
 impl SessionRestore {
@@ -68,6 +72,7 @@ impl SessionRestore {
             }
         }
         Self {
+            desktops: SavedDesktops::of(&state),
             state,
             timer: Timer::new(grace, TimerMode::Once),
             saved_hard_keys,
@@ -92,7 +97,11 @@ impl SessionRestore {
         ranks
     }
 
-    fn record_applied(&mut self, plan: &RestorePlan) {
+    /// Records that `plan` was applied, with the strips that its desktops became.
+    fn record_applied(&mut self, plan: &RestorePlan, strips: &[(&PlannedStrip, Entity)]) {
+        for (planned, strip) in strips {
+            self.desktops.record(planned, *strip);
+        }
         self.restored_entities
             .extend(plan.consumed_entities.iter().copied());
         for (key, &entity) in &plan.matched_saved_entities {
@@ -221,6 +230,12 @@ pub struct PlannedStrip {
     pub virtual_index: u32,
     pub columns: Vec<PlannedColumn>,
     pub view: Option<SavedView>,
+    /// The saved strips that its windows come from.
+    saved: Vec<SavedStripKey>,
+    /// Its window was in full screen, so it has no desktop of its own.
+    left_full_screen: bool,
+    /// The strip that an earlier pass made for it.
+    into: Option<Entity>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -392,6 +407,12 @@ impl<'a> RestorePlanner<'a> {
             columns,
             // Says nothing about the desktop that the window is in now.
             view: strip.view.filter(|_| !was_fullscreen(strip)),
+            saved: vec![SavedStripKey {
+                workspace_id: workspace.workspace_id,
+                virtual_index: strip.virtual_index,
+            }],
+            left_full_screen: was_fullscreen(strip),
+            into: None,
         })
     }
 
@@ -851,8 +872,8 @@ fn prepare_restore_strips(
             strip.remove(*entity);
         }
         // Row 0 is the row every space is created with; keep and reuse it.
-        // Also keep an active row on a workspace whose active row is already settled.
-        if !(active && activated_workspaces.contains(&strip.id()))
+        // Also keep every row of a workspace that is already settled.
+        if !activated_workspaces.contains(&strip.id())
             && had_consumed_window
             && strip.is_empty()
             && strip.virtual_index > 0
@@ -983,6 +1004,7 @@ fn apply_planned_widths(
 
 /// Merges a late grace-period strip into an already-restored workspace without
 /// moving already-restored columns or stealing `ActiveWorkspaceMarker`.
+/// Returns the strip that has the windows now.
 fn restore_into_activated_workspace(
     planned: &PlannedStrip,
     mut strip: LayoutStrip,
@@ -990,28 +1012,25 @@ fn restore_into_activated_workspace(
     state: &RestorePassState,
     workspaces: &mut RestoreWorkspaces,
     commands: &mut Commands,
-) {
-    if let Some((_, mut existing, _, _)) = workspaces.iter_mut().find(|(entity, existing, _, _)| {
-        !state.emptied_existing_strips.contains(entity)
-            && existing.id() == planned.workspace_id
-            && existing.virtual_index == planned.virtual_index
-            && !existing.is_fullscreen()
-    }) {
+) -> Entity {
+    if let Some(into) = planned.into
+        && let Ok((_, mut existing, ..)) = workspaces.get_mut(into)
+    {
         merge_strip_preserving_saved_order(&mut existing, &mut strip, &state.entity_ranks);
-    } else {
-        let previous = PreviousStripPosition {
-            origin: viewport.min,
-            focus: None,
-        };
-        let mut spawned = commands.spawn_parked_strip(
-            strip,
-            display.bounds().max - PARKED_STRIP_SLIVER,
-            display_entity,
-        );
-        spawned.insert(previous);
+        return into;
     }
+    let previous = PreviousStripPosition {
+        origin: viewport.min,
+        focus: None,
+    };
+    let parked = display.bounds().max - PARKED_STRIP_SLIVER;
+    commands
+        .spawn_parked_strip(strip, parked, display_entity)
+        .insert(previous)
+        .id()
 }
 
+/// Returns the strip that has the windows of `planned` now.
 fn restore_planned_strip(
     planned: &PlannedStrip,
     plan: &RestorePlan,
@@ -1019,7 +1038,7 @@ fn restore_planned_strip(
     workspaces: &mut RestoreWorkspaces,
     env: &RestoreEnv,
     ctx: &mut WindowCtx,
-) -> bool {
+) -> Option<Entity> {
     let Some((display_entity, display, dock)) = select_display(
         planned.workspace_id,
         planned.display_id,
@@ -1030,13 +1049,10 @@ fn restore_planned_strip(
             "Skipping restore for workspace {} virtual {} because no display exists",
             planned.workspace_id, planned.virtual_index
         );
-        return false;
+        return None;
     };
 
     let mut strip = layout_strip_from_plan(planned, &plan.matched);
-    if strip.is_empty() {
-        return false;
-    }
 
     let viewport = display.actual_display_bounds(dock, &ctx.config);
     apply_planned_widths(&strip, plan, viewport, ctx);
@@ -1045,15 +1061,14 @@ fn restore_planned_strip(
     // late-arriving windows merge into their existing row without replacing
     // user swaps, moves, or resizes on already-restored windows.
     if state.activated_workspaces.contains(&planned.workspace_id) {
-        restore_into_activated_workspace(
+        return Some(restore_into_activated_workspace(
             planned,
             strip,
             (display_entity, display, viewport),
             state,
             workspaces,
             &mut ctx.commands,
-        );
-        return true;
+        ));
     }
 
     // Keep unmatched startup windows on the same normal row.
@@ -1096,7 +1111,9 @@ fn restore_planned_strip(
         origin: shown,
         focus: view.map(|(anchor, x, _)| (anchor, x)),
     };
-    let desktop_focus = view.map(|(anchor, ..)| DesktopFocus::on(anchor));
+    let desktop_focus = view.map_or_else(DesktopFocus::default, |(anchor, ..)| {
+        DesktopFocus::on(anchor)
+    });
     let focused = ctx
         .windows
         .focused()
@@ -1106,23 +1123,21 @@ fn restore_planned_strip(
         ctx.commands.ensure_visible(entity);
     }
 
+    let commands = &mut ctx.commands;
+    let mut spawned = if is_active {
+        commands.spawn_layout_strip(strip, origin, display_entity, is_global_active)
+    } else {
+        commands.spawn_parked_strip(strip, origin, display_entity)
+    };
+    spawned.insert(desktop_focus);
     if is_global_active {
-        let mut spawned = ctx
-            .commands
-            .spawn_layout_strip(strip, origin, display_entity, true);
         spawned.insert(RestoredActivation);
     } else if is_active {
-        let mut spawned = ctx
-            .commands
-            .spawn_layout_strip(strip, origin, display_entity, false);
         spawned.insert(SelectedVirtualMarker);
     } else {
-        let mut spawned = ctx
-            .commands
-            .spawn_parked_strip(strip, origin, display_entity);
-        spawned.insert((previous, desktop_focus.unwrap_or_default()));
+        spawned.insert(previous);
     }
-    true
+    Some(spawned.id())
 }
 
 #[instrument(level = Level::DEBUG, skip_all)]
@@ -1189,9 +1204,16 @@ pub(super) fn restore_window_state(
         })
     });
     let mut plan = planner.plan(&current);
-    merge_strips_per_space(&mut plan);
+    let live = LiveSpaces::read(
+        &active_session.state,
+        &workspaces,
+        &env.displays,
+        &env.window_manager,
+    );
+    let restored = &active_session.activated_workspaces;
+    active_session.desktops.place(&mut plan, &live, restored);
 
-    if plan.consumed_entities.is_empty() {
+    if plan.strips.is_empty() {
         info!(
             "Session restore matched 0 windows; missing={}, ambiguous={}",
             plan.ignored_missing_windows, plan.skipped_ambiguous_matches
@@ -1211,24 +1233,25 @@ pub(super) fn restore_window_state(
         &mut workspaces,
         &mut ctx.commands,
     );
-    let mut restored_strips = 0;
+    let mut strips = Vec::new();
     for planned in &plan.strips {
-        if restore_planned_strip(planned, &plan, &mut state, &mut workspaces, &env, &mut ctx) {
-            restored_strips += 1;
-        }
+        let strip =
+            restore_planned_strip(planned, &plan, &mut state, &mut workspaces, &env, &mut ctx);
+        strips.extend(strip.map(|strip| (planned, strip)));
     }
 
     if let Some(session) = env.session.as_deref_mut() {
-        session.record_applied(&plan);
+        session.record_applied(&plan, &strips);
     } else if let Some(mut new_session) = initial_session {
-        new_session.record_applied(&plan);
+        ctx.commands.queue(keep_keyboard_in_view);
+        new_session.record_applied(&plan, &strips);
         ctx.commands.insert_resource(new_session);
     }
 
     info!(
         "Session restore applied: matched={}, strips={}, missing={}, ambiguous={}",
         plan.consumed_entities.len(),
-        restored_strips,
+        strips.len(),
         plan.ignored_missing_windows,
         plan.skipped_ambiguous_matches
     );
@@ -1279,29 +1302,6 @@ fn was_fullscreen(strip: &SavedStrip) -> bool {
         .columns
         .iter()
         .any(|column| matches!(column, SavedColumn::Fullscreen(_)))
-}
-
-/// Each native Space has one strip. A Space's virtual workspace rows from an
-/// older session, and a saved Space that followed its windows onto another
-/// restored Space, join its first strip in saved order.
-fn merge_strips_per_space(plan: &mut RestorePlan) {
-    let mut merged: Vec<PlannedStrip> = Vec::new();
-    for mut planned in plan.strips.drain(..) {
-        planned.virtual_index = 0;
-        if let Some(first) = merged
-            .iter_mut()
-            .find(|first| first.workspace_id == planned.workspace_id)
-        {
-            first.columns.append(&mut planned.columns);
-            first.view = first.view.or(planned.view);
-            continue;
-        }
-        merged.push(planned);
-    }
-    plan.strips = merged;
-    for index in plan.active_virtual_by_workspace.values_mut() {
-        *index = 0;
-    }
 }
 
 fn layout_strip_from_plan(planned: &PlannedStrip, matched: &HashMap<WinID, Entity>) -> LayoutStrip {

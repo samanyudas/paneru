@@ -57,7 +57,7 @@ impl DesktopFocus {
     }
 
     /// The window of `strip` with the focus, if the user has seen it there.
-    pub(super) fn seen(&self, strip: &LayoutStrip) -> Option<Entity> {
+    pub(crate) fn seen(&self, strip: &LayoutStrip) -> Option<Entity> {
         self.known(strip).filter(|_| !self.inherited)
     }
 
@@ -495,4 +495,39 @@ fn space_of_desktop(world: &World, row: &[Entity], strip: Entity) -> Option<Work
 pub(super) fn focus_of(world: &World, strip: Entity) -> Option<Entity> {
     let focus = world.get::<DesktopFocus>(strip)?;
     focus.window(world.get::<LayoutStrip>(strip)?)
+}
+
+/// Gives the keyboard to the desktop in view when a window of a hidden one has
+/// it, as the desktops did not come to that window by a choice of the user.
+pub(crate) fn keep_keyboard_in_view(world: &mut World) {
+    let Some(focused) = world
+        .query_filtered::<Entity, With<FocusedMarker>>()
+        .iter(world)
+        .next()
+    else {
+        return;
+    };
+    let is_hidden = world
+        .query_filtered::<&LayoutStrip, (
+            Without<SelectedVirtualMarker>,
+            Without<NativeFullscreenMarker>,
+        )>()
+        .iter(world)
+        .any(|strip| strip.contains(focused));
+    let Some(active) = world
+        .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
+        .iter(world)
+        .next()
+        .filter(|_| is_hidden)
+    else {
+        return;
+    };
+    world.entity_mut(focused).remove::<FocusedMarker>();
+    let next = focus_of(world, active);
+    FocusHold::begin(world, next);
+    match next {
+        Some(next) => world.commands().focus_entity_for_command(next, true),
+        None => focus_nothing(world),
+    }
+    world.flush();
 }

@@ -20,6 +20,7 @@ use crate::ecs::layout::{Before, Column, LayoutStrip, StackItem, ViewportAnchor,
 use crate::ecs::params::Windows;
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::workspace::desktops::DesktopFocus;
+use crate::ecs::workspace::row::Row;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, Initializing, Position,
     SelectedVirtualMarker, Unmanaged,
@@ -49,6 +50,35 @@ pub struct SavedDisplay {
     pub workspace_ids: Vec<WorkspaceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_uuid: Option<String>,
+    /// The desktops and the full-screen windows of the display, in the order of
+    /// its [`Row`]. An engine that does not know the field puts all windows of a
+    /// Space on one desktop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row: Vec<SavedStop>,
+}
+
+/// One desktop or full-screen window in the row of a display.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedStop {
+    /// The strip of this desktop or window in the same file.
+    #[serde(flatten)]
+    pub strip: SavedStripKey,
+}
+
+/// Which strip of the file is meant.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SavedStripKey {
+    pub workspace_id: WorkspaceId,
+    pub virtual_index: u32,
+}
+
+impl SavedStripKey {
+    pub(crate) fn of(strip: &LayoutStrip) -> Self {
+        Self {
+            workspace_id: strip.id(),
+            virtual_index: strip.virtual_index,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -171,7 +201,7 @@ pub struct SavedStackHome {
     pub slot: usize,
 }
 
-/// Each row with its display and whether it is active, and where it is
+/// Each strip with its display and whether its Space shows it, and where it is
 /// scrolled: at its position while shown, or at its saved one while parked.
 pub type SessionStrips<'w, 's> = Query<
     'w,
@@ -179,10 +209,22 @@ pub type SessionStrips<'w, 's> = Query<
     (
         Option<&'static ChildOf>,
         &'static LayoutStrip,
-        Has<ActiveWorkspaceMarker>,
+        Has<SelectedVirtualMarker>,
         Option<&'static Position>,
         Option<&'static PreviousStripPosition>,
         &'static DesktopFocus,
+    ),
+>;
+
+/// Each display with whether it is the active one, and its row.
+pub type SessionDisplays<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Display,
+        Entity,
+        Has<ActiveDisplayMarker>,
+        &'static Row,
     ),
 >;
 
@@ -419,7 +461,7 @@ impl PaneruState {
     #[must_use]
     pub fn extract(
         workspaces: &SessionStrips,
-        displays: &Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
+        displays: &SessionDisplays,
         docks: &Query<&DockPosition>,
         config: &Config,
         windows: &Windows,
@@ -430,15 +472,15 @@ impl PaneruState {
         let mut workspace_map: HashMap<WorkspaceId, SavedWorkspaceBuilder> = HashMap::new();
         let active_display_id = displays
             .iter()
-            .find(|(_, _, active)| *active)
-            .map(|(display, _, _)| display.id());
+            .find(|(_, _, active, _)| *active)
+            .map(|(display, ..)| display.id());
 
-        for (display, entity, _) in displays {
+        for (display, entity, ..) in displays {
             display_entity_ids.insert(entity, display.id());
             display_workspace_ids.insert(entity, Vec::new());
         }
 
-        for (child, strip, active_workspace, position, parked, focus) in workspaces {
+        for (child, strip, selected, position, parked, focus) in workspaces {
             let display_entity = child.map(ChildOf::parent);
             let display_id =
                 display_entity.and_then(|entity| display_entity_ids.get(&entity).copied());
@@ -451,7 +493,7 @@ impl PaneruState {
 
             let viewport_width = display_entity
                 .and_then(|entity| displays.get(entity).ok())
-                .map(|(display, entity, _)| {
+                .map(|(display, entity, ..)| {
                     display
                         .actual_display_bounds(docks.get(entity).ok(), config)
                         .width()
@@ -472,15 +514,15 @@ impl PaneruState {
             if workspace.display_id.is_none() {
                 workspace.display_id = display_id;
             }
-            if active_workspace {
+            if selected {
                 workspace.active_virtual_index = Some(strip.virtual_index);
             }
             let view = display_entity
                 .and_then(|entity| displays.get(entity).ok())
-                .and_then(|(display, _, _)| {
+                .and_then(|(display, ..)| {
                     let (origin, remembered) = match parked {
                         Some(previous) => (previous.origin, focus.window(strip)),
-                        None => (position?.0, None),
+                        None => (position?.0, focus.seen(strip)),
                     };
                     SavedView::of(strip, origin, remembered, display.bounds(), windows)
                 });
@@ -491,7 +533,7 @@ impl PaneruState {
             });
         }
 
-        let workspaces = workspace_map
+        let saved_spaces = workspace_map
             .into_iter()
             .map(|(workspace_id, mut workspace)| {
                 workspace.strips.sort_by_key(|s| s.virtual_index);
@@ -505,12 +547,20 @@ impl PaneruState {
             .collect();
         let displays = displays
             .iter()
-            .map(|(display, entity, active)| SavedDisplay {
+            .map(|(display, entity, active, row)| SavedDisplay {
                 display_id: display.id(),
                 bounds: display.bounds().into(),
                 active,
                 workspace_ids: display_workspace_ids.remove(&entity).unwrap_or_default(),
                 display_uuid: display.uuid().map(str::to_owned),
+                row: row
+                    .strips()
+                    .iter()
+                    .filter_map(|&stop| workspaces.get(stop).ok())
+                    .map(|(_, strip, ..)| SavedStop {
+                        strip: SavedStripKey::of(strip),
+                    })
+                    .collect(),
             })
             .collect();
 
@@ -519,7 +569,7 @@ impl PaneruState {
             timestamp: now_timestamp(),
             active_display_id,
             displays,
-            workspaces,
+            workspaces: saved_spaces,
         }
     }
 
@@ -1103,7 +1153,7 @@ fn now_timestamp() -> u64 {
 pub struct SessionSaveEnv<'w, 's> {
     file: Option<Res<'w, StateFile>>,
     workspaces: SessionStrips<'w, 's>,
-    displays: Query<'w, 's, (&'static Display, Entity, Has<ActiveDisplayMarker>)>,
+    displays: SessionDisplays<'w, 's>,
     docks: Query<'w, 's, &'static DockPosition>,
     config: Res<'w, Config>,
     windows: Windows<'w, 's>,
