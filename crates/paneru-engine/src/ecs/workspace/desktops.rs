@@ -11,6 +11,7 @@ use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Has, With, Without};
 use bevy::ecs::system::{Commands, Populated, Query, Res};
 use bevy::ecs::world::World;
+use objc2_core_graphics::CGDirectDisplayID;
 use std::cmp::Reverse;
 use tracing::{debug, warn};
 
@@ -139,26 +140,58 @@ pub(super) fn change_desktops(mut messages: MessageReader<Event>, mut commands: 
                 debug!("{operation:?} does nothing: no desktop is in view");
                 return;
             };
-            match operation {
-                Operation::VirtualAdd => desktops.add(world),
-                Operation::VirtualClose => desktops.close(world),
-                Operation::Virtual(direction) => {
-                    desktops.show(world, desktops.towards(&desktops.stops, &direction));
-                }
-                Operation::VirtualNumber(number) => {
-                    desktops.show(world, desktops.numbered(number));
-                }
-                Operation::VirtualMove(direction, focus) => {
-                    let target = desktops.towards(&desktops.strips, &direction);
-                    desktops.send(world, target, focus);
-                }
-                Operation::VirtualMoveNumber(number, focus) => {
-                    desktops.send(world, desktops.numbered(number), focus);
-                }
-                _ => warn!("{operation:?} is not supported, so it does nothing"),
-            }
+            desktops.change(world, operation);
         });
     }
+}
+
+/// Does `operation` on the row of `display`, for a user who points at that
+/// display and not at the one with the keyboard.
+pub(crate) fn change_desktops_of(
+    world: &mut World,
+    display: CGDirectDisplayID,
+    operation: Operation,
+) {
+    let display = world
+        .query::<(Entity, &Display)>()
+        .iter(world)
+        .find(|(_, other)| other.id() == display)
+        .map(|(entity, _)| entity);
+    let Some(desktops) = display.and_then(|display| Desktops::on(world, display)) else {
+        debug!("{operation:?} does nothing: no desktop is in view there");
+        return;
+    };
+    desktops.change(world, operation);
+}
+
+/// Goes to `strip`, a desktop or the window `full_screen`. One that has left
+/// full screen since means the desktop that it is on now.
+pub(crate) fn go_to(world: &mut World, strip: Entity, full_screen: Option<WinID>) {
+    let Some(target) = stop_of(world, strip, full_screen) else {
+        debug!("{strip} is gone, so nobody can go there");
+        return;
+    };
+    let display = world.get::<ChildOf>(target).map(ChildOf::parent);
+    if let Some(desktops) = display.and_then(|display| Desktops::on(world, display))
+        && desktops.stops.contains(&target)
+    {
+        desktops.show(world, Some(target));
+    }
+}
+
+fn stop_of(world: &mut World, strip: Entity, full_screen: Option<WinID>) -> Option<Entity> {
+    let Some(id) = full_screen else {
+        return world.get::<LayoutStrip>(strip).map(|_| strip);
+    };
+    let (window, _) = world
+        .query::<(Entity, &Window)>()
+        .iter(world)
+        .find(|(_, window)| window.id() == id)?;
+    world
+        .query::<(Entity, &LayoutStrip)>()
+        .iter(world)
+        .find(|(_, strip)| strip.contains(window))
+        .map(|(strip, _)| strip)
 }
 
 type HiddenDesktops<'w, 's> = Populated<
@@ -249,6 +282,47 @@ impl Desktops {
         (manager.active_display_space(id).ok()? == space)
             .then(|| Self::with_shown(world, active))
             .flatten()
+    }
+
+    /// The stops of `display`, whether or not it has the keyboard.
+    fn on(world: &mut World, display: Entity) -> Option<Self> {
+        let target = world.resource::<SpaceSwitch>().target_on(display);
+        let shown = target.or_else(|| {
+            let id = world.get::<Display>(display)?.id();
+            let space = world.resource::<WindowManager>().active_display_space(id);
+            let space = space.ok()?;
+            let mut strips = world.query::<(
+                Entity,
+                &LayoutStrip,
+                &ChildOf,
+                Has<SelectedVirtualMarker>,
+                Has<NativeFullscreenMarker>,
+            )>();
+            let mut strips = strips.iter(world);
+            let shown = strips.find(|(_, strip, parent, selected, full_screen)| {
+                parent.parent() == display && strip.id() == space && (*selected || *full_screen)
+            });
+            shown.map(|(strip, ..)| strip)
+        })?;
+        Self::with_shown(world, shown)
+    }
+
+    fn change(&self, world: &mut World, operation: Operation) {
+        match operation {
+            Operation::VirtualAdd => self.add(world),
+            Operation::VirtualClose => self.close(world),
+            Operation::Virtual(direction) => {
+                self.show(world, self.towards(&self.stops, &direction));
+            }
+            Operation::VirtualNumber(number) => self.show(world, self.numbered(number)),
+            Operation::VirtualMove(direction, focus) => {
+                self.send(world, self.towards(&self.strips, &direction), focus);
+            }
+            Operation::VirtualMoveNumber(number, focus) => {
+                self.send(world, self.numbered(number), focus);
+            }
+            _ => warn!("{operation:?} is not supported, so it does nothing"),
+        }
     }
 
     /// The stops around `shown`.
@@ -576,6 +650,33 @@ fn space_of_desktop(world: &World, row: &[Entity], strip: Entity) -> Option<Work
 pub(super) fn focus_of(world: &World, strip: Entity) -> Option<Entity> {
     let focus = world.get::<DesktopFocus>(strip)?;
     focus.window(world.get::<LayoutStrip>(strip)?)
+}
+
+/// Gives the keyboard back to what the user left the overview on, when there is
+/// more than one place to be. macOS can have moved it meanwhile.
+pub(crate) fn return_keyboard(world: &mut World) {
+    if world.resource::<SpaceSwitch>().is_pending() {
+        // The focus comes with the Space.
+        return;
+    }
+    let Some(desktops) = Desktops::in_view(world).filter(|desktops| desktops.stops.len() > 1)
+    else {
+        return;
+    };
+    let focused = world
+        .query_filtered::<Entity, With<FocusedMarker>>()
+        .iter(world)
+        .next();
+    let focused = focused.filter(|&window| {
+        let mut strips = world.query::<(Entity, &LayoutStrip)>();
+        let mut strips = strips.iter(world);
+        let home = strips.find(|(_, strip)| strip.contains(window));
+        // One that is on no desktop floats in view.
+        home.is_none_or(|(desktop, _)| desktop == desktops.shown)
+    });
+    let next = focused.or_else(|| focus_of(world, desktops.shown));
+    FocusHold::begin(world, next);
+    focus_or_nothing(world, next);
 }
 
 /// Gives the keyboard to the desktop in view when a window of a hidden one has

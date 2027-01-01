@@ -10,12 +10,14 @@ const STRIP_3: GestureSettings = GestureSettings {
     vertical: false,
     overview: Some(4),
     overview_open: false,
+    between_desktops: false,
 };
 const STRIP_4: GestureSettings = GestureSettings {
     strip: Some(4),
     vertical: false,
     overview: Some(3),
     overview_open: false,
+    between_desktops: false,
 };
 
 /// A phase of a scroll that goes on.
@@ -253,6 +255,34 @@ fn the_last_three_of_four_fingers_do_not_move_the_strip() {
             pad.swipe(0..3, (20.0, 0.0), 6);
             pad.leave();
             pad.assert_strip_did_not_move(&format!("{four} mm, {slowest} mm, {overview:?}"));
+        }
+    }
+}
+
+/// Over an open overview with more than one desktop, a swipe to the side goes
+/// one desktop on, however far it goes. Otherwise macOS gets it.
+#[test]
+fn a_swipe_to_the_side_goes_one_desktop_on_in_the_overview() {
+    for (between_desktops, overview_open) in [(true, true), (false, true), (false, false)] {
+        for left in [30.0, -30.0] {
+            let what = format!("{between_desktops}, {overview_open}, {left} mm");
+            let mut pad = Trackpad::new(GestureSettings {
+                overview_open,
+                between_desktops,
+                ..STRIP_3
+            });
+            for _ in 0..2 {
+                pad.land(0..4).report();
+                assert_eq!(pad.swipe(0..4, (left, 2.0), 8), between_desktops, "{what}");
+                pad.leave().wait(500);
+            }
+            let swipes = pad.events.iter().map(|(_, event)| match event {
+                Event::Overview(Input::Swipe(way)) => way.signum(),
+                other => panic!("{what}: {other:?}"),
+            });
+            let wanted = if between_desktops { 2 } else { 0 };
+            let wanted = vec![left.signum(); wanted];
+            assert_eq!(swipes.collect::<Vec<_>>(), wanted, "{what}");
         }
     }
 }

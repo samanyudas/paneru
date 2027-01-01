@@ -74,7 +74,9 @@ mod tests;
 use self::cheat_sheet_hold::{CHEAT_SHEET_HOLD_DELAY, CheatSheetHoldTracker, HoldAction};
 use self::gesture::{GestureInput, GestureSettings, Gestures, ScrollClaim, ScrollSample};
 use self::overview::{OverviewTap, Verdict as OverviewVerdict};
-pub(crate) use self::overview::{key_input as overview_key_input, set_overview_open};
+pub(crate) use self::overview::{
+    key_input as overview_key_input, set_overview_desktops, set_overview_open,
+};
 use self::swipe::read_touches;
 #[cfg(test)]
 use self::swipe::{

@@ -16,6 +16,9 @@ pub(super) enum Text {
     Desktop(u32),
     /// The name of a full-screen window whose app has no name.
     FullScreen,
+    /// In place of the cards, and the text below it.
+    EmptyDesktop,
+    EmptyDesktopHint,
 }
 
 impl Text {
@@ -23,6 +26,8 @@ impl Text {
         match self {
             Self::Desktop(_) => ns_string!("Desktop %lld"),
             Self::FullScreen => ns_string!("Full Screen"),
+            Self::EmptyDesktop => ns_string!("Empty Desktop"),
+            Self::EmptyDesktopHint => ns_string!("Click to use this desktop"),
         }
     }
 }
@@ -54,7 +59,7 @@ impl Texts {
         );
         match text {
             Text::Desktop(number) => translated.replace("%lld", &number.to_string()),
-            Text::FullScreen => translated,
+            _ => translated,
         }
     }
 }

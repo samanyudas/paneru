@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use bevy::ecs::entity::Entity;
 use bevy::math::{DVec2, IVec2};
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -31,7 +32,7 @@ use crate::ecs::slice_photos::Photo;
 use crate::events::{Event, EventSender};
 use crate::manager::move_to_space;
 use crate::platform::cocoa_ui::{OverlayLevel, cocoa_frame, make_layer_panel, scale_at};
-use crate::platform::input::set_overview_open;
+use crate::platform::input::{set_overview_desktops, set_overview_open};
 use crate::platform::{WinID, WorkspaceId};
 use crate::screen_capture::{
     CaptureOptions, CaptureTarget, WindowFilterCache, preflight_screen_capture_access, share,
@@ -43,6 +44,7 @@ mod icons;
 mod keys;
 mod live;
 mod map;
+mod stage;
 mod texts;
 
 use bar::{BarLayers, Parts};
@@ -51,6 +53,7 @@ use icons::Icons;
 use keys::{Keys, SpokenCard};
 use live::{Live, Wanted};
 use map::MapLayers;
+use stage::{Stage, Way};
 use texts::Texts;
 
 /// How long the spring takes to respond at Miri's own animation speed, in
@@ -71,12 +74,11 @@ struct Panel {
     scale: f64,
     /// Holds everything the overview draws.
     canvas: Retained<CALayer>,
-    /// The display itself, as a sheet of glass behind the cards of what it
-    /// shows now.
-    screen: Retained<CALayer>,
-    /// Holds `screen` and the strip's cards, and moves as the row pans.
-    strip: Retained<CALayer>,
-    shelf: Retained<CALayer>,
+    /// The stop that the display shows, and its cards.
+    stop: Entity,
+    stage: Stage,
+    /// The stages of earlier desktops that still slide away.
+    leaving: Vec<(Retained<CALayer>, Way)>,
     bar: Option<BarLayers>,
     map: Option<MapLayers>,
     cards: HashMap<WinID, CardLayers>,
@@ -451,7 +453,7 @@ fn fade_layer(layer: &CALayer, from: Option<f32>, to: f32, fade: &Fade, motion: 
 }
 
 impl Panel {
-    fn new(mtm: MainThreadMarker, row: &RowScene, beside: bool) -> Option<Self> {
+    fn new(mtm: MainThreadMarker, row: &RowScene, texts: &Texts, beside: bool) -> Option<Self> {
         let window = make_layer_panel(
             mtm,
             cocoa_frame(mtm, row.bounds),
@@ -483,16 +485,18 @@ impl Panel {
         // The blur of a white window is too bright for white text on glass.
         canvas.setBackgroundColor(Some(&color(0.0, 0.0, 0.0, 0.2)));
         let size = row.bounds.size().as_dvec2();
-        let [strip, shelf, screen] = Self::holders(&canvas, size, row.screen.size());
+        let scale = scale_at(mtm, row.bounds);
+        let stage = Stage::new(size, row.screen.size(), texts, scale);
+        canvas.addSublayer(&stage.layer);
         Some(Self {
             window,
             beside,
             canvas,
             size,
-            scale: scale_at(mtm, row.bounds),
-            screen,
-            strip,
-            shelf,
+            scale,
+            stop: row.stop,
+            stage,
+            leaving: Vec::new(),
             bar: None,
             map: None,
             cards: HashMap::new(),
@@ -500,40 +504,42 @@ impl Panel {
         })
     }
 
-    /// The layers that hold the strip's cards and the shelf's in `canvas`, and
-    /// the sheet of glass in the first, which is as large as `place`.
-    fn holders(canvas: &CALayer, size: DVec2, place: DVec2) -> [Retained<CALayer>; 3] {
-        let whole = CGRect::new(CGPoint::ZERO, CGSize::new(size.x, size.y));
-        let strip = plain(whole);
-        let shelf = plain(whole);
-        let screen = plain(CGRect::new(CGPoint::ZERO, CGSize::new(place.x, place.y)));
-        screen.setCornerRadius(card::RADIUS + 4.0);
-        screen.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.12)));
-        screen.setBorderWidth(1.0);
-        screen.setBorderColor(Some(&color(1.0, 1.0, 1.0, 0.22)));
-        screen.setZPosition(-1.0);
-        strip.addSublayer(&screen);
-        for layer in [&strip, &shelf] {
-            canvas.addSublayer(layer);
-        }
-        [strip, shelf, screen]
-    }
-
     /// Where the strip layer is with its row panned by `pan`.
     fn panned(&self, pan: f64) -> CGPoint {
         CGPoint::new(self.size.x / 2.0 - pan, self.size.y / 2.0)
     }
 
+    /// Puts away the stage of the old desktop and slides in an empty one for
+    /// that of `row`.
+    fn change_stage(&mut self, row: &RowScene, texts: &Texts, way: Way, speed: f64) {
+        // One that goes the other way would cross the new one.
+        self.leaving.retain(|(layer, other)| {
+            let stays = *other == way && layer.superlayer().is_some();
+            if !stays {
+                layer.removeFromSuperlayer();
+            }
+            stays
+        });
+        let stage = Stage::new(self.size, row.screen.size(), texts, self.scale);
+        self.canvas.addSublayer(&stage.layer);
+        self.leaving
+            .push((stage.slide_in(&self.stage, way, speed), way));
+        self.stage = stage;
+        self.cards.clear();
+        self.map = None;
+    }
+
     /// Hit-tests every card's live presentation bounds (animated pan, position,
     /// and scale including selected-card lift) in top-down display coordinates.
     fn hit_card(&self, point: DVec2) -> Option<WinID> {
+        let point = point - DVec2::new(self.stage.offset(), 0.0);
         // SAFETY: main-thread read of the live presentation layer Core
         // Animation shows for `strip` and each card layer.
-        let strip_pos = unsafe { self.strip.presentationLayer() }
-            .unwrap_or_else(|| self.strip.clone())
+        let strip_pos = unsafe { self.stage.strip.presentationLayer() }
+            .unwrap_or_else(|| self.stage.strip.clone())
             .position();
-        let strip_order = sublayer_order(&self.strip);
-        let shelf_order = sublayer_order(&self.shelf);
+        let strip_order = sublayer_order(&self.stage.strip);
+        let shelf_order = sublayer_order(&self.stage.shelf);
         let selected = self.selected;
         let cards = self.cards.iter().map(|(&window, card)| {
             // SAFETY: main-thread read of the card's live presentation layer.
@@ -582,6 +588,15 @@ impl Panel {
         opening: bool,
         marking: Motion,
     ) {
+        let (mut motion, mut marking) = (motion, marking);
+        let from = std::mem::replace(&mut self.stop, row.stop);
+        if let Some(way) = Way::between(&row.bar, from, row.stop)
+            && let Motion::Spring(speed) = motion
+        {
+            self.change_stage(row, texts, way, speed);
+            (motion, marking) = (Motion::Instant, Motion::Instant);
+        }
+        self.stage.empty.setHidden(!row.cards.is_empty());
         self.selected = row.selected;
         self.cards.retain(|window, card| {
             let keep = row.cards.iter().any(|shown| shown.window == *window);
@@ -591,13 +606,13 @@ impl Panel {
             keep
         });
         let pan_motion = if opening { Motion::Instant } else { motion };
-        move_layer(&self.strip, None, self.panned(row.pan), pan_motion);
+        move_layer(&self.stage.strip, None, self.panned(row.pan), pan_motion);
         let screen = flipped(row.screen, self.size.y);
         let (from, x, y) = over_window(self.whole(row.pan), screen.size);
         let from = opening.then_some(from);
-        move_layer(&self.screen, from, centre(screen), motion);
+        move_layer(&self.stage.screen, from, centre(screen), motion);
         if opening {
-            scale_layer(&self.screen, Some((x, y)), (1.0, 1.0), motion);
+            scale_layer(&self.stage.screen, Some((x, y)), (1.0, 1.0), motion);
         }
         for scene in &row.cards {
             let real = self.real(scene, row);
@@ -648,7 +663,7 @@ impl Panel {
             }
             self.map = MapLayers::new(row, icons, self.size.y);
             if let Some(map) = &self.map {
-                self.canvas.addSublayer(&map.layer);
+                self.stage.layer.addSublayer(&map.layer);
             }
         }
         if let Some(map) = &self.map {
@@ -675,9 +690,9 @@ impl Panel {
 
     fn holder(&self, scene: &CardScene) -> &CALayer {
         if scene.floating {
-            &self.shelf
+            &self.stage.shelf
         } else {
-            &self.strip
+            &self.stage.strip
         }
     }
 
@@ -686,17 +701,17 @@ impl Panel {
     fn leave(&self, row: Option<&RowScene>, motion: Motion) {
         let map = self.map.as_ref().map(|map| &map.layer);
         let bar = self.bar.as_ref().map(|bar| &bar.layer);
-        for part in [&self.screen].into_iter().chain(map).chain(bar) {
+        for part in [&self.stage.screen].into_iter().chain(map).chain(bar) {
             fade_layer(part, None, 0.0, &PART, motion);
         }
         for card in self.cards.values() {
             card.unmark(motion);
         }
         if let Some(row) = row {
-            let size = self.screen.bounds().size;
+            let size = self.stage.screen.bounds().size;
             let (to, x, y) = over_window(self.whole(row.pan), size);
-            move_layer(&self.screen, None, to, motion);
-            scale_layer(&self.screen, None, (x, y), motion);
+            move_layer(&self.stage.screen, None, to, motion);
+            scale_layer(&self.stage.screen, None, (x, y), motion);
         }
         for scene in row.into_iter().flat_map(|row| &row.cards) {
             let (Some(card), Some(row)) = (self.cards.get(&scene.window), row) else {
@@ -785,7 +800,7 @@ impl OverviewScreen for OverviewScreenOS {
                 if beside && self.refused.contains(&place) {
                     continue;
                 }
-                let Some(panel) = Panel::new(self.mtm, row, beside) else {
+                let Some(panel) = Panel::new(self.mtm, row, &self.texts, beside) else {
                     self.refused.insert(place);
                     continue;
                 };
@@ -830,6 +845,7 @@ impl OverviewScreen for OverviewScreenOS {
             self.keys = Some(keys);
             set_overview_open(true);
         }
+        set_overview_desktops(scene.rows.iter().any(|row| row.bar.tabs.len() > 1));
         self.describe(scene);
     }
 

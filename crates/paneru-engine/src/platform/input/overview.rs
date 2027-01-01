@@ -15,11 +15,24 @@ thread_local! {
     /// Whether the overview is up. The engine and the tap's callback both run
     /// on the main thread.
     static OPEN: Cell<bool> = const { Cell::new(false) };
+    /// Whether the open overview has another desktop to go to.
+    static HAS_DESKTOPS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Tells the tap whether the overview takes the user's input.
 pub(crate) fn set_overview_open(open: bool) {
     OPEN.set(open);
+    HAS_DESKTOPS.set(HAS_DESKTOPS.get() && open);
+}
+
+/// Tells the tap whether a swipe to the side goes to another desktop in the
+/// open overview. Otherwise it is for macOS.
+pub(crate) fn set_overview_desktops(several: bool) {
+    HAS_DESKTOPS.set(several);
+}
+
+pub(super) fn has_desktops() -> bool {
+    HAS_DESKTOPS.get()
 }
 
 pub(super) fn is_open() -> bool {
@@ -60,6 +73,8 @@ pub(super) enum Verdict {
 /// A fraction of the trackpad's height, as a mean over the fingers, that a
 /// swipe goes before it opens the overview or picks a card: about 6 mm.
 const SWIPE_DISTANCE: f64 = 0.07;
+/// The same for the trackpad's width, before a swipe goes to another desktop.
+const SIDEWAYS_DISTANCE: f64 = 0.05;
 
 /// Whether a scroll event is one that macOS adds after the fingers left.
 fn coasts(event: &CGEvent) -> bool {
@@ -103,6 +118,8 @@ pub(super) struct OverviewTap {
     /// How far the fingers went since the swipe last did something. Up is
     /// negative.
     travel: f64,
+    /// The swipe has gone to another desktop. Each one goes one desktop on.
+    has_stepped: bool,
 }
 
 impl OverviewTap {
@@ -194,10 +211,10 @@ impl OverviewTap {
 
     /// What a swipe of `fingers` fingers does once it moved: opens the
     /// overview on the way up, and brings the selected window to the screen on
-    /// the way down.
+    /// the way down. To the side it goes to the next desktop.
     pub(super) fn swiped(&mut self, outcome: &SwipeSampleOutcome, fingers: usize) -> Option<Input> {
         let SwipeSampleOutcome::Movement {
-            movement: SwipeMovement::Vertical(delta),
+            movement,
             just_committed,
         } = outcome
         else {
@@ -205,8 +222,15 @@ impl OverviewTap {
         };
         if *just_committed {
             self.travel = 0.0;
+            self.has_stepped = false;
         }
+        let (SwipeMovement::Vertical(delta) | SwipeMovement::Horizontal { delta, .. }) = movement;
         self.travel += delta / f64::from(u32::try_from(fingers).unwrap_or(u32::MAX));
+        if matches!(movement, SwipeMovement::Horizontal { .. }) {
+            let steps = !self.has_stepped && self.travel.abs() >= SIDEWAYS_DISTANCE;
+            self.has_stepped |= steps;
+            return steps.then_some(Input::Swipe(self.travel));
+        }
         if self.travel.abs() < SWIPE_DISTANCE {
             return None;
         }

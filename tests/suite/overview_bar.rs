@@ -1,25 +1,40 @@
 //! The desktop bar of the overview: every stop of the row, and going there.
 
-use crate::ecs::overview::bar::Name;
-use crate::ecs::overview::{RowScene, Scene};
+use std::time::{Duration, Instant};
+
+use objc2_core_foundation::CGPoint;
+
+use crate::commands::Operation;
+use crate::ecs::overview::bar::{Name, Tab};
+use crate::ecs::overview::{Input, RowScene, Scene};
+use crate::events::Event;
 use crate::platform::WinID;
 
-use super::full_screen_desktops::{row, three_desktops, three_videos};
-use super::overview::{Log, overview, record, shown, two_displays};
+use super::full_screen_desktops::{
+    View::Desktop as On, assert_view, row, three_desktops, three_videos,
+};
+use super::overview::{Log, SETTLE, is_open, on_card, overview, record, shown, two_displays};
 use super::virtual_workspaces::run;
 use super::*;
+
+const NO_WINDOWS: [WinID; 0] = [];
+
+/// The name of a stop, as [`row`] writes it.
+fn name(tab: &Tab) -> String {
+    match (&tab.picture.name, tab.picture.stop.full_screen) {
+        (Name::Desktop(number), None) => number.to_string(),
+        (Name::FullScreen(app), Some(window)) => {
+            assert_ne!(app, "", "the app of a full-screen window");
+            format!("f{window}")
+        }
+        other => panic!("{other:?} is no stop"),
+    }
+}
 
 /// The bar as [`row`] writes it, with the stop in view in brackets.
 fn bar_of(row: &RowScene) -> String {
     let stops = row.bar.tabs.iter().map(|tab| {
-        let name = match (&tab.picture.name, tab.picture.stop.full_screen) {
-            (Name::Desktop(number), None) => number.to_string(),
-            (Name::FullScreen(app), Some(window)) => {
-                assert_ne!(app, "", "the app of a full-screen window");
-                format!("f{window}")
-            }
-            other => panic!("{other:?} is no stop"),
-        };
+        let name = name(tab);
         if tab.in_view {
             format!("[{name}]")
         } else {
@@ -39,6 +54,26 @@ fn open(mut harness: TestHarness) -> (TestHarness, Log) {
     let log = record(&mut harness);
     harness.run(vec![overview()]);
     (harness, log)
+}
+
+/// The windows with a card on the first display.
+fn cards(log: &Log) -> Vec<WinID> {
+    let cards = shown(log).rows[0].cards.clone();
+    cards.iter().map(|card| card.window).collect()
+}
+
+/// A click on `stop` of the first display, where the bar shows it now.
+fn click_on(log: &Log, stop: &str) -> Event {
+    let row = &shown(log).rows[0];
+    let tab = row.bar.tabs.iter().find(|tab| name(tab) == stop);
+    let at = tab.expect("the stop is in the bar").thumb.center() + row.bounds.min.as_dvec2();
+    Event::Overview(Input::Click(CGPoint::new(at.x, at.y)))
+}
+
+/// Runs one frame, with `event`.
+fn next_frame(harness: &mut TestHarness, event: Event) {
+    harness.world().write_message(event);
+    harness.app.update();
 }
 
 /// Mutant `full_screen_pill_is_not_drawn`.
@@ -82,4 +117,197 @@ fn the_pictures_have_the_windows_in_their_places() {
     run(&mut harness, "virtualnum 1");
     harness.run(vec![overview()]);
     assert_eq!(places(&log), before, "on another desktop");
+}
+
+/// A click goes to a desktop, and its cards are there in the next frame. The
+/// overview stays open, also on a desktop without windows. Mutants
+/// `empty_desktop_keeps_old_cards`, `close_on_empty_desktop`.
+#[test]
+fn a_click_on_a_desktop_shows_its_windows_at_once() {
+    let (mut harness, log) = open(three_desktops());
+    assert_eq!(cards(&log), [0, 1, 2]);
+    for (stop, windows, bar_now, focus) in [
+        ("2", &[3, 10][..], "1 [2] 3", Some(3)),
+        ("3", &NO_WINDOWS, "1 2 [3]", None),
+        ("1", &[0, 1, 2], "[1] 2 3", Some(1)),
+        ("3", &NO_WINDOWS, "1 2 [3]", None),
+    ] {
+        next_frame(&mut harness, click_on(&log, stop));
+        assert_eq!(cards(&log), windows, "on {stop}, at once");
+        assert_eq!(bar(&log), bar_now, "on {stop}, at once");
+        harness.advance(SETTLE);
+        assert!(is_open(&mut harness), "on {stop}");
+        assert_eq!(cards(&log), windows, "on {stop}");
+        assert_eq!(shown(&log).selected, focus, "on {stop}");
+        assert_view(&mut harness, On(stop.parse().unwrap(), focus));
+    }
+    harness.run(vec![Event::Overview(Input::Close)]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_view(&mut harness, On(3, None));
+}
+
+/// A click on the desktop in view, or between two, does nothing.
+#[test]
+fn a_click_beside_the_stops_does_nothing() {
+    let (mut harness, log) = open(three_desktops());
+    let bar_frame = shown(&log).rows[0].bar.clone();
+    let between = bar_frame.tabs[0].frame.max.x + 2.0;
+    let gap = CGPoint::new(between, bar_frame.frame.center().y);
+    let clicks = [click_on(&log, "1"), Event::Overview(Input::Click(gap))];
+    for click in clicks {
+        next_frame(&mut harness, click);
+        harness.advance(SETTLE);
+        assert!(is_open(&mut harness));
+        assert_eq!(bar(&log), "[1] 2 3");
+    }
+}
+
+/// The user points at what they see. When the row changes in the same moment,
+/// the click is still for that desktop. Mutant `pill_click_by_position`.
+#[test]
+fn a_click_names_the_desktop_and_not_its_place() {
+    let mut harness = three_desktops();
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtualnum 2");
+    let (mut harness, log) = open(harness);
+    assert_eq!(bar(&log), "1 [2] 3 4");
+    let click = click_on(&log, "3");
+    let close = Event::Overview(Input::Desktop(Operation::VirtualClose));
+    harness.world().write_message(close);
+    next_frame(&mut harness, click);
+    assert_eq!(bar(&log), "1 [2] 3", "the third one is the second now");
+    assert_eq!(cards(&log), NO_WINDOWS);
+}
+
+/// The shortcuts for desktops work in the overview, on the display with the
+/// selection, and the overview stays open.
+#[test]
+fn the_shortcuts_go_to_desktops_in_the_overview() {
+    let (mut harness, log) = open(three_desktops());
+    for (argv, now) in [
+        ("virtual east", "1 [2] 3"),
+        ("virtual east", "1 2 [3]"),
+        ("virtual east", "1 2 [3]"),
+        ("virtual first", "[1] 2 3"),
+        ("virtualnum 3", "1 2 [3]"),
+        ("virtual west", "1 [2] 3"),
+        ("virtualadd", "1 2 3 [4]"),
+        ("virtualclose", "1 2 [3]"),
+    ] {
+        run(&mut harness, argv);
+        assert!(is_open(&mut harness), "`{argv}`");
+        assert_eq!(bar(&log), now, "`{argv}`");
+    }
+}
+
+/// The swipe goes one desktop along on the display with the pointer.
+#[test]
+fn a_swipe_goes_one_desktop_along() {
+    let (mut harness, log) = open(three_desktops());
+    for (way, now) in [
+        (0.06, "1 [2] 3"),
+        (0.2, "1 2 [3]"),
+        (0.06, "1 2 [3]"),
+        (-0.06, "1 [2] 3"),
+    ] {
+        harness.run(vec![Event::Overview(Input::Swipe(way))]);
+        harness.advance(SETTLE);
+        assert!(is_open(&mut harness));
+        assert_eq!(bar(&log), now, "{way}");
+    }
+}
+
+/// Only a click on a card picks the window. It is in front with the keyboard,
+/// and not the one that had it on that desktop. Mutant
+/// `click_focuses_the_remembered_window`.
+#[test]
+fn a_click_on_a_card_closes_the_overview_on_that_window() {
+    for window in [3, 10] {
+        let (mut harness, log) = open(three_desktops());
+        next_frame(&mut harness, click_on(&log, "2"));
+        let click = Input::Click(on_card(&shown(&log), window));
+        harness.run(vec![Event::Overview(click)]);
+        harness.advance(SETTLE);
+        assert!(!is_open(&mut harness));
+        assert_view(&mut harness, On(2, Some(window)));
+
+        harness.run(vec![overview()]);
+        run(&mut harness, "virtualnum 1");
+        run(&mut harness, "virtualnum 2");
+        assert_eq!(
+            shown(&log).selected,
+            Some(window),
+            "the desktop remembers it"
+        );
+    }
+}
+
+/// macOS gives the keyboard to a window of a hidden desktop while the overview
+/// is open. The user stays where they are, and has the keyboard there again
+/// once it closes. Mutants `follow_focus_while_open`, `close_keeps_old_focus`.
+#[test]
+fn a_focus_that_the_user_did_not_choose_changes_nothing() {
+    for (on, view) in [("1", On(1, Some(1))), ("3", On(3, None))] {
+        let (mut harness, log) = open(three_desktops());
+        next_frame(&mut harness, click_on(&log, on));
+        harness.advance(SETTLE);
+        let now = bar(&log);
+        for window in [3, 10] {
+            harness.mock_state.focus_window(window);
+            harness.advance(Duration::from_millis(200));
+            assert_eq!(bar(&log), now, "window {window}");
+        }
+        harness.advance(SETTLE);
+        assert!(is_open(&mut harness));
+        assert_eq!(bar(&log), now);
+        harness.run(vec![Event::Overview(Input::Close)]);
+        harness.advance(SETTLE);
+        assert_view(&mut harness, view);
+    }
+}
+
+/// The user goes to an app with a window on a hidden desktop, as with Cmd-Tab.
+/// The overview gives way, and the user is at that window.
+#[test]
+fn another_app_takes_the_user_to_its_desktop() {
+    let (mut harness, _log) = open(three_desktops());
+    harness.advance(SETTLE);
+    harness.mock_state.focus_window(10);
+    harness
+        .world()
+        .write_message(Event::Overview(Input::LostKeyboard));
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_view(&mut harness, On(2, Some(10)));
+}
+
+/// The click and the frame after it, with ten desktops and sixty windows, in a
+/// build that is not optimized.
+#[test]
+fn a_click_is_quick_with_many_windows() {
+    const WINDOWS: WinID = 60;
+    let mut harness = TestHarness::new().with_windows(WINDOWS);
+    harness.settle();
+    for _ in 1..10 {
+        run(&mut harness, "virtualadd");
+    }
+    run(&mut harness, "virtualnum 1");
+    for id in 6..WINDOWS {
+        let argv = format!("virtualsendid {id} {}", id / 6 + 1);
+        run(&mut harness, &argv);
+    }
+    let (mut harness, log) = open(harness);
+    harness.advance(SETTLE);
+    let mut slowest = Duration::ZERO;
+    for stop in ["2", "10", "5", "1"] {
+        let click = click_on(&log, stop);
+        let start = Instant::now();
+        next_frame(&mut harness, click);
+        slowest = slowest.max(start.elapsed());
+        assert_eq!(cards(&log).len(), 6, "the cards of desktop {stop}");
+        harness.advance(SETTLE);
+    }
+    println!("two frames with a click take {slowest:?} at most");
+    assert!(slowest < Duration::from_millis(250), "{slowest:?}");
 }

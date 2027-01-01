@@ -691,18 +691,32 @@ fn it_follows_windows_that_come_and_go() {
     assert_eq!(asked.iter().filter(|(id, _)| *id == strip[0]).count(), 1);
 }
 
+/// It shows a desktop that has no windows, and opens on one.
 #[test]
-fn it_closes_with_its_last_window() {
+fn it_stays_open_without_windows() {
     let (mut harness, log) = harness("", 1);
     harness.run(vec![overview()]);
-    assert!(is_open(&mut harness));
     harness.mock_state.os_close_window(0);
     harness.advance(SETTLE);
-    assert!(!is_open(&mut harness));
-    assert_eq!(log.borrow().hidden.len(), 1);
+    assert!(is_open(&mut harness));
+    assert_empty(&shown(&log));
 
-    harness.run(vec![overview()]);
-    assert!(!is_open(&mut harness), "there is nothing to show");
+    for input in [Input::Close, Input::Pick] {
+        harness.run(vec![Event::Overview(input)]);
+        assert!(!is_open(&mut harness));
+        harness.run(vec![overview()]);
+        assert!(is_open(&mut harness));
+        assert_empty(&shown(&log));
+    }
+}
+
+/// Checks that `scene` has a row with its bar on one display, and no card.
+#[track_caller]
+fn assert_empty(scene: &Scene) {
+    let rows = scene.rows.iter();
+    let rows = rows.map(|row| (row.cards.len(), row.bar.tabs.len(), row.selected));
+    assert_eq!(rows.collect::<Vec<_>>(), [(0, 1, None)]);
+    assert_eq!(scene.selected, None);
 }
 
 /// A title that changes shows on its card.
@@ -786,22 +800,26 @@ fn a_desktop_that_is_not_shown_takes_no_input() {
     assert_eq!(sorted(log.borrow().live.clone()), [10, 11]);
 }
 
-/// It closes on a desktop with no windows, after it gave them time to come.
+/// macOS tells of a new Space only later. The overview shows it as an empty
+/// desktop at once, and stays open.
 #[test]
-fn it_closes_on_an_empty_desktop() {
+fn it_shows_an_empty_desktop_at_once() {
     let (mut harness, log) = harness("", 3);
     let bounds = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
     let desktops = vec![TEST_WORKSPACE_ID, OTHER_DESKTOP];
     let state = &mut harness.mock_state;
     state.add_display(TEST_DISPLAY_ID, bounds, desktops);
     harness.run(vec![overview()]);
-    let before = shown(&log);
 
     go_to(&mut harness, OTHER_DESKTOP);
+    for wait in [ONE_FRAME, SETTLE] {
+        harness.advance(wait);
+        assert!(is_open(&mut harness));
+        assert_empty(&shown(&log));
+    }
+    harness.run(vec![Event::SpaceChanged]);
     assert!(is_open(&mut harness));
-    assert_eq!(shown(&log), before);
-    harness.advance(SETTLE);
-    assert!(!is_open(&mut harness));
+    assert_empty(&shown(&log));
 }
 
 /// Another app that takes the keyboard closes the overview, unless macOS gave
@@ -825,10 +843,10 @@ fn it_keeps_the_keyboard_only_over_a_change_of_desktop() {
     assert_eq!(log.borrow().keyboard, 1);
 }
 
-/// Each change of desktop gives the next one time to get its windows, also
-/// when macOS has yet to tell of the one before.
+/// It shows each desktop of a quick swipe, also when macOS has yet to tell of
+/// the one before.
 #[test]
-fn it_waits_for_each_desktop_of_a_quick_swipe() {
+fn it_shows_each_desktop_of_a_quick_swipe() {
     const EMPTY_DESKTOP: WorkspaceId = 78;
     let (mut harness, log) = two_desktops();
     let bounds = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
@@ -840,7 +858,8 @@ fn it_waits_for_each_desktop_of_a_quick_swipe() {
     harness.advance(Duration::from_millis(700));
     go_to(&mut harness, EMPTY_DESKTOP);
     harness.advance(Duration::from_millis(150));
-    assert!(is_open(&mut harness), "its windows may still come");
+    assert!(is_open(&mut harness));
+    assert_empty(&shown(&log));
     go_to(&mut harness, TEST_WORKSPACE_ID);
     assert!(is_open(&mut harness));
     assert_eq!(sorted(cards(&shown(&log))[0].1.clone()), [0, 1, 2]);
@@ -906,35 +925,46 @@ pub(super) fn on_card(scene: &Scene, window: WinID) -> CGPoint {
     CGPoint::new(at.x, at.y)
 }
 
-/// A full-screen app gets the keyboard at once when no other display has a
-/// row, and an input of the same update picks nothing.
+/// A full-screen app gets the keyboard at once when no other display is left,
+/// and an input of the same update picks nothing.
 #[test]
 fn it_closes_at_once_when_its_only_display_goes_to_full_screen() {
-    for beside_an_empty_display in [false, true] {
-        for input in ["none", "pick", "click"] {
-            let case = format!("{input}, beside an empty display: {beside_an_empty_display}");
-            let mut start = TestHarness::new().with_windows(3);
-            if beside_an_empty_display {
-                start = start.with_display(EXT_DISPLAY_ID, EXT_BOUNDS, vec![EXT_WORKSPACE_ID]);
-            }
-            let (mut harness, log) = install(start);
-            harness.run(vec![overview(), focus(Direction::East)]);
-            let scene = shown(&log);
-            let strip = cards(&scene)[0].1.clone();
-            let input = match input {
-                "pick" => Some(Input::Pick),
-                "click" => Some(Input::Click(on_card(&scene, strip[1]))),
-                _ => None,
-            };
+    for input in ["none", "pick", "click"] {
+        let (mut harness, log) = harness("", 3);
+        harness.run(vec![overview(), focus(Direction::East)]);
+        let scene = shown(&log);
+        let strip = cards(&scene)[0].1.clone();
+        let event = match input {
+            "pick" => Some(Input::Pick),
+            "click" => Some(Input::Click(on_card(&scene, strip[1]))),
+            _ => None,
+        };
 
-            go_to_full_screen(&mut harness, input);
-            assert!(!is_open(&mut harness), "{case}");
-            harness.advance(SETTLE);
-            assert_eq!(log.borrow().keyboard, 0, "{case}");
-            assert_eq!(log.borrow().hidden.len(), 1, "{case}");
-            assert_focused!(harness.world(), strip[0]);
-        }
+        go_to_full_screen(&mut harness, event);
+        assert!(!is_open(&mut harness), "{input}");
+        harness.advance(SETTLE);
+        assert_eq!(log.borrow().keyboard, 0, "{input}");
+        assert_eq!(log.borrow().hidden.len(), 1, "{input}");
+        assert_focused!(harness.world(), strip[0]);
     }
+}
+
+/// An empty desktop on another display is enough for it to stay open.
+#[test]
+fn it_stays_open_beside_an_empty_display() {
+    let start = TestHarness::new().with_windows(3).with_display(
+        EXT_DISPLAY_ID,
+        EXT_BOUNDS,
+        vec![EXT_WORKSPACE_ID],
+    );
+    let (mut harness, log) = install(start);
+    harness.run(vec![overview()]);
+    go_to_full_screen(&mut harness, None);
+    harness.advance(SETTLE);
+    assert!(is_open(&mut harness));
+    let scene = shown(&log);
+    assert_eq!(scene.rows[0].display, EXT_DISPLAY_ID);
+    assert_empty(&scene);
 }
 
 /// With another display left the overview stays open there. The selection goes
@@ -1206,39 +1236,32 @@ fn a_click_during_a_centring_spring_hits_the_visible_card() {
     assert_focused!(harness.world(), map_target);
 }
 
-/// While waiting out the grace period for an incoming empty desktop, input
-/// targeting the outgoing row is ignored instead of picking stale windows.
+/// An input in the update in which an empty desktop comes into view is for that
+/// desktop, and picks no window of the one before.
 #[test]
-fn input_is_ignored_while_an_incoming_empty_desktop_is_pending() {
-    let (mut harness, log) = harness("", 3);
-    let bounds = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
-    let desktops = vec![TEST_WORKSPACE_ID, OTHER_DESKTOP];
-    harness
-        .mock_state
-        .add_display(TEST_DISPLAY_ID, bounds, desktops);
-    harness.run(vec![overview()]);
-    let before = shown(&log);
-    let first = cards(&before)[0].1[0];
-    let centre = card(&before, first).frame.center();
-    let click_at = CGPoint::new(centre.x - before.rows[0].pan, centre.y);
+fn input_picks_nothing_of_the_desktop_that_just_left() {
+    for (input, stays) in [("step", true), ("pick", false), ("click", false)] {
+        let (mut harness, log) = harness("", 3);
+        let bounds = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+        let desktops = vec![TEST_WORKSPACE_ID, OTHER_DESKTOP];
+        let state = &mut harness.mock_state;
+        state.add_display(TEST_DISPLAY_ID, bounds, desktops);
+        harness.run(vec![overview(), focus(Direction::East)]);
+        let scene = shown(&log);
+        let strip = cards(&scene)[0].1.clone();
+        let event = match input {
+            "step" => Input::Step(Direction::East),
+            "pick" => Input::Pick,
+            _ => Input::Click(on_card(&scene, strip[1])),
+        };
 
-    harness
-        .mock_state
-        .activate_workspace(TEST_DISPLAY_ID, OTHER_DESKTOP, false);
-    for event in [
-        Event::Overview(Input::Step(Direction::East)),
-        Event::Overview(Input::Pick),
-        Event::Overview(Input::Click(click_at)),
-    ] {
-        harness.world().write_message(event);
+        let state = &harness.mock_state;
+        state.activate_workspace(TEST_DISPLAY_ID, OTHER_DESKTOP, false);
+        harness.run(vec![Event::Overview(event)]);
+        assert_eq!(is_open(&mut harness), stays, "{input}");
+        assert_eq!(selected(&mut harness), None, "{input}");
+        assert_focused!(harness.world(), strip[0]);
     }
-    harness.advance(ONE_FRAME);
-    assert!(is_open(&mut harness));
-    assert_eq!(selected(&mut harness), Some(first));
-    assert_eq!(log.borrow().hidden.len(), 0);
-
-    harness.advance(SETTLE);
-    assert!(!is_open(&mut harness));
 }
 
 /// Revoking Screen Recording permission while the overview is open clears
@@ -1349,8 +1372,8 @@ fn scrolled(harness: &mut TestHarness, log: &Log, cards: f64) {
 
 const SPRINGS: &str = "[options]\nanimation_speed = 14\n[overview]\npreviews = true\n";
 
-/// A scroll does not settle on the row of a desktop that the display left, and
-/// does settle once the display is back.
+/// A scroll does not settle on the row of a desktop that the display left. Once
+/// the display is back, the selected card is in the middle.
 #[test]
 fn a_scroll_settles_only_on_the_desktop_that_is_shown() {
     let (mut harness, log) = harness(SPRINGS, 16);
@@ -1360,13 +1383,13 @@ fn a_scroll_settles_only_on_the_desktop_that_is_shown() {
     state.add_display(TEST_DISPLAY_ID, bounds, desktops);
     harness.run(vec![overview()]);
     scrolled(&mut harness, &log, 5.4);
-    let before = (log.borrow().shown.len(), log.borrow().live_history.len());
 
     go_to(&mut harness, OTHER_DESKTOP);
+    let count = || (log.borrow().shown.len(), log.borrow().live_history.len());
+    let before = count();
     harness.advance(Duration::from_millis(160));
-    assert!(is_open(&mut harness), "its windows may still come");
-    let after = (log.borrow().shown.len(), log.borrow().live_history.len());
-    assert_eq!(after, before, "the outgoing row moves or goes live");
+    assert!(is_open(&mut harness));
+    assert_eq!(count(), before, "the outgoing row moves or goes live");
 
     go_to(&mut harness, TEST_WORKSPACE_ID);
     let chosen = selected(&mut harness).unwrap();

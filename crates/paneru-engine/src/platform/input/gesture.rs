@@ -60,6 +60,9 @@ pub(super) struct GestureSettings {
     pub(super) overview: Option<usize>,
     /// The overview covers the strip, so no swipe moves it.
     pub(super) overview_open: bool,
+    /// The open overview has another desktop, and the overview's swipe goes to
+    /// it when it goes to the side.
+    pub(super) between_desktops: bool,
 }
 
 impl GestureSettings {
@@ -70,6 +73,7 @@ impl GestureSettings {
             vertical: config.swipe_vertical(),
             overview: config.overview_swipe_fingers().filter(enough),
             overview_open: overview::is_open(),
+            between_desktops: overview::has_desktops(),
         }
     }
 
@@ -331,9 +335,12 @@ impl<I> Gestures<I> {
             return false;
         };
         let was_ours = self.overview.is_active();
-        let outcome =
-            self.overview
-                .sample(&mut self.contacts, fingers, &[SwipeAxis::Vertical], now);
+        let axes: &[_] = if settings.between_desktops {
+            &[SwipeAxis::Horizontal, SwipeAxis::Vertical]
+        } else {
+            &[SwipeAxis::Vertical]
+        };
+        let outcome = self.overview.sample(&mut self.contacts, fingers, axes, now);
         let ours = self.overview.is_active();
         if ours && self.hand.owner != Owner::Overview {
             self.give_strip_back(Owner::Overview, emit);

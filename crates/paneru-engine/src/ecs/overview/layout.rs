@@ -101,26 +101,22 @@ pub struct Content {
 }
 
 impl Content {
-    /// The desktop, with the display it is on.
-    pub fn desktop(&self) -> (CGDirectDisplayID, WorkspaceId) {
-        (self.display, self.space)
+    /// The display with the Space that it shows, and the stop.
+    pub fn place(&self) -> ((CGDirectDisplayID, WorkspaceId), Entity) {
+        ((self.display, self.space), self.stop)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.columns.is_empty() && self.floating.is_empty()
-    }
-
-    fn places(&self) -> impl Iterator<Item = &Placed> {
+    fn placed(&self) -> impl Iterator<Item = &Placed> {
         self.columns.iter().flatten().chain(&self.floating)
     }
 
     pub fn windows(&self) -> impl Iterator<Item = WinID> {
-        self.places().map(|placed| placed.window)
+        self.placed().map(|placed| placed.window)
     }
 
     /// The place of `window`, in global points.
-    pub fn place(&self, window: WinID) -> Option<IRect> {
-        self.places()
+    pub fn place_of(&self, window: WinID) -> Option<IRect> {
+        self.placed()
             .find_map(|placed| (placed.window == window).then_some(placed.place))
     }
 }
@@ -537,15 +533,9 @@ impl Rows {
         self.find(window).map(|(row, ..)| row.display)
     }
 
-    /// The display and desktop that show `window`.
-    pub fn desktop_of(&self, window: WinID) -> Option<(CGDirectDisplayID, WorkspaceId)> {
-        self.find(window).map(|(row, ..)| (row.display, row.space))
-    }
-
-    /// The display and desktop whose row covers `point`, in global points.
-    pub fn desktop_at(&self, point: DVec2) -> Option<(CGDirectDisplayID, WorkspaceId)> {
-        let row = &self.0[self.at(point)?];
-        Some((row.display, row.space))
+    /// The row of `display`.
+    pub fn on(&self, display: CGDirectDisplayID) -> Option<&Row> {
+        self.0.iter().find(|row| row.display == display)
     }
 
     /// Has every row show a card in the middle: `selected` in its own.
@@ -555,10 +545,10 @@ impl Rows {
         }
     }
 
-    /// Starts every row where the row of the same desktop is in `before`.
+    /// Starts every row where the row of the same stop is in `before`.
     pub fn keep_pans(&mut self, before: &Self) {
         for row in &mut self.0 {
-            let same = |old: &&Row| (old.display, old.space) == (row.display, row.space);
+            let same = |old: &&Row| (old.display, old.stop) == (row.display, row.stop);
             if let Some(old) = before.0.iter().find(same) {
                 row.pan_by(old.pan);
             }
@@ -611,6 +601,16 @@ impl Rows {
             let from = row.shown(slot, card).center() + row.bounds.min.as_dvec2();
             display_in_direction(direction, row.bounds, others)?.enter(direction, from)
         })
+    }
+
+    /// The card that a step in `direction` reaches from `display`, which has no
+    /// card itself: on the nearest display that way.
+    pub fn step_off(&self, display: CGDirectDisplayID, direction: &Direction) -> Option<WinID> {
+        let row = self.on(display)?;
+        let others = self.0.iter().filter(|other| !other.is_empty());
+        let others = others.map(|other| (other, other.bounds));
+        let from = row.bounds.center().as_dvec2();
+        display_in_direction(direction, row.bounds, others)?.enter(direction, from)
     }
 
     /// Every window, the most useful to show first: `selected`, then the rest

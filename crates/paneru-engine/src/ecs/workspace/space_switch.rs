@@ -203,8 +203,8 @@ fn keep_shown(world: &mut World) {
 }
 
 /// Asks the app in front for its focused window again. What it reported during
-/// the switch did not count.
-fn ask_for_the_focus(world: &mut World) {
+/// the switch, or while the overview was open, did not count.
+pub(crate) fn ask_for_the_focus(world: &mut World) {
     let front = world
         .query::<&Application>()
         .iter(world)

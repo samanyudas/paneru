@@ -41,9 +41,9 @@ use spawn::{NewColumnSpec, size_new_column};
 use super::{
     ActiveDisplayMarker, AwaitingHandle, BProcess, DepartureConfirmed, DragReleasedOutsideMarker,
     FloatsWhenRestored, FocusOnDeminimize, FocusedMarker, FrontSwitchQuestion,
-    MissionControlActive, MouseHeldMarker, OpenedHidden, OpenedOffScreen, PendingDestroyCheck,
-    PreviousManagedStrip, Rejoin, StrayFocusEvent, SystemTheme, Timeout, Unmanaged,
-    WindowFocusQuestion,
+    MissionControlActive, MouseHeldMarker, NativeFullscreenMarker, OpenedHidden, OpenedOffScreen,
+    PendingDestroyCheck, PreviousManagedStrip, Rejoin, SelectedVirtualMarker, StrayFocusEvent,
+    SystemTheme, Timeout, Unmanaged, WindowFocusQuestion,
 };
 use crate::config::{Config, FocusOnClose};
 use crate::ecs::focus::FocusHistory;
@@ -52,6 +52,7 @@ use crate::ecs::layout::{
 };
 use crate::ecs::maximize::FloatingMaximized;
 use crate::ecs::native_membership::{NativeMembership, NativeScope};
+use crate::ecs::overview::Overview;
 use crate::ecs::params::{GlobalState, WindowCtx, Windows};
 use crate::ecs::systems::{app_listing_watch, launch_watch};
 use crate::ecs::tile_overrides::TileOverrides;
@@ -379,7 +380,15 @@ pub(super) struct WindowFocusEnv<'w, 's> {
     hold: ResMut<'w, FocusHold>,
     window_manager: Res<'w, WindowManager>,
     opened_off_screen: Query<'w, 's, (), With<OpenedOffScreen>>,
+    hidden: Query<'w, 's, (), HiddenDesktop>,
+    overview: ResMut<'w, Overview>,
 }
+
+type HiddenDesktop = (
+    With<LayoutStrip>,
+    Without<SelectedVirtualMarker>,
+    Without<NativeFullscreenMarker>,
+);
 
 struct FocusBatchState {
     current_focused: Option<(Entity, WinID)>,
@@ -549,6 +558,28 @@ fn replaces_a_gone_window(entity: Entity, env: &WindowFocusEnv, windows: &Window
         })
 }
 
+/// Holds the focus on the window that closed, and not on `follower`, which macOS
+/// picked on a hidden desktop.
+fn keep_the_gone_window(follower: Entity, ctx: &mut WindowCtx) {
+    debug!("{follower} is hidden and follows a window that closed");
+    let gone = ctx.windows.focused().map(|(_, gone)| gone);
+    ctx.commands
+        .queue(move |world: &mut World| FocusHold::begin(world, gone));
+}
+
+/// Whether `window` is on a hidden desktop while the overview is open. The user
+/// goes to a desktop only from the overview then.
+fn is_out_of_the_overview(window: Entity, env: &mut WindowFocusEnv) -> bool {
+    let mut strips = env.workspaces.iter();
+    let missed = env.overview.is_open()
+        && strips.any(|(desktop, strip, _)| strip.contains(window) && env.hidden.contains(desktop));
+    if missed {
+        debug!("{window} is hidden, and the overview is open");
+        env.overview.missed_focus();
+    }
+    missed
+}
+
 /// Applies one `WindowFocused` notification once the app's `focused_window_id`
 /// answer has arrived (or failed).
 fn apply_window_focus(
@@ -583,11 +614,11 @@ fn apply_window_focus(
         return;
     }
     batch.refused = false;
+    if is_out_of_the_overview(entity, env) {
+        return;
+    }
     if replaces_a_gone_window(entity, env, &ctx.windows) {
-        debug!("window {window_id} ({entity}) is hidden and follows a window that closed");
-        let gone = ctx.windows.focused().map(|(_, gone)| gone);
-        ctx.commands
-            .queue(move |world: &mut World| FocusHold::begin(world, gone));
+        keep_the_gone_window(entity, ctx);
         return;
     }
 

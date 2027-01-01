@@ -176,6 +176,14 @@ pub struct Tab {
     pub label: DRect,
 }
 
+/// What the user points at in the bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarHit {
+    Stop(StopId),
+    /// The space between two stops.
+    Nothing,
+}
+
 /// The bar of one display, in points from its top left corner.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bar {
@@ -226,6 +234,13 @@ impl Bar {
             tabs: tabs.collect(),
             add: DRect::new(at(pictures.len()), DVec2::new(ADD_WIDTH, height)),
         }
+    }
+
+    /// What is at `point`. None when that is outside of the bar.
+    pub(super) fn hit(&self, point: DVec2) -> Option<BarHit> {
+        let tab = self.tabs.iter().find(|tab| tab.frame.contains(point));
+        let stop = tab.map(|tab| BarHit::Stop(tab.picture.stop));
+        stop.or_else(|| self.frame.contains(point).then_some(BarHit::Nothing))
     }
 }
 

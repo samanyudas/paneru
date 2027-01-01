@@ -14,7 +14,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use bevy::app::{App, PostUpdate};
+use bevy::app::{App, PostUpdate, PreUpdate};
 use bevy::ecs::change_detection::DetectChanges as _;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
@@ -25,6 +25,7 @@ use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::SystemCondition as _;
 use bevy::ecs::schedule::common_conditions::on_message;
 use bevy::ecs::system::{Commands, NonSendMut, Query, Res, ResMut, SystemParam};
+use bevy::ecs::world::World;
 use bevy::math::{DVec2, IRect, IVec2};
 use bevy::time::Time;
 use objc2_core_foundation::CGPoint;
@@ -32,7 +33,7 @@ use objc2_core_graphics::CGDirectDisplayID;
 use tracing::debug;
 
 use crate::commands::{Command, Direction, Operation, visible_floating_entities};
-use crate::config::Config;
+use crate::config::{Config, swipe::focus_direction};
 use crate::ecs::display::shown_strip;
 use crate::ecs::drag::DragState;
 use crate::ecs::focus::FocusHistory;
@@ -40,9 +41,12 @@ use crate::ecs::layout::{Column, LayoutStrip};
 use crate::ecs::params::Windows;
 use crate::ecs::slice_photos::{Photo, PhotoError};
 use crate::ecs::workspace::PreviousStripPosition;
+use crate::ecs::workspace::desktops::{DesktopFocus, change_desktops_of, go_to, return_keyboard};
+use crate::ecs::workspace::focus_hold::FocusHold;
+use crate::ecs::workspace::space_switch::ask_for_the_focus;
 use crate::ecs::{
-    DockPosition, Initializing, MissionControlActive, Position, PostUpdateSet, RepositionMarker,
-    SelectedVirtualMarker, SendMessageTrigger,
+    ActiveDisplayMarker, DockPosition, Initializing, MissionControlActive, Position, PostUpdateSet,
+    PreUpdateSet, RepositionMarker, SelectedVirtualMarker, SendMessageTrigger,
 };
 use crate::events::Event;
 use crate::manager::{Application, Display, WindowManager};
@@ -51,7 +55,7 @@ use crate::platform::{Pid, WinID, WorkspaceId};
 pub mod bar;
 pub mod layout;
 
-use bar::{Bar, Stops};
+use bar::{Bar, BarHit, Name, Picture, StopId, Stops};
 use layout::{Content, DRect, Map, Placed, Row, Rows};
 
 /// How long a scroll rests before the selected card moves the rest of the way
@@ -66,8 +70,6 @@ const COAST_LEFT: f64 = 30.0;
 
 /// How long the focus of another desktop may take to come.
 const TURN: Duration = Duration::from_millis(800);
-/// How long the windows of a desktop that seems empty may take to come.
-const EMPTY: Duration = Duration::from_millis(250);
 /// How long after an event the desktops that are not shown may still change.
 const STIR: Duration = Duration::from_secs(1);
 /// How long the overview goes on without the keyboard. macOS can take it for a
@@ -90,8 +92,14 @@ pub enum Input {
     PickWindow(WinID),
     /// Selects this window: `VoiceOver` moved to its card.
     Select(WinID),
-    /// Focuses the window whose card or map icon is there, or closes the
-    /// overview when none is.
+    /// Goes to another desktop, adds one, or closes the one in view, on the
+    /// display with the selection.
+    Desktop(Operation),
+    /// Goes one stop along the row of the display with the pointer. Fingers
+    /// that went left are positive.
+    Swipe(f64),
+    /// Focuses the window whose card or map icon is there, or goes to the stop
+    /// in the bar. Closes the overview when there is nothing.
     Click(CGPoint),
     /// Moves the row under `point` left by `delta` points, and selects the
     /// card this brings to the middle.
@@ -134,6 +142,14 @@ pub struct RowScene {
     pub cards: Vec<CardScene>,
     /// The card that is marked.
     pub selected: Option<WinID>,
+}
+
+impl RowScene {
+    /// Whether `point`, in global points, is on the display of this row.
+    fn holds(&self, point: DVec2) -> bool {
+        let (min, max) = (self.bounds.min.as_dvec2(), self.bounds.max.as_dvec2());
+        DRect { min, max }.contains(point)
+    }
 }
 
 /// Everything the overview shows.
@@ -211,15 +227,15 @@ pub trait OverviewScreen {
 /// Without this resource there is no overview, as in tests that need none.
 pub struct OverviewScreenHandle(pub Box<dyn OverviewScreen>);
 
-/// A desktop of a display.
+/// A Space of a display, which has a panel.
 type Place = (CGDirectDisplayID, WorkspaceId);
 
 /// The windows of a desktop that is not shown, and the one that has the focus
-/// once it is.
+/// once it is, if it has windows.
 #[derive(Clone, Debug, PartialEq)]
 struct Aside {
     content: Content,
-    selected: WinID,
+    selected: Option<WinID>,
 }
 
 #[derive(Debug)]
@@ -228,6 +244,9 @@ struct Session {
     beside: Vec<Aside>,
     rows: Rows,
     scene: Scene,
+    /// The display with the selection, or with the empty desktop that the user
+    /// went to.
+    display: CGDirectDisplayID,
     /// Names the pictures asked for since the overview opened.
     generation: u32,
     /// Whether the cards show pictures.
@@ -237,9 +256,10 @@ struct Session {
     /// The row went to its card before the scroll had coasted to its end, so
     /// the rest of that scroll does nothing.
     landed: bool,
-    /// The desktop that each display shows.
-    places: Vec<Place>,
-    /// When a display last went to another desktop.
+    /// The Space and the stop that each display shows.
+    places: Vec<(Place, Entity)>,
+    /// When a display last went to another desktop, or the engine was last
+    /// about to give the keyboard to a window.
     turned: Option<Duration>,
     /// A display went to another desktop, and the user chose no window there
     /// yet, so the selection goes where macOS puts the focus.
@@ -260,6 +280,19 @@ struct Session {
 pub struct Overview {
     session: Option<Session>,
     generation: u32,
+    /// A window on a hidden desktop got the keyboard while the overview was
+    /// open, and the engine did not follow.
+    missed_focus: bool,
+    left: Option<Left>,
+}
+
+/// Why the overview closed in this frame without a picked window.
+#[derive(Clone, Copy, Debug)]
+enum Left {
+    /// The user closed it, and stays on the desktop that it showed.
+    Closed,
+    /// The user went to another app.
+    ForAnotherApp,
 }
 
 impl Overview {
@@ -280,11 +313,23 @@ impl Overview {
     pub fn selected(&self) -> Option<WinID> {
         self.session.as_ref()?.scene.selected
     }
+
+    /// Notes that macOS gave the keyboard to a window on a hidden desktop.
+    pub(super) fn missed_focus(&mut self) {
+        self.missed_focus = true;
+    }
 }
 
 pub fn register(app: &mut App) {
     app.init_resource::<Overview>()
         .init_resource::<Stops>()
+        .add_systems(
+            PreUpdate,
+            go_to_another_stop
+                .in_set(PreUpdateSet::Dispatch)
+                .run_if(|overview: Res<Overview>| overview.is_open())
+                .run_if(on_message::<Event>),
+        )
         .add_systems(
             PostUpdate,
             (bar::read_stops.run_if(shows_stops), drive)
@@ -342,11 +387,24 @@ fn input_for(operation: &Operation) -> Option<Input> {
         Operation::FocusStep(side, _) => Some(Input::Step(side.direction())),
         Operation::FocusEdge(side, _) => Some(Input::Step(side.end())),
         Operation::FocusId(window) => Some(Input::PickWindow(*window)),
+        Operation::Virtual(_)
+        | Operation::VirtualNumber(_)
+        | Operation::VirtualAdd
+        | Operation::VirtualClose => Some(Input::Desktop(operation.clone())),
         _ => None,
     }
 }
 
-type Displays<'w, 's> = Query<'w, 's, (Entity, &'static Display, Option<&'static DockPosition>)>;
+type Displays<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Display,
+        Option<&'static DockPosition>,
+        Has<ActiveDisplayMarker>,
+    ),
+>;
 type Strips<'w, 's> = Query<'w, 's, (Entity, &'static LayoutStrip, Has<SelectedVirtualMarker>)>;
 
 /// Where a strip is, or goes. A hidden one is parked, and has the place that it
@@ -365,7 +423,9 @@ struct Desk<'w, 's> {
     parents: Query<'w, 's, &'static ChildOf>,
     focus_history: Res<'w, FocusHistory>,
     origins: Query<'w, 's, StripOrigin>,
+    desktop_focus: Query<'w, 's, &'static DesktopFocus>,
     stops: Res<'w, Stops>,
+    hold: Res<'w, FocusHold>,
     windows: Windows<'w, 's>,
     apps: Query<'w, 's, &'static Application>,
     window_manager: Res<'w, WindowManager>,
@@ -390,10 +450,12 @@ impl Desk<'_, '_> {
         let mut contents = self
             .displays
             .iter()
-            .filter(|(_, display, _)| !self.window_manager.is_fullscreen_space(display.id()))
-            .filter_map(|(_, display, dock)| {
-                let strip = shown_strip(&self.window_manager, display.id(), self.strips.iter())?;
-                self.content(display, dock, strip)
+            .filter(|(_, display, ..)| !self.window_manager.is_fullscreen_space(display.id()))
+            .filter_map(|(_, display, dock, _)| {
+                match shown_strip(&self.window_manager, display.id(), self.strips.iter()) {
+                    Some(strip) => self.content(display, dock, strip),
+                    None => self.without_strip(display, dock),
+                }
             })
             .collect::<Vec<_>>();
         contents.sort_by_key(|content| {
@@ -403,12 +465,12 @@ impl Desk<'_, '_> {
         contents
     }
 
-    /// The windows of every desktop that is not shown and has some. `contents`
+    /// The windows of every desktop that is not shown. `contents`
     /// says which are: macOS can have another one there when asked again, and
     /// that one would then be in neither.
     fn beside(&self, contents: &[Content]) -> Vec<Aside> {
         let mut beside = Vec::new();
-        for (entity, display, dock) in &self.displays {
+        for (entity, display, dock, _) in &self.displays {
             let row = contents.iter().find(|row| row.display == display.id());
             let shown = row.map(|row| row.space).or_else(|| {
                 let space = self.window_manager.active_display_space(display.id());
@@ -427,8 +489,8 @@ impl Desk<'_, '_> {
                     && !self.window_manager.space_is_fullscreen(layout.id())
                     && here(strip)
                     && let Some(content) = self.content(display, dock, strip)
-                    && let Some(selected) = self.selected_in(&content)
                 {
+                    let selected = self.selected_in(&content);
                     beside.push(Aside { content, selected });
                 }
             }
@@ -437,18 +499,20 @@ impl Desk<'_, '_> {
         beside
     }
 
-    /// The window of `content` that macOS gives the focus when it shows that
-    /// desktop: the one that had it last.
+    /// The window of `content` that gets the focus when its display shows it:
+    /// the one that had it last.
     fn selected_in(&self, content: &Content) -> Option<WinID> {
+        let (_, strip, _) = self.strips.get(content.stop).ok()?;
+        let focus = self.desktop_focus.get(content.stop);
         let last = [
-            self.focus_history.last_managed(content.space),
+            focus.ok().and_then(|focus| focus.window(strip)),
             self.focus_history.last_floating(content.space),
         ];
         let mut last = last
             .into_iter()
             .flatten()
             .filter_map(|entity| self.windows.get(entity).map(|window| window.id()))
-            .filter(|window| content.place(*window).is_some());
+            .filter(|window| content.place_of(*window).is_some());
         last.next().or_else(|| content.windows().next())
     }
 
@@ -473,6 +537,33 @@ impl Desk<'_, '_> {
             area: display.actual_display_bounds(dock, &self.config),
             columns: self.columns(stop),
             floating,
+        })
+    }
+
+    /// What `display` shows on a Space that macOS just made. The engine makes a
+    /// desktop for it once macOS tells of it.
+    fn without_strip(&self, display: &Display, dock: Option<&DockPosition>) -> Option<Content> {
+        let space = self
+            .window_manager
+            .active_display_space(display.id())
+            .ok()?;
+        let stop = StopId {
+            strip: Entity::PLACEHOLDER,
+            full_screen: None,
+        };
+        Some(Content {
+            display: display.id(),
+            space,
+            stop: stop.strip,
+            stops: vec![Picture {
+                stop,
+                name: Name::Desktop(1),
+                windows: Vec::new(),
+            }],
+            bounds: display.physical_bounds(),
+            area: display.actual_display_bounds(dock, &self.config),
+            columns: Vec::new(),
+            floating: self.floating(space, display),
         })
     }
 
@@ -556,13 +647,15 @@ impl Desk<'_, '_> {
         let rows = rows.0.iter().map(|row| {
             let content = contents
                 .iter()
-                .find(|content| (content.display, content.space) == (row.display, row.space));
+                .find(|content| content.place() == ((row.display, row.space), row.stop));
             self.row(content, row, selected)
         });
         let beside = beside.iter().map(|aside| {
             let mut row = Row::new(&aside.content);
-            row.centre(aside.selected);
-            self.row(Some(&aside.content), &row, Some(aside.selected))
+            if let Some(selected) = aside.selected {
+                row.centre(selected);
+            }
+            self.row(Some(&aside.content), &row, aside.selected)
         });
         Scene {
             rows: rows.collect(),
@@ -582,7 +675,7 @@ impl Desk<'_, '_> {
                 app: app.map(|app| app.name().to_string()).unwrap_or_default(),
                 frame: card.frame,
                 floating,
-                real: content?.place(card.window)?,
+                real: content?.place_of(card.window)?,
             })
         };
         let strip = row.columns.iter().flatten();
@@ -633,6 +726,47 @@ fn unseats(event: &Event) -> bool {
     )
 }
 
+/// Goes where the user points in the bar, swipes, or asks for with a shortcut.
+/// It does so before the frame shows the desktops, so that [`drive`] draws the
+/// new cards in the same frame.
+fn go_to_another_stop(
+    mut messages: MessageReader<Event>,
+    overview: Res<Overview>,
+    window_manager: Res<WindowManager>,
+    config: Res<Config>,
+    mut commands: Commands,
+) {
+    for event in messages.read() {
+        let Event::Overview(input) = event else {
+            continue;
+        };
+        let (display, operation) = match input {
+            Input::Click(at) => {
+                if let Some(BarHit::Stop(stop)) = overview.hit_bar(at) {
+                    commands.queue(move |world: &mut World| {
+                        go_to(world, stop.strip, stop.full_screen);
+                    });
+                }
+                continue;
+            }
+            Input::Desktop(operation) => (overview.display(), operation.clone()),
+            Input::Swipe(way) => {
+                let way = focus_direction(config.swipe_gesture_direction(), *way);
+                let at = window_manager.cursor_position();
+                let under = at.and_then(|at| overview.row_at(&at));
+                let display = under.map(|row| row.display).or(overview.display());
+                (display, Operation::Virtual(way))
+            }
+            _ => continue,
+        };
+        if let Some(display) = display {
+            commands.queue(move |world: &mut World| {
+                change_desktops_of(world, display, operation);
+            });
+        }
+    }
+}
+
 /// Opens, updates and closes the overview.
 fn drive(
     mut messages: MessageReader<Event>,
@@ -649,10 +783,17 @@ fn drive(
     let mut retitled = false;
     let mut stirred = false;
     let mut snapshot: Option<Vec<Content>> = None;
-    for event in messages.read() {
+    let events = messages.read().collect::<Vec<_>>();
+    // The user points at the bar that they see, which is the last one drawn.
+    let in_bar = |event: &&Event| match event {
+        Event::Overview(Input::Click(at)) => overview.hit_bar(at).is_some(),
+        _ => false,
+    };
+    let in_bar = events.iter().map(in_bar).collect::<Vec<_>>();
+    for (event, in_bar) in events.into_iter().zip(in_bar) {
         stirred |= !matches!(
             event,
-            Event::Overview(_)
+            Event::Overview(Input::Pan { .. })
                 | Event::OverviewPhoto { .. }
                 | Event::OverviewReady
                 | Event::MouseMoved { .. }
@@ -666,6 +807,7 @@ fn drive(
                 command: Command::Overview,
             } => {
                 if overview.is_open() {
+                    overview.left = Some(Left::Closed);
                     overview.leave(screen, &desk, snapshot.as_deref());
                 } else {
                     snapshot = overview.open(screen, &desk);
@@ -674,6 +816,9 @@ fn drive(
             Event::Overview(Input::Open) if !overview.is_open() => {
                 snapshot = overview.open(screen, &desk);
             }
+            // `go_to_another_stop` did it.
+            Event::Overview(Input::Desktop(_) | Input::Swipe(_)) => {}
+            Event::Overview(_) if in_bar => {}
             Event::Overview(input) if overview.is_open() => {
                 if !matches!(input, Input::Open | Input::Close | Input::LostKeyboard)
                     && snapshot.is_none()
@@ -708,6 +853,12 @@ fn drive(
         session.stirred = desk.time.elapsed();
     }
     overview.follow(screen, &desk, retitled, snapshot.as_deref());
+    let missed_focus = overview.missed_focus;
+    match overview.left.take() {
+        Some(Left::Closed) => commands.queue(return_keyboard),
+        Some(Left::ForAnotherApp) if missed_focus => commands.queue(ask_for_the_focus),
+        _ => {}
+    }
 }
 
 impl Overview {
@@ -719,18 +870,30 @@ impl Overview {
         }
         let contents = desk.contents();
         let mut rows = Rows::new(&contents);
-        let first = rows.by_interest(None).first().copied();
-        let Some(selected) = desk.focused().filter(|id| rows.contains(*id)).or(first) else {
-            debug!("no window to show in the overview");
+        let active = desk.displays.iter().find(|(.., active)| *active);
+        let active = active.map(|(_, display, ..)| display.id());
+        let here = active.and_then(|display| rows.on(display));
+        let Some(here) = here.or(rows.0.first()) else {
+            debug!("no desktop to show in the overview");
             return None;
         };
-        rows.centre(selected);
+        let display = here.display;
+        let first = here.cards().next().map(|card| card.window);
+        let focused = desk.focused().filter(|window| rows.contains(*window));
+        let selected = focused.or(first);
+        if let Some(selected) = selected {
+            rows.centre(selected);
+        }
         self.generation = self.generation.wrapping_add(1);
+        self.missed_focus = false;
         let beside = desk.beside(&contents);
         let snapshot = contents.clone();
         let mut session = Session {
-            places: contents.iter().map(Content::desktop).collect(),
-            scene: desk.scene(&contents, &rows, &beside, Some(selected)),
+            places: contents.iter().map(Content::place).collect(),
+            scene: desk.scene(&contents, &rows, &beside, selected),
+            display: selected
+                .and_then(|window| rows.display_of(window))
+                .unwrap_or(display),
             contents,
             beside,
             rows,
@@ -795,6 +958,26 @@ impl Overview {
         }
     }
 
+    /// The display with the selection, of an open overview.
+    fn display(&self) -> Option<CGDirectDisplayID> {
+        let session = self.session.as_ref().filter(|_| self.is_open())?;
+        Some(session.display)
+    }
+
+    /// The row of the display with `point`, as it was last drawn.
+    fn row_at(&self, point: &CGPoint) -> Option<&RowScene> {
+        let session = self.session.as_ref().filter(|_| self.is_open())?;
+        let point = DVec2::new(point.x, point.y);
+        session.scene.rows.iter().find(|row| row.holds(point))
+    }
+
+    /// What a click at `point` hits in the bar of its display.
+    fn hit_bar(&self, point: &CGPoint) -> Option<BarHit> {
+        let row = self.row_at(point)?;
+        let local = DVec2::new(point.x, point.y) - row.bounds.min.as_dvec2();
+        row.bar.hit(local)
+    }
+
     /// Handles one input, and returns the window to focus if it picked one.
     fn take(
         &mut self,
@@ -815,22 +998,15 @@ impl Overview {
                 return None;
             }
             Input::Step(direction) => {
-                let from = session.scene.selected?;
-                if session.is_pending(session.rows.desktop_of(from)) {
-                    return None;
-                }
-                let to = session.rows.step(from, direction)?;
-                if session.is_pending(session.rows.desktop_of(to)) {
-                    return None;
-                }
+                let to = match session.scene.selected {
+                    Some(from) => session.rows.step(from, direction)?,
+                    None => session.rows.step_off(session.display, direction)?,
+                };
                 session.select(to, screen, desk);
                 return None;
             }
             Input::Select(window) => {
-                if !session.is_pending(session.rows.desktop_of(*window))
-                    && session.rows.contains(*window)
-                    && session.scene.selected != Some(*window)
-                {
+                if session.rows.contains(*window) && session.scene.selected != Some(*window) {
                     session.select(*window, screen, desk);
                 }
                 return None;
@@ -841,9 +1017,6 @@ impl Overview {
                 coasting,
             } => {
                 let at = point(at);
-                if session.is_pending(session.rows.desktop_at(at)) {
-                    return None;
-                }
                 if *coasting && session.landed {
                     return None;
                 }
@@ -863,35 +1036,20 @@ impl Overview {
                 session.show(screen, desk, Motion::Instant);
                 return None;
             }
-            Input::Close => None,
-            Input::Pick => {
-                let selected = session.scene.selected;
-                if session.is_pending(selected.and_then(|window| session.rows.desktop_of(window))) {
-                    return None;
-                }
-                selected
-            }
-            Input::PickWindow(window) => {
-                if session.is_pending(session.rows.desktop_of(*window)) {
-                    return None;
-                }
-                Some(*window)
-            }
-            Input::Click(at) => {
-                let at = point(at);
-                if session.is_pending(session.rows.desktop_at(at)) {
-                    return None;
-                }
-                session.rows.hit_with(at, |display, space, local| {
-                    screen.hit_card(display, space, local)
-                })
-            }
+            Input::Close | Input::Desktop(_) | Input::Swipe(_) => None,
+            // On an empty desktop the user stays there.
+            Input::Pick => session.scene.selected,
+            Input::PickWindow(window) => Some(*window),
+            Input::Click(at) => session.rows.hit_with(point(at), |display, space, local| {
+                screen.hit_card(display, space, local)
+            }),
         };
         if picked.is_some() {
             // The strip moves to a picked window. The cards head for where
             // that takes their windows, which the engine knows two frames on.
             session.leaving = Some(2);
         } else {
+            self.left = Some(Left::Closed);
             self.leave(screen, desk, snapshot);
         }
         picked
@@ -974,15 +1132,15 @@ impl Overview {
         }
         let lost = session.unkeyed.is_some_and(|at| now >= at + UNKEYED);
         if lost {
+            self.left = Some(Left::ForAnotherApp);
             self.leave(screen, desk, Some(contents));
         }
         !lost
     }
 
     /// Reconciles the open overview with the desktops and windows currently
-    /// shown, keeping `beside` in step and closing when nothing remains.
-    /// Returns the desktop snapshot read on this tick so immediate closes reuse
-    /// it even when row replacement is deferred during the empty-desktop grace.
+    /// shown, and keeps `beside` in step. It closes when no display has a row.
+    /// Returns what the displays show on this tick.
     fn reconcile(
         &mut self,
         screen: &mut dyn OverviewScreen,
@@ -992,29 +1150,20 @@ impl Overview {
         let session = self.session.as_mut()?;
         let now = desk.time.elapsed();
         let contents = desk.contents();
-        let places = contents.iter().map(Content::desktop).collect::<Vec<_>>();
+        let places = contents.iter().map(Content::place).collect::<Vec<_>>();
         let switched = places != session.places;
-        if switched {
-            session.places = places;
+        session.places = places;
+        // The engine gives the keyboard to the windows of a desktop it shows.
+        if switched || desk.hold.is_held() {
             session.turned = Some(now);
         }
-        let turned = session.turned;
-        let within = |time: Duration| turned.is_some_and(|at| now < at + time);
-        let turning = within(TURN);
-        // A desktop's windows are not always all known at once. A full-screen
-        // app is there at once, and its display gets no row.
-        let bare = session.contents.iter().any(|was| {
-            let mut rows = contents.iter();
-            let row = rows.find(|row| row.display == was.display);
-            !was.is_empty()
-                && row.is_none_or(Content::is_empty)
-                && !desk.window_manager.is_fullscreen_space(was.display)
-        });
-        let waits = bare && within(EMPTY);
-        // With no window left to show it closes below. The keyboard is then
-        // for what is there instead, such as a full-screen app.
-        let stays = waits || !contents.iter().all(Content::is_empty);
-        if (stays && !self.keeps_keyboard(screen, desk, &contents)) || waits {
+        if contents.is_empty() {
+            // The keyboard is for what is there instead, such as two apps that
+            // share a full-screen Space.
+            self.close(screen, Motion::Instant);
+            return Some(contents);
+        }
+        if !self.keeps_keyboard(screen, desk, &contents) {
             return Some(contents);
         }
         let session = self.session.as_mut()?;
@@ -1025,18 +1174,8 @@ impl Overview {
             same_beside = beside == session.beside;
             session.beside = beside;
         }
-        let focused = desk.focused();
         if contents == session.contents {
-            if session.follows_focus
-                && focused != session.scene.selected
-                && let Some(focused) = focused
-                && let Some(display) = session.rows.display_of(focused)
-                && let Some(selected) = session.scene.selected
-                && session.rows.display_of(selected) == Some(display)
-            {
-                session.select(focused, screen, desk);
-            }
-            session.follows_focus &= turning;
+            session.follow_focus(screen, desk);
             // Not on every frame: a title that an app is too busy to give is
             // asked for again each time.
             if retitled || !same_beside {
@@ -1047,46 +1186,70 @@ impl Overview {
             }
             return Some(contents);
         }
-        // A display that goes to another desktop takes the selection, to the
-        // window that gets the focus there.
-        let known = |row: &Content| {
-            let mut known = session.contents.iter();
-            known.any(|was| was.desktop() == row.desktop())
-        };
-        let mut arrived = contents.iter().filter(|row| !known(row));
-        let arrived = arrived.find_map(|row| desk.selected_in(row));
-        let before = std::mem::replace(&mut session.rows, Rows::new(&contents));
-        let snapshot = contents.clone();
-        session.contents = contents;
-        session.rows.keep_pans(&before);
-        let selected = session.scene.selected;
-        let rows = &session.rows;
-        session.follows_focus |= arrived.is_some();
-        // A window that closed hands it to its neighbour.
-        let selected = arrived
-            .into_iter()
-            .chain(before.by_interest(selected))
-            .chain(rows.by_interest(None))
-            .find(|window| rows.contains(*window));
-        let Some(selected) = selected else {
-            self.close(screen, Motion::Instant);
-            return Some(snapshot);
-        };
-        session.scene.selected = Some(selected);
-        session.rows.centre(selected);
-        session.scrolled = None;
+        session.replace(contents.clone(), desk);
         let motion = motion(&desk.config, screen);
         session.show(screen, desk, motion);
         session.photograph(screen);
         session.set_live(screen, &desk.config);
-        Some(snapshot)
+        Some(contents)
     }
 }
 
 impl Session {
-    /// Whether `desktop`'s row is stale while waiting for an incoming desktop.
-    fn is_pending(&self, desktop: Option<Place>) -> bool {
-        desktop.is_some_and(|place| !self.places.contains(&place))
+    /// Selects the window that macOS gives the focus on a desktop that a
+    /// display just went to, until the user selects one.
+    fn follow_focus(&mut self, screen: &mut dyn OverviewScreen, desk: &Desk) {
+        if self.follows_focus
+            && let Some(focused) = desk.focused()
+            && self.scene.selected.is_some_and(|window| window != focused)
+            && self.rows.display_of(focused) == Some(self.display)
+        {
+            self.select(focused, screen, desk);
+        }
+        let now = desk.time.elapsed();
+        self.follows_focus &= self.turned.is_some_and(|at| now < at + TURN);
+    }
+
+    /// Takes `contents` as what the displays show, and finds the card to
+    /// select.
+    fn replace(&mut self, contents: Vec<Content>, desk: &Desk) {
+        // A display that goes to another desktop takes the selection, to the
+        // window that gets the focus there. An empty desktop has none.
+        let known = |row: &Content| {
+            let mut known = self.contents.iter();
+            known.any(|was| was.place() == row.place())
+        };
+        let arrived = contents.iter().find(|row| !known(row));
+        let arrived = arrived.map(|row| (row.display, desk.selected_in(row)));
+        let before = std::mem::replace(&mut self.rows, Rows::new(&contents));
+        self.contents = contents;
+        self.rows.keep_pans(&before);
+        let rows = &self.rows;
+        self.follows_focus |= arrived.is_some();
+        let selected = match (arrived, self.scene.selected) {
+            (Some((display, selected)), _) => {
+                self.display = display;
+                selected
+            }
+            // A window that closed hands it to its neighbour.
+            (None, Some(selected)) => {
+                let near = before.by_interest(Some(selected)).into_iter();
+                near.chain(rows.by_interest(None))
+                    .find(|window| rows.contains(*window))
+            }
+            // The first window of an empty desktop has come, or its display
+            // has no row now.
+            (None, None) => match rows.on(self.display) {
+                Some(row) => row.cards().next().map(|card| card.window),
+                None => rows.by_interest(None).first().copied(),
+            },
+        };
+        self.scene.selected = selected;
+        if let Some(selected) = selected {
+            self.display = self.rows.display_of(selected).unwrap_or(self.display);
+            self.rows.centre(selected);
+        }
+        self.scrolled = None;
     }
 
     fn follow_settings(&mut self, screen: &mut dyn OverviewScreen, config: &Config) {
@@ -1103,7 +1266,7 @@ impl Session {
     /// Whether a card shows `window`, also on another desktop.
     fn shows(&self, window: WinID) -> bool {
         let mut beside = self.beside.iter();
-        self.rows.contains(window) || beside.any(|aside| aside.content.place(window).is_some())
+        self.rows.contains(window) || beside.any(|aside| aside.content.place_of(window).is_some())
     }
 
     fn show(&mut self, screen: &mut dyn OverviewScreen, desk: &Desk, motion: Motion) {
@@ -1114,6 +1277,7 @@ impl Session {
 
     fn select(&mut self, window: WinID, screen: &mut dyn OverviewScreen, desk: &Desk) {
         self.scene.selected = Some(window);
+        self.display = self.rows.display_of(window).unwrap_or(self.display);
         self.rows.centre(window);
         self.scrolled = None;
         let motion = motion(&desk.config, screen);

@@ -99,6 +99,11 @@ impl FocusHold {
         held.is_some_and(|held| held.waits_for_space)
     }
 
+    /// Whether macOS has yet to say that the focus is where the engine put it.
+    pub(crate) fn is_held(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Whether no report counts, because another Space comes into view first.
     pub(crate) fn waits_for_space(&self) -> bool {
         self.0.as_ref().is_some_and(|held| held.waits_for_space)
