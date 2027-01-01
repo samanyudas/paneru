@@ -494,8 +494,9 @@ impl Desktops {
         world.despawn(gone);
     }
 
-    /// Shows `heir` where `closed` was in view. When the user is on `heir`, and it
-    /// `was_empty`, its first windows take the keyboard.
+    /// Shows `heir` where `closed` was in view. When `heir` is in view and
+    /// `was_empty`, its first windows show as the user left them, and take the
+    /// keyboard if the user is there. Without a window, nothing changes for them.
     fn show_heir(&self, world: &mut World, closed: Entity, heir: Entity, was_empty: bool) {
         let has_keyboard = world.get::<ActiveWorkspaceMarker>(closed).is_some();
         let is_target = world.resource::<SpaceSwitch>().target_on(self.display) == Some(closed);
@@ -509,9 +510,13 @@ impl Desktops {
                 world.entity_mut(window).remove::<FocusedMarker>();
             }
             self.show(world, Some(heir));
-        } else if heir == self.shown && world.get::<ActiveWorkspaceMarker>(heir).is_some() {
-            // Without a window, nothing changes for the user.
-            if was_empty && let Some(focus) = focus_of(world, heir) {
+        } else if was_empty
+            && world.get::<SelectedVirtualMarker>(heir).is_some()
+            && let Some(focus) = focus_of(world, heir)
+        {
+            // The windows come into view, scrolled to the one with the focus.
+            world.commands().ensure_visible_snap(focus, true);
+            if heir == self.shown && world.get::<ActiveWorkspaceMarker>(heir).is_some() {
                 FocusHold::begin(world, Some(focus));
                 focus_or_nothing(world, Some(focus));
             }

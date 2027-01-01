@@ -16,7 +16,7 @@ use super::full_screen_desktops::{
     View::Desktop as On, assert_view, row, three_desktops, three_videos,
 };
 use super::overview::{Log, SETTLE, is_open, on_card, overview, record, shown, two_displays};
-use super::virtual_workspaces::{focus_window, focused, run};
+use super::virtual_workspaces::{focus_window, focused, frames, run};
 use super::*;
 
 pub(super) const NO_WINDOWS: [WinID; 0] = [];
@@ -479,6 +479,29 @@ fn a_closed_desktop_brings_its_focus_to_an_empty_one() {
     harness.run(vec![Event::Overview(Input::Close)]);
     harness.advance(SETTLE);
     assert_view(&mut harness, On(1, chosen));
+}
+
+/// The windows that come to an empty desktop in view show with their focus in
+/// sight, also on a display without the keyboard.
+#[test]
+fn a_closed_desktop_shows_its_focus_on_an_empty_one() {
+    let (mut harness, log) = two_displays();
+    for id in [0, 1, 2] {
+        focus_window(&mut harness, id);
+        run(&mut harness, "maximize");
+    }
+    run(&mut harness, "focus last");
+    let last = focused(&mut harness).expect("a focus");
+    let before = frames(&harness, [last]);
+    run(&mut harness, "virtualadd");
+    focus_window(&mut harness, 10);
+    harness.run(vec![overview()]);
+    assert_eq!(bar(&log), "1 [2]");
+    harness.run(vec![close(&log, "1")]);
+    harness.run(vec![Event::Overview(Input::Close)]);
+    harness.advance(SETTLE);
+    assert_eq!(focused(&mut harness), Some(10));
+    assert_eq!(frames(&harness, [last]), before);
 }
 
 /// The user is on an empty desktop and closes another empty one. They stay, and

@@ -2306,10 +2306,8 @@ impl User {
             heir.windows = closed.windows;
             heir.left = closed.left;
             if !was_shown {
-                // The windows come into view here. Without the keyboard, nothing
-                // scrolls to the focus, and a window in view gets it later.
+                // The windows come into view here, with the focus in sight.
                 heir.left.frames.clear();
-                heir.left.focus.take_if(|_| display != self.display);
             }
         } else {
             heir.windows.append(&mut closed.windows);
