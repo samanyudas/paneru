@@ -1295,6 +1295,10 @@ mod tests {
 
         fn photograph(&mut self, _: WinID, _: IVec2, _display: u32, _generation: u32) {}
 
+        fn photograph_wallpaper(&mut self, _display: u32, _: IVec2, _generation: u32) {}
+
+        fn set_wallpaper(&mut self, _display: u32, _photo: &Photo) {}
+
         fn set_photo(&mut self, _window: WinID, _photo: &Photo) {}
 
         fn set_live(&mut self, _windows: &[WinID]) {}

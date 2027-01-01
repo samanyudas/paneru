@@ -46,6 +46,8 @@ pub(super) struct Screen {
     pub(super) hidden: Vec<(Scene, Motion)>,
     pub(super) asked: Vec<(WinID, u32)>,
     pub(super) photos: Vec<WinID>,
+    pub(super) asked_wallpapers: Vec<(CGDirectDisplayID, u32)>,
+    pub(super) wallpapers: Vec<CGDirectDisplayID>,
     pub(super) live: Vec<WinID>,
     pub(super) live_history: Vec<Vec<WinID>>,
     pub(super) cleared: usize,
@@ -98,6 +100,7 @@ impl OverviewScreen for RecordingScreen {
         screen.hidden.push((scene.clone(), motion));
         screen.live.clear();
         screen.photos.clear();
+        screen.wallpapers.clear();
         screen.panels.clear();
     }
 
@@ -116,6 +119,16 @@ impl OverviewScreen for RecordingScreen {
         self.0.borrow_mut().asked.push((window, generation));
     }
 
+    fn photograph_wallpaper(&mut self, display: CGDirectDisplayID, size: IVec2, generation: u32) {
+        assert!(size.cmpgt(IVec2::ZERO).all(), "a picture has a size");
+        let mut screen = self.0.borrow_mut();
+        screen.asked_wallpapers.push((display, generation));
+    }
+
+    fn set_wallpaper(&mut self, display: CGDirectDisplayID, _photo: &Photo) {
+        self.0.borrow_mut().wallpapers.push(display);
+    }
+
     fn set_photo(&mut self, window: WinID, _photo: &Photo) {
         self.0.borrow_mut().photos.push(window);
     }
@@ -130,6 +143,7 @@ impl OverviewScreen for RecordingScreen {
         let mut screen = self.0.borrow_mut();
         screen.cleared += 1;
         screen.photos.clear();
+        screen.wallpapers.clear();
     }
 
     fn ready(&mut self) {}

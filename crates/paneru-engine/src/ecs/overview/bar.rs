@@ -89,25 +89,36 @@ pub enum Name {
     FullScreen(String),
 }
 
-/// A window in the picture of a stop. Its place is in shares of the picture.
+/// A window in the picture of a stop. Its place is in shares of the picture, and
+/// what shows of it in shares of the window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SmallWindow {
     pub window: WinID,
     pub pid: Pid,
     pub place: DRect,
+    pub seen: DRect,
 }
 
 impl SmallWindow {
     /// `None` when `placed` is not on the display with `bounds`.
     fn new(placed: &Placed, bounds: IRect) -> Option<Self> {
         let seen = placed.place.intersect(bounds);
-        let size = bounds.size().as_dvec2().max(DVec2::ONE);
-        let min = (seen.min - bounds.min).as_dvec2() / size;
+        let share_of = |whole: IRect| {
+            let size = whole.size().as_dvec2().max(DVec2::ONE);
+            let min = (seen.min - whole.min).as_dvec2() / size;
+            DRect::new(min, seen.size().as_dvec2() / size)
+        };
         (!seen.is_empty()).then(|| Self {
             window: placed.window,
             pid: placed.pid,
-            place: DRect::new(min, seen.size().as_dvec2() / size),
+            place: share_of(bounds),
+            seen: share_of(placed.place),
         })
+    }
+
+    /// How large the whole window is in a picture of `size`.
+    fn whole(&self, size: DVec2) -> DVec2 {
+        self.place.size() * size / self.seen.size()
     }
 }
 
@@ -251,6 +262,21 @@ impl Bar {
         }
     }
 
+    /// The windows in the pictures, and how large each is there.
+    pub(super) fn windows(&self) -> impl Iterator<Item = (WinID, DVec2)> {
+        self.tabs.iter().flat_map(|tab| {
+            let size = tab.thumb.size();
+            let windows = tab.picture.windows.iter();
+            windows.map(move |window| (window.window, window.whole(size)))
+        })
+    }
+
+    /// Whether the display shows a desktop, and no window in full screen.
+    pub(super) fn is_on_a_desktop(&self) -> bool {
+        let mut tabs = self.tabs.iter();
+        tabs.any(|tab| tab.in_view && tab.picture.stop.full_screen.is_none())
+    }
+
     /// What is at `point`. None when that is outside of the bar.
     pub(super) fn hit(&self, point: DVec2) -> Option<BarHit> {
         if self.add.contains(point) {
@@ -312,13 +338,15 @@ mod tests {
         let small = |place| {
             let (window, pid) = (1, 2);
             let small = SmallWindow::new(&Placed { window, pid, place }, bounds);
-            small.map(|small| small.place)
+            small.map(|small| (small.place, small.seen))
         };
-        let whole = small(bounds).expect("on the display");
-        assert_eq!((whole.min, whole.max), (DVec2::ZERO, DVec2::ONE));
+        let all = DRect::new(DVec2::ZERO, DVec2::ONE);
+        assert_eq!(small(bounds), Some((all, all)));
+        // The left half of this one is on the display.
         let half = small(IRect::new(1500, 0, 2500, 250)).expect("partly on it");
-        assert_eq!(half.min, DVec2::new(0.5, 0.0));
-        assert_eq!(half.max, DVec2::new(1.0, 0.5));
+        let size = DVec2::splat(0.5);
+        assert_eq!(half.0, DRect::new(DVec2::new(0.5, 0.0), size));
+        assert_eq!(half.1, DRect::new(DVec2::ZERO, DVec2::new(0.5, 1.0)));
         assert_eq!(small(IRect::new(0, 0, 1000, 500)), None);
     }
 }

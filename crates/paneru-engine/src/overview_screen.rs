@@ -35,7 +35,8 @@ use crate::platform::cocoa_ui::{OverlayLevel, cocoa_frame, make_layer_panel, sca
 use crate::platform::input::{set_overview_desktops, set_overview_open};
 use crate::platform::{WinID, WorkspaceId};
 use crate::screen_capture::{
-    CaptureOptions, CaptureTarget, WindowFilterCache, preflight_screen_capture_access, share,
+    CaptureOptions, CaptureTarget, WindowFilterCache, capture_wallpaper,
+    preflight_screen_capture_access, share,
 };
 
 mod bar;
@@ -47,7 +48,7 @@ mod map;
 mod stage;
 mod texts;
 
-use bar::{BarLayers, Parts};
+use bar::{BarLayers, Media, Parts, Photos};
 use card::CardLayers;
 use icons::Icons;
 use keys::{Keys, SpokenCard};
@@ -160,6 +161,7 @@ pub struct OverviewScreenOS {
     motion: Motion,
     /// Set once the pictures asked for so far are no longer wanted.
     unwanted: Arc<AtomicBool>,
+    photos: Photos,
     icons: Icons,
     texts: Texts,
 }
@@ -178,13 +180,21 @@ impl OverviewScreenOS {
             filters: WindowFilterCache::default(),
             motion: Motion::Instant,
             unwanted: Arc::default(),
+            photos: Photos::default(),
         }
     }
 
     /// Takes no more of the pictures asked for so far.
     fn cancel_photos(&mut self) {
         self.filters.forget(None);
+        self.photos = Photos::default();
         std::mem::take(&mut self.unwanted).store(true, Ordering::Relaxed);
+    }
+
+    fn scale_of(&self, display: CGDirectDisplayID) -> f64 {
+        let mut panels = self.panels.iter();
+        let panel = panels.find(|((id, _), _)| *id == display);
+        panel.map_or(1.0, |(_, panel)| panel.scale)
     }
 
     /// Shows the icons that were made since the last call.
@@ -583,7 +593,7 @@ impl Panel {
     fn show(
         &mut self,
         row: &RowScene,
-        (icons, texts): (&Icons, &Texts),
+        media: Media,
         motion: Motion,
         opening: bool,
         marking: Motion,
@@ -593,7 +603,7 @@ impl Panel {
         if let Some(way) = Way::between(&row.bar, from, row.stop)
             && let Motion::Spring(speed) = motion
         {
-            self.change_stage(row, texts, way, speed);
+            self.change_stage(row, media.texts, way, speed);
             (motion, marking) = (Motion::Instant, Motion::Instant);
         }
         self.stage.empty.setHidden(!row.cards.is_empty());
@@ -619,7 +629,11 @@ impl Panel {
             let place = flipped(scene.frame, self.size.y);
             let old = self.cards.remove(&scene.window);
             let is_new = old.is_none();
-            let card = self.update(old, scene, icons);
+            let card = self.update(old, scene, media.icons);
+            if is_new && let Some(photo) = media.photos.windows.get(&scene.window) {
+                // A small one from the bar will do until its own is there.
+                card.set_picture(Some(photo.contents()));
+            }
             // A card that comes while the overview is open appears in place.
             let from = (opening && is_new).then(|| over_window(real, place.size));
             let card_motion = if is_new && !opening {
@@ -639,16 +653,15 @@ impl Panel {
             scale_layer(&card.layer, from, (to, to), marking);
             self.cards.insert(scene.window, card);
         }
-        self.show_map(row, icons, marking);
+        self.show_map(row, media.icons, marking);
         if !self.bar.as_ref().is_some_and(|bar| bar.draws(&row.bar)) {
             if let Some(old) = self.bar.take() {
                 old.layer.removeFromSuperlayer();
             }
-            let scale = self.scale;
             let parts = Parts {
-                icons,
-                texts,
-                scale,
+                media,
+                wallpaper: media.photos.wallpapers.get(&row.display),
+                scale: self.scale,
             };
             let bar = BarLayers::new(&row.bar, &parts, self.size.y);
             self.canvas.addSublayer(&bar.layer);
@@ -822,8 +835,12 @@ impl OverviewScreen for OverviewScreenOS {
             transact(
                 || {
                     let marking = self.motion;
-                    let parts = (&self.icons, &self.texts);
-                    panel.show(row, parts, motion, opening, marking);
+                    let media = Media {
+                        icons: &self.icons,
+                        texts: &self.texts,
+                        photos: &self.photos,
+                    };
+                    panel.show(row, media, motion, opening, marking);
                     if opening && let Some(root) = panel.root() {
                         fade_layer(&root, Some(0.0), 1.0, &OPENING, motion);
                     }
@@ -891,9 +908,7 @@ impl OverviewScreen for OverviewScreenOS {
         let events = self.events.clone();
         let unwanted = self.unwanted.clone();
         let late = unwanted.clone();
-        let mut panels = self.panels.iter();
-        let panel = panels.find(|((id, _), _)| *id == display);
-        let scale = panel.map_or(1.0, |(_, panel)| panel.scale);
+        let scale = self.scale_of(display);
         self.filters.capture_window(
             CaptureTarget {
                 window,
@@ -920,7 +935,42 @@ impl OverviewScreen for OverviewScreenOS {
         );
     }
 
+    fn photograph_wallpaper(&mut self, display: CGDirectDisplayID, size: IVec2, generation: u32) {
+        let events = self.events.clone();
+        let unwanted = self.unwanted.clone();
+        let late = unwanted.clone();
+        capture_wallpaper(
+            display,
+            size,
+            self.scale_of(display),
+            move || unwanted.load(Ordering::Relaxed),
+            move |result| {
+                if late.load(Ordering::Relaxed) {
+                    return;
+                }
+                _ = events.send(Event::OverviewWallpaper {
+                    display_id: display,
+                    generation,
+                    result: result.map(share),
+                });
+            },
+        );
+    }
+
+    fn set_wallpaper(&mut self, display: CGDirectDisplayID, photo: &Photo) {
+        let panels = self.panels.iter().filter(|((id, _), _)| *id == display);
+        for bar in panels.filter_map(|(_, panel)| panel.bar.as_ref()) {
+            transact(|| bar.set_wallpaper(&photo.image), None);
+        }
+        let photo = photo.image.clone();
+        self.photos.wallpapers.insert(display, photo);
+    }
+
     fn set_photo(&mut self, window: WinID, photo: &Photo) {
+        for bar in self.panels.values().filter_map(|panel| panel.bar.as_ref()) {
+            transact(|| bar.set_photo(window, &photo.image), None);
+        }
+        self.photos.windows.insert(window, photo.image.clone());
         // A late still must not cover a picture that is live, which only one
         // on the shown desktop is.
         let live = self.live.is_live(window);
@@ -965,6 +1015,9 @@ impl OverviewScreen for OverviewScreenOS {
             || {
                 for card in self.panels.values().flat_map(|panel| panel.cards.values()) {
                     card.set_picture(None);
+                }
+                for bar in self.panels.values().filter_map(|panel| panel.bar.as_ref()) {
+                    bar.clear_photos();
                 }
             },
             None,

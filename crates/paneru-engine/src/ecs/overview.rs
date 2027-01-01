@@ -56,9 +56,11 @@ use crate::platform::{Pid, WinID, WorkspaceId};
 
 pub mod bar;
 pub mod layout;
+mod pictures;
 
 use bar::{Bar, BarHit, Name, Picture, StopId, Stops};
 use layout::{Content, DRect, Map, Placed, Row, Rows};
+use pictures::AskedForBar;
 
 /// How long a scroll rests before the selected card moves the rest of the way
 /// to the middle.
@@ -222,7 +224,12 @@ pub trait OverviewScreen {
         display: CGDirectDisplayID,
         generation: u32,
     );
-    /// Puts a still picture on a card.
+    /// Takes a picture of the wallpaper of a display, `size` in points and
+    /// without any window. It answers with [`Event::OverviewWallpaper`].
+    fn photograph_wallpaper(&mut self, display: CGDirectDisplayID, size: IVec2, generation: u32);
+    /// Puts a picture behind the windows of each desktop in the bar of a display.
+    fn set_wallpaper(&mut self, display: CGDirectDisplayID, photo: &Photo);
+    /// Puts a still picture on a card, and in the bar.
     fn set_photo(&mut self, window: WinID, photo: &Photo);
     /// Makes the pictures of exactly these windows live.
     fn set_live(&mut self, windows: &[WinID]);
@@ -276,6 +283,7 @@ struct Session {
     stirred: Duration,
     /// The cards that a picture was asked for, each on a panel.
     asked: HashSet<(Place, WinID)>,
+    asked_for_bar: AskedForBar,
     /// When another app or window took the keyboard.
     unkeyed: Option<Duration>,
     /// Frames left before a picked window has its place and the cards can
@@ -847,6 +855,7 @@ fn drive(
             event,
             Event::Overview(Input::Pan { .. })
                 | Event::OverviewPhoto { .. }
+                | Event::OverviewWallpaper { .. }
                 | Event::OverviewReady
                 | Event::MouseMoved { .. }
         );
@@ -891,6 +900,11 @@ fn drive(
                 generation,
                 result,
             } => overview.receive(*window_id, *generation, result, screen),
+            Event::OverviewWallpaper {
+                display_id,
+                generation,
+                result,
+            } => overview.receive_wallpaper(*display_id, *generation, result, screen),
             // One that is leaving has nowhere to send its cards then. An open
             // one saw the change for itself.
             Event::SpaceChanged | Event::SpaceCurrentChanged { .. } if !overview.is_open() => {
@@ -957,6 +971,7 @@ impl Overview {
             follows_focus: false,
             stirred: desk.time.elapsed(),
             asked: HashSet::new(),
+            asked_for_bar: AskedForBar::default(),
             unkeyed: None,
             leaving: None,
         };
@@ -1108,6 +1123,12 @@ impl Overview {
         picked
     }
 
+    /// The open overview, if it still wants the pictures of `generation`.
+    fn session_with_pictures(&mut self, generation: u32) -> Option<&mut Session> {
+        let session = self.session.as_mut()?;
+        (session.generation == generation && session.previews).then_some(session)
+    }
+
     fn receive(
         &mut self,
         window: WinID,
@@ -1115,11 +1136,7 @@ impl Overview {
         result: &Result<Photo, PhotoError>,
         screen: &mut dyn OverviewScreen,
     ) {
-        let Some(session) = self
-            .session
-            .as_mut()
-            .filter(|session| session.generation == generation && session.previews)
-        else {
+        let Some(session) = self.session_with_pictures(generation) else {
             return;
         };
         match result {
@@ -1164,6 +1181,8 @@ impl Overview {
         };
         if let Some(session) = self.session.as_mut() {
             session.settle_scroll(contents, screen, desk);
+            let now = desk.time.elapsed();
+            session.photograph_wallpapers(screen, now, desk.switch.is_pending());
         }
     }
 
@@ -1323,10 +1342,13 @@ impl Session {
         self.set_live(screen, config);
     }
 
-    /// Whether a card shows `window`, also on another desktop.
+    /// Whether a card shows `window`, also on another desktop, or a bar does.
     fn shows(&self, window: WinID) -> bool {
         let mut beside = self.beside.iter();
-        self.rows.contains(window) || beside.any(|aside| aside.content.place_of(window).is_some())
+        let mut small = self.scene.rows.iter().flat_map(|row| row.bar.windows());
+        self.rows.contains(window)
+            || beside.any(|aside| aside.content.place_of(window).is_some())
+            || small.any(|(small, _)| small == window)
     }
 
     fn show(&mut self, screen: &mut dyn OverviewScreen, desk: &Desk, motion: Motion) {
@@ -1400,6 +1422,7 @@ impl Session {
             }
         }
         self.asked = cards;
+        self.photograph_bars(screen);
     }
 
     fn set_live(&self, screen: &mut dyn OverviewScreen, config: &Config) {
@@ -1413,6 +1436,7 @@ impl Session {
     fn drop_photos(&mut self, screen: &mut dyn OverviewScreen) {
         self.previews = false;
         self.asked.clear();
+        self.asked_for_bar = AskedForBar::default();
         screen.set_live(&[]);
         screen.clear_photos();
     }

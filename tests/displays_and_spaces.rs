@@ -22,6 +22,7 @@ mod tests {
     mod overview;
     mod overview_bar;
     mod overview_full_screen;
+    mod overview_pictures;
     mod parking;
     mod reconnect;
     mod state;
