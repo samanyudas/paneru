@@ -265,7 +265,13 @@ fn a_closed_desktop_leaves_its_windows_to_its_neighbour() {
         [(vec![0, 1], false), (vec![2, 3], true), (vec![4, 5], false)]
     );
 
-    run(&mut harness, "virtualclose");
+    harness
+        .world()
+        .write_message(window_command(Operation::VirtualClose));
+    harness.app.update();
+    let all = desktops(&mut harness).into_iter();
+    assert_eq!(all.flat_map(|(windows, _)| windows).count(), 6);
+    harness.advance(Duration::from_secs(1));
     assert_eq!(
         desktops(&mut harness),
         [(vec![0, 1, 2, 3], true), (vec![4, 5], false)]
@@ -352,6 +358,11 @@ fn each_display_switches_on_its_own() {
         parked.min.x >= bounds.max.x - 10 && parked.min.y >= bounds.max.y - 40,
         "the window parks on its own display: {parked:?}"
     );
+
+    let hidden = frames(&harness, 0..2);
+    run(&mut harness, "virtualnum 1");
+    assert_eq!(harness.mock_state.ax_frame(10), other);
+    assert_eq!(frames(&harness, 0..2), hidden, "the other display stays");
 }
 
 /// A full-screen Space is no desktop, so the commands change nothing there.

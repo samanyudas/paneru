@@ -128,6 +128,18 @@ fn an_exit_asks_busy_apps_again() {
         .on_next_wait_writes_landed(|state, _| state.release_writes(TEST_PROCESS_ID));
     exit(&mut harness, AppExit::Success);
     within(&harness, HERE, 0..3);
+
+    // The app has the move to the corner, and carries it out after the exit.
+    let mut harness = TestHarness::new().with_windows(1);
+    harness.settle();
+    harness
+        .mock_state
+        .update_window(0, |window| window.late_writes = Some(Vec::new()));
+    run(&mut harness, "virtualadd");
+    within(&harness, HERE, [0]);
+    exit(&mut harness, AppExit::Success);
+    harness.mock_state.os_apply_late_writes(0);
+    within(&harness, HERE, [0]);
 }
 
 /// A window that was minimized on a hidden desktop must not come out of the

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bevy::math::{IRect, IVec2};
-use bevy::prelude::{ChildOf, Entity, Has, Or, With, Without};
+use bevy::prelude::{ChildOf, Entity, Has, Or, With, Without, World};
 
 use super::*;
 use crate::commands::{Direction, MoveFocus, Operation, ResizeDirection, Side};
@@ -912,18 +912,21 @@ impl Mac {
     }
 
     fn close(&mut self, pick: usize) {
-        let state = self.harness.mock_state.clone();
         if self.locked || self.windows.len() < 3 {
             return;
         }
         if let Some(id) = self.choose(pick, |mac, id| {
             mac.on_screen(id) && !mac.busy(mac.owner(id)) && !mac.full_screen(id)
         }) {
-            self.windows.retain(|&other| other != id);
-            self.reported_spaces.remove(&id);
-            self.unreported_moves.retain(|&other| other != id);
-            state.os_close_window(id);
+            self.close_window(id);
         }
+    }
+
+    fn close_window(&mut self, id: WinID) {
+        self.windows.retain(|&other| other != id);
+        self.reported_spaces.remove(&id);
+        self.unreported_moves.retain(|&other| other != id);
+        self.harness.mock_state.os_close_window(id);
     }
 
     fn minimize(&mut self, pick: usize) {
@@ -1225,12 +1228,10 @@ impl Mac {
     fn bring_back_windows(&mut self) {
         const TITLE_BAR: i32 = 28;
         let area = |rect: IRect| i64::from(rect.width()) * i64::from(rect.height());
-        let screens: Vec<IRect> = self
-            .displays()
-            .into_iter()
-            .map(|(_, bounds)| {
-                IRect::from_corners(bounds.min + IVec2::new(0, TEST_MENUBAR_HEIGHT), bounds.max)
-            })
+        let whole: Vec<IRect> = self.displays().into_iter().map(|(_, all)| all).collect();
+        let screens: Vec<IRect> = whole
+            .iter()
+            .map(|all| IRect::from_corners(all.min + IVec2::new(0, TEST_MENUBAR_HEIGHT), all.max))
             .collect();
         for id in self.windows.clone() {
             if self.busy(self.owner(id))
@@ -1252,16 +1253,11 @@ impl Mac {
             if shown(frame) * 2 >= area(frame) && shown(title) > 0 {
                 continue;
             }
-            let screen = screens
-                .iter()
-                .find(|screen| screen.contains(frame.center()))
-                .or_else(|| {
-                    screens
-                        .iter()
-                        .filter(|screen| area(screen.intersect(frame)) > 0)
-                        .max_by_key(|screen| area(screen.intersect(frame)))
-                })
-                .unwrap_or(&screens[0]);
+            let on = |index: &usize| area(whole[*index].intersect(frame));
+            let own = (0..whole.len())
+                .filter(|index| on(index) > 0)
+                .max_by_key(on);
+            let screen = screens[own.unwrap_or(0)];
             let size = frame.size().min(screen.size() * 9 / 10);
             let min = screen.center() - size / 2;
             self.count("Miri brings a window back");
@@ -1469,7 +1465,34 @@ impl Mac {
         if let Some(id) = tracked.keys().next() {
             return Err(format!("window {id} is closed but still tracked"));
         }
-        check_overlaps(&shown_columns)
+        check_overlaps(&shown_columns)?;
+        self.check_hidden()
+    }
+
+    /// Only an edge of each window of a hidden desktop shows, and the keyboard
+    /// is on a desktop in view.
+    fn check_hidden(&mut self) -> Result<(), String> {
+        let slots = self.slots();
+        let displays = self.displays();
+        let front = self.harness.mock_state.front_window();
+        for id in self.windows.clone() {
+            let entity = find_window_entity(id, self.harness.world());
+            if !self.on_screen(id) || slots.get(&entity).is_none_or(|&(.., shown, _)| shown) {
+                continue;
+            }
+            if front == Some(id) {
+                return Err(format!("window {id} has the keyboard on a hidden desktop"));
+            }
+            let real = self.harness.mock_state.ax_frame(id);
+            let seen = |bounds: &IRect| {
+                let shown = bounds.intersect(real).size();
+                shown.x > BOTTOM_KEEP && shown.y > BOTTOM_KEEP
+            };
+            if displays.iter().any(|(_, bounds)| seen(bounds)) {
+                return Err(format!("window {id} of a hidden desktop shows at {real:?}"));
+            }
+        }
+        Ok(())
     }
 
     fn floating(&mut self, id: WinID) -> bool {
@@ -1686,6 +1709,396 @@ fn prop_ecs_an_engine_crash_at_any_moment_leaves_every_window_in_reach() {
         "Miri brings a window back",
     ] {
         assert!(counts.contains_key(what), "no sequence contained {what:?}");
+    }
+}
+
+/// The sequence that `seed` stands for, with desktop commands after half of the
+/// steps.
+fn sequence_with_desktops(seed: u64) -> (Start, Vec<Step>) {
+    let (start, steps) = sequence_with_crash(0x4445_534B_0000 ^ seed);
+    let mut rng = SplitMix64::new(0x4445_534B_0001 ^ seed);
+    let mut mixed = vec![(Act::Press(Operation::VirtualAdd), SETTLED)];
+    for step in steps {
+        mixed.push(step);
+        if rng.bool() {
+            mixed.push((Act::Press(desktop_command(&mut rng)), *rng.pick(&PAUSES)));
+        }
+    }
+    (start, mixed)
+}
+
+fn desktop_command(rng: &mut SplitMix64) -> Operation {
+    let number = *rng.pick(&[0, 1, 2]);
+    match rng.usize(8) {
+        0 => Operation::VirtualAdd,
+        1 => Operation::VirtualClose,
+        2 => Operation::VirtualMoveNumber(number, MoveFocus::Stay),
+        3 => Operation::VirtualMoveNumber(number, MoveFocus::Follow),
+        _ => Operation::VirtualNumber(number),
+    }
+}
+
+#[test]
+fn prop_ecs_hidden_desktops_survive_misbehaving_apps_displays_and_a_crash() {
+    for seed in prop_seeds(24) {
+        let (start, steps) = sequence_with_desktops(seed);
+        if run(start, &steps).0.is_some() {
+            let (minimal, reason) = shrink_sequence(&steps, |steps| run(start, steps).0);
+            panic!("seed {seed}: {reason}\nstart: {start:?}\nshortened steps: {minimal:#?}");
+        }
+    }
+}
+
+/// How a desktop looked when the user left it. Only what nothing has changed
+/// since is known.
+#[derive(Clone, Debug, Default)]
+struct Left {
+    focus: Option<WinID>,
+    frames: Vec<(WinID, IRect)>,
+}
+
+/// The desktops as the user knows them: on each display their windows in order
+/// of the desktops, and which one is in view.
+struct User {
+    mac: Mac,
+    desktops: [Vec<(Vec<WinID>, Left)>; 2],
+    shown: [usize; 2],
+    display: usize,
+    /// Nothing has moved since the last check, and every app answers.
+    settled: bool,
+    /// How the desktop in view looked when the user left it, until it changes.
+    back: Left,
+}
+
+const SPACES: [WorkspaceId; 2] = [TEST_WORKSPACE_ID, EXT_WORKSPACE_ID];
+
+impl User {
+    fn start(place: Place) -> Self {
+        let mut user = Self {
+            mac: Mac::start(Start {
+                place,
+                second_app_busy: false,
+            }),
+            desktops: [vec![], vec![]],
+            shown: [0, 0],
+            display: 0,
+            settled: false,
+            back: Left::default(),
+        };
+        user.know_one_desktop_each();
+        user
+    }
+
+    /// A new engine has all windows of a display on one desktop.
+    fn know_one_desktop_each(&mut self) {
+        for (desktops, space) in self.desktops.iter_mut().zip(SPACES) {
+            let state = &self.mac.harness.mock_state;
+            let windows = self.mac.windows.iter().copied();
+            let windows = windows.filter(|&id| state.space_of(id) == space).collect();
+            *desktops = vec![(windows, Left::default())];
+        }
+        self.shown = [0, 0];
+        self.back = Left::default();
+    }
+
+    fn in_view(&mut self) -> &mut (Vec<WinID>, Left) {
+        &mut self.desktops[self.display][self.shown[self.display]]
+    }
+
+    fn answers(&self) -> bool {
+        self.mac.late.is_empty() && !APPS.into_iter().any(|pid| self.mac.busy(pid))
+    }
+
+    fn front(&self) -> Option<WinID> {
+        self.mac.harness.mock_state.front_window()
+    }
+
+    /// Remembers how the desktop in view looks, and goes to desktop `number`.
+    fn go_to(&mut self, number: usize) {
+        self.leave();
+        self.shown[self.display] = number;
+        self.back = self.in_view().1.clone();
+    }
+
+    fn leave(&mut self) {
+        let left = if self.settled {
+            let state = self.mac.harness.mock_state.clone();
+            let windows = self.in_view().0.iter().copied();
+            Left {
+                focus: state.front_window(),
+                frames: windows.map(|id| (id, state.ax_frame(id))).collect(),
+            }
+        } else {
+            std::mem::take(&mut self.back)
+        };
+        self.in_view().1 = left;
+    }
+
+    fn press(&mut self, operation: &Operation) {
+        let (here, count) = (self.shown[self.display], self.desktops[self.display].len());
+        match *operation {
+            Operation::VirtualNumber(number) if (number as usize) < count => {
+                if number as usize != here {
+                    self.go_to(number as usize);
+                }
+            }
+            Operation::VirtualAdd => {
+                self.desktops[self.display].push(Default::default());
+                self.go_to(count);
+            }
+            Operation::VirtualClose if count > 1 => {
+                self.leave();
+                let (mut windows, left) = self.desktops[self.display].remove(here);
+                self.shown[self.display] = here.saturating_sub(1);
+                let heir = self.in_view();
+                if heir.0.is_empty() {
+                    heir.1 = left;
+                }
+                heir.0.append(&mut windows);
+                self.back = self.in_view().1.clone();
+            }
+            Operation::VirtualMoveNumber(number, follow)
+                if (number as usize) < count && number as usize != here && self.settled =>
+            {
+                let Some(id) = self.front() else { return };
+                self.in_view().0.retain(|&other| other != id);
+                self.back = Left::default();
+                let (windows, left) = &mut self.desktops[self.display][number as usize];
+                windows.push(id);
+                if follow == MoveFocus::Follow {
+                    *left = Left::default();
+                } else if windows.len() == 1 {
+                    left.focus = Some(id);
+                }
+                if follow == MoveFocus::Follow {
+                    self.settled = false;
+                    self.go_to(number as usize);
+                    self.back.focus = Some(id);
+                }
+            }
+            _ => return,
+        }
+        self.mac.press(operation);
+    }
+
+    fn click(&mut self, id: WinID) {
+        self.display = usize::from(self.mac.harness.mock_state.space_of(id) == EXT_WORKSPACE_ID);
+        self.back = Left {
+            focus: Some(id),
+            frames: vec![],
+        };
+        self.mac.harness.mock_state.focus_window(id);
+    }
+
+    /// Windows on the desktops in view that show enough to click them.
+    fn clickable(&self) -> Vec<WinID> {
+        let shown = (0..2).flat_map(|display| &self.desktops[display][self.shown[display]].0);
+        shown
+            .copied()
+            .filter(|&id| {
+                let middle = self.mac.harness.mock_state.ax_frame(id).center();
+                let (_, bounds) = self.mac.display_of(id).expect("a window on a display");
+                bounds.contains(middle)
+            })
+            .collect()
+    }
+
+    fn act(&mut self, rng: &mut SplitMix64) -> String {
+        let pick = rng.usize(12);
+        let act = match rng.usize(20) {
+            0 | 1 => {
+                let windows = self.clickable();
+                if windows.is_empty() {
+                    return "nothing to click".into();
+                }
+                let id = windows[pick % windows.len()];
+                self.click(id);
+                return format!("click {id}");
+            }
+            2 if self.settled => {
+                let known = self.mac.windows.clone();
+                self.mac.act(&Act::Open(pick));
+                if let Some(&id) = self.mac.windows.iter().find(|id| !known.contains(id)) {
+                    self.in_view().0.push(id);
+                    self.back = Left {
+                        focus: Some(id),
+                        frames: vec![],
+                    };
+                }
+                return format!("open {:?}", self.mac.windows.last());
+            }
+            3 if self.settled && self.mac.windows.len() > 3 => {
+                let id = self.mac.windows[pick % self.mac.windows.len()];
+                for (windows, left) in self.desktops.iter_mut().flatten() {
+                    if windows.contains(&id) {
+                        windows.retain(|&other| other != id);
+                        *left = Left::default();
+                    }
+                }
+                self.back = Left::default();
+                self.mac.close_window(id);
+                return format!("close {id}");
+            }
+            4 if self.settled => {
+                self.mac.crash();
+                self.know_one_desktop_each();
+                self.mac.wait(SETTLED);
+                let id = self.mac.windows[pick % self.mac.windows.len()];
+                self.click(id);
+                return format!("crash, then click {id}");
+            }
+            5 => Act::StopAnswering(pick),
+            6 | 7 => {
+                self.mac.act(&Act::Recover(0));
+                Act::Recover(1)
+            }
+            8 => Act::DelayMoves(pick),
+            9..=14 if self.desktops[self.display].len() > 1 => {
+                let here = self.shown[self.display];
+                let others = self.desktops[self.display].len() - 1;
+                let away = (here + 1 + pick % others) % (others + 1);
+                let pause = *rng.pick(&[40, 160, SETTLED]);
+                for number in [away, here] {
+                    let number = u32::try_from(number).expect("a small number");
+                    self.press(&Operation::VirtualNumber(number));
+                    self.settled = false;
+                    if number as usize != here {
+                        self.mac.wait(pause);
+                    }
+                }
+                return format!("go to {away}, and back after {pause} ms");
+            }
+            _ => {
+                let operation = desktop_command(rng);
+                self.press(&operation);
+                return format!("{operation:?}");
+            }
+        };
+        self.mac.act(&act);
+        format!("{act:?}")
+    }
+
+    /// What the user sees once everything has come to rest.
+    fn check(&mut self) -> Result<(), String> {
+        for (display, space) in SPACES.into_iter().enumerate() {
+            let mut expected = self.desktops[display].clone();
+            let seen = strips_of(self.mac.harness.world(), space);
+            for (windows, _) in &mut expected {
+                windows.sort_unstable();
+            }
+            let expected: Vec<_> = expected.into_iter().map(|(windows, _)| windows).collect();
+            if seen != (expected.clone(), self.shown[display]) {
+                let shown = self.shown[display];
+                return Err(format!(
+                    "expected {expected:?}, {shown} shown, got {seen:?}"
+                ));
+            }
+        }
+        if !self.answers() {
+            return Ok(());
+        }
+        self.mac.check_calm()?;
+        let front = self.front();
+        let here = self.in_view().0.clone();
+        if front.is_some_and(|id| !here.contains(&id)) || front.is_none() != here.is_empty() {
+            return Err(format!(
+                "window {front:?} has the keyboard, in view is {here:?}"
+            ));
+        }
+        if self.back.focus.is_some() && self.back.focus != front {
+            let left = self.back.focus;
+            return Err(format!(
+                "window {front:?} has the keyboard instead of {left:?}"
+            ));
+        }
+        for &(id, before) in &self.back.frames {
+            let frame = self.mac.harness.mock_state.ax_frame(id);
+            if frame != before {
+                return Err(format!(
+                    "window {id} came back at {frame:?}, not {before:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops the engine. Every window then shows on its own display.
+    fn stop(&mut self) -> Result<(), String> {
+        let world = self.mac.harness.world();
+        world.write_message(bevy::app::AppExit::Success);
+        bevy::ecs::system::RunSystemOnce::run_system_once(
+            world,
+            crate::ecs::systems::cleanup_on_exit,
+        )
+        .expect("running cleanup_on_exit");
+        for (display, (_, bounds)) in self.mac.displays().into_iter().enumerate() {
+            for &id in self.desktops[display]
+                .iter()
+                .flat_map(|(windows, _)| windows)
+            {
+                let frame = self.mac.harness.mock_state.ax_frame(id);
+                if !bounds.contains(frame.min) || !bounds.contains(frame.max) {
+                    return Err(format!("window {id} stays at {frame:?} after the stop"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The sorted windows of each desktop of `space`, in order of the desktops, and
+/// which one is in view.
+fn strips_of(world: &mut World, space: WorkspaceId) -> (Vec<Vec<WinID>>, usize) {
+    let mut strips = world
+        .query::<(&LayoutStrip, Has<SelectedVirtualMarker>)>()
+        .iter(world)
+        .filter(|(strip, _)| strip.id() == space)
+        .map(|(strip, shown)| (strip.virtual_index, strip.all_windows(), shown))
+        .collect::<Vec<_>>();
+    strips.sort_by_key(|(number, ..)| *number);
+    let shown = strips.iter().filter(|(.., shown)| *shown).count();
+    assert_eq!(shown, 1, "one desktop is in view");
+    let number = strips.iter().position(|(.., shown)| *shown);
+    let id = |window| world.get::<Window>(window).expect("a window").id();
+    let windows = strips.into_iter().map(|(_, windows, _)| {
+        let mut ids: Vec<WinID> = windows.into_iter().map(id).collect();
+        ids.sort_unstable();
+        ids
+    });
+    (windows.collect(), number.expect("one is in view"))
+}
+
+/// The user switches, sends, opens, closes and clicks while apps hang or move
+/// late and the engine crashes. Each desktop keeps its windows, its place and
+/// its focus, and a stop brings every window back.
+#[test]
+fn prop_ecs_desktops_stay_as_the_user_left_them() {
+    for seed in prop_seeds(24) {
+        let mut rng = SplitMix64::new(0x5553_4552_0000 ^ seed);
+        let place = *rng.pick(&[Place::Left, Place::Right, Place::Above, Place::Below]);
+        let mut user = User::start(place);
+        let mut trace = Vec::new();
+        for _ in 0..24 {
+            let act = user.act(&mut rng);
+            // The engine handles a command in the frame after it arrives.
+            let pause = *rng.pick(&[40, 160, SETTLED, SETTLED]);
+            user.mac.wait(pause);
+            trace.push((act, pause));
+            user.settled = false;
+            if pause == SETTLED {
+                if let Err(err) = user.check() {
+                    panic!("seed {seed}, {place:?}: {err}\n{trace:#?}");
+                }
+                user.settled = user.answers();
+            }
+        }
+        user.mac.calm();
+        let end = user.check().and_then(|()| user.stop());
+        assert_eq!(
+            end,
+            Ok(()),
+            "seed {seed}, {place:?}, at the end: {trace:#?}"
+        );
     }
 }
 
