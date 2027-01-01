@@ -148,3 +148,37 @@ fn a_window_that_missed_its_move_gets_it_later() {
     harness.advance(Duration::from_secs(2));
     assert_eq!(frames(&harness, 0..5), before);
 }
+
+/// A display below, as wide as this one, takes both bottom corners.
+#[test]
+fn windows_above_another_display_park_on_their_own() {
+    let below = IRect::new(
+        0,
+        TEST_DISPLAY_HEIGHT,
+        TEST_DISPLAY_WIDTH,
+        TEST_DISPLAY_HEIGHT + EXT_DISPLAY_HEIGHT,
+    );
+    let mut harness = TestHarness::new()
+        .with_display(EXT_DISPLAY_ID, below, vec![EXT_WORKSPACE_ID])
+        .with_windows(3);
+    harness.mock_state.set_spaces_follow_frames(true);
+    harness.settle();
+    run(&mut harness, "focus first");
+    let before = frames(&harness, 0..3);
+    run(&mut harness, "virtualadd");
+    harness.advance(Duration::from_secs(3));
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 2], false), (vec![], true)]
+    );
+    let shown = IRect::new(0, 0, TEST_DISPLAY_WIDTH - 10, below.max.y);
+    for frame in frames(&harness, 0..3) {
+        assert!(
+            shown.intersect(frame).is_empty(),
+            "{frame:?} is out of sight"
+        );
+        assert!(below.intersect(frame).is_empty(), "{frame:?}");
+    }
+    run(&mut harness, "virtual first");
+    assert_eq!(frames(&harness, 0..3), before);
+}

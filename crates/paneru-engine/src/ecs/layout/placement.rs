@@ -2218,8 +2218,35 @@ pub(super) fn keep_on_own_display(
     }
     match bottom_tuck(frame, own, own_footprint, sliver, margins, &others) {
         Some(tucked) => (tucked, EdgeSlice::new(shown, own, display_entity)),
+        // Only the windows of a hidden desktop lie this low.
+        None if frame.min.y >= own.max.y - PARKED_STRIP_SLIVER => (
+            park_beside(frame, own, own_footprint, margins, &others),
+            None,
+        ),
         None => (frame, None),
     }
+}
+
+/// Where a window of a hidden desktop goes when a display below takes both
+/// bottom corners of `own`: past the first side edge that has no display. With
+/// displays on both sides too, no place is left, and `frame` stays.
+fn park_beside(
+    frame: IRect,
+    own: IRect,
+    own_footprint: DisplayFootprint,
+    margins: Margins,
+    others: &[DisplayFootprint],
+) -> IRect {
+    let size = frame.size();
+    let y = own.min.y - margins.min.y;
+    [
+        own.max.x - PARKED_STRIP_SLIVER - margins.min.x,
+        own.min.x + PARKED_STRIP_SLIVER - size.x + margins.max.x,
+    ]
+    .into_iter()
+    .map(|x| IRect::from_corners(IVec2::new(x, y), IVec2::new(x, y) + size))
+    .find(|beside| !lies_mostly_elsewhere(margins.shown(*beside), own_footprint, others))
+    .unwrap_or(frame)
 }
 
 /// Points of a window that macOS keeps above the bottom edge of its display.
