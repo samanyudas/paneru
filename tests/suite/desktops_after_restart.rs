@@ -59,6 +59,10 @@ impl Session {
         StateFile(self.0.clone())
     }
 
+    pub(super) fn text(&self) -> String {
+        std::fs::read_to_string(&self.0).expect("a saved session")
+    }
+
     pub(super) fn load(&self) -> PaneruState {
         PaneruState::load_from_file(&self.0).expect("a saved session")
     }

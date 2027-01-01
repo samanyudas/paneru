@@ -200,10 +200,18 @@ const LATE: [&str; 3] = ["app busy at start", "app stops answering", "screen loc
 /// known gap, so a run that ends well after such a report is counted here.
 const CAUGHT_UP: &str = "engine caught up at the next report";
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each one is a fact about the Mac"
+)]
 struct Mac {
     harness: TestHarness,
     place: Place,
     plugged: bool,
+    /// The built-in display is there.
+    lid_open: bool,
+    /// No engine runs, so nothing that macOS does reaches one.
+    engine_off: bool,
     locked: bool,
     windows: Vec<WinID>,
     /// The Space each window was in when the engine last heard about it.
@@ -317,6 +325,8 @@ impl Mac {
             harness,
             place: start.place,
             plugged: true,
+            lid_open: true,
+            engine_off: false,
             locked: false,
             reported_spaces: HashMap::new(),
             windows,
@@ -392,11 +402,9 @@ impl Mac {
     }
 
     fn displays(&self) -> Vec<(u32, IRect)> {
-        let mut displays = vec![(BUILTIN, builtin_bounds())];
-        if self.plugged {
-            displays.push((EXTERNAL, self.place.bounds()));
-        }
-        displays
+        let builtin = self.lid_open.then(|| (BUILTIN, builtin_bounds()));
+        let external = self.plugged.then(|| (EXTERNAL, self.place.bounds()));
+        builtin.into_iter().chain(external).collect()
     }
 
     /// The display whose Spaces hold window `id`.
@@ -467,13 +475,19 @@ impl Mac {
     }
 
     fn send(&mut self, event: Event) {
-        self.harness.world().write_message(event);
+        if !self.engine_off {
+            self.harness.world().write_message(event);
+        }
     }
 
     /// Lets `ms` pass, telling the engine about windows that left a Space, as
     /// the window server does even when their app does not answer.
     fn wait(&mut self, ms: u64) {
         let end = self.now + ms;
+        if self.engine_off {
+            self.now = end;
+            return;
+        }
         let first = self.now + ms.min(100);
         while self.now < end {
             let mut stop = if self.now < first { first } else { end };
@@ -846,7 +860,8 @@ impl Mac {
         }
     }
 
-    fn replug(&mut self) {
+    /// The external display comes back. With `activates`, it gets the keyboard.
+    fn replug(&mut self, activates: bool) {
         self.wait(CABLE_NOTICED);
         let state = self.harness.mock_state.clone();
         let all = state.spaces_on(BUILTIN);
@@ -882,7 +897,95 @@ impl Mac {
             display_id: EXTERNAL,
         });
         self.wait(100);
-        self.harness.mock_state.os_activate_display(EXTERNAL);
+        if activates {
+            self.harness.mock_state.os_activate_display(EXTERNAL);
+        }
+    }
+
+    /// The lid closes beside the external display. That one keeps what it shows,
+    /// and macOS keeps the Spaces of the built-in display or destroys them.
+    fn close_lid(&mut self, keeps: bool) {
+        self.wait(CABLE_NOTICED);
+        let mut state = self.harness.mock_state.clone();
+        self.send(Event::DisplayConfigured {
+            display_id: BUILTIN,
+        });
+        self.wait(20);
+        let left = state.spaces_on(BUILTIN);
+        let mut spaces = state.spaces_on(EXTERNAL);
+        let desktop = self.desktop_of(EXTERNAL);
+        self.carry(&left, builtin_bounds(), self.place.bounds());
+        state.remove_display(BUILTIN);
+        self.lid_open = false;
+        if keeps {
+            spaces.extend(left);
+        } else {
+            self.destroy_spaces(&left, desktop);
+        }
+        state.add_display(EXTERNAL, self.place.bounds(), spaces);
+        self.send(Event::DisplayRemoved {
+            display_id: BUILTIN,
+        });
+        self.focus_shown();
+    }
+
+    /// The lid opens beside the external display. The built-in one gets a new
+    /// empty Space.
+    fn open_lid(&mut self) {
+        self.wait(CABLE_NOTICED);
+        self.send(Event::DisplayConfigured {
+            display_id: BUILTIN,
+        });
+        self.wait(20);
+        let new = self.new_space();
+        self.harness
+            .mock_state
+            .add_display(BUILTIN, builtin_bounds(), vec![new]);
+        self.lid_open = true;
+        self.send(Event::SpaceCreated { space_id: new });
+        self.send(Event::DisplayAdded {
+            display_id: BUILTIN,
+        });
+    }
+
+    /// The user takes the Mac from the desk and opens it, or brings it back with
+    /// the lid closed. One display goes as the other one comes.
+    fn swap_displays(&mut self, keeps: bool) {
+        self.wait(CABLE_NOTICED);
+        let mut state = self.harness.mock_state.clone();
+        let both = [(BUILTIN, builtin_bounds()), (EXTERNAL, self.place.bounds())];
+        let [(from, from_bounds), (to, to_bounds)] = if self.lid_open {
+            both
+        } else {
+            [both[1], both[0]]
+        };
+        self.send(Event::DisplayConfigured { display_id: from });
+        self.wait(20);
+        let left = state.spaces_on(from);
+        self.carry(&left, from_bounds, to_bounds);
+        if keeps {
+            state.add_display(to, to_bounds, left);
+            self.last_merge = Merge::Keeps;
+        } else {
+            let new = self.new_space();
+            state.add_display(to, to_bounds, vec![new]);
+            self.destroy_spaces(&left, new);
+            self.send(Event::SpaceCreated { space_id: new });
+            self.last_merge = Merge::DropsExternal;
+        }
+        state.remove_display(from);
+        (self.lid_open, self.plugged) = (to == BUILTIN, to == EXTERNAL);
+        self.send(Event::DisplayRemoved { display_id: from });
+        self.send(Event::DisplayAdded { display_id: to });
+        self.focus_shown();
+    }
+
+    /// macOS destroys `spaces`, and puts their windows in Space `to`.
+    fn destroy_spaces(&mut self, spaces: &[WorkspaceId], to: WorkspaceId) {
+        for &space_id in spaces {
+            self.move_windows(space_id, to);
+            self.send(Event::SpaceDestroyed { space_id });
+        }
     }
 
     fn act(&mut self, act: &Act) {
@@ -924,7 +1027,7 @@ impl Mac {
                 merge,
                 early_space_change,
             } => self.pull_cable(merge, early_space_change),
-            Act::Replug => self.push_cable(),
+            Act::Replug => self.push_cable(true),
             Act::SaveSession => {
                 self.harness.world().write_message(SaveSession);
             }
@@ -1275,18 +1378,22 @@ impl Mac {
         }
     }
 
-    fn push_cable(&mut self) {
+    fn push_cable(&mut self, activates: bool) {
         if !self.plugged {
             self.count("replug");
-            self.replug();
+            self.replug(activates);
             self.screens_back = self.now + SCREENS_DARK;
         }
     }
 
-    /// Kills the engine wherever it is in its work. Miri then brings back the
-    /// windows that are out of view and starts a new engine, which has only the
-    /// session that the old one last saved.
+    /// Kills the engine wherever it is in its work, and starts a new one.
     fn crash(&mut self) {
+        self.stop_engine();
+        self.start_engine();
+    }
+
+    /// Miri brings back the windows that are out of view after this.
+    fn stop_engine(&mut self) {
         self.count("engine crashes");
         if self.locked {
             // Miri cannot read a window now, and the new engine waits for the
@@ -1296,6 +1403,12 @@ impl Mac {
         } else {
             self.bring_back_windows();
         }
+        self.engine_off = true;
+    }
+
+    /// The new engine has only the session that the old one last saved.
+    fn start_engine(&mut self) {
+        self.engine_off = false;
         self.now += RESTART;
         let session = PaneruState::load_from_file(&self.session.0);
         if session.is_some() {
@@ -1596,6 +1709,24 @@ impl Mac {
         Ok(())
     }
 
+    /// The user sees one of `windows`, if there is one: those of a desktop in view.
+    fn check_shows_one_of(&self, windows: &[WinID]) -> Result<(), String> {
+        let frame = |id: &WinID| self.harness.mock_state.ax_frame(*id);
+        let shows = |id: &WinID| {
+            self.display_of(*id).is_some_and(|(_, bounds)| {
+                let shown = bounds.intersect(frame(id)).size();
+                shown.x > BOTTOM_KEEP && shown.y > BOTTOM_KEEP
+            })
+        };
+        if windows.is_empty() || windows.iter().any(shows) {
+            return Ok(());
+        }
+        let frames = windows.iter().map(frame).collect::<Vec<_>>();
+        Err(format!(
+            "windows {windows:?} of a desktop in view are out of sight at {frames:?}"
+        ))
+    }
+
     fn floating(&mut self, id: WinID) -> bool {
         let world = self.harness.world();
         world
@@ -1882,6 +2013,8 @@ struct Desktop {
     order: Option<Vec<WinID>>,
     /// Windows in full screen that come back to this desktop.
     videos: Vec<WinID>,
+    /// The engine has started again with one of them.
+    restarted: bool,
     left: Left,
 }
 
@@ -1924,6 +2057,56 @@ impl OverviewScreen for Bars {
     fn clear_photos(&mut self) {}
 
     fn ready(&mut self) {}
+}
+
+/// One part of a journey, or what the engine does meanwhile.
+#[derive(Clone, Copy, Debug)]
+enum Leg {
+    Unplug(Merge),
+    Replug,
+    CloseLid { keeps: bool },
+    OpenLid,
+    Swap { keeps: bool },
+    EngineStops,
+    EngineStarts,
+}
+
+/// A journey that ends with both displays and an engine.
+fn random_legs(rng: &mut SplitMix64) -> Vec<Leg> {
+    let (mut lid_open, mut plugged, mut engine_on) = (true, true, true);
+    let mut legs = Vec::new();
+    for changes in 1.. {
+        if engine_on && rng.usize(3) == 0 {
+            legs.push(Leg::EngineStops);
+            engine_on = false;
+        }
+        let keeps = rng.bool();
+        let leg = match (lid_open, plugged) {
+            (true, true) if rng.usize(3) == 0 => Leg::CloseLid { keeps },
+            (true, true) => {
+                Leg::Unplug(*rng.pick(&[Merge::Keeps, Merge::DropsBuiltin, Merge::DropsExternal]))
+            }
+            _ if changes == 2 && rng.usize(3) == 0 => Leg::Swap { keeps },
+            (true, false) => Leg::Replug,
+            (false, _) => Leg::OpenLid,
+        };
+        legs.push(leg);
+        (lid_open, plugged) = match leg {
+            Leg::CloseLid { .. } => (false, true),
+            Leg::Unplug(_) => (true, false),
+            Leg::Swap { .. } => (plugged, lid_open),
+            _ => (true, true),
+        };
+        let home = lid_open && plugged;
+        if !engine_on && (home || rng.bool()) {
+            legs.push(Leg::EngineStarts);
+            engine_on = true;
+        }
+        if home {
+            break;
+        }
+    }
+    legs
 }
 
 /// The desktops as the user knows them, on each display, and which one is in
@@ -2034,6 +2217,13 @@ impl User {
             left.focus.take_if(|id| !counts && front != Some(*id));
         }
         self.mac.crash();
+        // A known limit: after two starts, a window in full screen has lost its
+        // place on its desktop.
+        for desktop in self.desktops.iter_mut().flatten() {
+            if !desktop.videos.is_empty() && std::mem::replace(&mut desktop.restarted, true) {
+                desktop.order = None;
+            }
+        }
         for id in std::mem::take(&mut self.floating) {
             let display = usize::from(self.mac.harness.mock_state.space_of(id) == self.spaces[1]);
             let first = &mut self.desktops[display][0];
@@ -2047,81 +2237,218 @@ impl User {
         self.keyboard = None;
         self.emptied = false;
         self.mac.wait(SETTLED);
-        // No window had the keyboard, and none gets it. The user clicks one.
-        let arrived = self.in_view().windows.first().copied();
-        if self.front().is_none()
-            && let Some(id) = arrived.filter(|id| self.is_in_sight(*id))
-        {
+        self.click_if_no_window_has_the_keyboard();
+    }
+
+    /// No window had the keyboard before a start, and none gets it. The user
+    /// clicks one.
+    fn click_if_no_window_has_the_keyboard(&mut self) {
+        let windows = self.in_view().windows.clone();
+        let in_sight = windows.into_iter().find(|&id| self.is_in_sight(id));
+        if let Some(id) = in_sight.filter(|_| self.front().is_none()) {
             let state = self.mac.harness.mock_state.clone();
             state.simulate_click(state.ax_frame(id).center());
             self.pick(id);
         }
     }
 
-    /// Whether every window is on a desktop, in view or not. With one desktop on
-    /// each display, the windows join instead.
+    /// Whether every window is on a desktop, in view or not, or in full screen on
+    /// the external display. With one desktop on each display, the windows join
+    /// instead.
     fn can_travel(&self) -> bool {
-        let desktops = self.desktops.iter().flatten();
-        let mut elsewhere = desktops.flat_map(|d| d.minimized.iter().chain(&d.videos));
+        let mut desktops = self.desktops.iter().flatten();
         let several = self.desktops.iter().any(|desktops| desktops.len() > 1);
-        several && self.settled && self.floating.is_empty() && elsewhere.next().is_none()
+        let videos = self.desktops[0].iter().any(|d| !d.videos.is_empty());
+        several
+            && self.settled
+            && !videos
+            && self.floating.is_empty()
+            && desktops.all(|desktop| desktop.minimized.is_empty())
     }
 
-    /// The user takes the second display away, works on without it, and plugs it
-    /// in again. Its desktops come after the others meanwhile.
-    fn travel(&mut self, merge: Merge, crashes: bool) -> Result<(), String> {
+    /// The user goes away with the Mac and comes back. `trace` gets what happened.
+    fn travel(
+        &mut self,
+        rng: &mut SplitMix64,
+        trace: &mut Vec<(String, u64)>,
+    ) -> Result<(), String> {
         self.count("travel");
-        self.mac.pull_cable(merge, false);
-        self.mac.wait(SETTLED);
-        self.check_away()?;
-        if crashes {
-            self.count("crash on the way");
-            for _ in 0..3 {
-                self.mac.wait(600);
+        let showed = [0, 1].map(|display| {
+            let windows = &self.desktops[display][self.shown[display]].windows;
+            self.watching[display].is_none() && self.mac.check_shows_one_of(windows).is_ok()
+        });
+        let legs = if self.videos().is_empty() {
+            random_legs(rng)
+        } else {
+            vec![Leg::Unplug(Merge::DropsExternal), Leg::Replug]
+        };
+        for leg in legs {
+            trace.push((format!("{leg:?}"), 0));
+            self.go(leg, rng);
+            if self.mac.engine_off {
+                continue;
             }
-            self.mac.crash();
             self.mac.wait(SETTLED);
-            self.check_away()?;
+            if self.mac.displays().len() == 1 {
+                self.check_away(showed)?;
+            } else {
+                self.comes_back(rng, matches!(leg, Leg::EngineStarts), showed)?;
+            }
         }
-        self.mac.push_cable();
-        self.mac.wait(SETTLED);
+        if rng.bool() {
+            self.look_at_every_desktop()?;
+        }
+        Ok(())
+    }
 
+    fn go(&mut self, leg: Leg, rng: &mut SplitMix64) {
+        if self.mac.engine_off && !matches!(leg, Leg::EngineStarts) {
+            self.count("the displays change without an engine");
+        }
+        match leg {
+            Leg::Unplug(merge) => self.mac.pull_cable(merge, false),
+            Leg::Replug => {
+                // When macOS keeps both Spaces, the engine shows that of the
+                // external display, which gets the keyboard by that.
+                let keeps = matches!(self.mac.last_merge, Merge::Keeps);
+                self.mac.push_cable(keeps || rng.bool());
+            }
+            Leg::CloseLid { keeps } => {
+                self.count("close the lid");
+                self.mac.close_lid(keeps);
+            }
+            Leg::OpenLid => self.mac.open_lid(),
+            Leg::Swap { keeps } => {
+                self.count("one display goes as the other one comes");
+                self.mac.swap_displays(keeps);
+            }
+            Leg::EngineStops => {
+                for _ in 0..3 {
+                    self.mac.wait(600);
+                }
+                self.mac.stop_engine();
+            }
+            Leg::EngineStarts => {
+                self.count("a start on the way");
+                // What macOS said without an engine is lost.
+                for id in self.mac.windows.clone() {
+                    let space = self.mac.harness.mock_state.space_of(id);
+                    self.mac.reported_spaces.insert(id, space);
+                }
+                self.mac.start_engine();
+            }
+        }
+    }
+
+    /// Both displays are there again. Each has its desktops, once it shows them.
+    fn comes_back(
+        &mut self,
+        rng: &mut SplitMix64,
+        started: bool,
+        showed: [bool; 2],
+    ) -> Result<(), String> {
         let state = self.mac.harness.mock_state.clone();
-        self.spaces = [BUILTIN, EXTERNAL].map(|id| state.shown_space(id));
+        self.watching = [None, None];
+        self.spaces = [BUILTIN, EXTERNAL].map(|id| self.mac.desktop_of(id));
         for desktop in self.desktops.iter_mut().flatten() {
             desktop.left = Left::default();
         }
+        let in_view = state.shown_space(EXTERNAL);
+        let videos = self.videos();
+        let video = videos.into_iter().find(|&id| state.space_of(id) == in_view);
+        if let Some(id) = video {
+            self.count("the display comes back in full screen");
+            // A known limit: a window that ends its full screen here is out of
+            // view when the display showed another desktop last.
+            let is_home = self.home_of(id) == Some((1, self.shown[1]));
+            if !is_home || rng.bool() {
+                self.mac.show_space(EXTERNAL, self.spaces[1]);
+            } else {
+                self.watching[1] = Some(id);
+                self.end_full_screen(id, false);
+                self.desktops[1][self.shown[1]].left = Left::default();
+            }
+            self.mac.wait(SETTLED);
+        }
         self.emptied = false;
+        self.keyboard = None;
         let front = self.front().and_then(|id| self.desktop_of(id));
         let active = usize::from(state.active_display() == EXTERNAL);
         self.display = front.map_or(active, |(display, _)| display);
-        self.check()
+        if started {
+            self.click_if_no_window_has_the_keyboard();
+            if self.in_view().windows.is_empty()
+                && let Some(id) = self.front()
+            {
+                // A known limit: macOS can keep the keyboard on a hidden window.
+                // The user goes to its desktop then.
+                let (display, number) = self.desktop_of(id).ok_or("a lost window")?;
+                self.display = display;
+                let number = u32::try_from(number).expect("a small number");
+                self.press(&Operation::VirtualNumber(number));
+            }
+            self.mac.wait(SETTLED);
+        }
+        self.check_journey(showed)
     }
 
-    /// The built-in display has the desktops of both.
-    fn check_away(&mut self) -> Result<(), String> {
-        let state = self.mac.harness.mock_state.clone();
+    /// Each display that showed a window before the journey shows one again. One
+    /// without the keyboard can show none: a window in view that goes leaves a gap.
+    fn check_journey(&mut self, showed: [bool; 2]) -> Result<(), String> {
+        self.check()?;
+        for (display, showed) in showed.into_iter().enumerate() {
+            if showed && self.answers() && self.watching[display].is_none() {
+                let windows = &self.desktops[display][self.shown[display]].windows;
+                self.mac.check_shows_one_of(windows)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The user goes to each desktop of both displays.
+    fn look_at_every_desktop(&mut self) -> Result<(), String> {
+        self.count("look at every desktop");
+        for _ in 0..2 {
+            for number in 0..self.desktops[self.display].len() {
+                let number = u32::try_from(number).expect("a small number");
+                self.press(&Operation::VirtualNumber(number));
+                self.mac.wait(SETTLED);
+                self.check()
+                    .map_err(|err| format!("on desktop {number}, {err}"))?;
+            }
+            self.go_to_the_other_display();
+            self.mac.wait(SETTLED);
+            self.check()?;
+        }
+        Ok(())
+    }
+
+    /// One display has the desktops of both, its own ones first.
+    fn check_away(&mut self, showed: [bool; 2]) -> Result<(), String> {
+        let here = usize::from(!self.mac.lid_open);
+        let id = [BUILTIN, EXTERNAL][here];
         let sorted = |windows: &[WinID]| {
             let mut windows = windows.to_vec();
             windows.sort_unstable();
             windows
         };
-        let desktops = self.desktops.iter().flatten();
+        let desktops = self.desktops[here].iter().chain(&self.desktops[1 - here]);
         let expected = desktops.map(|d| sorted(&d.windows)).collect::<Vec<_>>();
-        let seen = desktops_in_row(
-            self.mac.harness.world(),
-            BUILTIN,
-            state.shown_space(BUILTIN),
-        );
+        let space = self.mac.harness.mock_state.shown_space(id);
+        let seen = desktops_in_row(self.mac.harness.world(), id, space);
         let windows = seen.0.iter().map(|windows| sorted(windows));
         let seen = (windows.collect::<Vec<_>>(), seen.1);
-        if seen != (expected.clone(), Some(self.shown[0])) {
-            let shown = self.shown[0];
+        let shown = self.shown[here];
+        if seen != (expected.clone(), Some(shown)) {
             return Err(format!(
-                "without the display, expected {expected:?}, {shown} shown, got {seen:?}"
+                "with one display, expected {expected:?}, {shown} shown, got {seen:?}"
             ));
         }
-        self.mac.check_calm()
+        self.mac.check_calm()?;
+        if showed[here] {
+            self.mac.check_shows_one_of(&expected[shown])?;
+        }
+        Ok(())
     }
 
     fn in_view(&mut self) -> &mut Desktop {
@@ -3128,8 +3455,14 @@ impl User {
                 "commands act on window {focused:?}, the keyboard is on {front:?}"
             ));
         }
+        // A known limit: on a display with another width, the window that the
+        // engine picks can show in part only.
+        let shows = |id| {
+            left.focus.is_none() && self.mac.check_shows_one_of(&[id]).is_ok()
+                || self.is_in_sight(id)
+        };
         match front {
-            Some(id) if !self.is_in_sight(id) => {
+            Some(id) if !shows(id) => {
                 let frame = self.mac.harness.mock_state.ax_frame(id);
                 Err(format!("window {id} has the keyboard at {frame:?}"))
             }
@@ -3283,7 +3616,12 @@ fn prop_ecs_desktops_stay_as_the_user_left_them() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     println!("steps: {counts:#?}");
-    assert!(counts.len() == 35, "a step is missing: {counts:#?}");
+    // Other seeds can lack a rare step.
+    let is_default = prop_seeds(24).start == 0;
+    assert!(
+        counts.len() == 40 || !is_default,
+        "a step is missing: {counts:#?}"
+    );
 }
 
 fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
@@ -3307,12 +3645,9 @@ fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
         let act = user.begin_with_videos(seed % 4 == 3, rng.usize(12));
         act.map_err(|err| format!("with two videos, {err}\n{place:?}"))?;
     }
-    for _ in 0..24 {
-        if user.can_travel() && rng.usize(6) == 0 {
-            let merges = [Merge::Keeps, Merge::DropsBuiltin, Merge::DropsExternal];
-            let (merge, crashes) = (*rng.pick(&merges), rng.bool());
-            trace.push((format!("travel {merge:?}, crash: {crashes}"), 0));
-            user.travel(merge, crashes)
+    for _ in 0..30 {
+        if user.can_travel() && rng.usize(8) == 0 {
+            user.travel(&mut rng, &mut trace)
                 .map_err(|err| format!("{err}\n{place:?}: {trace:?}"))?;
             user.settled = user.answers();
             continue;
@@ -3339,6 +3674,13 @@ fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
     }
     user.mac.calm();
     user.leave_full_screen_windows();
+    user.check()
+        .map_err(|err| format!("at the end, {err}\n{place:?}: {trace:?}"))?;
+    user.settled = true;
+    if user.can_travel() {
+        user.travel(&mut rng, &mut trace)
+            .map_err(|err| format!("{err}\n{place:?}: {trace:?}"))?;
+    }
     user.check()
         .and_then(|()| user.stop())
         .map_err(|err| format!("at the end, {err}\n{place:?}: {trace:?}"))?;

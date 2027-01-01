@@ -31,7 +31,7 @@ use bevy::math::IRect;
 use objc2_core_graphics::CGDirectDisplayID;
 use tracing::{debug, warn};
 
-use self::rows::{HomeRow, seat_rows};
+use self::rows::{HomeRow, seat_rows, stops_away};
 pub(crate) use self::rows::{are_several, joined_row};
 use super::display::{
     compact_workspace_strips, forget_orphaned_widths, pending_size, size_for_arrival,
@@ -170,7 +170,25 @@ pub(crate) struct SavedHome {
 }
 
 impl SavedHome {
-    pub(crate) fn of(saved: &SavedDisplay, strip: impl Fn(&SavedStop) -> Option<Entity>) -> Self {
+    /// The homes of the `saved` displays. A display that was there had the
+    /// desktops of one that was away in its row, too. Only that one keeps them.
+    pub(crate) fn all(
+        saved: &[SavedDisplay],
+        strip: impl Fn(&SavedStop) -> Option<Entity>,
+    ) -> Vec<Self> {
+        let homes = saved.iter().map(|saved| Self::of(saved, &strip));
+        let (away, mut homes) = homes.partition::<Vec<_>, _>(|home| home.was_away);
+        let stops_away = away.iter().flat_map(|home| &home.stops);
+        let stops_away = stops_away.copied().collect::<EntityHashSet>();
+        for home in &mut homes {
+            home.stops.retain(|stop| !stops_away.contains(stop));
+            home.shown.take_if(|stop| stops_away.contains(stop));
+        }
+        homes.extend(away);
+        homes
+    }
+
+    fn of(saved: &SavedDisplay, strip: impl Fn(&SavedStop) -> Option<Entity>) -> Self {
         let bounds = &saved.bounds;
         Self {
             identity: DisplayIdentity {
@@ -352,8 +370,10 @@ impl DisplayHomes {
             .filter(|(_, identity)| !identities.iter().any(|home| home.matches(identity)))
             .collect::<Vec<_>>();
         let several = are_several(world);
+        let away = stops_away(world);
         for (entity, identity) in unremembered {
-            let strips = remember(world, entity, identity.id, &held, &borrowed);
+            let mut strips = remember(world, entity, identity.id, &held, &borrowed);
+            strips.retain(|remembered| !away.contains(&remembered.strip));
             if !strips.is_empty() || several {
                 debug!(display = identity.id, "Remembering the display's layout");
                 let row = HomeRow::of(world, entity, identity.id);
@@ -557,6 +577,7 @@ impl DisplayHomes {
     /// Settles any home that waited because its display was showing a native
     /// fullscreen Space, once that display shows a regular desktop strip.
     /// Leaves away displays and displays still in fullscreen untouched.
+    /// That display need not have the keyboard.
     pub(crate) fn settle_deferred(world: &mut World) {
         if world
             .get_resource::<super::display::DisplayReconcileState>()

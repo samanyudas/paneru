@@ -1274,9 +1274,17 @@ pub struct SessionSaveEnv<'w, 's> {
     apps: Query<'w, 's, &'static Application>,
     window_manager: Res<'w, WindowManager>,
     homes: Res<'w, DisplayHomes>,
+    reconciling: Option<Res<'w, DisplayReconcileState>>,
 }
 
 impl SessionSaveEnv<'_, '_> {
+    /// Whether displays come or go. The desktops are between two displays then,
+    /// so the file from before the change stays.
+    fn displays_change(&self) -> bool {
+        let reconciling = self.reconciling.as_ref();
+        reconciling.is_some_and(|displays| displays.is_reconciling())
+    }
+
     fn extract(&self, names: &Names) -> PaneruState {
         let mut state = PaneruState::extract_with(
             &self.workspaces,
@@ -1309,6 +1317,9 @@ pub fn periodic_state_save(env: SessionSaveEnv) {
     let Some(StateFile(path)) = env.file.as_deref() else {
         return;
     };
+    if env.displays_change() {
+        return;
+    }
     let state = env.extract(&Names::Apps);
     if let Err(e) = state.save_to_file(path) {
         warn!("Failed to save state: {e}");
@@ -1352,7 +1363,6 @@ pub(super) struct Unsaved {
 pub(super) fn save_soon(
     changed: ChangedDesktops,
     time: Res<Time<Virtual>>,
-    reconciling: Option<Res<DisplayReconcileState>>,
     env: SessionSaveEnv,
     mut unsaved: Local<Unsaved>,
 ) {
@@ -1368,7 +1378,7 @@ pub(super) fn save_soon(
     let Some(StateFile(path)) = env.file.as_deref().filter(|_| due) else {
         return;
     };
-    if reconciling.is_some_and(|displays| displays.is_reconciling()) {
+    if env.displays_change() {
         return;
     }
     unsaved.since = None;
@@ -1421,6 +1431,10 @@ pub fn cleanup_on_exit(
         // Startup has not placed the windows it is still discovering, so this
         // layout would replace the session that the next start restores.
         info!("Exiting before startup finished, keeping the saved session");
+        return;
+    }
+    if env.displays_change() {
+        info!("Exiting during a display change, keeping the saved session");
         return;
     }
     if let Some(StateFile(path)) = env.file.as_deref() {

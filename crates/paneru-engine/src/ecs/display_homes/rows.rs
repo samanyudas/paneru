@@ -23,7 +23,7 @@ use objc2_core_graphics::CGDirectDisplayID;
 use tracing::{debug, warn};
 
 use super::{DisplayHomes, Home, Pass};
-use crate::ecs::display::{compact_workspace_strips, remember_strip_widths};
+use crate::ecs::display::{compact_workspace_strips, refresh_moved_strip, remember_strip_widths};
 use crate::ecs::layout::{Column, LayoutStrip};
 use crate::ecs::native_membership::NativeMembership;
 use crate::ecs::workspace::desktops::keep_keyboard_in_view;
@@ -109,13 +109,7 @@ pub(crate) fn are_several(world: &mut World) -> bool {
 /// The row of `display` while it stands in for one that is away. The desktops of
 /// that one can be in another native Space, and the user goes through them all.
 pub(crate) fn joined_row(world: &mut World, display: Entity) -> Option<Vec<Entity>> {
-    let homes = &world.resource::<DisplayHomes>().homes;
-    let away = homes
-        .iter()
-        .filter(|home| home.row.folded)
-        .flat_map(|home| &home.row.stops)
-        .copied()
-        .collect::<EntityHashSet>();
+    let away = stops_away(world);
     let mut row = world.get::<Row>(display)?.strips().to_vec();
     if !row.iter().any(|stop| away.contains(stop)) {
         return None;
@@ -126,8 +120,16 @@ pub(crate) fn joined_row(world: &mut World, display: Entity) -> Option<Vec<Entit
     Some(row)
 }
 
+/// The stops of the displays that are away.
+pub(super) fn stops_away(world: &World) -> EntityHashSet {
+    let homes = world.resource::<DisplayHomes>().homes.iter();
+    let away = homes.filter(|home| home.row.folded);
+    away.flat_map(|home| &home.row.stops).copied().collect()
+}
+
 impl HomeRow {
-    /// The row of `display` now.
+    /// The row of `display` now, without the desktops of a display that is away.
+    /// Those have a home already.
     pub(super) fn of(world: &mut World, display: Entity, id: CGDirectDisplayID) -> Self {
         keep_rows(world);
         let in_view = world.resource::<WindowManager>().active_display_space(id);
@@ -135,7 +137,8 @@ impl HomeRow {
         let leftovers = empty_spaces(world);
         let stops = world.get::<Row>(display).map(Row::strips);
         let mut stops = stops.unwrap_or_default().to_vec();
-        stops.retain(|strip| !leftovers.contains(strip));
+        let away = stops_away(world);
+        stops.retain(|strip| !leftovers.contains(strip) && !away.contains(strip));
         let space = |strip: Entity| world.get::<LayoutStrip>(strip).map(LayoutStrip::id);
         let shown = stops
             .iter()
@@ -231,6 +234,12 @@ pub(crate) fn seat_rows(
         compact_workspace_strips(world, *space);
     }
     place_out_of_view(world, &displays);
+    for (&strip, before) in &strips {
+        let display = world.get::<ChildOf>(strip).map(ChildOf::parent);
+        if display.is_some() && display != before.display {
+            refresh_moved_strip(world, strip, before.display);
+        }
+    }
 
     let mut asked = false;
     for (index, display) in displays.iter().enumerate() {
