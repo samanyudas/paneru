@@ -420,10 +420,12 @@ impl Desktops {
             SpaceSwitch::begin(world, self.display, target);
             return;
         }
-        FocusHold::begin(world, focus_of(world, target));
         world
             .entity_mut(target)
             .insert((ActiveWorkspaceMarker, PointerFollowsFocus));
+        // Only now, as the hold ends when another Space than this one comes into
+        // view, and the target can be on another display.
+        FocusHold::begin(world, focus_of(world, target));
     }
 
     /// Adds an empty desktop after the last one, out of view.
