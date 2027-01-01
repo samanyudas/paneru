@@ -114,7 +114,7 @@ type DestroyableStrips<'w, 's> = Populated<
         &'static mut LayoutStrip,
         Entity,
         Option<&'static ChildOf>,
-        Option<&'static NativeFullscreenMarker>,
+        Option<&'static mut NativeFullscreenMarker>,
         Has<SelectedVirtualMarker>,
         Has<ActiveWorkspaceMarker>,
     ),
@@ -183,7 +183,8 @@ impl Plugin for WorkspaceEventsPlugin {
                 merge_strips_of_one_desktop,
                 (
                     space_switch::finish_space_switch.run_if(switches_space),
-                    full_screen::follow_visits
+                    (full_screen::note_clicks, full_screen::follow_visits)
+                        .chain()
                         .run_if(full_screen::has_visits)
                         .run_if(not(super::conflict::conflict_tripped)),
                     workspace_change_handler.run_if(on_message::<Event>),
@@ -833,7 +834,7 @@ fn restore_exited_fullscreen(
         .map(|origin| {
             let strips = workspaces
                 .iter()
-                .map(|(strip, entity, _, marker, _, _)| (entity, strip, marker));
+                .filter_map(|(_, entity, _, marker, _, _)| Some((entity, marker?)));
             full_screen::place_among(strips, destroyed, &origin)
         });
     if let Some((target_entity, preserve_index, on_shown_space)) = target
@@ -848,8 +849,11 @@ fn restore_exited_fullscreen(
         } else {
             strip.append(window);
         }
-        if let Ok((mut full_screen, ..)) = workspaces.get_mut(destroyed) {
+        if let Ok((mut full_screen, _, _, marker, _, _)) = workspaces.get_mut(destroyed) {
             full_screen.remove(window);
+            if let Some(mut marker) = marker {
+                marker.origin = None;
+            }
         }
         if let Ok(mut cmd) = commands.get_entity(window) {
             cmd.try_insert(crate::ecs::RefreshWindowSizeOnFocus);

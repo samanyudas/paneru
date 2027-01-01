@@ -393,7 +393,7 @@ impl Desktops {
                 previous.virtual_index -= 1;
             }
         }
-        let mut strips = world.query::<(Entity, &LayoutStrip, Option<&NativeFullscreenMarker>)>();
+        let mut strips = world.query::<(Entity, &NativeFullscreenMarker)>();
         let moved_by = moved_by + others_of(strips.iter(world), kept, kept).len();
         for mut marker in world.query::<&mut NativeFullscreenMarker>().iter_mut(world) {
             if let Some(origin) = marker.origin.as_mut()
