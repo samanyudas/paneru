@@ -2,20 +2,24 @@
 
 use std::time::{Duration, Instant};
 
+use bevy::ecs::query::With;
 use objc2_core_foundation::CGPoint;
 
 use crate::commands::{Direction, Operation};
 use crate::config::Config;
+use crate::ecs::ActiveDisplayMarker;
 use crate::ecs::overview::bar::{Bar, BarHit, Name, Tab};
 use crate::ecs::overview::layout::DRect;
 use crate::ecs::overview::{Input, RowScene, Scene};
 use crate::events::Event;
+use crate::manager::Display;
 use crate::platform::WinID;
 
 use super::full_screen_desktops::{
-    View::Desktop as On, assert_view, row, three_desktops, three_videos,
+    View::{Desktop as On, FullScreen as Video},
+    assert_view, enter, row, three_desktops, three_desktops_and_a_display, three_videos,
 };
-use super::overview::{Log, SETTLE, is_open, on_card, overview, record, shown, two_displays};
+use super::overview::{Log, SETTLE, card, is_open, on_card, overview, record, shown, two_displays};
 use super::virtual_workspaces::{focus_window, focused, frames, run};
 use super::*;
 
@@ -34,7 +38,7 @@ fn name(tab: &Tab) -> String {
 }
 
 /// The bar as [`row`] writes it, with the stop in view in brackets.
-fn bar_of(row: &RowScene) -> String {
+pub(super) fn bar_of(row: &RowScene) -> String {
     let stops = row.bar.tabs.iter().map(|tab| {
         let name = name(tab);
         if tab.in_view {
@@ -289,6 +293,123 @@ fn a_focus_that_the_user_did_not_choose_changes_nothing() {
     }
 }
 
+/// Opens the overview of `harness`, and clicks on display `display`: on the stop
+/// in view there, or on the middle of what it shows.
+fn click_on_display(harness: TestHarness, display: u32, on_the_stop: bool) -> TestHarness {
+    let (mut harness, log) = open(harness);
+    let mut rows = shown(&log).rows.into_iter();
+    let row = rows.find(|row| row.display == display).expect("a row");
+    let mut tabs = row.bar.tabs.iter();
+    let at = if on_the_stop {
+        tabs.find(|tab| tab.in_view).expect("one in view").thumb
+    } else {
+        row.screen
+    };
+    let at = at.center() + row.bounds.min.as_dvec2();
+    let click = Input::Click(CGPoint::new(at.x, at.y));
+    harness.run(vec![Event::Overview(click)]);
+    harness.advance(SETTLE);
+    assert_eq!(is_open(&mut harness), on_the_stop);
+    harness
+}
+
+/// The keyboard is on another display when the user clicks the stop that a
+/// display shows. It goes there, and the overview stays open.
+#[test]
+fn a_click_on_the_stop_in_view_takes_the_keyboard_to_its_display() {
+    for (stop, view) in [
+        ("virtualnum 1", On(1, Some(1))),
+        ("virtualnum 3", On(3, None)),
+        ("a video", Video(1)),
+    ] {
+        let mut harness = three_desktops_and_a_display(true);
+        if stop == "a video" {
+            focus_window(&mut harness, 1);
+            enter(&mut harness, 1);
+        } else {
+            run(&mut harness, stop);
+        }
+        run(&mut harness, "focusdisplay west");
+        assert_eq!(focused(&mut harness), Some(11), "test setup");
+
+        let mut harness = click_on_display(harness, TEST_DISPLAY_ID, true);
+        harness.run(vec![Event::Overview(Input::Close)]);
+        harness.advance(SETTLE);
+        println!("{stop}");
+        assert_view(&mut harness, view);
+    }
+}
+
+/// The user clicks the box of an empty desktop, which says that they can use it,
+/// while another display has the keyboard.
+#[test]
+fn a_click_on_an_empty_desktop_takes_the_keyboard_to_its_display() {
+    let mut harness = three_desktops_and_a_display(true);
+    run(&mut harness, "virtualnum 3");
+    run(&mut harness, "focusdisplay west");
+    assert_eq!(focused(&mut harness), Some(11), "test setup");
+    let mut harness = click_on_display(harness, TEST_DISPLAY_ID, false);
+    assert_view(&mut harness, On(3, None));
+
+    // Each display has one desktop, and the other one is empty.
+    let mut harness = three_desktops_and_a_display(false);
+    for _ in 0..2 {
+        run(&mut harness, "virtualclose");
+    }
+    let mut harness = click_on_display(harness, EXT_DISPLAY_ID, false);
+    assert_eq!(harness.mock_state.front_window(), None);
+    assert_eq!(active_display(&mut harness), EXT_DISPLAY_ID);
+}
+
+/// An app brings its window to the front on a display where the user is not, or
+/// on a hidden desktop there, while the overview is open. The user closes it and
+/// has the keyboard where they left it. When they go to that app, as with
+/// Cmd-Tab, the keyboard is there.
+#[test]
+fn an_app_on_another_display_takes_the_keyboard_only_when_the_user_goes_there() {
+    for (on, stray) in [(11, 10), (11, 1), (1, 11)] {
+        for goes_there in [false, true] {
+            let mut harness = three_desktops_and_a_display(true);
+            focus_window(&mut harness, on);
+            let (mut harness, _log) = open(harness);
+            harness.advance(SETTLE);
+            harness.mock_state.focus_window(stray);
+            harness.advance(Duration::from_millis(200));
+            assert!(is_open(&mut harness));
+            assert_eq!(focused(&mut harness), Some(on));
+
+            let input = if goes_there {
+                Input::LostKeyboard
+            } else {
+                Input::Close
+            };
+            harness.run(vec![Event::Overview(input)]);
+            harness.advance(SETTLE);
+            assert!(!is_open(&mut harness));
+            let now = if goes_there { stray } else { on };
+            let what = format!("from {on}, {stray} in front, {goes_there}");
+            assert_eq!(
+                (focused(&mut harness), harness.mock_state.front_window()),
+                (Some(now), Some(now)),
+                "{what}"
+            );
+            let display = if now == 11 {
+                EXT_DISPLAY_ID
+            } else {
+                TEST_DISPLAY_ID
+            };
+            assert_eq!(active_display(&mut harness), display, "{what}");
+        }
+    }
+}
+
+/// The display that the engine has as the active one.
+fn active_display(harness: &mut TestHarness) -> u32 {
+    let world = harness.world();
+    let mut displays = world.query_filtered::<&Display, With<ActiveDisplayMarker>>();
+    displays.single(world).expect("one display").id()
+}
+
 /// The user goes to an app with a window on a hidden desktop, as with Cmd-Tab.
 /// The overview gives way, and the user is at that window.
 #[test]
@@ -302,6 +423,25 @@ fn another_app_takes_the_user_to_its_desktop() {
     harness.advance(SETTLE);
     assert!(!is_open(&mut harness));
     assert_view(&mut harness, On(2, Some(10)));
+}
+
+/// An app that is busy takes its time to give a title, and the click must not wait
+/// for it. So no click asks for one again.
+#[test]
+fn a_click_asks_no_app_for_a_title() {
+    let (mut harness, log) = open(three_desktops());
+    let title = |log: &Log| card(&shown(log), 1).title;
+    let before = title(&log);
+    harness
+        .mock_state
+        .update_window(1, |window| window.title = "New".into());
+    for stop in ["2", "1"] {
+        next_frame(&mut harness, click_on(&log, stop));
+        harness.advance(SETTLE);
+    }
+    assert_eq!(title(&log), before, "the app was asked again");
+    harness.run(vec![Event::WindowTitleChanged { window_id: 1 }]);
+    assert_eq!(title(&log), "New");
 }
 
 /// The click and the frame after it, with ten desktops and sixty windows, in a

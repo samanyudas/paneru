@@ -1398,6 +1398,7 @@ pub(crate) struct ShowWorkspaceEnv<'w, 's> {
     scrollings: Query<'w, 's, &'static Scrolling>,
     slides: Query<'w, 's, &'static CoverSlide>,
     pointer_follows: Query<'w, 's, (), With<PointerFollowsFocus>>,
+    hold: Res<'w, FocusHold>,
     window_manager: Res<'w, WindowManager>,
     config: Res<'w, Config>,
 }
@@ -1587,7 +1588,11 @@ pub(crate) fn show_active_workspace(
     };
     debug!("showing virtual workspace {} ({})", strip.id(), *activated);
 
-    if switched && strip.is_empty() {
+    // The user picked a floating window there before macOS showed the Space.
+    let picked = !tiled && focused.is_some_and(|focused| env.hold.is_on(focused));
+    if picked {
+        // It keeps the focus.
+    } else if switched && strip.is_empty() {
         commands.queue(focus_nothing);
     } else if several
         && strip.is_empty()
@@ -1656,7 +1661,7 @@ pub(crate) fn show_active_workspace(
         if let Some(focus_entity) = exposed {
             commands.ensure_visible_snap(focus_entity, true);
         }
-        if focused.is_some() {
+        if focused.is_some() || picked {
             return;
         }
 

@@ -116,6 +116,13 @@ impl FocusHold {
         self.0.is_some()
     }
 
+    /// Whether the engine put the focus on `window`, and macOS has yet to say so.
+    pub(super) fn is_on(&self, window: Entity) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|held| held.focus == Some(window))
+    }
+
     /// Whether no report counts, because another Space comes into view first.
     pub(crate) fn waits_for_space(&self) -> bool {
         self.0.as_ref().is_some_and(|held| held.waits_for_space)

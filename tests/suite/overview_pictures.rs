@@ -88,6 +88,7 @@ fn nothing_is_photographed_without_the_permission() {
     let (mut harness, log) = open(harness);
     harness.advance(SETTLE);
     assert_eq!((asked(&log), wallpapers(&log)), (vec![], vec![]));
+    assert_eq!(log.borrow().cleared, 1, "also those of the last time");
 
     let (mut harness, log) = open(three_desktops());
     harness.run(vec![wallpaper(&log, Err(PhotoError::Refused))]);

@@ -22,6 +22,7 @@ use tracing::{Level, debug, error, instrument, warn};
 use crate::config::Config;
 use crate::ecs::display_homes::{DisplayHomes, Pass};
 use crate::ecs::layout::{Before, Column, LayoutStrip, PARKED_STRIP_SLIVER};
+use crate::ecs::overview::Overview;
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::workspace::focus_hold::FocusHold;
 use crate::ecs::workspace::space_switch::SpaceSwitch;
@@ -798,16 +799,19 @@ fn cleanup_active_display_marker(
     }
 }
 
+type ActiveStrip = (With<LayoutStrip>, With<ActiveWorkspaceMarker>);
+
 /// Handles display change events.
 ///
 /// macOS can make another display active for a moment while one goes to the
 /// Space that the engine asked for. The engine stays on that display, unless
-/// the user chooses a focus meanwhile.
+/// the user chooses a focus meanwhile. It also stays where the user is while the
+/// overview is open.
 #[instrument(level = Level::DEBUG, skip_all)]
 fn display_change_handler(
     mut messages: MessageReader<Event>,
-    hold: Res<FocusHold>,
-    switch: Res<SpaceSwitch>,
+    (hold, switch): (Res<FocusHold>, Res<SpaceSwitch>),
+    (overview, active_strip): (Option<ResMut<Overview>>, Query<&ChildOf, ActiveStrip>),
     displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
     windows: Query<Entity, With<Window>>,
     window_manager: Res<WindowManager>,
@@ -831,6 +835,19 @@ fn display_change_handler(
         error!("Unable to get active display id!");
         return;
     };
+
+    // While the overview is open, the keyboard stays where the user is.
+    let stays_on = overview
+        .filter(|overview| overview.is_open())
+        .and_then(|overview| Some((overview, active_strip.iter().next()?.parent())));
+    if let Some((mut overview, here)) = stays_on
+        && displays
+            .iter()
+            .any(|(display, entity, _)| display.id() == active_id && entity != here)
+    {
+        overview.missed_focus();
+        return;
+    }
 
     for (display, entity, focused) in displays {
         let display_id = display.id();

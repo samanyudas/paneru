@@ -21,11 +21,11 @@ use super::full_screen::{Visit, show};
 use crate::ecs::focus::FocusWindow;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, NativeFullscreenMarker, PointerFollowsFocus,
-    SelectedVirtualMarker,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, FocusedMarker, NativeFullscreenMarker,
+    PointerFollowsFocus, SelectedVirtualMarker,
 };
 use crate::events::Event;
-use crate::manager::{Application, Display, WindowManager};
+use crate::manager::{Application, Display, Window, WindowManager};
 use crate::platform::WorkspaceId;
 
 /// How long macOS gets to show the Space. A busy app can take more than a
@@ -220,6 +220,7 @@ fn show_target(world: &mut World, pending: &Pending) {
     // A desktop that was hidden gets its focus back with its place.
     let was_hidden = world.get::<NativeFullscreenMarker>(target).is_none()
         && world.get::<SelectedVirtualMarker>(target).is_none();
+    let picked = picked_on_the_way(world, target);
     world.entity_mut(target).insert(PointerFollowsFocus);
     if world.resource::<FocusHold>().waits_for_space()
         && display_with_keyboard(world) == pending.keyboard
@@ -232,10 +233,37 @@ fn show_target(world: &mut World, pending: &Pending) {
             .insert(ActiveDisplayMarker);
         world.entity_mut(target).insert(ActiveWorkspaceMarker);
     }
-    if show(world, target) && !was_hidden {
+    if !show(world, target) {
+        return;
+    }
+    if picked.is_some() {
+        FocusHold::begin(world, picked);
+        focus_or_nothing(world, picked);
+    } else if !was_hidden {
         let focus = focus_of(world, target);
         focus_or_nothing(world, focus);
     }
+}
+
+/// The window with the focus, when it is in the Space of `target`, which macOS
+/// has just shown: one of `target`, or a floating one. So the user chose it on
+/// the way.
+fn picked_on_the_way(world: &mut World, target: Entity) -> Option<Entity> {
+    let (picked, window) = world
+        .query_filtered::<(Entity, &Window), With<FocusedMarker>>()
+        .iter(world)
+        .map(|(entity, window)| (entity, window.id()))
+        .next()?;
+    let mut strips = world.query::<(Entity, &LayoutStrip)>();
+    let mut strips = strips.iter(world);
+    let is_there = match strips.find(|(_, strip)| strip.contains(picked)) {
+        Some((home, _)) => home == target,
+        None => world
+            .resource::<WindowManager>()
+            .windows_in_workspace(space_of(world, target)?)
+            .is_ok_and(|windows| windows.contains(&window)),
+    };
+    is_there.then_some(picked)
 }
 
 /// Gives the keyboard back to what the display still shows.
@@ -249,9 +277,16 @@ fn keep_shown(world: &mut World) {
     focus_or_nothing(world, focus);
 }
 
+/// Goes where macOS has the keyboard. What it reported while the overview was
+/// open did not count.
+pub(crate) fn follow_macos(world: &mut World) {
+    world.write_message(Event::DisplayChanged);
+    ask_for_the_focus(world);
+}
+
 /// Asks the app in front for its focused window again. What it reported during
-/// the switch, or while the overview was open, did not count.
-pub(crate) fn ask_for_the_focus(world: &mut World) {
+/// the switch did not count.
+fn ask_for_the_focus(world: &mut World) {
     let front = world
         .query::<&Application>()
         .iter(world)

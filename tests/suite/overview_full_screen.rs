@@ -14,10 +14,10 @@ use crate::platform::{WinID, WorkspaceId};
 
 use super::full_screen_desktops::{
     View::{self, Desktop as On, FullScreen as Video},
-    assert_view, enter, row, three_desktops_and_a_display, three_videos,
+    assert_view, enter, row, three_desktops, three_desktops_and_a_display, three_videos,
 };
-use super::overview::{EXT_BOUNDS, Log, SETTLE, is_open, on_card, selected, shown};
-use super::overview_bar::{NO_WINDOWS, bar, cards, click_on, close, next_frame, open};
+use super::overview::{EXT_BOUNDS, Log, ONE_FRAME, SETTLE, is_open, on_card, selected, shown};
+use super::overview_bar::{NO_WINDOWS, bar, bar_of, cards, click_on, close, next_frame, open};
 use super::virtual_workspaces::{desktops, focus_window, focused, run};
 use super::*;
 
@@ -57,9 +57,10 @@ fn a_full_screen_window_has_its_own_card_and_the_whole_bar() {
     assert_eq!(beside, [(vec![2], 1), (vec![1], 1), (vec![10], 1)]);
 }
 
-/// Every way to a stop works from and to a window in full screen. The new cards
-/// are there in the same frame, although macOS takes its time, and the
-/// overview stays open. Mutants `full_screen_ignores_clicks`,
+/// Every way to a stop works from and to a window in full screen. The bar shows
+/// it in the same frame, although macOS takes its time. The cards stay until the
+/// new ones come with their Space, so the user sees one movement. The overview
+/// stays open. Mutants `full_screen_ignores_clicks`,
 /// `full_screen_ignores_swipes`, `panel_stays_behind`, `close_on_space_change`,
 /// and `close_keeps_old_focus`.
 #[test]
@@ -101,14 +102,16 @@ fn the_overview_goes_from_stop_to_stop() {
         });
         let wanted = wanted.collect::<Vec<_>>().join(" ");
 
+        let before = cards(&log);
         harness.mock_state.hold_space_switches(true);
         next_frame(&mut harness, event);
         harness.advance(Duration::from_millis(300));
-        assert_eq!(
-            (cards(&log).as_slice(), bar(&log)),
-            (windows, wanted.clone()),
-            "{what}"
-        );
+        assert_eq!((cards(&log), bar(&log)), (before, wanted.clone()), "{what}");
+        let comes = shown(&log).beside.into_iter();
+        let mut comes = comes.filter(|row| bar_of(row) == wanted);
+        let comes = comes.next().expect("the next Space is ready").cards;
+        let comes = comes.iter().map(|card| card.window);
+        assert_eq!(comes.collect::<Vec<_>>(), windows, "{what}");
         assert_eq!(space_on_screen(&log), space, "{what}: macOS still shows it");
 
         while harness.mock_state.os_show_asked_space() {
@@ -160,8 +163,34 @@ fn a_lost_request_for_a_space_is_made_again() {
     }
 }
 
-/// A click on a card closes the overview and that window has the keyboard, also
-/// while macOS is still on its way to the desktop of the card.
+/// The user clicks another stop, and then the first one again, before macOS has
+/// done anything, or macOS never does it. The display shows its own cards.
+#[test]
+fn the_cards_are_of_what_the_display_shows() {
+    for (from, on_the_way) in [("1", "f0"), ("1", "f10"), ("f0", "f10"), ("f0", "2")] {
+        for comes in [true, false] {
+            let (mut harness, log) = open_on(from);
+            let before = (cards(&log), bar(&log));
+            harness.mock_state.hold_space_switches(true);
+            for stop in [on_the_way, "f1", from, on_the_way] {
+                next_frame(&mut harness, click_on(&log, stop));
+                harness.advance(Duration::from_millis(50));
+                assert_eq!(cards(&log), before.0, "from {from} to {stop}");
+                assert!(bar(&log).contains(&format!("[{stop}]")));
+            }
+            if comes {
+                harness.mock_state.hold_space_switches(false);
+            }
+            harness.advance(Duration::from_secs(4));
+            assert!(is_open(&mut harness));
+            let now = (cards(&log), bar(&log));
+            assert_eq!(now == before, !comes, "from {from} to {on_the_way}");
+        }
+    }
+}
+
+/// A click on a card closes the overview and that window has the keyboard. Before
+/// the card is there, a click on the old ones does nothing.
 #[test]
 fn a_click_on_a_card_goes_to_its_space() {
     for (from, to, window, view) in [
@@ -172,17 +201,21 @@ fn a_click_on_a_card_goes_to_its_space() {
     ] {
         for wait in [0, 100] {
             let (mut harness, log) = open_on(from);
+            let click_card = |harness: &mut TestHarness, window| {
+                let click = Input::Click(on_card(&shown(&log), window));
+                harness.run(vec![Event::Overview(click)]);
+            };
             if from != to {
                 harness.mock_state.hold_space_switches(true);
                 next_frame(&mut harness, click_on(&log, to));
                 harness.advance(Duration::from_millis(wait));
+                click_card(&mut harness, cards(&log)[0]);
+                assert!(is_open(&mut harness));
+                assert!(harness.mock_state.os_show_asked_space());
+                harness.mock_state.hold_space_switches(false);
+                harness.advance(ONE_FRAME);
             }
-            let click = Input::Click(on_card(&shown(&log), window));
-            harness.run(vec![Event::Overview(click)]);
-            while harness.mock_state.os_show_asked_space() {
-                harness.advance(Duration::from_millis(100));
-            }
-            harness.mock_state.hold_space_switches(false);
+            click_card(&mut harness, window);
             harness.advance(SETTLE);
             println!("from {from} to {to}, after {wait} ms");
             assert!(!is_open(&mut harness));
@@ -195,25 +228,18 @@ fn a_click_on_a_card_goes_to_its_space() {
 /// before macOS showed it.
 #[test]
 fn a_card_chosen_on_the_way_gets_the_keyboard() {
-    let mut harness = three_videos();
-    for id in [0, 1] {
-        harness.mock_state.update_window(id, |window| {
-            window.workspace_id = TEST_WORKSPACE_ID;
-            window.is_full_screen = false;
-        });
-    }
-    harness.advance(SETTLE);
+    let mut harness = three_desktops();
     run(&mut harness, "virtualnum 2");
-    run(&mut harness, "virtual east");
+    enter(&mut harness, 10);
     let (mut harness, log) = open(harness);
     harness.mock_state.hold_space_switches(true);
     next_frame(&mut harness, click_on(&log, "1"));
-    let there = cards(&log);
-    for step in [Direction::First, Direction::Last] {
+    let remembered = selected(&mut harness);
+    for step in [Direction::Last, Direction::First] {
         harness.run(vec![Event::Overview(Input::Step(step))]);
     }
     let chosen = selected(&mut harness).unwrap();
-    assert_eq!(there.last(), Some(&chosen));
+    assert_ne!(Some(chosen), remembered);
     harness.run(vec![Event::Overview(Input::Pick)]);
     while harness.mock_state.os_show_asked_space() {
         harness.advance(Duration::from_millis(100));
@@ -221,6 +247,42 @@ fn a_card_chosen_on_the_way_gets_the_keyboard() {
     harness.mock_state.hold_space_switches(false);
     harness.advance(SETTLE);
     assert_view(&mut harness, On(1, Some(chosen)));
+}
+
+/// The user picks the card of a floating window with the keyboard, before macOS
+/// shows the desktop, which was in view there before, or not.
+#[test]
+fn a_floating_card_picked_on_the_way_gets_the_keyboard() {
+    for stop in ["1", "3"] {
+        let mut harness = three_videos();
+        let frame = IRect::new(100, 100, 400, 300);
+        let state = &harness.mock_state;
+        let window = state.spawn_window(FINDER, TEST_WORKSPACE_ID, 25, frame);
+        state.update_window(25, |window| window.traits.fixed_size = true);
+        let spawn = crate::ecs::SpawnWindowTrigger(vec![window]);
+        harness.world().trigger(spawn);
+        harness.advance(SETTLE);
+        run(&mut harness, "virtual east");
+        let (mut harness, log) = open(harness);
+        assert_eq!(bar(&log), "1 [f0] f1 2 f10 3");
+
+        harness.mock_state.hold_space_switches(true);
+        next_frame(&mut harness, click_on(&log, stop));
+        harness.advance(Duration::from_millis(60));
+        let pick = [Input::Select(25), Input::Pick];
+        harness.run(pick.map(Event::Overview).to_vec());
+        while harness.mock_state.os_show_asked_space() {
+            harness.advance(Duration::from_millis(100));
+        }
+        harness.mock_state.hold_space_switches(false);
+        harness.advance(SETTLE);
+        assert!(!is_open(&mut harness));
+        assert_eq!(
+            (focused(&mut harness), harness.mock_state.front_window()),
+            (Some(25), Some(25)),
+            "on {stop}"
+        );
+    }
 }
 
 /// It was opened on a full-screen window, and another display goes to one.

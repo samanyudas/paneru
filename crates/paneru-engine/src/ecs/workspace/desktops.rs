@@ -27,8 +27,9 @@ use crate::ecs::display_homes::joined_row;
 use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{Column, LayoutStrip, PARKED_STRIP_SLIVER};
 use crate::ecs::{
-    ActiveWorkspaceMarker, DockPosition, FocusedMarker, NativeFullscreenMarker,
-    PointerFollowsFocus, Position, PreviousManagedStrip, SelectedVirtualMarker, SpawnCommandsExt,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, FocusedMarker,
+    NativeFullscreenMarker, PointerFollowsFocus, Position, PreviousManagedStrip,
+    SelectedVirtualMarker, SpawnCommandsExt,
 };
 use crate::events::Event;
 use crate::manager::{Display, Window, WindowManager};
@@ -210,7 +211,11 @@ pub(crate) fn go_to(world: &mut World, strip: Entity, full_screen: Option<WinID>
     if let Some(desktops) = display.and_then(|display| Desktops::on(world, display))
         && desktops.stops.contains(&target)
     {
-        desktops.show(world, Some(target));
+        if target == desktops.shown {
+            desktops.take_keyboard(world);
+        } else {
+            desktops.show(world, Some(target));
+        }
     }
 }
 
@@ -428,12 +433,32 @@ impl Desktops {
             SpaceSwitch::begin(world, self.display, target);
             return;
         }
+        world.entity_mut(self.display).insert(ActiveDisplayMarker);
         world
             .entity_mut(target)
             .insert((ActiveWorkspaceMarker, PointerFollowsFocus));
         // Only now, as the hold ends when another Space than this one comes into
         // view, and the target can be on another display.
         FocusHold::begin(world, focus_of(world, target));
+    }
+
+    /// Gives the keyboard to the stop in view when another display has it.
+    /// Returns whether it did. One that macOS still has to show gets it then.
+    fn take_keyboard(&self, world: &mut World) -> bool {
+        let switch = world.resource::<SpaceSwitch>();
+        if switch.target_on(self.display).is_some()
+            || world.get::<ActiveWorkspaceMarker>(self.shown).is_some()
+        {
+            return false;
+        }
+        world.entity_mut(self.display).insert(ActiveDisplayMarker);
+        world
+            .entity_mut(self.shown)
+            .insert((ActiveWorkspaceMarker, PointerFollowsFocus));
+        let focus = focus_of(world, self.shown);
+        FocusHold::begin(world, focus);
+        focus_or_nothing(world, focus);
+        true
     }
 
     /// Adds an empty desktop after the last one, out of view.
@@ -720,14 +745,20 @@ pub(super) fn focus_of(world: &World, strip: Entity) -> Option<Entity> {
     focus.window(world.get::<LayoutStrip>(strip)?)
 }
 
-/// Gives the keyboard back to what the user left the overview on, when there is
-/// more than one place to be. macOS can have moved it meanwhile.
-pub(crate) fn return_keyboard(world: &mut World) {
+/// Gives the keyboard to what the user left the overview on: the display that
+/// they `clicked`, or else the one that had it. With one place to be there is
+/// nothing to do, unless macOS has `moved` it meanwhile.
+pub(crate) fn return_keyboard(world: &mut World, clicked: Option<CGDirectDisplayID>, moved: bool) {
+    let clicked = clicked.and_then(|display| row_of(world, display));
+    if clicked.is_some_and(|desktops| desktops.take_keyboard(world)) {
+        return;
+    }
     if world.resource::<SpaceSwitch>().is_pending() {
         // The focus comes with the Space.
         return;
     }
-    let Some(desktops) = Desktops::in_view(world).filter(|desktops| desktops.stops.len() > 1)
+    let Some(desktops) =
+        Desktops::in_view(world).filter(|desktops| moved || desktops.stops.len() > 1)
     else {
         return;
     };

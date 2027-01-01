@@ -481,6 +481,11 @@ impl Rows {
         })
     }
 
+    /// The display at `point`, in global points.
+    pub fn display_at(&self, point: DVec2) -> Option<CGDirectDisplayID> {
+        self.at(point).map(|row| self.0[row].display)
+    }
+
     /// The window whose card or map icon is at `point`, in global points,
     /// using `hit_card` for presented card bounds when the screen provides them.
     pub fn hit_with(

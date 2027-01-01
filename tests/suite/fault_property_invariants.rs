@@ -2632,10 +2632,6 @@ impl User {
         if heir.windows.is_empty() {
             heir.windows = closed.windows;
             heir.left = closed.left;
-            if !was_shown {
-                // The windows come into view here, with the focus in sight.
-                heir.left.frames.clear();
-            }
         } else {
             heir.windows.append(&mut closed.windows);
             if was_shown {
@@ -2647,7 +2643,7 @@ impl User {
         }
     }
 
-    /// The user opens the overview, clicks in the bar of a display up to three
+    /// The user opens the overview, clicks in the bar of a display up to six
     /// times, and closes it. They click what they see.
     fn use_the_bar(&mut self, rng: &mut SplitMix64) -> String {
         self.count("use the bar of the overview");
@@ -2659,7 +2655,7 @@ impl User {
         });
         self.mac.wait(40);
         let mut did = Vec::new();
-        for _ in 0..=rng.usize(3) {
+        for _ in 0..=rng.usize(6) {
             let display = if rng.usize(4) == 0 {
                 1 - self.display
             } else {
@@ -2704,13 +2700,33 @@ impl User {
             let click = Input::Click(CGPoint::new(at.x, at.y));
             self.mac.send(Event::Overview(click));
             self.mac.wait(*rng.pick(&[40, 160, SETTLED]));
+            if rng.usize(4) == 0
+                && let Some(id) = self.choose(rng.usize(12), Self::is_elsewhere)
+            {
+                // An app comes to the front where the user is not.
+                self.count("an app gets the keyboard behind the overview");
+                self.mac.harness.mock_state.focus_window(id);
+                self.mac.wait(*rng.pick(&[40, SETTLED]));
+                did.push(format!("{id} comes to the front"));
+            }
         }
         self.mac.send(Event::Overview(Input::Close));
         format!("in the bar: {did:?}")
     }
 
+    /// Whether window `id` is on a hidden desktop or on the other display, and
+    /// macOS shows no other Space for it.
+    fn is_elsewhere(&self, id: WinID) -> bool {
+        self.desktop_of(id).is_some_and(|(display, number)| {
+            let desktop = &self.desktops[display][number];
+            self.watching[display].is_none()
+                && !desktop.minimized.contains(&id)
+                && (display != self.display || number != self.shown[display])
+        })
+    }
+
     fn click_a_stop(&mut self, display: usize, number: usize, tab: &Tab) {
-        if tab.in_view {
+        if tab.in_view && display == self.display {
             return;
         }
         self.count(if display == self.display {
@@ -2718,6 +2734,9 @@ impl User {
         } else {
             "click a stop of the other display in the bar"
         });
+        if tab.in_view {
+            self.count("click the stop in view of the other display");
+        }
         self.display = display;
         match tab.picture.stop.full_screen {
             Some(id) => self.watch(id),
@@ -3619,7 +3638,7 @@ fn prop_ecs_desktops_stay_as_the_user_left_them() {
     // Other seeds can lack a rare step.
     let is_default = prop_seeds(24).start == 0;
     assert!(
-        counts.len() == 40 || !is_default,
+        counts.len() == 42 || !is_default,
         "a step is missing: {counts:#?}"
     );
 }

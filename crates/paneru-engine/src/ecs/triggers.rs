@@ -381,6 +381,8 @@ pub(super) struct WindowFocusEnv<'w, 's> {
     window_manager: Res<'w, WindowManager>,
     opened_off_screen: Query<'w, 's, (), With<OpenedOffScreen>>,
     hidden: Query<'w, 's, (), HiddenDesktop>,
+    parents: Query<'w, 's, &'static ChildOf, With<LayoutStrip>>,
+    displays: Query<'w, 's, &'static Display>,
     overview: ResMut<'w, Overview>,
 }
 
@@ -568,14 +570,29 @@ fn keep_the_gone_window(follower: Entity, ctx: &mut WindowCtx) {
         .queue(move |world: &mut World| FocusHold::begin(world, gone));
 }
 
-/// Whether `window` is on a hidden desktop while the overview is open. The user
-/// goes to a desktop only from the overview then.
-fn is_out_of_the_overview(window: Entity, env: &mut WindowFocusEnv) -> bool {
+/// Whether `window` is on a hidden desktop, or on another display than the one
+/// with the keyboard, while the overview is open. The user goes to those only
+/// from the overview then.
+fn is_out_of_the_overview(window: Entity, env: &mut WindowFocusEnv, windows: &Windows) -> bool {
+    if !env.overview.is_open() {
+        return false;
+    }
+    let display_of = |strip| env.parents.get(strip).ok().map(ChildOf::parent);
     let mut strips = env.workspaces.iter();
-    let missed = env.overview.is_open()
-        && strips.any(|(desktop, strip, _)| strip.contains(window) && env.hidden.contains(desktop));
+    let here = strips.find(|(.., active)| *active);
+    let here = here.and_then(|(strip, ..)| display_of(strip));
+    let mut strips = env.workspaces.iter();
+    let missed = match strips.find(|(_, strip, _)| strip.contains(window)) {
+        Some((home, ..)) => {
+            env.hidden.contains(home) || (here.is_some() && display_of(home) != here)
+        }
+        None => here
+            .and_then(|here| env.displays.get(here).ok())
+            .zip(windows.frame(window))
+            .is_some_and(|(here, frame)| !here.bounds().contains(frame.center())),
+    };
     if missed {
-        debug!("{window} is hidden, and the overview is open");
+        debug!("{window} is not where the user is, and the overview is open");
         env.overview.missed_focus();
     }
     missed
@@ -615,7 +632,7 @@ fn apply_window_focus(
         return;
     }
     batch.refused = false;
-    if is_out_of_the_overview(entity, env) {
+    if is_out_of_the_overview(entity, env, &ctx.windows) {
         return;
     }
     if replaces_a_gone_window(entity, env, &ctx.windows) {
