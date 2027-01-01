@@ -160,6 +160,11 @@ pub fn cleanup_on_exit(
         .as_deref()
         .is_some_and(crate::ecs::conflict::WindowConflictGuard::is_tripped)
         || saw_conflict;
+    let started = Instant::now();
+    if is_conflict {
+        // The other window manager has the windows in view now.
+        window_manager.cancel_window_writes();
+    }
 
     if let Some(ref mut platform) = overlays.platform {
         platform.disable_input_tap();
@@ -201,6 +206,10 @@ pub fn cleanup_on_exit(
 
     let trusted = window_manager.accessibility_trusted();
     let targets = if trusted {
+        if is_conflict && all_windows.iter().any(|(.., parked, _)| parked) {
+            // An app can be in a move still, which says where its window ends up.
+            window_manager.wait_window_writes_landed(crate::manager::app::AX_MESSAGING_TIMEOUT);
+        }
         place_exit_windows(&mut all_windows, &desk, is_conflict)
     } else {
         info!("exit cleanup: Accessibility permission revoked; skipping window placement");
@@ -212,7 +221,7 @@ pub fn cleanup_on_exit(
             warn!("exit cleanup: window writer cleanup timed out after conflict");
         }
     } else if trusted {
-        settle_exit_frames(&mut all_windows, &window_manager, targets);
+        settle_exit_frames(&mut all_windows, &window_manager, targets, started);
     }
 }
 
@@ -289,18 +298,19 @@ fn place_exit_windows(
 ///
 /// Each app's writer carries the writes off this thread, and the process ends
 /// once this returns, so every check, and the return, first waits for the
-/// writes asked for so far to reach their apps, within the same deadline.
+/// writes asked for so far to reach their apps, within the same deadline. The
+/// deadline counts from `started`, when the exit began.
 fn settle_exit_frames(
     all_windows: &mut Query<ExitWindow>,
     window_manager: &WindowManager,
     mut pending: Vec<(WinID, Option<Pid>, IRect)>,
+    started: Instant,
 ) {
     const ROUNDS: usize = 5;
     const WAIT: Duration = Duration::from_millis(60);
     const BUDGET: Duration = Duration::from_secs(1);
 
-    let start = Instant::now();
-    let retry_deadline = start + BUDGET;
+    let retry_deadline = started + BUDGET;
     let writes_landed = || {
         window_manager
             .wait_window_writes_landed(retry_deadline.saturating_duration_since(Instant::now()))

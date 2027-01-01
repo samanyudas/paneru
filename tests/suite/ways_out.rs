@@ -269,6 +269,54 @@ fn a_request_to_yield_moves_only_the_hidden_windows() {
     }
 }
 
+/// A busy app still has the moves of a slide to carry out when the other window
+/// manager has placed its windows. Only the one that it has begun can go through.
+#[test]
+fn a_request_to_yield_cancels_the_moves_that_wait() {
+    let slides = MainOptions {
+        animation_speed: Some(14.0),
+        ..Default::default()
+    };
+    let config: Config = (slides, vec![]).into();
+    let mut harness = TestHarness::new().with_config(config).with_windows(4);
+    harness.mock_state.queue_writes(TEST_PROCESS_ID);
+    harness.settle();
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtual first");
+    focus_window(&mut harness, 3);
+    run(&mut harness, "virtualsendnum 2");
+    focus_window(&mut harness, 0);
+    harness.advance(Duration::from_secs(3));
+    assert!(harness.mock_state.flush_writes(Duration::from_secs(5)));
+    assert!(all_parked(&harness, [3]), "test setup");
+
+    harness.mock_state.hold_writes(TEST_PROCESS_ID);
+    let command = parse_command(&["window", "focus", "last"]).expect("a command");
+    harness.world().write_message(Event::Command { command });
+    harness.advance(Duration::from_millis(80));
+    assert!(
+        harness
+            .mock_state
+            .wait_until_stuck(TEST_PROCESS_ID, Duration::from_secs(5))
+    );
+    for (id, origin) in [(0, Origin::new(150, 20)), (1, Origin::new(550, 20))] {
+        harness.mock_state.os_move_window(id, origin);
+    }
+    let placed = frames(&harness, [0, 1]);
+    harness
+        .mock_state
+        .on_next_wait_writes_landed(|state, _| state.release_writes(TEST_PROCESS_ID));
+
+    yield_now(&mut harness);
+    within(&harness, HERE, [3]);
+    let moved = frames(&harness, [0, 1])
+        .iter()
+        .zip(&placed)
+        .filter(|(now, placed)| now != placed)
+        .count();
+    assert!(moved <= 1, "{moved} windows in view moved");
+}
+
 /// Window 0 on desktop 1, and window 1 on desktop 2, which came into view `ago`.
 fn switched(ago: Duration) -> TestHarness {
     let mut harness = TestHarness::new().with_windows(2).with_finder();

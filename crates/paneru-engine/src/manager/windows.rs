@@ -532,6 +532,11 @@ pub(super) fn flush_window_writes(timeout: Duration) -> bool {
     WRITERS.flush(timeout)
 }
 
+/// Drops every window move, resize, and raise that has not reached its app yet.
+pub(super) fn cancel_window_writes() {
+    WRITERS.cancel();
+}
+
 /// Discards queued window writes and raises, then finishes active writer sinks
 /// within `timeout` so apps recover `AXEnhancedUserInterface` on conflict exit.
 pub(super) fn abort_window_writes(timeout: Duration) -> bool {
