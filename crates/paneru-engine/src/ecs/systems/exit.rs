@@ -15,10 +15,8 @@ use crate::ecs::drag::DragOverlayHandle;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::overview::{Motion, Overview, OverviewScreenHandle};
 use crate::ecs::workspace::PreviousStripPosition;
-use crate::ecs::{
-    LayoutPosition, OpenedHidden, PreLaunchFrame, PreviousManagedStrip, SelectedVirtualMarker,
-    Unmanaged,
-};
+use crate::ecs::workspace::parking::Parked;
+use crate::ecs::{LayoutPosition, OpenedHidden, PreLaunchFrame, PreviousManagedStrip, Unmanaged};
 use crate::manager::{Display, WINDOW_CONFLICT_EXIT_CODE, Window, WindowManager};
 use crate::overlay::OverlayManager;
 use crate::platform::{Pid, PlatformCallbacks, WinID};
@@ -31,6 +29,7 @@ type ExitWindow = (
     Has<OpenedHidden>,
     Option<&'static LayoutPosition>,
     Option<&'static PreviousManagedStrip>,
+    Has<Parked>,
 );
 
 type ExitStrips<'w, 's> = Query<
@@ -39,7 +38,6 @@ type ExitStrips<'w, 's> = Query<
     (
         &'static LayoutStrip,
         &'static ChildOf,
-        Has<SelectedVirtualMarker>,
         Option<&'static PreviousStripPosition>,
     ),
 >;
@@ -164,7 +162,7 @@ pub fn cleanup_on_exit(
 
 /// Asks each window to go where [`exit_frame`] says, and returns what was asked.
 /// A window of a hidden desktop goes where it would be if that desktop showed.
-/// With `only_hidden`, the other windows stay as they are.
+/// With `only_hidden`, only the windows in the corner move.
 fn place_exit_windows(
     all_windows: &mut Query<ExitWindow>,
     strips: &ExitStrips,
@@ -173,20 +171,18 @@ fn place_exit_windows(
 ) -> Vec<(WinID, Option<Pid>, IRect)> {
     let display_bounds = displays.iter().map(Display::bounds).collect::<Vec<_>>();
     let mut targets = Vec::new();
-    for (entity, mut window, unmanaged, pre_launch, opened_hidden, slot, left) in all_windows {
+    for (entity, mut window, unmanaged, pre_launch, opened_hidden, slot, left, parked) in
+        all_windows
+    {
         let own = strips.iter().find(|(strip, ..)| strip.contains(entity));
-        // A window that minimized or hid on a hidden desktop is in the corner
-        // too, and comes back to that desktop.
+        // A minimized window comes back to the desktop that it left.
         let home = own.or_else(|| {
             strips
                 .iter()
-                .find(|(strip, _, shown, _)| !shown && left.is_some_and(|left| left.left(strip)))
+                .find(|(strip, ..)| left.is_some_and(|left| left.left(strip)))
         });
-        let parked = home.is_some_and(|(_, _, shown, _)| !shown);
-        if opened_hidden
-            || matches!(unmanaged, Some(Unmanaged::Floating))
-            || (!parked && (only_hidden || matches!(unmanaged, Some(Unmanaged::Minimized))))
-        {
+        let stays = matches!(unmanaged, Some(Unmanaged::Floating | Unmanaged::Minimized));
+        if opened_hidden || (!parked && (only_hidden || stays)) {
             continue;
         }
         let current = own

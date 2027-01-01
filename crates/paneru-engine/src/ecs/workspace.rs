@@ -179,6 +179,7 @@ impl Plugin for WorkspaceEventsPlugin {
                 recognize_fullscreen_spaces,
                 desktops::keep_desktop_focus,
                 show_active_workspace,
+                parking::note_parked_windows,
             )
                 .chain()
                 .in_set(super::UpdateSet::Workspace),

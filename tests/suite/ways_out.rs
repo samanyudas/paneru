@@ -202,3 +202,28 @@ fn a_clash_brings_only_the_hidden_windows_back() {
     within(&harness, HERE, 2..5);
     assert_eq!(frames(&harness, [0, 1]), shown, "the shown windows stay");
 }
+
+/// The same when its desktop is empty now, or shows again when the engine
+/// stops.
+#[test]
+fn an_exit_brings_the_minimized_windows_of_any_desktop_back() {
+    for shown_again in [false, true] {
+        let mut harness = TestHarness::new().with_windows(2);
+        harness.settle();
+        harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+        run(&mut harness, "virtualadd");
+        run(&mut harness, "virtual first");
+        focus_window(&mut harness, 0);
+        run(&mut harness, "virtualmovenum 2");
+        for id in [1, 0] {
+            harness.mock_state.os_minimize_window(id, true);
+        }
+        harness.advance(Duration::from_secs(1));
+        if shown_again {
+            run(&mut harness, "virtual first");
+        }
+        exit(&mut harness, AppExit::Success);
+        harness.mock_state.os_minimize_window(1, false);
+        within(&harness, HERE, [1]);
+    }
+}

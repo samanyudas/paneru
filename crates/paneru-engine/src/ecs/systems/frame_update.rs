@@ -25,7 +25,7 @@ use crate::ecs::native_membership::{NativeMembership, NativeScope, stranded};
 use crate::ecs::refusal::{MemberSizing, RefusalAccess, RefusalBatch, RefusalContext};
 use crate::ecs::shared_edge::Slide;
 use crate::ecs::state::SaveSession;
-use crate::ecs::workspace::parking::is_near;
+use crate::ecs::workspace::parking::{Parked, is_near};
 use crate::ecs::{
     Bounds, DockPosition, MaximumHeight, MinimumHeight, Position, PresentedOrigin,
     RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt, Unmanaged,
@@ -167,6 +167,7 @@ pub struct FrameUpdateEnv<'w, 's> {
     presented: Query<'w, 's, (&'static PresentedOrigin, Has<Slide>)>,
     conflict: Option<ResMut<'w, WindowConflictGuard>>,
     exit: MessageWriter<'w, AppExit>,
+    parked: Query<'w, 's, (), With<Parked>>,
     time: Res<'w, Time>,
 }
 
@@ -414,7 +415,6 @@ fn process_notified_window(
         new_frame,
         window.margins(),
         tiled && !parked && !swiping && !repositioning && resize.is_none(),
-        workspaces,
         env,
     ) {
         return;
@@ -490,7 +490,6 @@ fn check_window_conflict(
     new_frame: IRect,
     margins: crate::manager::Margins,
     eligible: bool,
-    workspaces: &NativeWorkspaces,
     env: &mut FrameUpdateEnv,
 ) -> bool {
     let user_interacting = *env.drag != DragState::Idle
@@ -514,12 +513,9 @@ fn check_window_conflict(
             macos_tile_hold,
         )
     {
-        // The exit still has to bring the windows of hidden desktops back, and
-        // an abort is final.
-        if workspaces
-            .iter()
-            .all(|(_, strip, _, (_, shown))| shown || strip.is_empty())
-        {
+        // The exit still has to bring the parked windows back, and an abort is
+        // final.
+        if env.parked.is_empty() {
             env.window_manager.abort_window_writes(Duration::ZERO);
         }
         write_conflict_exit(&mut env.exit);

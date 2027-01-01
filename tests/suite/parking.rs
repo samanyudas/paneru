@@ -10,7 +10,9 @@ use crate::events::Event;
 use crate::manager::{Origin, Size};
 use crate::platform::WinID;
 
-use super::virtual_workspaces::{all_parked, desktops, focused, frames, run, scrolled_desktop};
+use super::virtual_workspaces::{
+    all_parked, desktops, focus_window, focused, frames, run, scrolled_desktop,
+};
 use super::*;
 
 /// How much of a window macOS keeps above the bottom edge of its display.
@@ -181,4 +183,48 @@ fn windows_above_another_display_park_on_their_own() {
     }
     run(&mut harness, "virtual first");
     assert_eq!(frames(&harness, 0..3), before);
+}
+
+/// An app is too busy to move its window back while the last other desktop
+/// closes. The window comes back later, as after a switch.
+#[test]
+fn a_window_that_missed_its_move_comes_back_after_its_desktop_closed() {
+    for back in ["virtual first", "virtualclose"] {
+        let mut harness = TestHarness::new().with_windows(2);
+        harness.settle();
+        focus_window(&mut harness, 0);
+        harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+        harness.mock_state.set_writes_are_reported(true);
+        run(&mut harness, "virtualadd");
+        harness
+            .mock_state
+            .update_window(0, |window| window.dropped_positions = 1);
+        run(&mut harness, back);
+        harness.advance(Duration::from_secs(5));
+        assert_eq!(harness.mock_state.front_window(), Some(0));
+        assert!(!hidden(&harness, [0]), "{back}: window 0 stays away");
+    }
+}
+
+/// A floating window is on every desktop, so one that floats while its desktop
+/// is hidden shows.
+#[test]
+fn a_hidden_window_that_floats_comes_into_view() {
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.settle();
+    focus_window(&mut harness, 0);
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "float id 1");
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0], false), (vec![], true)],
+        "test setup"
+    );
+    harness.advance(Duration::from_secs(4));
+    let display = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    let frame = harness.mock_state.ax_frame(1);
+    assert!(
+        display.contains(frame.min) && display.contains(frame.max),
+        "{frame:?}"
+    );
 }

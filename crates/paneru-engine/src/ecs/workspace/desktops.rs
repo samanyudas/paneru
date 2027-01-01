@@ -15,6 +15,7 @@ use std::cmp::Reverse;
 use tracing::{debug, warn};
 
 use super::focus_hold::{FocusHold, focus_nothing};
+use super::parking::Parked;
 use crate::commands::{Direction, MoveFocus, Operation, filter_window_operations};
 use crate::config::Config;
 use crate::ecs::focus::FocusHistory;
@@ -429,8 +430,11 @@ impl Desktops {
 }
 
 /// Puts `columns` at the right end of strip `to`, and returns how many columns
-/// it had.
+/// it had. An app that misses the move gets it later.
 fn join(world: &mut World, mut columns: LayoutStrip, to: Entity) -> usize {
+    for window in columns.all_windows() {
+        world.entity_mut(window).insert(Parked);
+    }
     let Some(mut strip) = world.get_mut::<LayoutStrip>(to) else {
         return 0;
     };
