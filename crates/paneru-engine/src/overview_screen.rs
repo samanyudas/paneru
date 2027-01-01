@@ -37,17 +37,21 @@ use crate::screen_capture::{
     CaptureOptions, CaptureTarget, WindowFilterCache, preflight_screen_capture_access, share,
 };
 
+mod bar;
 mod card;
 mod icons;
 mod keys;
 mod live;
 mod map;
+mod texts;
 
+use bar::{BarLayers, Parts};
 use card::CardLayers;
 use icons::Icons;
 use keys::{Keys, SpokenCard};
 use live::{Live, Wanted};
 use map::MapLayers;
+use texts::Texts;
 
 /// How long the spring takes to respond at Miri's own animation speed, in
 /// seconds. Critically damped, so nothing overshoots.
@@ -73,6 +77,7 @@ struct Panel {
     /// Holds `screen` and the strip's cards, and moves as the row pans.
     strip: Retained<CALayer>,
     shelf: Retained<CALayer>,
+    bar: Option<BarLayers>,
     map: Option<MapLayers>,
     cards: HashMap<WinID, CardLayers>,
     selected: Option<WinID>,
@@ -154,6 +159,7 @@ pub struct OverviewScreenOS {
     /// Set once the pictures asked for so far are no longer wanted.
     unwanted: Arc<AtomicBool>,
     icons: Icons,
+    texts: Texts,
 }
 
 impl OverviewScreenOS {
@@ -162,6 +168,7 @@ impl OverviewScreenOS {
             mtm,
             live: Live::new(mtm, events.clone()),
             icons: Icons::new(events.clone()),
+            texts: Texts::new(),
             events,
             panels: HashMap::new(),
             refused: HashSet::new(),
@@ -197,6 +204,9 @@ impl OverviewScreenOS {
                         }
                         if let Some(map) = &panel.map {
                             map.set_icon(pid, icon, self.motion);
+                        }
+                        if let Some(bar) = &panel.bar {
+                            bar.set_icon(pid, icon, self.motion);
                         }
                     }
                 }
@@ -483,6 +493,7 @@ impl Panel {
             screen,
             strip,
             shelf,
+            bar: None,
             map: None,
             cards: HashMap::new(),
             selected: None,
@@ -566,7 +577,7 @@ impl Panel {
     fn show(
         &mut self,
         row: &RowScene,
-        icons: &Icons,
+        (icons, texts): (&Icons, &Texts),
         motion: Motion,
         opening: bool,
         marking: Motion,
@@ -614,6 +625,20 @@ impl Panel {
             self.cards.insert(scene.window, card);
         }
         self.show_map(row, icons, marking);
+        if !self.bar.as_ref().is_some_and(|bar| bar.draws(&row.bar)) {
+            if let Some(old) = self.bar.take() {
+                old.layer.removeFromSuperlayer();
+            }
+            let scale = self.scale;
+            let parts = Parts {
+                icons,
+                texts,
+                scale,
+            };
+            let bar = BarLayers::new(&row.bar, &parts, self.size.y);
+            self.canvas.addSublayer(&bar.layer);
+            self.bar = Some(bar);
+        }
     }
 
     fn show_map(&mut self, row: &RowScene, icons: &Icons, motion: Motion) {
@@ -660,7 +685,8 @@ impl Panel {
     /// everything else.
     fn leave(&self, row: Option<&RowScene>, motion: Motion) {
         let map = self.map.as_ref().map(|map| &map.layer);
-        for part in [&self.screen].into_iter().chain(map) {
+        let bar = self.bar.as_ref().map(|bar| &bar.layer);
+        for part in [&self.screen].into_iter().chain(map).chain(bar) {
             fade_layer(part, None, 0.0, &PART, motion);
         }
         for card in self.cards.values() {
@@ -737,7 +763,11 @@ impl OverviewScreen for OverviewScreenOS {
         let beside = scene.beside.iter().map(|row| (row, true));
         let rows = shown.chain(beside).collect::<Vec<_>>();
         let cards = rows.iter().flat_map(|(row, _)| &row.cards);
-        let apps = cards.map(|card| card.pid).collect::<HashSet<_>>();
+        let tabs = rows.iter().flat_map(|(row, _)| &row.bar.tabs);
+        let small = tabs.flat_map(|tab| &tab.picture.windows);
+        let apps = cards.map(|card| card.pid);
+        let apps = apps.chain(small.map(|window| window.pid));
+        let apps = apps.collect::<HashSet<_>>();
         self.icons.show(&apps);
         self.panels.retain(|place, panel| {
             let keep = rows
@@ -777,7 +807,8 @@ impl OverviewScreen for OverviewScreenOS {
             transact(
                 || {
                     let marking = self.motion;
-                    panel.show(row, &self.icons, motion, opening, marking);
+                    let parts = (&self.icons, &self.texts);
+                    panel.show(row, parts, motion, opening, marking);
                     if opening && let Some(root) = panel.root() {
                         fade_layer(&root, Some(0.0), 1.0, &OPENING, motion);
                     }

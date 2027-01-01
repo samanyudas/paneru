@@ -4,24 +4,28 @@
 //! Every frame here is in points from the top left corner of its display,
 //! measured down. A strip card's frame does not include its row's pan.
 
+use bevy::ecs::entity::Entity;
 use bevy::math::{DVec2, IRect, IVec2};
 use objc2_core_graphics::CGDirectDisplayID;
 
 use crate::commands::{Direction, display_in_direction};
 use crate::ecs::overview::CardHit;
-use crate::platform::{WinID, WorkspaceId};
+use crate::ecs::overview::bar::{Bar, Picture};
+use crate::platform::{Pid, WinID, WorkspaceId};
 
 /// The strip is drawn at this share of its size.
 pub const SCALE: f64 = 0.43;
 /// The least space beside the shelf and the map.
-const MARGIN: f64 = 40.0;
+pub(super) const MARGIN: f64 = 40.0;
 /// How far a card's edges are inside its window's, so cards keep apart when
 /// the windows have no gap.
 const INSET: f64 = 4.0;
 const SHELF_HEIGHT: f64 = 118.0;
+/// The height that it keeps when the desktop bar leaves it little room.
+const SHELF_MIN_HEIGHT: f64 = 44.0;
 const SHELF_GAP: f64 = 12.0;
-/// The space above the shelf.
-const SHELF_SPACE: f64 = 16.0;
+/// The space between the desktop bar and the shelf.
+const SHELF_SPACE: f64 = 12.0;
 /// The map's icons, the space between those of one column, between those of
 /// two columns, and beside the first and last.
 const MAP_ICON: f64 = 26.0;
@@ -68,20 +72,32 @@ impl DRect {
     }
 }
 
+/// A window, its app, and its place in global points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placed {
+    pub window: WinID,
+    pub pid: Pid,
+    pub place: IRect,
+}
+
 /// The windows a display shows, as the engine lays them out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Content {
     pub display: CGDirectDisplayID,
-    /// The desktop it shows.
+    /// The Space it shows.
     pub space: WorkspaceId,
+    /// The stop it shows: a desktop, or a window in full screen.
+    pub stop: Entity,
+    /// Every stop of its row, in order.
+    pub stops: Vec<Picture>,
     pub bounds: IRect,
     /// The part of `bounds` that windows tile in.
     pub area: IRect,
     /// The strip's columns in order, each with its windows from the top and
     /// their places in the strip in global points. A window off the display
     /// has its place there too, not the one macOS holds it at.
-    pub columns: Vec<Vec<(WinID, IRect)>>,
-    pub floating: Vec<(WinID, IRect)>,
+    pub columns: Vec<Vec<Placed>>,
+    pub floating: Vec<Placed>,
 }
 
 impl Content {
@@ -94,18 +110,18 @@ impl Content {
         self.columns.is_empty() && self.floating.is_empty()
     }
 
-    fn places(&self) -> impl Iterator<Item = &(WinID, IRect)> {
+    fn places(&self) -> impl Iterator<Item = &Placed> {
         self.columns.iter().flatten().chain(&self.floating)
     }
 
     pub fn windows(&self) -> impl Iterator<Item = WinID> {
-        self.places().map(|(window, _)| *window)
+        self.places().map(|placed| placed.window)
     }
 
     /// The place of `window`, in global points.
     pub fn place(&self, window: WinID) -> Option<IRect> {
         self.places()
-            .find_map(|(id, place)| (*id == window).then_some(*place))
+            .find_map(|placed| (placed.window == window).then_some(placed.place))
     }
 }
 
@@ -193,7 +209,9 @@ pub struct Row {
     pub display: CGDirectDisplayID,
     /// The desktop its windows are on.
     pub space: WorkspaceId,
+    pub stop: Entity,
     pub bounds: IRect,
+    pub bar: Bar,
     pub columns: Vec<Vec<Card>>,
     /// The floating windows, on a shelf in the top right corner.
     pub shelf: Vec<Card>,
@@ -222,20 +240,25 @@ impl Row {
             DRect::new(screen.min + min, place.size().as_dvec2() * SCALE)
         };
         let columns = content.columns.iter().map(|windows| {
-            let places = windows.iter().map(|(window, place)| Card {
-                window: *window,
-                frame: scaled(*place),
+            let places = windows.iter().map(|placed| Card {
+                window: placed.window,
+                frame: scaled(placed.place),
             });
             column(places.collect())
         });
         let columns = columns.collect::<Vec<_>>();
+        let bar = Bar::new(&content.stops, content.stop, size, (top, screen.min.y));
+        let under_bar = bar.frame.max.y + SHELF_SPACE;
+        let room = (screen.min.y - under_bar - 8.0).clamp(SHELF_MIN_HEIGHT, SHELF_HEIGHT);
         Self {
             display: content.display,
             space: content.space,
+            stop: content.stop,
             bounds: content.bounds,
+            bar,
             map: Map::new(&columns, screen, size),
             columns,
-            shelf: shelf(&content.floating, size.x, top + SHELF_SPACE),
+            shelf: shelf(&content.floating, size.x, (under_bar, room)),
             screen,
             pan: 0.0,
         }
@@ -418,14 +441,14 @@ impl Row {
     }
 }
 
-/// The shelf's cards, right-aligned with their top at `top`. They shrink
-/// together when they would not fit the display's `width`.
-fn shelf(windows: &[(WinID, IRect)], width: f64, top: f64) -> Vec<Card> {
+/// The shelf's cards, right-aligned with their top at `top`, at most `height`
+/// high. They shrink together when they would not fit the display's `width`.
+fn shelf(windows: &[Placed], width: f64, (top, height): (f64, f64)) -> Vec<Card> {
     let widths = windows
         .iter()
-        .map(|(_, place)| {
-            let size = place.size().as_dvec2().max(DVec2::ONE);
-            SHELF_HEIGHT * (size.x / size.y).clamp(0.6, 2.4)
+        .map(|placed| {
+            let size = placed.place.size().as_dvec2().max(DVec2::ONE);
+            height * (size.x / size.y).clamp(0.6, 2.4)
         })
         .collect::<Vec<_>>();
     let gaps = gaps(windows.len(), SHELF_GAP);
@@ -434,12 +457,12 @@ fn shelf(windows: &[(WinID, IRect)], width: f64, top: f64) -> Vec<Card> {
     windows
         .iter()
         .zip(widths)
-        .map(|((window, _), width)| {
+        .map(|(placed, width)| {
             let min = DVec2::new(x, top);
-            let size = DVec2::new(width, SHELF_HEIGHT) * shrink;
+            let size = DVec2::new(width, height) * shrink;
             x += size.x + SHELF_GAP;
             Card {
-                window: *window,
+                window: placed.window,
                 frame: DRect::new(min, size),
             }
         })
@@ -471,11 +494,11 @@ fn column(mut cards: Vec<Card>) -> Vec<Card> {
 }
 
 /// `n` as a float. A display never has enough windows to lose any.
-fn count(n: usize) -> f64 {
+pub(super) fn count(n: usize) -> f64 {
     f64::from(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
-fn gaps(cards: usize, gap: f64) -> f64 {
+pub(super) fn gaps(cards: usize, gap: f64) -> f64 {
     count(cards.saturating_sub(1)) * gap
 }
 
@@ -617,9 +640,21 @@ mod tests {
     };
 
     fn content(columns: Vec<Vec<(WinID, IRect)>>, floating: Vec<(WinID, IRect)>) -> Content {
+        let placed = |(window, place)| Placed {
+            window,
+            pid: 1,
+            place,
+        };
+        let columns = columns
+            .into_iter()
+            .map(|windows| windows.into_iter().map(placed).collect())
+            .collect();
+        let floating = floating.into_iter().map(placed).collect();
         Content {
             display: 1,
             space: 1,
+            stop: Entity::PLACEHOLDER,
+            stops: Vec::new(),
             bounds: DISPLAY,
             area: IRect::new(0, 30, 1440, 830),
             columns,
@@ -646,8 +681,8 @@ mod tests {
         content.display = 2;
         content.bounds = moved(content.bounds);
         content.area = moved(content.area);
-        for (_, place) in content.columns.iter_mut().flatten() {
-            *place = moved(*place);
+        for placed in content.columns.iter_mut().flatten() {
+            placed.place = moved(placed.place);
         }
         content
     }

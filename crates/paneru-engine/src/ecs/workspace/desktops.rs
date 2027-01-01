@@ -190,6 +190,29 @@ pub(super) fn reap_empty_desktops(
     }
 }
 
+/// One stop of a row: a desktop, or a window in full screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stop {
+    pub(crate) strip: Entity,
+    /// The number of the desktop, counted from 0. A full-screen window has none.
+    pub(crate) number: Option<u32>,
+}
+
+/// The stops of the row that `strip` is in, in order. `None` when it is none.
+pub(crate) fn stops_around(world: &mut World, strip: Entity) -> Option<Vec<Stop>> {
+    let desktops = Desktops::with_shown(world, strip)?;
+    let number = |strip| {
+        (0..)
+            .zip(&desktops.numbered)
+            .find(|(_, other)| **other == strip)
+    };
+    let stops = desktops.stops.iter().map(|&strip| Stop {
+        strip,
+        number: number(strip).map(|(number, _)| number),
+    });
+    Some(stops.collect())
+}
+
 /// The stops in the row of the focused display: the desktops of one Space, and
 /// the full-screen windows that came from them. While the display stands in for
 /// one that is away, the desktops of that one are stops, too, and they can be in

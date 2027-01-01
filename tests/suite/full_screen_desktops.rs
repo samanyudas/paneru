@@ -243,7 +243,7 @@ pub(super) fn assert_view(harness: &mut TestHarness, view: View) {
 }
 
 /// Sends a command and runs the one frame that does it.
-fn start(harness: &mut TestHarness, argv: &str) {
+pub(super) fn start(harness: &mut TestHarness, argv: &str) {
     let words = format!("window {argv}");
     let words = words.split(' ').collect::<Vec<_>>();
     let command = crate::types::argv::parse_command(&words).expect("a command");

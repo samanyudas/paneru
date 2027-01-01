@@ -22,37 +22,37 @@ use crate::events::Event;
 use crate::platform::WinID;
 use paneru_engine::{assert_focused, assert_on_workspace};
 
-const SETTLE: Duration = Duration::from_secs(2);
-const ONE_FRAME: Duration = Duration::from_millis(20);
+pub(super) const SETTLE: Duration = Duration::from_secs(2);
+pub(super) const ONE_FRAME: Duration = Duration::from_millis(20);
 const NO_WINDOWS: [WinID; 0] = [];
 const PREVIEWS: &str = "[overview]\npreviews = true\n";
 const NO_PREVIEWS: &str = "[overview]\npreviews = false\n";
-const EXT_BOUNDS: IRect = IRect {
+pub(super) const EXT_BOUNDS: IRect = IRect {
     min: IVec2::new(TEST_DISPLAY_WIDTH, 0),
     max: IVec2::new(TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH, EXT_DISPLAY_HEIGHT),
 };
 
 /// What the engine asked of the overview's screen.
 #[derive(Default)]
-struct Screen {
-    denied: bool,
-    reduced: bool,
-    presented_hit: Option<CardHit>,
+pub(super) struct Screen {
+    pub(super) denied: bool,
+    pub(super) reduced: bool,
+    pub(super) presented_hit: Option<CardHit>,
     /// Desktops that macOS lets no panel on while they are not shown.
-    refused: Vec<WorkspaceId>,
+    pub(super) refused: Vec<WorkspaceId>,
     /// The desktops that have a panel.
-    panels: HashSet<(CGDirectDisplayID, WorkspaceId)>,
-    shown: Vec<(Scene, Motion)>,
-    hidden: Vec<(Scene, Motion)>,
-    asked: Vec<(WinID, u32)>,
-    photos: Vec<WinID>,
-    live: Vec<WinID>,
-    live_history: Vec<Vec<WinID>>,
-    cleared: usize,
-    keyboard: usize,
+    pub(super) panels: HashSet<(CGDirectDisplayID, WorkspaceId)>,
+    pub(super) shown: Vec<(Scene, Motion)>,
+    pub(super) hidden: Vec<(Scene, Motion)>,
+    pub(super) asked: Vec<(WinID, u32)>,
+    pub(super) photos: Vec<WinID>,
+    pub(super) live: Vec<WinID>,
+    pub(super) live_history: Vec<Vec<WinID>>,
+    pub(super) cleared: usize,
+    pub(super) keyboard: usize,
 }
 
-type Log = Rc<RefCell<Screen>>;
+pub(super) type Log = Rc<RefCell<Screen>>;
 
 struct RecordingScreen(Log);
 
@@ -135,25 +135,31 @@ impl OverviewScreen for RecordingScreen {
     fn ready(&mut self) {}
 }
 
-fn config(text: &str) -> Config {
+pub(super) fn config(text: &str) -> Config {
     Config::try_from(text).expect("a valid config")
 }
 
-fn overview() -> Event {
+pub(super) fn overview() -> Event {
     Event::Command {
         command: Command::Overview,
     }
 }
 
-fn focus(direction: Direction) -> Event {
+pub(super) fn focus(direction: Direction) -> Event {
     window_command(Operation::Focus(direction))
 }
 
-fn install(mut harness: TestHarness) -> (TestHarness, Log) {
+/// Gives the overview of `harness` a screen that writes down what it is asked.
+pub(super) fn record(harness: &mut TestHarness) -> Log {
     let log = Log::default();
     harness
         .world()
         .insert_non_send(OverviewScreenHandle(Box::new(RecordingScreen(log.clone()))));
+    log
+}
+
+pub(super) fn install(mut harness: TestHarness) -> (TestHarness, Log) {
+    let log = record(&mut harness);
     harness.run(vec![
         Event::MenuOpened { window_id: 0 },
         focus(Direction::First),
@@ -173,7 +179,7 @@ fn harness(text: &str, count: i32) -> (TestHarness, Log) {
 }
 
 /// As [`harness`] with three windows, beside a display with windows 10 and 11.
-fn two_displays() -> (TestHarness, Log) {
+pub(super) fn two_displays() -> (TestHarness, Log) {
     install(
         TestHarness::new()
             .with_display(EXT_DISPLAY_ID, EXT_BOUNDS, vec![EXT_WORKSPACE_ID])
@@ -183,13 +189,13 @@ fn two_displays() -> (TestHarness, Log) {
     )
 }
 
-const OTHER_DESKTOP: WorkspaceId = 77;
+pub(super) const OTHER_DESKTOP: WorkspaceId = 77;
 /// The desktop of a full-screen app.
 const FULL_SCREEN: WorkspaceId = 900;
 
 /// As [`harness`] with three windows, on a display with another desktop that
 /// has windows 10 and 11.
-fn two_desktops() -> (TestHarness, Log) {
+pub(super) fn two_desktops() -> (TestHarness, Log) {
     let bounds = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
     let mut harness = TestHarness::new().with_windows(3);
     let desktops = vec![TEST_WORKSPACE_ID, OTHER_DESKTOP];
@@ -209,19 +215,19 @@ fn go_to(harness: &mut TestHarness, space: WorkspaceId) {
     harness.advance(ONE_FRAME);
 }
 
-fn is_open(harness: &mut TestHarness) -> bool {
+pub(super) fn is_open(harness: &mut TestHarness) -> bool {
     harness.world().resource::<Overview>().is_open()
 }
 
-fn selected(harness: &mut TestHarness) -> Option<WinID> {
+pub(super) fn selected(harness: &mut TestHarness) -> Option<WinID> {
     harness.world().resource::<Overview>().selected()
 }
 
-fn shown(log: &Log) -> Scene {
+pub(super) fn shown(log: &Log) -> Scene {
     log.borrow().shown.last().expect("a scene").0.clone()
 }
 
-fn cards(scene: &Scene) -> Vec<(CGDirectDisplayID, Vec<WinID>)> {
+pub(super) fn cards(scene: &Scene) -> Vec<(CGDirectDisplayID, Vec<WinID>)> {
     let row = |row: &RowScene| {
         let windows = row.cards.iter().map(|card| card.window).collect();
         (row.display, windows)
@@ -229,7 +235,7 @@ fn cards(scene: &Scene) -> Vec<(CGDirectDisplayID, Vec<WinID>)> {
     scene.rows.iter().map(row).collect()
 }
 
-fn card(scene: &Scene, window: WinID) -> CardScene {
+pub(super) fn card(scene: &Scene, window: WinID) -> CardScene {
     let mut cards = scene.rows.iter().flat_map(|row| &row.cards);
     cards.find(|card| card.window == window).unwrap().clone()
 }
@@ -891,7 +897,7 @@ fn go_to_full_screen(harness: &mut TestHarness, input: Option<Input>) {
 }
 
 /// Where `window`'s card is on its display.
-fn on_card(scene: &Scene, window: WinID) -> CGPoint {
+pub(super) fn on_card(scene: &Scene, window: WinID) -> CGPoint {
     let mut rows = scene.rows.iter();
     let row = rows.find(|row| row.cards.iter().any(|card| card.window == window));
     let row = row.expect("a row with the card");

@@ -309,7 +309,7 @@ fn text(scene: &CardScene, width: f64, most: f64, scale: f64) -> (Vec<Retained<C
 }
 
 /// One line of white text, as high as its font.
-fn text_line(
+pub(super) fn text_line(
     string: &str,
     size: f64,
     weight: NSFontWeight,

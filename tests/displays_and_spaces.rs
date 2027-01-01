@@ -19,6 +19,8 @@ mod tests {
     mod full_screen_desktops;
     mod mission_control;
     mod next_display;
+    mod overview;
+    mod overview_bar;
     mod parking;
     mod reconnect;
     mod state;

@@ -39,6 +39,7 @@ use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{Column, LayoutStrip};
 use crate::ecs::params::Windows;
 use crate::ecs::slice_photos::{Photo, PhotoError};
+use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
     DockPosition, Initializing, MissionControlActive, Position, PostUpdateSet, RepositionMarker,
     SelectedVirtualMarker, SendMessageTrigger,
@@ -47,9 +48,11 @@ use crate::events::Event;
 use crate::manager::{Application, Display, WindowManager};
 use crate::platform::{Pid, WinID, WorkspaceId};
 
+pub mod bar;
 pub mod layout;
 
-use layout::{Content, DRect, Map, Row, Rows};
+use bar::{Bar, Stops};
+use layout::{Content, DRect, Map, Placed, Row, Rows};
 
 /// How long a scroll rests before the selected card moves the rest of the way
 /// to the middle.
@@ -120,7 +123,10 @@ pub struct RowScene {
     pub display: CGDirectDisplayID,
     /// The desktop this row is on.
     pub space: WorkspaceId,
+    /// The stop it shows: a desktop, or a window in full screen.
+    pub stop: Entity,
     pub bounds: IRect,
+    pub bar: Bar,
     /// What the display shows now, at the strip's scale, with no pan.
     pub screen: DRect,
     pub map: Option<Map>,
@@ -277,12 +283,32 @@ impl Overview {
 }
 
 pub fn register(app: &mut App) {
-    app.init_resource::<Overview>().add_systems(
-        PostUpdate,
-        drive.in_set(PostUpdateSet::Ui).run_if(
-            on_message::<Event>.or_else(|overview: Res<Overview>| overview.session.is_some()),
-        ),
-    );
+    app.init_resource::<Overview>()
+        .init_resource::<Stops>()
+        .add_systems(
+            PostUpdate,
+            (bar::read_stops.run_if(shows_stops), drive)
+                .chain()
+                .in_set(PostUpdateSet::Ui)
+                .run_if(
+                    on_message::<Event>
+                        .or_else(|overview: Res<Overview>| overview.session.is_some()),
+                ),
+        );
+}
+
+/// Whether the overview is there, or opens in this frame.
+fn shows_stops(overview: Res<Overview>, mut messages: MessageReader<Event>) -> bool {
+    let opens = messages.read().any(|event| {
+        matches!(
+            event,
+            Event::Overview(Input::Open)
+                | Event::Command {
+                    command: Command::Overview
+                }
+        )
+    });
+    opens || overview.session.is_some()
 }
 
 /// Turns the window commands in a batch of events into overview input while
@@ -323,6 +349,14 @@ fn input_for(operation: &Operation) -> Option<Input> {
 type Displays<'w, 's> = Query<'w, 's, (Entity, &'static Display, Option<&'static DockPosition>)>;
 type Strips<'w, 's> = Query<'w, 's, (Entity, &'static LayoutStrip, Has<SelectedVirtualMarker>)>;
 
+/// Where a strip is, or goes. A hidden one is parked, and has the place that it
+/// gets back.
+type StripOrigin = (
+    &'static Position,
+    Option<&'static RepositionMarker>,
+    Option<&'static PreviousStripPosition>,
+);
+
 /// What the overview reads of the engine.
 #[derive(SystemParam)]
 struct Desk<'w, 's> {
@@ -330,7 +364,8 @@ struct Desk<'w, 's> {
     strips: Strips<'w, 's>,
     parents: Query<'w, 's, &'static ChildOf>,
     focus_history: Res<'w, FocusHistory>,
-    origins: Query<'w, 's, (&'static Position, Option<&'static RepositionMarker>)>,
+    origins: Query<'w, 's, StripOrigin>,
+    stops: Res<'w, Stops>,
     windows: Windows<'w, 's>,
     apps: Query<'w, 's, &'static Application>,
     window_manager: Res<'w, WindowManager>,
@@ -422,20 +457,38 @@ impl Desk<'_, '_> {
         &self,
         display: &Display,
         dock: Option<&DockPosition>,
-        strip: Entity,
+        stop: Entity,
     ) -> Option<Content> {
-        let (position, moving) = self.origins.get(strip).ok()?;
-        let origin = moving.map_or(position.0, |moving| moving.0);
-        let (_, strip, _) = self.strips.get(strip).ok()?;
+        let (_, strip, _) = self.strips.get(stop).ok()?;
         if strip.is_fullscreen() {
             return None;
         }
+        let floating = self.floating(strip.id(), display);
+        Some(Content {
+            display: display.id(),
+            space: strip.id(),
+            stop,
+            stops: self.pictures(stop, strip.id(), display, &floating),
+            bounds: display.physical_bounds(),
+            area: display.actual_display_bounds(dock, &self.config),
+            columns: self.columns(stop),
+            floating,
+        })
+    }
+
+    /// The windows of `strip` by column, where they are when it is in view.
+    fn columns(&self, strip: Entity) -> Vec<Vec<Placed>> {
+        let (Ok((position, moving, hidden)), Ok((_, strip, _))) =
+            (self.origins.get(strip), self.strips.get(strip))
+        else {
+            return Vec::new();
+        };
+        let origin = hidden.map_or_else(
+            || moving.map_or(position.0, |moving| moving.0),
+            |hidden| hidden.origin,
+        );
         let focused = self.windows.focused().map(|(_, entity)| entity);
         let last = self.focus_history.last_managed(strip.id());
-        let placed = |entity| {
-            let window = self.windows.get(entity)?;
-            Some((window.id(), self.windows.moving_frame(entity)?))
-        };
         // Of native tabs, only the one in front is a window on screen.
         let front = |tabs: &mut dyn Iterator<Item = Entity>| {
             let tabs = tabs.collect::<Vec<_>>();
@@ -443,11 +496,14 @@ impl Desk<'_, '_> {
             one_of(focused).or(one_of(last)).or(tabs.first().copied())
         };
         let tiled = |entity| {
-            let (window, frame) = placed(entity)?;
+            let placed = self.placed(entity)?;
             let min = origin + self.windows.layout_position(entity)?.0;
-            Some((window, IRect::from_corners(min, min + frame.size())))
+            Some(Placed {
+                place: IRect::from_corners(min, min + placed.place.size()),
+                ..placed
+            })
         };
-        let columns = strip
+        strip
             .columns()
             .map(|column| match column {
                 Column::Stack(items) => items
@@ -460,24 +516,23 @@ impl Desk<'_, '_> {
                     .collect(),
             })
             .filter(|windows| !windows.is_empty())
-            .collect();
-        let floating = visible_floating_entities(
-            &self.windows,
-            &self.window_manager,
-            strip.id(),
-            display.bounds(),
-        )
-        .into_iter()
-        .filter(|entity| !self.app_of(*entity).is_some_and(|app| app.is_hidden()))
-        .filter_map(placed)
-        .collect();
-        Some(Content {
-            display: display.id(),
-            space: strip.id(),
-            bounds: display.physical_bounds(),
-            area: display.actual_display_bounds(dock, &self.config),
-            columns,
-            floating,
+            .collect()
+    }
+
+    /// The floating windows of `space` on `display`.
+    fn floating(&self, space: WorkspaceId, display: &Display) -> Vec<Placed> {
+        visible_floating_entities(&self.windows, &self.window_manager, space, display.bounds())
+            .into_iter()
+            .filter(|entity| !self.app_of(*entity).is_some_and(|app| app.is_hidden()))
+            .filter_map(|entity| self.placed(entity))
+            .collect()
+    }
+
+    fn placed(&self, entity: Entity) -> Option<Placed> {
+        Some(Placed {
+            window: self.windows.get(entity)?.id(),
+            pid: self.app_of(entity).map_or(0, |app| app.pid()),
+            place: self.windows.moving_frame(entity)?,
         })
     }
 
@@ -538,7 +593,9 @@ impl Desk<'_, '_> {
         RowScene {
             display: row.display,
             space: row.space,
+            stop: row.stop,
             bounds: row.bounds,
+            bar: row.bar.clone(),
             screen: row.screen,
             map: row.map.clone(),
             pan: row.pan,
