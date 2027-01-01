@@ -4,7 +4,7 @@
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::query::{Has, With, Without};
-use bevy::ecs::system::{Commands, Populated, Query, Res, SystemParam};
+use bevy::ecs::system::{Commands, Query, Res, SystemParam};
 use bevy::math::IRect;
 use std::collections::{HashMap, HashSet};
 use std::task::Poll;
@@ -63,7 +63,7 @@ pub(super) fn note_parked_windows(
     }
 }
 
-type ParkedWindows<'w, 's> = Populated<
+type ParkedWindows<'w, 's> = Query<
     'w,
     's,
     (
@@ -109,7 +109,7 @@ pub(super) fn return_windows_to_their_places(
     desk: Desk,
     mut commands: Commands,
 ) {
-    if desk.is_busy() {
+    if windows.is_empty() || desk.is_busy() {
         return;
     }
     let moving = desk.motion.is_moving();

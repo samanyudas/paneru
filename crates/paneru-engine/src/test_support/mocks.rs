@@ -537,11 +537,15 @@ impl MockStateInner {
     }
 
     /// Makes display `id` show `space`, or only notes it while
-    /// [`MockState::hold_space_switches`] asks for that.
+    /// [`MockState::hold_space_switches`] asks for that. A Space that is gone
+    /// does not show.
     fn go_to_space(&mut self, id: u32, space: WorkspaceId) {
         let Some(display) = self.displays.get_mut(&id) else {
             return;
         };
+        if !display.workspaces.contains(&space) {
+            return;
+        }
         let shown = display.workspaces.first() == Some(&space);
         if let Some(held) = &mut self.held_spaces {
             if !shown || !held.is_empty() {

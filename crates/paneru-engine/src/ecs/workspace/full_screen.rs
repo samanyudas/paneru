@@ -9,7 +9,7 @@
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
-use bevy::ecs::query::{Or, With};
+use bevy::ecs::query::{Or, With, Without};
 use bevy::ecs::system::Query;
 use bevy::ecs::world::World;
 use bevy::time::Time;
@@ -21,11 +21,12 @@ use super::focus_hold::FocusHold;
 use super::parking::return_windows_to_their_places;
 use super::row::{Row, home_of, keep_rows};
 use super::show_beside_the_keyboard;
+use super::space_switch::SpaceSwitch;
 use crate::ecs::focus::FocusWindow;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, FullscreenOrigin, NativeFullscreenMarker,
-    RefreshWindowSizeOnFocus, SelectedVirtualMarker, SpawnCommandsExt,
+    RefreshWindowSizeOnFocus, SpawnCommandsExt,
 };
 use crate::manager::{Display, Window, WindowManager};
 use crate::platform::WorkspaceId;
@@ -42,6 +43,8 @@ pub(crate) struct Visit {
     window: Entity,
     /// The desktop that it came from.
     home: Entity,
+    /// The window that has the focus there without this one.
+    heir: Option<Entity>,
     /// When the desktops came into view again.
     back: Option<Duration>,
 }
@@ -58,6 +61,7 @@ impl Visit {
             space: layout.id(),
             window: layout.first().ok()?.top()?,
             home,
+            heir: focus_of(world, home),
             back: None,
         })
     }
@@ -71,6 +75,11 @@ impl Visit {
 
     pub(crate) fn needs_frame(&self) -> bool {
         self.back.is_some()
+    }
+
+    /// `None` once the window has closed.
+    pub(super) fn open_window(&self, world: &World) -> Option<Entity> {
+        world.get::<Window>(self.window).map(|_| self.window)
     }
 
     /// Whether the window is no longer in full screen, now that its display
@@ -143,7 +152,9 @@ pub(super) fn follow_visits(world: &mut World) {
             .map(|(strip, _)| strip);
         if let Some(strip) = shown {
             world.entity_mut(display).insert(HidesDesktops(None));
-            if let Some(visit) = Visit::to(world, strip) {
+            // The user can be on the way to another desktop already.
+            let leaves = world.resource::<SpaceSwitch>().target_on(display).is_some();
+            if !leaves && let Some(visit) = Visit::to(world, strip) {
                 world.entity_mut(display).insert(visit);
             }
             continue;
@@ -174,8 +185,8 @@ pub(super) fn follow_visits(world: &mut World) {
     }
 }
 
-/// Shows the desktop that the window of `visit` came from, when it is a hidden
-/// one of `space`. The window is there at once, so that it has the focus. Until
+/// Shows the desktop that the window of `visit` came from, when `space` has
+/// several. The window is there at once, so that it has the focus. Until
 /// macOS says that the full-screen Space is gone, its strip stays, without a
 /// window.
 fn return_home(world: &mut World, visit: &Visit, space: WorkspaceId) {
@@ -183,16 +194,19 @@ fn return_home(world: &mut World, visit: &Visit, space: WorkspaceId) {
         strip,
         window,
         home,
+        heir,
         ..
     } = visit;
-    let is_hidden = world
-        .get::<LayoutStrip>(home)
-        .is_some_and(|home| home.id() == space)
-        && world.get::<SelectedVirtualMarker>(home).is_none();
-    if !is_hidden {
+    let desktops = world
+        .query_filtered::<(Entity, &LayoutStrip), Without<NativeFullscreenMarker>>()
+        .iter(world)
+        .filter(|(_, strip)| strip.id() == space)
+        .map(|(desktop, _)| desktop)
+        .collect::<Vec<_>>();
+    if desktops.len() < 2 || !desktops.contains(&home) {
         return;
     }
-    debug!("window {window} leaves full screen for a hidden desktop");
+    debug!("window {window} leaves full screen for desktop {home}");
     let origin = world
         .get::<NativeFullscreenMarker>(strip)
         .and_then(|marker| marker.origin.clone());
@@ -213,11 +227,15 @@ fn return_home(world: &mut World, visit: &Visit, space: WorkspaceId) {
         world.entity_mut(window).insert(RefreshWindowSizeOnFocus);
         world.commands().reshuffle_around(window);
     }
-    if world
-        .get::<LayoutStrip>(home)
-        .is_some_and(|desktop| desktop.contains(window))
-    {
-        world.entity_mut(home).insert(DesktopFocus::on(window));
+    // macOS can give the keyboard to another window before the engine hears that
+    // this one closed.
+    let focus = [Some(window), heir].into_iter().flatten().find(|&window| {
+        world
+            .get::<LayoutStrip>(home)
+            .is_some_and(|desktop| desktop.contains(window))
+    });
+    if let Some(focus) = focus {
+        world.entity_mut(home).insert(DesktopFocus::on(focus));
     }
     if show(world, home)
         && let Some(entity) = focus_of(world, home)

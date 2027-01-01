@@ -135,13 +135,21 @@ pub(super) fn finish_space_switch(world: &mut World) {
     let Some(mut pending) = world.resource_mut::<SpaceSwitch>().0.take() else {
         return;
     };
-    if pending.visit.is_some() && Visit::to(world, pending.target).is_none() {
+    if let Some(visit) = &pending.visit
+        && Visit::to(world, pending.target).is_none()
+    {
         // The window left full screen first. Its desktop shows instead.
         world.resource::<WindowManager>().finish_space_switch();
-        FocusHold::end_wait(world);
-        if let Some(visit) = pending.visit {
-            world.entity_mut(pending.display).insert(visit.ends_at(now));
+        if !FocusHold::end_wait(world) {
+            // The user has chosen a focus meanwhile.
+        } else if let Some(window) = visit.open_window(world) {
+            FocusHold::begin(world, Some(window));
+            focus_or_nothing(world, Some(window));
+        } else {
+            keep_shown(world);
         }
+        let visit = visit.clone().ends_at(now);
+        world.entity_mut(pending.display).insert(visit);
         return;
     }
     let waited = now.saturating_sub(pending.since);

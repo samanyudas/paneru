@@ -81,7 +81,7 @@ pub(super) fn keep_desktop_focus(
             continue;
         }
         let here = here.map(|(window, _)| window);
-        let window = here.or_else(|| focus.known(&strip));
+        let window = here.or_else(|| focus.window(&strip));
         focus.inherited =
             here.is_none() && (focus.inherited || focus.order.first() != window.as_ref());
         focus.order = window.map_or_else(Vec::new, |window| focus_order(&strip, window, &history));

@@ -554,6 +554,33 @@ fn a_window_that_closes_in_full_screen_shows_its_desktop() {
     }
 }
 
+/// The engine can hear that the window closed only after the desktop shows. The
+/// neighbour has the focus then too, and not the first window.
+#[test]
+fn a_window_that_closes_in_full_screen_gives_its_focus_to_its_neighbour() {
+    for space_gone_after in [0, 10, 20, 300] {
+        println!("the full-screen Space is gone after {space_gone_after} ms");
+        let mut harness = three_desktops();
+        focus_window(&mut harness, 2);
+        run(&mut harness, "virtualsendnum 2");
+        run(&mut harness, "virtualnum 2");
+        focus_window(&mut harness, 2);
+        enter(&mut harness, 2);
+        harness.mock_state.os_close_window(2);
+        harness
+            .mock_state
+            .show_space(TEST_DISPLAY_ID, TEST_WORKSPACE_ID);
+        harness.world().write_message(Event::SpaceChanged);
+        harness.advance(Duration::from_millis(space_gone_after));
+        harness.world().write_message(Event::SpaceDestroyed {
+            space_id: full_screen_space(2),
+        });
+        harness.advance(Duration::from_secs(2));
+        assert_eq!(desktops(&mut harness)[1], (vec![3, 10], true));
+        assert_view(&mut harness, On(2, Some(10)));
+    }
+}
+
 /// A video ends where nobody looks. The user stays, and the window hides with
 /// its desktop. Mutant `background_exit_not_parked`.
 #[test]
@@ -590,6 +617,27 @@ fn a_window_that_leaves_full_screen_out_of_view_changes_nothing() {
         run(&mut harness, "virtual west");
         assert_view(&mut harness, On(1, Some(2)));
     }
+}
+
+/// The first window that returns to an empty desktop has the focus there, also
+/// once others are on its left.
+#[test]
+fn the_first_window_that_returns_to_an_empty_desktop_has_its_focus() {
+    let mut harness = three_desktops();
+    run(&mut harness, "virtualnum 2");
+    for id in [3, 10] {
+        focus_window(&mut harness, id);
+        enter(&mut harness, id);
+        run(&mut harness, "virtualnum 2");
+    }
+    assert_view(&mut harness, On(2, None));
+    run(&mut harness, "virtualnum 1");
+    for id in [10, 3] {
+        leave(&mut harness, id, false, Steps::Together);
+    }
+    run(&mut harness, "virtualnum 2");
+    assert_eq!(desktops(&mut harness)[1], (vec![3, 10], true), "test setup");
+    assert_view(&mut harness, On(2, Some(10)));
 }
 
 /// The window goes to the desktop that it came from, and not to the one on the
@@ -718,6 +766,43 @@ fn a_window_that_leaves_full_screen_during_the_switch_to_it_shows_its_desktop() 
             assert_view(&mut harness, On(2, Some(focus)));
             run(&mut harness, "virtual west");
             assert_view(&mut harness, Video(1));
+
+            // Its desktop is the one in view.
+            run(&mut harness, "virtual first");
+            harness.mock_state.hold_space_switches(true);
+            start(&mut harness, "virtual east");
+            harness.advance(Duration::from_millis(50));
+            leave(&mut harness, 0, closes, steps);
+            harness.mock_state.hold_space_switches(false);
+            harness.advance(Duration::from_secs(4));
+            assert_view(&mut harness, On(1, Some(if closes { 2 } else { 0 })));
+        }
+    }
+}
+
+/// The user leaves a full-screen window for another desktop, and it ends before
+/// macOS shows that. The user still gets where they wanted to go.
+#[test]
+fn a_window_that_leaves_full_screen_during_the_switch_from_it_does_not_change_that() {
+    for (to, view) in [
+        ("virtual east", On(3, None)),
+        ("virtualnum 1", On(1, Some(2))),
+    ] {
+        for closes in [false, true] {
+            for steps in ORDERS {
+                println!("{steps:?}, closes: {closes}, to `{to}`");
+                let mut harness = three_videos();
+                run(&mut harness, "virtual last");
+                run(&mut harness, "virtual west");
+                assert_view(&mut harness, Video(10));
+                harness.mock_state.hold_space_switches(true);
+                start(&mut harness, to);
+                harness.advance(Duration::from_millis(50));
+                leave(&mut harness, 10, closes, steps);
+                harness.mock_state.hold_space_switches(false);
+                harness.advance(Duration::from_secs(4));
+                assert_view(&mut harness, view);
+            }
         }
     }
 }
@@ -818,6 +903,31 @@ fn hidden_windows_that_apps_put_back_hide_again_after_a_full_screen_window() {
             assert_view(&mut harness, view);
         }
     }
+}
+
+/// An app ignores the move that brings its window back in view, and the user is
+/// at a full-screen window before the engine sees that. The window is in its
+/// place once its desktop shows again.
+#[test]
+fn a_window_that_refused_its_move_is_in_its_place_after_a_full_screen_window() {
+    let mut harness = three_videos();
+    run(&mut harness, "virtualnum 2");
+    run(&mut harness, "virtualnum 1");
+    let before = frames(&harness, [2]);
+    run(&mut harness, "virtualnum 2");
+    harness
+        .mock_state
+        .update_window(2, |window| window.dropped_positions = u16::MAX);
+    start(&mut harness, "virtualnum 1");
+    harness.advance(Duration::from_millis(40));
+    run(&mut harness, "virtual east");
+    assert_ne!(frames(&harness, [2]), before, "test setup");
+    harness
+        .mock_state
+        .update_window(2, |window| window.dropped_positions = 0);
+    run(&mut harness, "virtual west");
+    assert_eq!(frames(&harness, [2]), before);
+    assert_view(&mut harness, On(1, Some(2)));
 }
 
 /// Each of these windows is inside the display.

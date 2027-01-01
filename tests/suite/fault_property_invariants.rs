@@ -28,6 +28,7 @@ use crate::ecs::conflict::{
 };
 use crate::ecs::layout::{Column, LayoutStrip};
 use crate::ecs::state::{PaneruState, SaveSession, StateFile};
+use crate::ecs::workspace::row::Row;
 use crate::ecs::{
     DockPosition, FocusedMarker, NativeFullscreenMarker, Position, RepositionMarker, Scrolling,
     SelectedVirtualMarker, SpawnWindowTrigger, Unmanaged, WidthLimits, WidthRatio,
@@ -690,6 +691,49 @@ impl Mac {
         self.wait(ANIMATED);
     }
 
+    /// Window `id` leaves full screen by itself, or closes there, whether or not
+    /// its display shows it.
+    fn end_full_screen(&mut self, id: WinID, closes: bool) {
+        let Some((display, bounds)) = self.display_of(id) else {
+            return;
+        };
+        let mut state = self.harness.mock_state.clone();
+        let (space, desktop) = (state.space_of(id), self.desktop_of(display));
+        let was_shown = state.shown_space(display) == space;
+        self.left_desktop.remove(&id);
+        self.external_full_screen.retain(|&other| other != space);
+        if closes {
+            self.close_window(id);
+        } else {
+            self.window(id, |window| {
+                window.workspace_id = desktop;
+                window.is_full_screen = false;
+                let min = bounds.min + IVec2::new(0, TEST_MENUBAR_HEIGHT);
+                window.frame = IRect::from_corners(min, min + IVec2::new(400, 600));
+            });
+            self.report_frame(id);
+        }
+        let mut spaces = state.spaces_on(display);
+        spaces.retain(|&other| other != space);
+        if was_shown {
+            spaces.retain(|&other| other != desktop);
+            spaces.insert(0, desktop);
+        }
+        state.add_display(display, bounds, spaces);
+        if self.late_space_removal {
+            if was_shown {
+                self.send(Event::SpaceChanged);
+            }
+            self.wait(ANIMATED);
+            self.send(Event::SpaceDestroyed { space_id: space });
+        } else {
+            self.send(Event::SpaceDestroyed { space_id: space });
+            if was_shown {
+                self.send(Event::SpaceChanged);
+            }
+        }
+    }
+
     /// Brings window `id` to the front, as a person does before pressing its
     /// full-screen button, unless something else took focus meanwhile.
     fn focus_for_full_screen(&mut self, id: WinID) -> Option<(u32, IRect)> {
@@ -891,6 +935,7 @@ impl Mac {
             operation,
             Operation::VirtualAdd
                 | Operation::VirtualClose
+                | Operation::Virtual(_)
                 | Operation::VirtualNumber(_)
                 | Operation::VirtualMoveNumber(..)
         );
@@ -1258,6 +1303,13 @@ impl Mac {
             .insert_resource(StateFile(self.session.0.clone()));
     }
 
+    /// Accessibility does not list the windows that macOS does not show.
+    fn is_behind_full_screen(&self, id: WinID) -> bool {
+        self.display_of(id).is_some_and(|(display, _)| {
+            self.is_full_screen_space(self.harness.mock_state.shown_space(display))
+        })
+    }
+
     /// Miri's `WindowRestorer`, which needs no engine. An app that does not
     /// answer keeps its windows where they are.
     fn bring_back_windows(&mut self) {
@@ -1271,6 +1323,7 @@ impl Mac {
         for id in self.windows.clone() {
             if self.busy(self.owner(id))
                 || self.full_screen(id)
+                || self.is_behind_full_screen(id)
                 || self.window(id, |window| {
                     window.minimized || window.late_writes.is_some()
                 })
@@ -1777,6 +1830,7 @@ fn desktop_command(rng: &mut SplitMix64) -> Operation {
         1 => Operation::VirtualClose,
         2 => Operation::VirtualMoveNumber(number, MoveFocus::Stay),
         3 => Operation::VirtualMoveNumber(number, MoveFocus::Follow),
+        4 => Operation::Virtual(rng.pick(&[Direction::West, Direction::East]).clone()),
         _ => Operation::VirtualNumber(number),
     }
 }
@@ -1815,6 +1869,8 @@ struct Desktop {
     windows: Vec<WinID>,
     /// Windows in the Dock that come back to this desktop.
     minimized: Vec<WinID>,
+    /// Windows in full screen that come back to this desktop.
+    videos: Vec<WinID>,
     left: Left,
 }
 
@@ -1825,6 +1881,10 @@ struct User {
     mac: Mac,
     desktops: [Vec<Desktop>; 2],
     shown: [usize; 2],
+    /// The full-screen window that each display shows instead.
+    watching: [Option<WinID>; 2],
+    /// The row of each display: a full-screen window, or the next desktop.
+    rows: [Vec<Option<WinID>>; 2],
     display: usize,
     floating: Vec<WinID>,
     /// The floating window with the keyboard, if one has it.
@@ -1848,6 +1908,8 @@ impl User {
             }),
             desktops: [vec![], vec![]],
             shown: [0, 0],
+            watching: [None, None],
+            rows: [vec![], vec![]],
             display: 0,
             floating: vec![],
             keyboard: None,
@@ -1875,14 +1937,34 @@ impl User {
             let state = &self.mac.harness.mock_state;
             let windows = self.mac.windows.iter().copied();
             let windows = windows.filter(|&id| state.space_of(id) == space).collect();
+            // A full-screen window belongs to the first desktop then.
+            let videos = desktops
+                .iter_mut()
+                .flat_map(|d| std::mem::take(&mut d.videos));
             *desktops = vec![Desktop {
+                videos: videos.collect(),
                 windows,
                 ..Default::default()
             }];
         }
         self.shown = [0, 0];
+        self.rows = [0, 1].map(|display| {
+            let videos = self.desktops[display][0].videos.iter();
+            std::iter::once(None)
+                .chain(videos.copied().map(Some))
+                .collect()
+        });
         self.floating.clear();
         self.keyboard = None;
+    }
+
+    /// A new engine puts the full-screen windows that it finds in any order.
+    fn learn_rows(&mut self) {
+        for (display, row) in self.rows.iter_mut().enumerate() {
+            let found = row_of(self.mac.harness.world(), [BUILTIN, EXTERNAL][display]);
+            let order = |stop: &Option<WinID>| found.iter().position(|other| other == stop);
+            row.sort_by_key(order);
+        }
     }
 
     fn in_view(&mut self) -> &mut Desktop {
@@ -1914,6 +1996,10 @@ impl User {
     }
 
     fn is_hidden(&self, id: WinID) -> bool {
+        self.is_on_a_hidden_desktop(id) || self.mac.is_behind_full_screen(id)
+    }
+
+    fn is_on_a_hidden_desktop(&self, id: WinID) -> bool {
         self.desktop_of(id)
             .is_some_and(|(display, number)| self.shown[display] != number)
     }
@@ -1921,9 +2007,18 @@ impl User {
     /// The user goes to desktop `number` of the display with the keyboard.
     fn go_to(&mut self, number: usize) {
         self.shown[self.display] = number;
+        self.watching[self.display] = None;
         self.keyboard = None;
         self.emptied = false;
         self.in_view().left.comes_into_view();
+    }
+
+    /// The user goes to full-screen window `id` of the display with the
+    /// keyboard.
+    fn watch(&mut self, id: WinID) {
+        self.watching[self.display] = Some(id);
+        self.keyboard = None;
+        self.emptied = false;
     }
 
     /// Window `id` leaves its desktop. When it had the focus there, the window
@@ -1966,21 +2061,30 @@ impl User {
 
     fn press(&mut self, operation: &Operation) {
         let (here, count) = (self.shown[self.display], self.desktops[self.display].len());
+        let watching = self.watching[self.display];
         match *operation {
             Operation::VirtualNumber(number) if (number as usize) < count => {
-                if number as usize != here {
+                if watching.is_some() || number as usize != here {
                     self.go_to(number as usize);
                 }
             }
+            Operation::Virtual(ref direction) => self.go_through_the_row(direction),
             Operation::VirtualAdd => {
                 self.desktops[self.display].push(Desktop::default());
+                self.rows[self.display].push(None);
                 self.go_to(count);
             }
+            // These do nothing to a full-screen window.
+            Operation::VirtualClose | Operation::VirtualMoveNumber(..) if watching.is_some() => {}
+            Operation::Maximize if watching.is_some() => return,
             Operation::VirtualClose if count > 1 => {
                 let mut closed = self.desktops[self.display].remove(here);
+                let place = self.place_in_row(here);
+                self.rows[self.display].remove(place);
                 self.shown[self.display] = here.saturating_sub(1);
                 let heir = self.in_view();
                 heir.minimized.append(&mut closed.minimized);
+                heir.videos.append(&mut closed.videos);
                 if heir.windows.is_empty() {
                     heir.windows = closed.windows;
                     heir.left = closed.left;
@@ -2029,7 +2133,10 @@ impl User {
     /// Dock, wherever it is.
     fn pick(&mut self, id: WinID) {
         let state = self.mac.harness.mock_state.clone();
-        if let Some((display, number)) = self.desktop_of(id) {
+        if let Some((display, _)) = self.home_of(id) {
+            self.display = display;
+            self.watch(id);
+        } else if let Some((display, number)) = self.desktop_of(id) {
             self.display = display;
             self.go_to(number);
             self.expose(id);
@@ -2056,11 +2163,13 @@ impl User {
 
     /// Windows in view that show enough to click them.
     fn clickable(&self) -> Vec<WinID> {
-        let shown = (0..2).flat_map(|display| &self.desktops[display][self.shown[display]].windows);
+        let shown = (0..2)
+            .filter(|&display| self.watching[display].is_none())
+            .flat_map(|display| &self.desktops[display][self.shown[display]].windows);
         shown
             .chain(&self.floating)
             .copied()
-            .filter(|&id| self.is_in_sight(id))
+            .filter(|&id| self.is_in_sight(id) && !self.mac.is_behind_full_screen(id))
             .collect()
     }
 
@@ -2088,9 +2197,22 @@ impl User {
 
     fn act(&mut self, rng: &mut SplitMix64) -> String {
         let pick = rng.usize(12);
+        let videos = !self.videos().is_empty();
+        let minimized = self
+            .desktops
+            .iter()
+            .flatten()
+            .any(|d| !d.minimized.is_empty());
+        let what = if minimized && rng.usize(6) == 0 {
+            4
+        } else if videos && rng.bool() {
+            13 + rng.usize(11)
+        } else {
+            rng.usize(13)
+        };
         if self.settled
-            && rng.bool()
-            && let Some(act) = self.act_on_a_window(rng.usize(10), pick)
+            && (videos || minimized || rng.bool())
+            && let Some(act) = self.act_on_a_window(what, pick)
         {
             return act;
         }
@@ -2124,16 +2246,11 @@ impl User {
                 }
                 return format!("open {:?}", self.mac.windows.last());
             }
-            3 if self.settled
-                && self
-                    .desktops
-                    .iter()
-                    .flatten()
-                    .all(|d| d.minimized.is_empty()) =>
-            {
+            3 if self.settled && !minimized => {
                 self.mac.crash();
                 self.know_one_desktop_each();
                 self.mac.wait(SETTLED);
+                self.learn_rows();
                 let id = self.mac.windows[pick % self.mac.windows.len()];
                 self.pick(id);
                 return format!("crash, then click {id}");
@@ -2174,7 +2291,9 @@ impl User {
     fn visit_an_empty_desktop(&mut self, pick: usize) {
         let mut desktops = self.desktops[self.display].iter();
         let empty = desktops.position(|desktop| desktop.windows.is_empty());
-        if let Some(empty) = empty.filter(|&empty| empty != self.shown[self.display])
+        let here = self.shown[self.display];
+        let away = self.watching[self.display].is_some();
+        if let Some(empty) = empty.filter(|&empty| away || empty != here)
             && self.choose(pick, |_, _| true).is_some()
         {
             let empty = u32::try_from(empty).expect("a small number");
@@ -2214,8 +2333,16 @@ impl User {
                 let hidden = self.choose(pick, Self::is_hidden);
                 let id = hidden.or_else(|| self.choose(pick, |_, _| true))?;
                 self.count("close a window");
+                let beside = self
+                    .desktop_of(id)
+                    .is_some_and(|(display, _)| display != self.display);
                 self.takes_leave(id);
                 self.mac.close_window(id);
+                if beside {
+                    // With any number of desktops, a click while the strip
+                    // closes the gap can leave the clicked one out of view.
+                    self.mac.wait(SETTLED);
+                }
                 Some(format!("close {id}"))
             }
             2 => {
@@ -2229,8 +2356,9 @@ impl User {
             }
             3 => {
                 // One that is scrolled out of view stays at the edge.
-                let id =
-                    self.choose(pick, |user, id| user.is_hidden(id) || user.is_in_sight(id))?;
+                let id = self.choose(pick, |user, id| {
+                    user.is_on_a_hidden_desktop(id) || user.is_in_sight(id)
+                })?;
                 let (display, number) = self.desktop_of(id)?;
                 self.count("minimize a window");
                 self.takes_leave(id);
@@ -2251,42 +2379,274 @@ impl User {
                 self.pick(id);
                 Some(format!("restore {id}"))
             }
-            5 => {
-                let (there, back) = match self.mac.place {
-                    Place::Left => (Direction::West, Direction::East),
-                    Place::Right => (Direction::East, Direction::West),
-                    Place::Above => (Direction::North, Direction::South),
-                    Place::Below => (Direction::South, Direction::North),
-                };
-                let direction = if self.display == 0 { there } else { back };
-                self.display = 1 - self.display;
-                self.keyboard = None;
-                self.emptied = false;
-                match self.in_view().left.focus {
-                    Some(id) => self.expose(id),
-                    None => self.in_view().left.frames.clear(),
-                }
-                self.count("go to the other display");
-                let operation = Operation::FocusDisplay(direction);
-                self.mac.press(&operation);
-                Some(format!("{operation:?}"))
-            }
-            6 if self.desktops[self.display].len() > 1 => {
+            5 => Some(self.go_to_the_other_display()),
+            6 if self.desktops[self.display].len() > 1 && self.watching[self.display].is_none() => {
                 let id = self.choose(pick, |_, _| true)?;
                 self.mac.window(id, |window| window.dropped_positions = 1);
                 self.mac.count("refused a move");
                 self.count("refuse a move as a desktop closes");
                 self.press(&Operation::VirtualClose);
                 self.in_view().left.frames.clear();
+                if !self.videos().is_empty() {
+                    // Behind a full-screen window, the engine looks at it only
+                    // once the desktop shows again.
+                    self.mac.wait(SETTLED);
+                }
                 Some(format!("{id} refuses a move, VirtualClose"))
             }
-            7 if self.front().is_some() => {
+            10.. => self.act_on_a_full_screen_window(what, pick),
+            7 if self.front().is_some() && self.watching[self.display].is_none() => {
                 self.count("maximize");
                 self.press(&Operation::Maximize);
                 Some("maximize".into())
             }
             _ => None,
         }
+    }
+
+    fn go_to_the_other_display(&mut self) -> String {
+        let (there, back) = match self.mac.place {
+            Place::Left => (Direction::West, Direction::East),
+            Place::Right => (Direction::East, Direction::West),
+            Place::Above => (Direction::North, Direction::South),
+            Place::Below => (Direction::South, Direction::North),
+        };
+        let direction = if self.display == 0 { there } else { back };
+        self.display = 1 - self.display;
+        self.keyboard = None;
+        self.emptied = false;
+        match (self.watching[self.display], self.in_view().left.focus) {
+            (Some(_), _) => {}
+            (None, Some(id)) => self.expose(id),
+            (None, None) => self.in_view().left.frames.clear(),
+        }
+        self.count("go to the other display");
+        let operation = Operation::FocusDisplay(direction);
+        self.mac.press(&operation);
+        format!("{operation:?}")
+    }
+
+    fn act_on_a_full_screen_window(&mut self, what: usize, pick: usize) -> Option<String> {
+        match what {
+            10..=12 => {
+                let id = self.front()?;
+                if !self.in_view().windows.contains(&id) || self.watching[self.display].is_some() {
+                    return None;
+                }
+                self.count("enter full screen");
+                self.enter_full_screen(id);
+                Some(format!("{id} enters full screen"))
+            }
+            13..=19 => {
+                let closes = pick % 4 < 2 && self.mac.windows.len() > 3;
+                let id = self.choose_video(pick)?;
+                self.mac.late_space_removal = pick.is_multiple_of(2);
+                self.end_full_screen(id, closes);
+                Some(format!("{id} leaves full screen, closes: {closes}"))
+            }
+            _ => {
+                let (direction, late) = [
+                    (Direction::West, true),
+                    (Direction::East, true),
+                    (Direction::First, true),
+                    (Direction::Last, true),
+                    (Direction::West, false),
+                    (Direction::East, false),
+                ][pick % 6]
+                    .clone();
+                Some(self.switch_slowly(&direction, late, pick))
+            }
+        }
+    }
+
+    /// The display and the number of the desktop that full-screen window `id`
+    /// comes back to.
+    fn home_of(&self, id: WinID) -> Option<(usize, usize)> {
+        (0..2).find_map(|display| {
+            let mut desktops = self.desktops[display].iter();
+            let number = desktops.position(|desktop| desktop.videos.contains(&id))?;
+            Some((display, number))
+        })
+    }
+
+    fn videos(&self) -> Vec<WinID> {
+        let desktops = self.desktops.iter().flatten();
+        desktops.flat_map(|d| d.videos.iter().copied()).collect()
+    }
+
+    /// The `pick`th full-screen window, those in view more often.
+    fn choose_video(&self, pick: usize) -> Option<WinID> {
+        let in_view = self.watching.into_iter().flatten();
+        // One that comes back to the desktop in view scrolls that to itself,
+        // also with one desktop.
+        let scrolls = |id| {
+            self.home_of(id).is_some_and(|(display, number)| {
+                self.watching[display].is_none() && self.shown[display] == number
+            })
+        };
+        let videos = in_view
+            .chain(self.videos())
+            .filter(|&id| !self.mac.busy(self.mac.owner(id)) && !scrolls(id))
+            .collect::<Vec<_>>();
+        (!videos.is_empty()).then(|| videos[pick % videos.len()])
+    }
+
+    /// Where desktop `number` is in the row of the display with the keyboard.
+    fn place_in_row(&self, number: usize) -> usize {
+        let places = self.rows[self.display].iter().enumerate();
+        let mut desktops = places.filter(|(_, stop)| stop.is_none());
+        desktops.nth(number).expect("a desktop").0
+    }
+
+    fn go_through_the_row(&mut self, direction: &Direction) {
+        self.count("go through the row");
+        let row = self.rows[self.display].clone();
+        let here = match self.watching[self.display] {
+            Some(id) => row.iter().position(|&stop| stop == Some(id)),
+            None => Some(self.place_in_row(self.shown[self.display])),
+        }
+        .expect("the display shows a stop");
+        let there = match direction {
+            Direction::First => 0,
+            Direction::Last => row.len() - 1,
+            Direction::West | Direction::North => here.saturating_sub(1),
+            _ => (here + 1).min(row.len() - 1),
+        };
+        if there == here {
+            return;
+        }
+        match row[there] {
+            Some(id) => self.watch(id),
+            None => self.go_to(row[..there].iter().filter(|stop| stop.is_none()).count()),
+        }
+    }
+
+    /// The window with the keyboard enters full screen.
+    fn enter_full_screen(&mut self, id: WinID) {
+        let number = self.shown[self.display];
+        let place = self.place_in_row(number);
+        self.takes_leave(id);
+        self.desktops[self.display][number].videos.push(id);
+        self.rows[self.display].insert(place + 1, Some(id));
+        self.watch(id);
+        self.mac.enter_full_screen(id);
+    }
+
+    /// Full-screen window `id` leaves full screen, or closes there. If the user
+    /// watches it, they see its desktop. If not, nothing changes for them.
+    fn end_full_screen(&mut self, id: WinID, closes: bool) {
+        self.count(match (closes, self.watching.contains(&Some(id))) {
+            (false, true) => "leave full screen",
+            (false, false) => "leave full screen out of view",
+            (true, true) => "close in full screen",
+            (true, false) => "close in full screen out of view",
+        });
+        let (display, number) = self.home_of(id).expect("a desktop");
+        self.rows[display].retain(|&stop| stop != Some(id));
+        let home = &mut self.desktops[display][number];
+        home.videos.retain(|&other| other != id);
+        if !closes {
+            home.windows.push(id);
+            home.left.frames.clear();
+            if home.windows.len() == 1 {
+                home.left.focus = Some(id);
+            }
+        }
+        if self.watching[display] == Some(id) {
+            self.watching[display] = None;
+            self.shown[display] = number;
+            let only = self.desktops[display].len() == 1;
+            let left = &mut self.desktops[display][number].left;
+            if !closes {
+                left.focus = Some(id);
+            }
+            if only && (closes || display != self.display) {
+                // macOS picks the window then.
+                left.focus = None;
+            }
+            left.comes_into_view();
+            if display == self.display {
+                self.keyboard = None;
+                self.emptied = self.desktops[display][number].windows.is_empty();
+            }
+        }
+        self.mac.end_full_screen(id, closes);
+    }
+
+    /// The user goes through the row, and macOS answers late or never.
+    /// Meanwhile a full-screen window can end.
+    fn switch_slowly(&mut self, direction: &Direction, answers: bool, pick: usize) -> String {
+        let before = (self.desktops.clone(), self.shown, self.watching);
+        let state = self.mac.harness.mock_state.clone();
+        state.hold_space_switches(true);
+        self.press(&Operation::Virtual(direction.clone()));
+        let crosses = before.2 != self.watching;
+        self.count(match (crosses, answers) {
+            (false, _) => "a switch that macOS has no part in",
+            (true, true) => "macOS answers late",
+            (true, false) => "macOS does not answer",
+        });
+        let mut ended = None;
+        if answers {
+            self.mac.wait([40, 300, 1200][pick % 3]);
+            if pick >= 6
+                && let Some(id) = self.choose_video(pick)
+            {
+                self.end_full_screen(id, false);
+                self.mac.wait(40);
+                ended = Some(id);
+            }
+            while state.os_show_asked_space() {
+                self.mac.wait(40);
+            }
+        } else {
+            self.mac.wait(4000);
+            if crosses {
+                (self.desktops, self.shown, self.watching) = before;
+                self.in_view().left.comes_into_view();
+            }
+        }
+        state.hold_space_switches(false);
+        format!("{direction:?}, macOS answers: {answers}, {ended:?} leaves full screen meanwhile")
+    }
+
+    /// The desktops come into view after a full-screen window, and apps put
+    /// their hidden windows back without a word, as Chromium does.
+    fn apps_put_windows_back(&mut self) {
+        self.mac.wait(40);
+        for id in self.mac.windows.clone() {
+            if self.is_hidden(id)
+                && !self.mac.is_behind_full_screen(id)
+                && !self.mac.busy(self.mac.owner(id))
+                && let Some((_, bounds)) = self.mac.display_of(id)
+            {
+                self.count("an app puts a hidden window back");
+                self.mac.window(id, |window| {
+                    let min = bounds.min + IVec2::new(100, 100);
+                    window.frame = IRect::from_corners(min, min + window.frame.size());
+                });
+            }
+        }
+    }
+
+    /// The row of each display has each stop where the user knows it.
+    fn check_rows(&mut self) -> Result<(), String> {
+        for display in 0..2 {
+            let id = [BUILTIN, EXTERNAL][display];
+            let row = row_of(self.mac.harness.world(), id);
+            let expected = &self.rows[display];
+            if &row != expected {
+                return Err(format!("the row is {row:?} instead of {expected:?}"));
+            }
+            let space = self.mac.harness.mock_state.shown_space(id);
+            let expected = self.watching[display].map_or(SPACES[display], |id| {
+                self.mac.harness.mock_state.space_of(id)
+            });
+            if space != expected {
+                return Err(format!("macOS shows Space {space} instead of {expected}"));
+            }
+        }
+        Ok(())
     }
 
     /// What the user sees once everything has come to rest.
@@ -2308,6 +2668,7 @@ impl User {
                 ));
             }
         }
+        self.check_rows()?;
         if !self.answers() {
             return Ok(());
         }
@@ -2339,6 +2700,16 @@ impl User {
         let front = self.front();
         let world = self.mac.harness.world();
         let focused = focused_window_id(world);
+        if let Some(id) = self.watching[self.display] {
+            self.count("compare the focus in full screen");
+            return if (front, focused) == (Some(id), Some(id)) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "video {id} is in view, the keyboard is on {front:?}, commands act on {focused:?}"
+                ))
+            };
+        }
         let Desktop { windows, left, .. } = self.in_view().clone();
         let expected = self.keyboard.or(left.focus);
         if windows.is_empty() && self.emptied && front.is_some_and(|id| self.floating.contains(&id))
@@ -2400,6 +2771,9 @@ impl User {
         let state = self.mac.harness.mock_state.clone();
         let front = self.front();
         for display in 0..2 {
+            if self.watching[display].is_some() {
+                continue;
+            }
             let desktop = &mut self.desktops[display][self.shown[display]];
             let windows = desktop.windows.iter();
             desktop.left.frames = windows.map(|&id| (id, state.ax_frame(id))).collect();
@@ -2445,6 +2819,19 @@ impl User {
     }
 }
 
+/// The stops in the row of display `id`: a full-screen window, or a desktop.
+fn row_of(world: &mut World, id: u32) -> Vec<Option<WinID>> {
+    let mut rows = world.query::<(&Display, &Row)>();
+    let row = rows.iter(world).find(|(display, _)| display.id() == id);
+    let row = row.expect("a display").1.strips().to_vec();
+    let window = |strip: Entity| {
+        world.get::<NativeFullscreenMarker>(strip)?;
+        let window = world.get::<LayoutStrip>(strip)?.first().ok()?.top()?;
+        world.get::<Window>(window).map(|window| window.id())
+    };
+    row.into_iter().map(window).collect()
+}
+
 /// The sorted windows of each desktop of `space`, in order of the desktops, and
 /// which one is in view.
 fn strips_of(world: &mut World, space: WorkspaceId) -> (Vec<Vec<WinID>>, usize) {
@@ -2481,7 +2868,7 @@ fn prop_ecs_desktops_stay_as_the_user_left_them() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     println!("steps: {counts:#?}");
-    assert!(counts.len() == 11, "a step is missing: {counts:#?}");
+    assert!(counts.len() == 22, "a step is missing: {counts:#?}");
 }
 
 fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
@@ -2491,9 +2878,21 @@ fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
     if seed % 2 == 1 {
         user.maximize_every_window();
     }
+    if seed % 4 >= 2 {
+        for id in [1, 4] {
+            user.pick(id);
+            user.mac.wait(SETTLED);
+            user.enter_full_screen(id);
+            user.mac.wait(SETTLED);
+        }
+    }
     let mut trace = Vec::new();
     for _ in 0..24 {
+        let watching = user.watching;
         let act = user.act(&mut rng);
+        if (0..2).any(|display| watching[display].is_some() && user.watching[display].is_none()) {
+            user.apps_put_windows_back();
+        }
         // The engine handles a command in the frame after it arrives.
         let pause = *rng.pick(&[40, 160, SETTLED, SETTLED]);
         user.mac.wait(pause);
