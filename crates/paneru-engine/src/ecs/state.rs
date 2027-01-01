@@ -646,10 +646,11 @@ impl QueryStateParams<'_, '_> {
             for column in strip.columns() {
                 let mut tiled = Vec::new();
                 for entity in column.window_iter() {
-                    let Some(record) = self.window_record(entity, focused_entity, sliver_width)
+                    let Some(mut record) = self.window_record(entity, focused_entity, sliver_width)
                     else {
                         continue;
                     };
+                    record.presence.visible &= selected_workspace || record.floating;
                     if record.floating {
                         floating.push(record);
                     } else {
@@ -809,7 +810,7 @@ fn column_kind(column: &Column) -> crate::types::windowset::ColumnKind {
 
 fn build_query_window_state(
     params: &QueryStateParams,
-    strip: &LayoutStrip,
+    (display, strip, shown): (Entity, &LayoutStrip, bool),
     positions: &HashMap<Entity, (u32, u32)>,
     active_in_columns: &bevy::ecs::entity::EntityHashSet,
     focused_entity: Option<Entity>,
@@ -823,11 +824,18 @@ fn build_query_window_state(
     let title = window.title().unwrap_or_default();
     let frame = params.windows.frame(entity);
     // Minimized and hidden windows are never on screen, whatever
-    // their last known frame says.
+    // their last known frame says. Nor are those of a hidden desktop, which
+    // belong to its display wherever they are parked.
     let hidden = matches!(unmanaged, Some(Unmanaged::Minimized | Unmanaged::Hidden));
-    let visibility = frame
-        .and_then(|frame| window_visibility(frame, &params.displays, params.config.sliver_width()))
-        .map(|(display_id, visible)| (display_id, visible && !hidden));
+    let visibility = if shown || matches!(unmanaged, Some(Unmanaged::Floating)) {
+        frame
+            .and_then(|frame| {
+                window_visibility(frame, &params.displays, params.config.sliver_width())
+            })
+            .map(|(display_id, visible)| (display_id, visible && !hidden))
+    } else {
+        (params.displays.get(display).ok()).map(|(display, ..)| (display.id(), false))
+    };
     let (column, row) = positions
         .get(&entity)
         .map_or((None, None), |&(column, row)| (Some(column), Some(row)));
@@ -942,7 +950,7 @@ fn extract_query_state(params: &QueryStateParams) -> PaneruQueryState {
             .filter_map(|entity| {
                 build_query_window_state(
                     params,
-                    strip,
+                    (child.parent(), strip, selected_workspace),
                     &positions,
                     &active_in_columns,
                     focused_entity,

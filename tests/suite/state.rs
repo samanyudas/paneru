@@ -1258,7 +1258,7 @@ fn test_query_state_includes_configured_floating_windows() {
 
 #[test]
 fn test_query_state_tracks_float_after_virtual_workspace_is_reaped() {
-    use crate::commands::{MoveFocus, Operation};
+    use crate::commands::Operation;
     use crate::config::{Config, MainOptions};
     use crate::tests::harness::TestHarness;
 
@@ -1281,9 +1281,9 @@ fn test_query_state_tracks_float_after_virtual_workspace_is_reaped() {
         .with_windows(1);
 
     harness.settle();
-    harness.run_cmd(Operation::VirtualMoveNumber(1, MoveFocus::Follow));
     harness.run_cmd(Operation::Manage);
-    harness.run_cmd(Operation::VirtualNumber(0));
+    harness.run_cmd(Operation::VirtualAdd);
+    harness.settle();
 
     {
         let state = extract_query_state(harness.world()).expect("query state extraction");
@@ -1294,15 +1294,14 @@ fn test_query_state_tracks_float_after_virtual_workspace_is_reaped() {
             .expect("active virtual workspace");
 
         assert_eq!(state.active.virtual_workspace_number, Some(1));
-        assert_eq!(state.active.focused_window_id, Some(0));
         assert!(
             !state.virtual_workspaces.iter().any(|workspace| {
                 workspace.native_workspace_id == TEST_WORKSPACE_ID && workspace.number == 2
             }),
-            "the empty remembered row should be reaped"
+            "the empty desktop that the user left is gone"
         );
         assert_eq!(active.windows.len(), 1);
-        assert!(active.windows[0].presence.focused);
+        assert!(active.windows[0].presence.visible);
         assert!(active.windows[0].floating);
     }
 
@@ -1329,6 +1328,79 @@ fn test_query_state_tracks_float_after_virtual_workspace_is_reaped() {
     );
     assert_eq!(live_workspace.windows.len(), 1);
     assert!(live_workspace.windows[0].floating);
+}
+
+/// A query lists every desktop of a Space with its windows. A window of a hidden
+/// one is on no screen, however much of it shows in the corner, and belongs to
+/// the display of its desktop.
+#[test]
+fn a_query_lists_hidden_desktops_and_no_parked_window_is_on_screen() {
+    use super::virtual_workspaces::{focus_window, run};
+    use super::{EXT_DISPLAY_HEIGHT, EXT_DISPLAY_ID, EXT_DISPLAY_WIDTH, EXT_WORKSPACE_ID};
+
+    let right = IRect::new(
+        TEST_DISPLAY_WIDTH,
+        0,
+        TEST_DISPLAY_WIDTH + EXT_DISPLAY_WIDTH,
+        EXT_DISPLAY_HEIGHT,
+    );
+    let mut harness = TestHarness::new()
+        .with_display(EXT_DISPLAY_ID, right, vec![EXT_WORKSPACE_ID])
+        .with_windows(3);
+    harness.settle();
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtual first");
+    focus_window(&mut harness, 2);
+    run(&mut harness, "virtualmove south");
+
+    let desktops = |harness: &mut TestHarness| {
+        let state = extract_query_state(harness.world()).expect("query state extraction");
+        let mut on_screen = state
+            .on_screen()
+            .iter()
+            .map(|w| w.window_id)
+            .collect::<Vec<_>>();
+        on_screen.sort_unstable();
+        let rows = state
+            .virtual_workspaces
+            .iter()
+            .filter(|row| row.native_workspace_id == TEST_WORKSPACE_ID)
+            .map(|row| {
+                let mut ids = row.windows.iter().map(|w| w.window_id).collect::<Vec<_>>();
+                ids.sort_unstable();
+                for window in &row.windows {
+                    assert_eq!(window.display_id, Some(TEST_DISPLAY_ID));
+                }
+                (row.number, row.active, row.shown, ids)
+            })
+            .collect::<Vec<_>>();
+        let scripted = extract_window_set(harness.world()).expect("window set extraction");
+        let mut visible = scripted
+            .windows()
+            .filter(|window| window.presence.visible)
+            .map(|window| window.id)
+            .collect::<Vec<_>>();
+        visible.sort_unstable();
+        assert_eq!(visible, on_screen, "a script sees the same");
+        (state.active.virtual_workspace_number, rows, on_screen)
+    };
+    assert_eq!(
+        desktops(&mut harness),
+        (
+            Some(2),
+            vec![(1, false, false, vec![0, 1]), (2, true, true, vec![2])],
+            vec![2]
+        )
+    );
+    run(&mut harness, "virtual first");
+    assert_eq!(
+        desktops(&mut harness),
+        (
+            Some(1),
+            vec![(1, true, true, vec![0, 1]), (2, false, false, vec![2])],
+            vec![0, 1]
+        )
+    );
 }
 
 /// Builds the `WindowSet` a Lua handler would be given, from the live world.
