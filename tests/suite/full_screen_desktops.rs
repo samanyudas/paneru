@@ -7,6 +7,7 @@ use bevy::ecs::system::RunSystemOnce as _;
 use bevy::prelude::*;
 use objc2_core_foundation::CGPoint;
 
+use crate::commands::Operation;
 use crate::config::Config;
 use crate::ecs::NativeFullscreenMarker;
 use crate::ecs::layout::LayoutStrip;
@@ -1394,4 +1395,59 @@ fn a_window_is_as_wide_as_before_when_it_leaves_full_screen() {
             assert_eq!(frames(&harness, [1])[0].size(), before);
         }
     }
+}
+
+/// A full-screen window has no number to show, and neither has the desktop that
+/// comes back after it. Another desktop shows its own. Mutants
+/// `full_screen_shows_a_number` and `full_screen_is_the_last_desktop`.
+#[test]
+fn a_full_screen_window_shows_no_desktop_number() {
+    let numbers = |harness: &mut TestHarness| {
+        let world = harness.world();
+        let mut messages = world.query::<&crate::ecs::FlashMessage>();
+        let shown = messages.iter(world).map(|message| message.0.clone());
+        shown.collect::<Vec<_>>()
+    };
+    let mut harness = three_desktops_with(TestHarness::new().with_workspace_popup());
+    run(&mut harness, "virtualnum 2");
+    harness.advance(Duration::from_secs(2));
+    assert_eq!(numbers(&mut harness), [""; 0], "test setup");
+
+    let space = full_screen_space(3);
+    harness.mock_state.update_window(3, |window| {
+        window.workspace_id = space;
+        window.is_full_screen = true;
+        window.frame = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    });
+    harness
+        .mock_state
+        .activate_workspace(TEST_DISPLAY_ID, space, true);
+    harness.mock_state.focus_window(3);
+    harness.run_event(Event::SpaceChanged);
+    harness.advance(Duration::from_millis(100));
+    assert_eq!(numbers(&mut harness), [""; 0], "entering full screen");
+    harness.advance(Duration::from_secs(2));
+
+    harness
+        .mock_state
+        .show_space(TEST_DISPLAY_ID, TEST_WORKSPACE_ID);
+    harness.run_event(Event::SpaceChanged);
+    harness.advance(Duration::from_millis(100));
+    assert_eq!(
+        harness.mock_state.shown_space(TEST_DISPLAY_ID),
+        TEST_WORKSPACE_ID
+    );
+    assert_eq!(
+        numbers(&mut harness),
+        [""; 0],
+        "the same desktop comes back"
+    );
+    harness.advance(Duration::from_secs(2));
+
+    harness.mock_state.show_space(TEST_DISPLAY_ID, space);
+    harness.run_event(Event::SpaceChanged);
+    harness.advance(Duration::from_secs(2));
+    harness.run_cmd(Operation::VirtualNumber(0));
+    harness.advance(Duration::from_millis(500));
+    assert_eq!(numbers(&mut harness), ["1"], "another desktop comes");
 }

@@ -13,6 +13,7 @@ use tracing::warn;
 
 use super::{Command, Operation};
 
+use crate::ecs::layout::LayoutStrip;
 use crate::ecs::layout_ops::LayoutOpsProcessed;
 use crate::ecs::overview::Overview;
 use crate::ecs::params::LayoutMotion;
@@ -22,7 +23,7 @@ use crate::ecs::state::{
 };
 use crate::ecs::{ActiveWorkspaceMarker, FocusedMarker, Unmanaged};
 use crate::events::Event;
-use crate::platform::WinID;
+use crate::platform::{WinID, WorkspaceId};
 use crate::types::wire::{self, Response};
 
 /// Minimum spacing between geometry-only `OnScreenChanged` broadcasts while
@@ -63,6 +64,8 @@ struct StateBroadcastCache {
     overview_open: bool,
     last_on_screen_sent: Option<Instant>,
     pending_on_screen_flush: bool,
+    /// The Space and the number of every desktop when this last ran, in order.
+    desktops: Vec<(WorkspaceId, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,14 +73,20 @@ struct WorkspaceBroadcastSnapshot {
     display_id: Option<u32>,
     native_workspace_id: Option<u64>,
     virtual_workspace_number: Option<u32>,
+    /// The Space and the number of every desktop, in order.
+    desktops: Vec<(WorkspaceId, u32)>,
 }
 
-impl From<&PaneruActiveState> for WorkspaceBroadcastSnapshot {
-    fn from(active: &PaneruActiveState) -> Self {
+impl From<&PaneruQueryState> for WorkspaceBroadcastSnapshot {
+    fn from(state: &PaneruQueryState) -> Self {
+        let desktops = state.virtual_workspaces.iter();
         Self {
-            display_id: active.display_id,
-            native_workspace_id: active.native_workspace_id,
-            virtual_workspace_number: active.virtual_workspace_number,
+            display_id: state.active.display_id,
+            native_workspace_id: state.active.native_workspace_id,
+            virtual_workspace_number: state.active.virtual_workspace_number,
+            desktops: desktops
+                .map(|desktop| (desktop.native_workspace_id, desktop.number))
+                .collect(),
         }
     }
 }
@@ -372,7 +381,7 @@ fn collect_state_broadcast_events_for_intent(
 
     if let Some(state) = state {
         if intent.signals.virtual_workspace_changed {
-            let workspace = WorkspaceBroadcastSnapshot::from(&state.active);
+            let workspace = WorkspaceBroadcastSnapshot::from(state);
             if cache.workspace.as_ref() != Some(&workspace)
                 && (workspace.native_workspace_id.is_some()
                     || workspace.virtual_workspace_number.is_some())
@@ -456,6 +465,7 @@ struct BroadcastEnv<'w, 's> {
     cache: ResMut<'w, StateBroadcastCache>,
     focused_changes: Query<'w, 's, Entity, Added<FocusedMarker>>,
     active_workspace_changes: Query<'w, 's, Entity, Added<ActiveWorkspaceMarker>>,
+    strips: Query<'w, 's, &'static LayoutStrip>,
     motion: LayoutMotion<'w, 's>,
     overview: Option<Res<'w, Overview>>,
 }
@@ -473,8 +483,17 @@ fn state_event_broadcast_handler(
         return;
     }
 
+    // Desktops also come, go, and get another number without a switch.
+    let strips = env.strips.iter();
+    let mut desktops = strips
+        .map(|strip| (strip.id(), strip.virtual_index))
+        .collect::<Vec<_>>();
+    desktops.sort_unstable();
+    let desktops_changed = desktops != env.cache.desktops;
+    env.cache.desktops = desktops;
+
     let signals = StateBroadcastSignals {
-        virtual_workspace_changed: !env.active_workspace_changes.is_empty(),
+        virtual_workspace_changed: desktops_changed || !env.active_workspace_changes.is_empty(),
         windows_changed: layout_ops_processed
             || events.iter().any(|event| {
                 let Event::WindowMoved { window_id } = event else {
@@ -554,7 +573,6 @@ mod tests {
     use crate::ecs::slice_photos::Photo;
     use crate::ecs::state::{Frame, PaneruVirtualWorkspaceState, PaneruWindowState};
     use crate::events::Event as PaneruEvent;
-    use crate::platform::WorkspaceId;
     use bevy::math::IVec2;
 
     fn query_state_with_active_window(
@@ -636,7 +654,7 @@ mod tests {
         let snapshot = query.get(world).unwrap().extract();
         let (tx, rx) = std::sync::mpsc::channel();
         *world.resource_mut::<StateBroadcastCache>() = StateBroadcastCache {
-            workspace: Some(WorkspaceBroadcastSnapshot::from(&snapshot.active)),
+            workspace: Some(WorkspaceBroadcastSnapshot::from(&snapshot)),
             focus: Some(FocusBroadcastSnapshot::from(&snapshot.active)),
             virtual_workspaces: Some(snapshot.virtual_workspaces.clone()),
             on_screen: Some(snapshot.on_screen().into_iter().cloned().collect()),
@@ -644,6 +662,7 @@ mod tests {
             overview_open: false,
             last_on_screen_sent: None,
             pending_on_screen_flush: false,
+            desktops: Vec::new(),
         };
         world
             .resource_mut::<StateSubscribers>()
@@ -933,6 +952,48 @@ mod tests {
             );
             assert!(stack_intent.signals.windows_changed);
             assert!(stack_intent.on_screen_changed);
+        }
+    }
+
+    /// Going away, an empty desktop changes the number or the count of the others
+    /// without a switch. Mutant `reaping_is_silent`.
+    #[test]
+    fn removing_an_empty_desktop_notifies_subscribers() {
+        use crate::config::Config;
+        use crate::tests::TestHarness;
+
+        // The desktop in view has windows or is the last one, and desktop 2 is
+        // empty and out of view.
+        for (shown, number) in [(0, 1), (2, 2)] {
+            let mut harness = TestHarness::new().with_windows(2).with_finder();
+            harness.settle();
+            for operation in [
+                Operation::VirtualAdd,
+                Operation::VirtualAdd,
+                Operation::VirtualNumber(shown),
+            ] {
+                harness.run_cmd(operation);
+                harness.advance(Duration::from_secs(1));
+            }
+            let (state, rx) = attach_primed_subscriber(&mut harness);
+            assert_eq!(state.active.virtual_workspace_number, Some(shown + 1));
+            assert_eq!(state.virtual_workspaces.len(), 3);
+
+            let config = "[options]\nreap_empty_workspaces = true\n[bindings]\n";
+            harness
+                .world()
+                .insert_resource(Config::try_from(config).expect("config should parse"));
+            harness.advance(Duration::from_secs(1));
+
+            let events = drain_subscriber(&rx);
+            let numbers = events.iter().filter_map(|event| match event {
+                StateEvent::VirtualWorkspaceChanged { active } => active.virtual_workspace_number,
+                _ => None,
+            });
+            assert_eq!(numbers.collect::<Vec<_>>(), [number], "{events:?}");
+
+            harness.advance(Duration::from_secs(1));
+            assert_eq!(drain_subscriber(&rx), [], "nothing else changes");
         }
     }
 
