@@ -11,22 +11,28 @@
 //! again, each window must be tracked once, on the display macOS has it on, at
 //! the frame the engine thinks it has, and within reach.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bevy::math::{IRect, IVec2};
 use bevy::prelude::{ChildOf, Entity, Has, Or, With, Without, World};
+use objc2_core_foundation::CGPoint;
 
 use super::*;
-use crate::commands::{Direction, MoveFocus, Operation, ResizeDirection, Side};
+use crate::commands::{Command, Direction, MoveFocus, Operation, ResizeDirection, Side};
 use crate::config::{Config, DisplayTarget, InitialWindowWidth, MainOptions, WindowParams};
 use crate::ecs::conflict::{
     CONFLICT_WINDOW, MULTI_WINDOW_MIN_WINDOWS, MULTI_WINDOW_REVERSALS_EACH,
     SINGLE_WINDOW_REVERSALS, WindowConflictGuard,
 };
 use crate::ecs::layout::{Column, LayoutStrip};
+use crate::ecs::overview::bar::{Name, Tab};
+use crate::ecs::overview::{Input, Motion, OverviewScreen, OverviewScreenHandle, RowScene, Scene};
+use crate::ecs::slice_photos::Photo;
 use crate::ecs::state::{PaneruState, SaveSession, StateFile};
 use crate::ecs::workspace::row::Row;
 use crate::ecs::{
@@ -1879,6 +1885,47 @@ struct Desktop {
     left: Left,
 }
 
+/// The bar of each display in the overview, as it is drawn.
+struct Bars(Rc<RefCell<Vec<RowScene>>>);
+
+impl OverviewScreen for Bars {
+    fn may_photograph(&self) -> bool {
+        false
+    }
+
+    fn reduces_motion(&self) -> bool {
+        false
+    }
+
+    fn take_keyboard(&mut self) {}
+
+    fn show(&mut self, scene: &Scene, _motion: Motion) {
+        self.0.borrow_mut().clone_from(&scene.rows);
+    }
+
+    fn hide(&mut self, _scene: &Scene, _motion: Motion) {
+        self.0.borrow_mut().clear();
+    }
+
+    fn has_panel(&self, _display: u32, _space: WorkspaceId) -> bool {
+        true
+    }
+
+    fn photograph(&mut self, _window: WinID, _size: IVec2, _display: u32, _generation: u32) {}
+
+    fn photograph_wallpaper(&mut self, _display: u32, _size: IVec2, _generation: u32) {}
+
+    fn set_wallpaper(&mut self, _display: u32, _photo: &Photo) {}
+
+    fn set_photo(&mut self, _window: WinID, _photo: &Photo) {}
+
+    fn set_live(&mut self, _windows: &[WinID]) {}
+
+    fn clear_photos(&mut self) {}
+
+    fn ready(&mut self) {}
+}
+
 /// The desktops as the user knows them, on each display, and which one is in
 /// view there. Each [`Left`] says how its desktop has to look when it is in
 /// view.
@@ -2203,24 +2250,7 @@ impl User {
             // These do nothing to a full-screen window.
             Operation::VirtualClose | Operation::VirtualMoveNumber(..) if watching.is_some() => {}
             Operation::Maximize if watching.is_some() => return,
-            Operation::VirtualClose if count > 1 => {
-                let mut closed = self.desktops[self.display].remove(here);
-                let place = self.place_in_row(here);
-                self.rows[self.display].remove(place);
-                self.shown[self.display] = here.saturating_sub(1);
-                let heir = self.in_view();
-                heir.order = None;
-                heir.minimized.append(&mut closed.minimized);
-                heir.videos.append(&mut closed.videos);
-                if heir.windows.is_empty() {
-                    heir.windows = closed.windows;
-                    heir.left = closed.left;
-                } else {
-                    heir.windows.append(&mut closed.windows);
-                    heir.left.comes_into_view();
-                    self.keyboard = None;
-                }
-            }
+            Operation::VirtualClose if count > 1 => self.close_desktop(self.display, here),
             Operation::VirtualMoveNumber(number, follow)
                 if (number as usize) < count && number as usize != here && self.settled =>
             {
@@ -2255,6 +2285,119 @@ impl User {
             _ => return,
         }
         self.mac.press(operation);
+    }
+
+    /// Desktop `number` of a display with several closes, in view or not.
+    fn close_desktop(&mut self, display: usize, number: usize) {
+        let place = self.place_in_row(display, number);
+        self.rows[display].remove(place);
+        let mut closed = self.desktops[display].remove(number);
+        let goes_to = number.saturating_sub(1);
+        let shown = self.shown[display];
+        let was_shown = shown == number;
+        if was_shown || shown > number {
+            self.shown[display] = shown.saturating_sub(1);
+        }
+        let heir = &mut self.desktops[display][goes_to];
+        heir.order = None;
+        heir.minimized.append(&mut closed.minimized);
+        heir.videos.append(&mut closed.videos);
+        if heir.windows.is_empty() {
+            heir.windows = closed.windows;
+            heir.left = closed.left;
+            if !was_shown {
+                // The windows come into view here. Without the keyboard, nothing
+                // scrolls to the focus, and a window in view gets it later.
+                heir.left.frames.clear();
+                heir.left.focus.take_if(|_| display != self.display);
+            }
+        } else {
+            heir.windows.append(&mut closed.windows);
+            if was_shown {
+                heir.left.comes_into_view();
+                if display == self.display {
+                    self.keyboard = None;
+                }
+            }
+        }
+    }
+
+    /// The user opens the overview, clicks in the bar of a display up to three
+    /// times, and closes it. They click what they see.
+    fn use_the_bar(&mut self, rng: &mut SplitMix64) -> String {
+        self.count("use the bar of the overview");
+        let bars = Rc::new(RefCell::new(Vec::new()));
+        let screen = OverviewScreenHandle(Box::new(Bars(bars.clone())));
+        self.mac.harness.world().insert_non_send(screen);
+        self.mac.send(Event::Command {
+            command: Command::Overview,
+        });
+        self.mac.wait(40);
+        let mut did = Vec::new();
+        for _ in 0..=rng.usize(3) {
+            let display = if rng.usize(4) == 0 {
+                1 - self.display
+            } else {
+                self.display
+            };
+            let id = [BUILTIN, EXTERNAL][display];
+            let mut rows = bars.borrow().clone().into_iter();
+            let Some(row) = rows.find(|row: &RowScene| row.display == id) else {
+                did.push(format!("no bar on display {id}"));
+                continue;
+            };
+            let tab = rng.pick(&row.bar.tabs).clone();
+            let number = match tab.picture.name {
+                Name::Desktop(number) => number as usize - 1,
+                Name::FullScreen(_) => 0,
+            };
+            let at = match rng.usize(4) {
+                0 => {
+                    self.count("add a desktop in the bar");
+                    self.desktops[display].push(Desktop::default());
+                    self.rows[display].push(None);
+                    did.push(format!("add on {id}"));
+                    row.bar.add
+                }
+                1 if let Some(close) = tab.close => {
+                    self.count(if tab.in_view {
+                        "close the desktop in view in the bar"
+                    } else {
+                        "close another desktop in the bar"
+                    });
+                    self.close_desktop(display, number);
+                    did.push(format!("close {number} on {id}"));
+                    close
+                }
+                _ => {
+                    self.click_a_stop(display, number, &tab);
+                    did.push(format!("go to {:?} on {id}", tab.picture.name));
+                    tab.thumb
+                }
+            };
+            let at = at.center() + row.bounds.min.as_dvec2();
+            let click = Input::Click(CGPoint::new(at.x, at.y));
+            self.mac.send(Event::Overview(click));
+            self.mac.wait(*rng.pick(&[40, 160, SETTLED]));
+        }
+        self.mac.send(Event::Overview(Input::Close));
+        format!("in the bar: {did:?}")
+    }
+
+    fn click_a_stop(&mut self, display: usize, number: usize, tab: &Tab) {
+        if tab.in_view {
+            return;
+        }
+        self.count(if display == self.display {
+            "click a stop in the bar"
+        } else {
+            "click a stop of the other display in the bar"
+        });
+        self.display = display;
+        match tab.picture.stop.full_screen {
+            Some(id) => self.watch(id),
+            None => self.go_to(number),
+        }
     }
 
     /// Window `id` gets the keyboard by a click, by Command-Tab, or from the
@@ -2380,6 +2523,7 @@ impl User {
                 }
                 return format!("open {:?}", self.mac.windows.last());
             }
+            3 | 13 => return self.use_the_bar(rng),
             4 => Act::StopAnswering(pick),
             5 | 6 => {
                 self.mac.act(&Act::Recover(0));
@@ -2683,9 +2827,9 @@ impl User {
         (!videos.is_empty()).then(|| videos[pick % videos.len()])
     }
 
-    /// Where desktop `number` is in the row of the display with the keyboard.
-    fn place_in_row(&self, number: usize) -> usize {
-        let places = self.rows[self.display].iter().enumerate();
+    /// Where desktop `number` is in the row of a display.
+    fn place_in_row(&self, display: usize, number: usize) -> usize {
+        let places = self.rows[display].iter().enumerate();
         let mut desktops = places.filter(|(_, stop)| stop.is_none());
         desktops.nth(number).expect("a desktop").0
     }
@@ -2695,7 +2839,7 @@ impl User {
         let row = self.rows[self.display].clone();
         let here = match self.watching[self.display] {
             Some(id) => row.iter().position(|&stop| stop == Some(id)),
-            None => Some(self.place_in_row(self.shown[self.display])),
+            None => Some(self.place_in_row(self.display, self.shown[self.display])),
         }
         .expect("the display shows a stop");
         let there = match direction {
@@ -2716,7 +2860,7 @@ impl User {
     /// The window with the keyboard enters full screen.
     fn enter_full_screen(&mut self, id: WinID) {
         let number = self.shown[self.display];
-        let place = self.place_in_row(number);
+        let place = self.place_in_row(self.display, number);
         self.leaves_the_others(id, false);
         self.desktops[self.display][number].videos.push(id);
         self.rows[self.display].insert(place + 1, Some(id));
@@ -3141,7 +3285,7 @@ fn prop_ecs_desktops_stay_as_the_user_left_them() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     println!("steps: {counts:#?}");
-    assert!(counts.len() == 29, "a step is missing: {counts:#?}");
+    assert!(counts.len() == 35, "a step is missing: {counts:#?}");
 }
 
 fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
