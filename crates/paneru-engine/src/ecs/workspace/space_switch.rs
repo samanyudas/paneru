@@ -16,7 +16,7 @@ use tracing::{debug, warn};
 use super::desktops::{DesktopFocus, Desktops, focus_of, set_desktop_focus};
 use super::focus_hold::{FocusHold, focus_or_nothing};
 use super::full_screen::Visit;
-use super::{show_beside_the_keyboard, spawn_restore_focus_guard};
+use super::{PreviousStripPosition, show_beside_the_keyboard, spawn_restore_focus_guard};
 use crate::ecs::focus::FocusWindow;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::overview::Overview;
@@ -292,6 +292,11 @@ fn deliver(world: &mut World, goal: Goal) {
     let focus = window.or_else(|| focus_of(world, goal.stop));
     if let Some(entity) = window.filter(|_| tiled) {
         set_desktop_focus(world, goal.stop, entity, false);
+    }
+    if was_hidden || world.get::<PreviousStripPosition>(goal.stop).is_some() {
+        world
+            .entity_mut(goal.stop)
+            .remove::<ActiveWorkspaceMarker>();
     }
     world.entity_mut(goal.display).insert(ActiveDisplayMarker);
     world

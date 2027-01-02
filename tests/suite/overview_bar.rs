@@ -919,8 +919,8 @@ fn escape_keeps_the_new_window_that_opened_on_the_same_desktop() {
 }
 
 /// Closing the overview with Escape while switching to another display whose
-/// Space switch lands in a third Space updates ActiveDisplayMarker along with
-/// ActiveWorkspaceMarker.
+/// Space switch lands in a third Space updates `ActiveDisplayMarker` along with
+/// `ActiveWorkspaceMarker`.
 #[test]
 fn closing_overview_while_switching_to_other_display_that_lands_in_third_space_updates_active_display()
  {
@@ -987,8 +987,8 @@ fn closing_overview_while_switching_to_other_display_that_lands_in_third_space_u
 }
 
 /// Closing a hidden desktop in the overview bar that still held the
-/// pre-overview ActiveWorkspaceMarker must not steal SelectedVirtualMarker or
-/// Overview::at away from the desktop currently shown in the overview.
+/// pre-overview `ActiveWorkspaceMarker` must not steal `SelectedVirtualMarker` or
+/// `Overview::at` away from the desktop currently shown in the overview.
 #[test]
 fn closing_a_hidden_desktop_that_was_active_before_overview_keeps_current_stop_selected() {
     let mut harness = TestHarness::new().with_windows(2).with_finder();
@@ -1055,5 +1055,106 @@ fn closing_a_hidden_desktop_that_was_active_before_overview_keeps_current_stop_s
     assert_eq!(
         (focused(&mut harness), harness.mock_state.front_window()),
         (None, None)
+    );
+}
+
+/// Returning to the originally active desktop in the overview after visiting
+/// another desktop (which parked it) and starting a full-screen Space slide
+/// must unpark it and restore `SelectedVirtualMarker` even though it still held
+/// `ActiveWorkspaceMarker` from before the overview opened.
+#[test]
+fn return_to_originally_active_desktop_after_cancelled_fullscreen_slide_unparks_it() {
+    let mut harness = TestHarness::new().with_windows(3).with_finder();
+    harness.settle();
+    harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+    harness.mock_state.set_spaces_follow_focus(true);
+    let state = harness.mock_state.clone();
+    // Put window 2 in native full screen so the bar has a full-screen stop.
+    let bounds = state.display_bounds_of(TEST_WORKSPACE_ID).expect("display");
+    super::full_screen_desktops::enter(&mut harness, 2);
+    super::full_screen_desktops::swipe_to_the_desktops(&mut harness);
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtual first");
+    focus_window(&mut harness, 0);
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1], true), (vec![], false)]
+    );
+
+    // Open overview on Desktop 1 (ActiveWorkspaceMarker is on Desktop 1).
+    let (mut harness, log) = open(harness);
+    harness.advance(SETTLE);
+
+    // Click Desktop 2 -> parks Desktop 1 and moves SelectedVirtualMarker to Desktop 2.
+    let row = &shown(&log).rows[0];
+    let d2 = row
+        .bar
+        .tabs
+        .iter()
+        .find(|tab| matches!(tab.picture.name, Name::Desktop(2)))
+        .expect("Desktop 2 tab");
+    let at_d2 = d2.thumb.center() + row.bounds.min.as_dvec2();
+    harness.run(vec![Event::Overview(Input::Click(CGPoint::new(
+        at_d2.x, at_d2.y,
+    )))]);
+    harness.advance(SETTLE);
+    assert!(
+        !bounds.contains(state.ax_frame(0).center()),
+        "setup: Desktop 1 must be parked after switching to Desktop 2"
+    );
+
+    // Hold Space switches, click full-screen window 2, then turn back to Desktop 1.
+    state.hold_space_switches(true);
+    let row = &shown(&log).rows[0];
+    let fs = row
+        .bar
+        .tabs
+        .iter()
+        .find(|tab| tab.picture.stop.full_screen == Some(2))
+        .expect("full-screen tab");
+    let at_fs = fs.thumb.center() + row.bounds.min.as_dvec2();
+    harness
+        .world()
+        .write_message(Event::Overview(Input::Click(CGPoint::new(
+            at_fs.x, at_fs.y,
+        ))));
+    harness.advance(Duration::from_millis(60));
+
+    let row = &shown(&log).rows[0];
+    let d1 = row
+        .bar
+        .tabs
+        .iter()
+        .find(|tab| matches!(tab.picture.name, Name::Desktop(1)))
+        .expect("Desktop 1 tab");
+    let at_d1 = d1.thumb.center() + row.bounds.min.as_dvec2();
+    harness
+        .world()
+        .write_message(Event::Overview(Input::Click(CGPoint::new(
+            at_d1.x, at_d1.y,
+        ))));
+    harness.advance(Duration::from_millis(60));
+
+    // Close overview with Return while the turn-back SpaceSwitch is pending.
+    harness.world().write_message(Event::Overview(Input::Pick));
+    harness.advance(Duration::from_millis(600));
+    state.hold_space_switches(false);
+    harness.advance(SETTLE);
+
+    let (by_row, shown_idx) = desktops_in_row(harness.world(), TEST_DISPLAY_ID, TEST_WORKSPACE_ID);
+    assert_eq!(
+        shown_idx,
+        Some(0),
+        "Desktop 1 must hold SelectedVirtualMarker"
+    );
+    assert_eq!(by_row, [vec![0, 1], vec![]]);
+    assert_eq!(
+        (focused(&mut harness), state.front_window()),
+        (Some(0), Some(0))
+    );
+    let frame0 = state.ax_frame(0);
+    assert!(
+        bounds.contains(frame0.center()),
+        "window 0 must be unparked and in view, got {frame0:?}"
     );
 }
