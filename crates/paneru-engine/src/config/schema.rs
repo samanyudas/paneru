@@ -877,88 +877,17 @@ fn deserialize_desktop<'de, D>(deserializer: D) -> std::result::Result<Option<u3
 where
     D: Deserializer<'de>,
 {
-    struct DesktopVisitor;
-
-    impl<'de> de::Visitor<'de> for DesktopVisitor {
-        type Value = Option<u32>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(formatter, "a desktop number from 1 to {MAX_RULE_DESKTOP}")
-        }
-
-        fn visit_i64<E: de::Error>(self, value: i64) -> std::result::Result<Self::Value, E> {
-            let number = u32::try_from(value)
-                .ok()
-                .filter(|number| (1..=MAX_RULE_DESKTOP).contains(number));
-            if number.is_none() {
-                warn!("virtual_workspace = {value} is no desktop from 1 to {MAX_RULE_DESKTOP}");
-            }
-            Ok(number)
-        }
-
-        fn visit_u64<E: de::Error>(self, value: u64) -> std::result::Result<Self::Value, E> {
-            let number = u32::try_from(value)
-                .ok()
-                .filter(|number| (1..=MAX_RULE_DESKTOP).contains(number));
-            if number.is_none() {
-                warn!("virtual_workspace = {value} is no desktop from 1 to {MAX_RULE_DESKTOP}");
-            }
-            Ok(number)
-        }
-
-        fn visit_f64<E: de::Error>(self, value: f64) -> std::result::Result<Self::Value, E> {
-            warn!("virtual_workspace = {value} is no desktop from 1 to {MAX_RULE_DESKTOP}");
-            Ok(None)
-        }
-
-        fn visit_bool<E: de::Error>(self, value: bool) -> std::result::Result<Self::Value, E> {
-            warn!("virtual_workspace = {value} is no desktop from 1 to {MAX_RULE_DESKTOP}");
-            Ok(None)
-        }
-
-        fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Self::Value, E> {
-            warn!("virtual_workspace = {value:?} is no desktop from 1 to {MAX_RULE_DESKTOP}");
-            Ok(None)
-        }
-
-        fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_some<D2: Deserializer<'de>>(
-            self,
-            deserializer: D2,
-        ) -> std::result::Result<Self::Value, D2::Error> {
-            deserializer.deserialize_any(self)
-        }
-
-        fn visit_seq<A: de::SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            while seq.next_element::<de::IgnoredAny>()?.is_some() {}
-            warn!("virtual_workspace must be a desktop from 1 to {MAX_RULE_DESKTOP}");
-            Ok(None)
-        }
-
-        fn visit_map<A: de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            while map
-                .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
-                .is_some()
-            {}
-            warn!("virtual_workspace must be a desktop from 1 to {MAX_RULE_DESKTOP}");
-            Ok(None)
-        }
+    let Some(value) = Option::<toml::Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let number = value
+        .as_integer()
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|number| (1..=MAX_RULE_DESKTOP).contains(number));
+    if number.is_none() {
+        warn!("virtual_workspace = {value} is no desktop from 1 to {MAX_RULE_DESKTOP}");
     }
-
-    deserializer.deserialize_any(DesktopVisitor)
+    Ok(number)
 }
 
 /// The display a `[windows]` rule puts its windows on.

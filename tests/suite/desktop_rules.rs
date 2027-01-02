@@ -973,3 +973,25 @@ fn an_empty_desktop_added_for_a_rule_is_reaped_after_visiting_it() {
         [(vec![0, 1, 2], true), (vec![3], false), (vec![20], false)]
     );
 }
+
+/// Opening `dont_focus = true` windows at `index = 0` on the desktop already in
+/// view keeps the focused window at the same screen x, matching rules without
+/// `virtual_workspace`.
+#[test]
+fn a_dont_focus_rule_at_index_zero_on_the_active_desktop_keeps_focus_in_place() {
+    for desk in ["", "virtual_workspace = 1"] {
+        let mut harness = two_desktops(rule(&format!("dont_focus = true\nindex = 0\n{desk}")));
+        let before = harness.mock_state.ax_frame(1);
+        for id in [20, 21, 22] {
+            open_behind(&mut harness, id);
+        }
+        harness.advance(Duration::from_secs(2));
+        let after = harness.mock_state.ax_frame(1);
+        assert_eq!(
+            (focused(&mut harness), harness.mock_state.front_window()),
+            (Some(1), Some(1)),
+            "desk={desk}"
+        );
+        assert_eq!(after, before, "desk={desk}");
+    }
+}

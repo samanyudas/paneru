@@ -2853,6 +2853,7 @@ pub(super) fn window_removal_trigger(
     focus_history.forget(entity);
     if let Some(launch_windows) = &mut launch_windows
         && let Some(window) = ctx.windows.get(entity)
+        && launch_windows.windows.contains(&window.id())
     {
         launch_windows.closed.insert(window.id());
     }

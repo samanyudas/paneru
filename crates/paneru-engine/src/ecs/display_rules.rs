@@ -185,7 +185,30 @@ fn to_desktop(
         send_from(world, source, entity, target, scope == RuleScope::All);
     }
     if let Some(index) = properties.insertion() {
+        let keep_place = world.get::<SelectedVirtualMarker>(target).is_some()
+            && (properties.dont_focus()
+                || !world
+                    .get::<ChildOf>(entity)
+                    .and_then(|parent| world.get::<Application>(parent.parent()))
+                    .is_some_and(|app| app.is_frontmost()));
+        let focused_index = keep_place
+            .then(|| {
+                focused_in(world, target)
+                    .filter(|&focused| focused != entity)
+                    .and_then(|focused| world.get::<LayoutStrip>(target)?.index_of(focused).ok())
+            })
+            .flatten();
+        let before_index = world
+            .get::<LayoutStrip>(target)
+            .and_then(|strip| strip.index_of(entity).ok());
         move_to_index(world, target, entity, index);
+        if let (Some(focused_idx), Some(was_at)) = (focused_index, before_index)
+            && index <= focused_idx
+            && was_at > focused_idx
+            && let Some(width) = pending_size(world, entity).map(|size| size.x)
+        {
+            keep_focus_in_place(world, target, index, width);
+        }
     }
 }
 
