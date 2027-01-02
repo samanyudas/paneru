@@ -27,6 +27,7 @@ struct SavedSpace {
     display: Option<CGDirectDisplayID>,
     /// The numbers of its desktops, in order.
     numbers: Vec<u32>,
+    had_windows: bool,
     shown: Option<u32>,
     /// Its desktops have their strips.
     placed: bool,
@@ -115,6 +116,12 @@ impl LiveSpaces {
                 .any(|spaces| spaces.contains(own) && spaces.contains(&space))
     }
 
+    /// Whether the display of `saved` is away.
+    fn is_homeless(&self, saved: &SavedSpace) -> bool {
+        let home = saved.display.as_ref();
+        home.is_some_and(|home| !self.saved_displays.contains_key(home))
+    }
+
     /// The Space for the desktops of `saved`, none of whose windows is there.
     /// macOS can have given the Space a new ID, and then it is one of its display
     /// that is not `taken`. Without that display, the desktops go to the Space in
@@ -148,21 +155,46 @@ pub(super) fn is_same(saved: &SavedDisplay, now: &Display) -> bool {
 
 impl SavedDesktops {
     pub(super) fn of(state: &PaneruState) -> Self {
+        let away = state
+            .displays
+            .iter()
+            .filter(|display| display.was_away())
+            .flat_map(|display| {
+                display
+                    .row
+                    .iter()
+                    .map(move |stop| (stop.strip, display.display_id))
+            })
+            .collect::<HashMap<_, _>>();
         let mut spaces = state
             .workspaces
             .iter()
             .map(|space| {
-                let mut numbers = space
-                    .strips
-                    .iter()
-                    .filter(|strip| !was_fullscreen(strip))
+                let desktops = space.strips.iter().filter(|strip| !was_fullscreen(strip));
+                let mut numbers = desktops
+                    .clone()
                     .map(|strip| strip.virtual_index)
                     .collect::<Vec<_>>();
                 numbers.sort_unstable();
+                let own_home = |&number| {
+                    away.get(&SavedStripKey {
+                        workspace_id: space.workspace_id,
+                        virtual_index: number,
+                    })
+                    .copied()
+                };
+                // While a display is away, macOS can keep its Space on another
+                // display, so `space.display_id` names that stand-in. Its home
+                // is the away display that owns all its desktops.
+                let first_away = numbers.first().and_then(own_home);
+                let display = first_away
+                    .filter(|home| numbers.iter().all(|number| own_home(number) == Some(*home)))
+                    .or(space.display_id);
                 SavedSpace {
                     id: space.workspace_id,
-                    display: space.display_id,
+                    display,
                     numbers,
+                    had_windows: desktops.clone().any(|strip| !strip.columns.is_empty()),
                     shown: space.active_virtual_index,
                     placed: false,
                 }
@@ -178,6 +210,16 @@ impl SavedDesktops {
     /// Whether a Space has more than one.
     pub(super) fn has_several(&self) -> bool {
         self.spaces.iter().any(|space| space.numbers.len() > 1)
+    }
+
+    /// Whether `space` had the only desktop of its display, or the windows of it. An
+    /// empty native Space beside that is no desktop that the user made.
+    fn is_the_desktop(&self, space: &SavedSpace) -> bool {
+        let mut others = self
+            .spaces
+            .iter()
+            .filter(|other| other.id != space.id && !other.numbers.is_empty());
+        space.had_windows || others.all(|other| other.display != space.display)
     }
 
     /// Whether saved strip `key` is the only desktop of its Space.
@@ -204,9 +246,9 @@ impl SavedDesktops {
 
     /// Gives each strip of `plan` its desktop, and adds the saved desktops that
     /// have no window. `restored` are the Spaces that an earlier pass restored.
-    /// The windows that a Space gets for its first desktops join these. A Space
-    /// with one desktop that has lost its own Space joins another one that has one
-    /// desktop, as macOS joins their windows.
+    /// The windows that a Space gets for its first desktops join these. When no
+    /// Space had several, the desktop of one that is gone joins that of another, as
+    /// macOS joins their windows.
     pub(super) fn place(
         &self,
         plan: &mut RestorePlan,
@@ -248,12 +290,22 @@ impl SavedDesktops {
             restored.then(|| live.strips_of(space).next()).flatten()
         };
         let goal = |windows: &[PlannedStrip]| windows.first().map(|strip| strip.workspace_id);
-        waiting.sort_by_key(|(space, windows)| goal(windows).is_some_and(|goal| goal != space.id));
+        waiting.sort_by_key(|(space, windows)| {
+            let moved = goal(windows).is_some_and(|goal| goal != space.id);
+            (live.is_homeless(space), moved)
+        });
+        let stay_apart = self.has_several();
         for (space, windows) in waiting {
-            let several = space.numbers.len() > 1;
-            let Some(target) =
-                goal(&windows).or_else(|| several.then(|| live.space_for(space, &taken)).flatten())
-            else {
+            // When any display has several desktops, place each display's own
+            // single desktop too so it keeps its Space and its strip is known
+            // to `DisplayHomes::resume`.
+            let keeps_empty = match space.numbers.len() {
+                0 => false,
+                1 => stay_apart && self.is_the_desktop(space),
+                _ => true,
+            };
+            let empty = || keeps_empty.then(|| live.space_for(space, &taken))?;
+            let Some(target) = goal(&windows).or_else(empty) else {
                 continue;
             };
             taken.insert(target);
@@ -266,7 +318,7 @@ impl SavedDesktops {
                 } else {
                     0
                 };
-            if !several && here == 1 {
+            if !stay_apart && here == 1 {
                 for strip in windows {
                     join_first(&mut placed, strip, first_now(target));
                 }

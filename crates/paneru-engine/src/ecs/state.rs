@@ -22,6 +22,7 @@ use crate::ecs::display_homes::DisplayHomes;
 use crate::ecs::layout::{Before, Column, LayoutStrip, StackItem, ViewportAnchor, ViewportShare};
 use crate::ecs::overview::Overview;
 use crate::ecs::params::Windows;
+use crate::ecs::restore::SessionRestore;
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::workspace::desktops::DesktopFocus;
 use crate::ecs::workspace::row::Row;
@@ -1275,14 +1276,17 @@ pub struct SessionSaveEnv<'w, 's> {
     window_manager: Res<'w, WindowManager>,
     homes: Res<'w, DisplayHomes>,
     reconciling: Option<Res<'w, DisplayReconcileState>>,
+    session: Option<Res<'w, SessionRestore>>,
 }
 
 impl SessionSaveEnv<'_, '_> {
-    /// Whether displays come or go. The desktops are between two displays then,
-    /// so the file from before the change stays.
-    fn displays_change(&self) -> bool {
+    /// Whether windows are on their way to their desktops: the engine has just
+    /// started, or displays come or go. The file from before that stays.
+    fn is_unsettled(&self) -> bool {
+        let session = self.session.as_ref();
         let reconciling = self.reconciling.as_ref();
-        reconciling.is_some_and(|displays| displays.is_reconciling())
+        session.is_some_and(|session| session.in_grace())
+            || reconciling.is_some_and(|displays| displays.is_reconciling())
     }
 
     fn extract(&self, names: &Names) -> PaneruState {
@@ -1317,7 +1321,7 @@ pub fn periodic_state_save(env: SessionSaveEnv) {
     let Some(StateFile(path)) = env.file.as_deref() else {
         return;
     };
-    if env.displays_change() {
+    if env.is_unsettled() {
         return;
     }
     let state = env.extract(&Names::Apps);
@@ -1378,7 +1382,7 @@ pub(super) fn save_soon(
     let Some(StateFile(path)) = env.file.as_deref().filter(|_| due) else {
         return;
     };
-    if env.displays_change() {
+    if env.is_unsettled() {
         return;
     }
     unsaved.since = None;
@@ -1433,8 +1437,8 @@ pub fn cleanup_on_exit(
         info!("Exiting before startup finished, keeping the saved session");
         return;
     }
-    if env.displays_change() {
-        info!("Exiting during a display change, keeping the saved session");
+    if env.is_unsettled() {
+        info!("Exiting before the windows are in their places, keeping the saved session");
         return;
     }
     if let Some(StateFile(path)) = env.file.as_deref() {

@@ -343,7 +343,7 @@ fn register_update_systems(app: &mut bevy::app::App) {
                 .run_if(not(conflict::conflict_tripped)),
             state::save_soon
                 .run_if(resource_exists::<state::StateFile>)
-                .run_if(not(resource_exists::<Initializing>).and_then(not(restore::is_restoring)))
+                .run_if(not(resource_exists::<Initializing>))
                 .run_if(not(conflict::conflict_tripped)),
             state::cleanup_on_exit
                 .run_if(resource_exists::<state::StateFile>)

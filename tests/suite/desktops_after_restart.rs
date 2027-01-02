@@ -370,6 +370,24 @@ fn a_change_is_saved_without_asking_the_apps() {
     assert_eq!(after, before.into_iter().rev().collect::<Vec<_>>());
 }
 
+/// The engine quits while it waits for the windows of the session. The file keeps
+/// them all, as after a quit before that.
+#[test]
+fn a_quit_right_after_a_start_keeps_the_saved_desktops() {
+    let mut harness = four_desktops();
+    let session = Session::new("early-quit");
+    let saved = session.save(&mut harness);
+    let before = session.text();
+    for id in [2, 3] {
+        harness.mock_state.os_close_window(id);
+    }
+    harness.restart_engine(&[TEST_PROCESS_ID], Config::default(), Some(saved));
+    harness.advance(Duration::from_secs(1));
+    harness.world().insert_resource(session.file());
+    Stop::Quit.run(&mut harness);
+    assert!(session.text() == before, "the file is another one");
+}
+
 /// Window `id` of an app that opens it only now, as macOS opens the apps one
 /// after the other when the Mac starts. Its window IDs are new then.
 fn open_late(harness: &mut TestHarness, pid: Pid, id: WinID, title: &str) {

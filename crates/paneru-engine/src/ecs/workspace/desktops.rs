@@ -572,25 +572,40 @@ pub(crate) fn keep_keyboard_in_view(world: &mut World) {
         .iter(world)
         .next();
     let mut desktops = world.query_filtered::<
-        (&LayoutStrip, Has<SelectedVirtualMarker>),
+        (&LayoutStrip, &ChildOf, Has<SelectedVirtualMarker>),
         Without<NativeFullscreenMarker>,
     >();
     let is_in_view = match focused {
         None => false,
         Some(focused) => {
             let mut desktops = desktops.iter(world);
-            let Some((_, selected)) = desktops.find(|(strip, _)| strip.contains(focused)) else {
+            let Some((strip, parent, selected)) =
+                desktops.find(|(strip, ..)| strip.contains(focused))
+            else {
                 // The user has a floating or a full-screen window in front.
                 return;
             };
+            let space = strip.id();
+            let display = parent.parent();
             selected
+                && world.get::<Display>(display).and_then(|display| {
+                    world
+                        .resource::<WindowManager>()
+                        .active_display_space(display.id())
+                        .ok()
+                }) == Some(space)
         }
     };
     let Some(active) = world
         .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
         .iter(world)
         .next()
-        .filter(|_| desktops.iter(world).any(|(_, selected)| !selected))
+        .filter(|_| {
+            world
+                .query_filtered::<Has<SelectedVirtualMarker>, (With<LayoutStrip>, Without<NativeFullscreenMarker>)>()
+                .iter(world)
+                .any(|selected| !selected)
+        })
     else {
         return;
     };

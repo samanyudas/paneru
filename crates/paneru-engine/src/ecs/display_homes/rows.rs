@@ -323,13 +323,21 @@ fn place_out_of_view(world: &mut World, displays: &[Live]) {
 /// Shows desktop `target`, which is in the Space in view.
 fn select(world: &mut World, target: Entity) {
     let space = world.get::<LayoutStrip>(target).map(LayoutStrip::id);
+    let display = world.get::<ChildOf>(target).map(ChildOf::parent);
     let others = world
         .query_filtered::<(Entity, &LayoutStrip), With<SelectedVirtualMarker>>()
         .iter(world)
         .filter(|(other, strip)| *other != target && Some(strip.id()) == space)
         .map(|(other, _)| other)
         .collect::<Vec<_>>();
-    if others.is_empty() && world.get::<SelectedVirtualMarker>(target).is_some() {
+    // Another Space on the same display (such as a folded one) can still hold
+    // `ActiveWorkspaceMarker` after a start while `target` is already selected
+    // in its own Space.
+    let stale_active = world
+        .query_filtered::<(Entity, &ChildOf), (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
+        .iter(world)
+        .any(|(active, parent)| active != target && Some(parent.parent()) == display);
+    if others.is_empty() && !stale_active && world.get::<SelectedVirtualMarker>(target).is_some() {
         return;
     }
     if world.get::<ActiveWorkspaceMarker>(target).is_none() {

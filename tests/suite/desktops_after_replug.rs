@@ -6,11 +6,12 @@ use bevy::ecs::entity::Entity;
 use bevy::math::IRect;
 
 use crate::config::Config;
+use crate::ecs::SpawnWindowTrigger;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::state::SaveSession;
 use crate::ecs::workspace::row::Row;
 use crate::events::Event;
-use crate::manager::{Display, Window};
+use crate::manager::{Display, Window, WindowManager};
 use crate::platform::{WinID, WorkspaceId};
 
 use super::desktops_after_restart::Session;
@@ -59,11 +60,8 @@ fn assert_no_strays(harness: &mut TestHarness) {
 }
 
 fn windows_in(harness: &TestHarness, space: WorkspaceId) -> Vec<WinID> {
-    let all = [10, 11, 12, 50, 51, 52, 53];
-    let state = &harness.mock_state;
-    all.into_iter()
-        .filter(|&id| state.space_of(id) == space)
-        .collect()
+    let manager = harness.app.world().resource::<WindowManager>();
+    manager.windows_in_workspace(space).unwrap_or_default()
 }
 
 fn move_windows(harness: &TestHarness, from: WorkspaceId, to: WorkspaceId) {
@@ -859,6 +857,325 @@ fn nothing_joins_when_one_display_has_two_desktops() {
                 assert_eq!(row(&mut harness, BUILTIN), (builtin, 0));
                 assert_eq!(row(&mut harness, EXT), (ext, 0));
                 assert_no_strays(&mut harness);
+            }
+        }
+    }
+}
+
+/// The ID that window `id` has after a restart of the Mac.
+fn reopened(id: WinID) -> WinID {
+    id + 100
+}
+
+fn title_of(id: WinID) -> String {
+    format!("Window {id}")
+}
+
+/// Shuts the Mac down, and starts it again without the displays `gone`. No app
+/// has a window yet, and macOS gave each Space a new ID.
+fn restart_the_mac_without(harness: &mut TestHarness, gone: &[u32], ids: &[WinID]) {
+    for &id in ids {
+        harness
+            .mock_state
+            .update_window(id, |window| window.title = title_of(id));
+    }
+    harness.advance(Duration::from_secs(1));
+    restart_after(harness, |harness| {
+        for &id in ids {
+            harness.mock_state.os_close_window(id);
+        }
+        for &display in gone {
+            harness.mock_state.remove_display(display);
+        }
+        let bounds = builtin_alone_bounds();
+        let state = &mut harness.mock_state;
+        state.add_display(BUILTIN, bounds, vec![NEW_BUILTIN_SPACE]);
+        identify_displays(harness);
+        harness.mock_state.activate_display(BUILTIN);
+    });
+}
+
+/// The app opens its windows `ids` again, one after the other.
+fn open_again(harness: &mut TestHarness, ids: &[WinID]) {
+    for &id in ids {
+        let space = harness.mock_state.shown_space(BUILTIN);
+        let frame = IRect::new(0, 24, 600, 924);
+        let state = harness.mock_state.clone();
+        let window = state.spawn_window(TEST_PROCESS_ID, space, reopened(id), frame);
+        state.update_window(reopened(id), |window| window.title = title_of(id));
+        harness.world().trigger(SpawnWindowTrigger(vec![window]));
+        harness.advance(Duration::from_secs(1));
+    }
+}
+
+fn all_reopened(row: &[Vec<WinID>]) -> Vec<Vec<WinID>> {
+    let desktops = row.iter();
+    desktops
+        .map(|windows| windows.iter().copied().map(reopened).collect())
+        .collect()
+}
+
+/// The Mac starts away from the desk, with two desktops on its own display and
+/// one on the other. Each app opens its windows late. The single desktop is a
+/// separate one at the end of the row, and goes back to its display.
+#[test]
+fn a_single_desktop_waits_for_its_display_after_a_start_of_the_mac() {
+    const ALL: [WinID; 7] = [10, 11, 12, 50, 51, 52, 53];
+    for first in [&ALL[..], &[50, 51, 52, 53, 10, 11, 12], &[]] {
+        println!("{first:?} open first");
+        let mut harness = two_displays();
+        harness.mock_state.set_spaces_follow_focus(true);
+        focus_window(&mut harness, 10);
+        run(&mut harness, "virtualadd");
+        run(&mut harness, "virtual first");
+        for id in [11, 12] {
+            focus_window(&mut harness, id);
+            run(&mut harness, "virtualsendnum 2");
+        }
+        let (builtin, _) = row(&mut harness, BUILTIN);
+        let (ext, _) = row(&mut harness, EXT);
+        assert_eq!((builtin.len(), ext.len()), (2, 1), "test setup");
+        // An empty native Space beside that of its desktop does not count.
+        let state = &mut harness.mock_state;
+        state.add_display(EXT, ext_bounds(), vec![EXT_SPACE, NEW_SPACE + 1]);
+        harness.run_event(Event::SpaceCreated {
+            space_id: NEW_SPACE + 1,
+        });
+
+        restart_the_mac_without(&mut harness, &[EXT], &ALL);
+        assert_eq!(row(&mut harness, BUILTIN), (vec![vec![]; 3], 0));
+
+        open_again(&mut harness, first);
+        let windows = if first.is_empty() {
+            [vec![vec![]; 2], vec![vec![]; 1]]
+        } else {
+            [all_reopened(&builtin), all_reopened(&ext)]
+        };
+        let sorted = |(mut desktops, shown): (Vec<Vec<WinID>>, usize)| {
+            for windows in &mut desktops {
+                windows.sort_unstable();
+            }
+            (desktops, shown)
+        };
+        let both = windows.concat();
+        assert_eq!(sorted(row(&mut harness, BUILTIN)), sorted((both, 0)));
+        assert_no_strays(&mut harness);
+
+        replug(&mut harness, Merge::DropsExternal, NEW_SPACE);
+        let [builtin, ext] = windows;
+        assert_eq!(sorted(row(&mut harness, BUILTIN)), sorted((builtin, 0)));
+        assert_eq!(sorted(row(&mut harness, EXT)), sorted((ext, 0)));
+        assert_no_strays(&mut harness);
+    }
+}
+
+/// A kept Space of an away display returns to its display when the Mac starts
+/// with both displays back and apps open late, leaving the first display's own
+/// single desktop in view.
+#[test]
+fn a_kept_space_of_an_away_display_returns_after_a_start_of_the_mac() {
+    const ALL: [WinID; 7] = [10, 11, 12, 50, 51, 52, 53];
+    let mut harness = two_displays();
+    harness.mock_state.set_spaces_follow_focus(true);
+    focus_window(&mut harness, 50);
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtual first");
+    focus_window(&mut harness, 53);
+    run(&mut harness, "virtualsendnum 2");
+    let (builtin, _) = row(&mut harness, BUILTIN);
+    let (ext, _) = row(&mut harness, EXT);
+    assert_eq!((builtin.len(), ext.len()), (1, 2), "test setup");
+
+    unplug(&mut harness, Merge::Keeps);
+    for id in ALL {
+        harness
+            .mock_state
+            .update_window(id, |window| window.title = title_of(id));
+    }
+    harness.advance(Duration::from_secs(1));
+    restart_after(&mut harness, |harness| {
+        for id in ALL {
+            harness.mock_state.os_close_window(id);
+        }
+        let state = &mut harness.mock_state;
+        state.add_display(BUILTIN, builtin_bounds(), vec![NEW_BUILTIN_SPACE]);
+        state.add_display(EXT, ext_bounds(), vec![NEW_SPACE]);
+        identify_displays(harness);
+        harness.mock_state.activate_display(BUILTIN);
+    });
+    assert_eq!(row(&mut harness, BUILTIN), (vec![vec![]], 0));
+    assert_eq!(row(&mut harness, EXT), (vec![vec![]; 2], 0));
+
+    for (display, ids) in [(BUILTIN, &[10, 11, 12][..]), (EXT, &[50, 51, 52, 53][..])] {
+        let space = harness.mock_state.shown_space(display);
+        let bounds = if display == BUILTIN {
+            builtin_bounds()
+        } else {
+            ext_bounds()
+        };
+        for &id in ids {
+            let min = bounds.min + bevy::math::IVec2::new(60, 24);
+            let frame = IRect::from_corners(min, min + bevy::math::IVec2::new(500, 500));
+            let state = harness.mock_state.clone();
+            let window = state.spawn_window(TEST_PROCESS_ID, space, reopened(id), frame);
+            state.update_window(reopened(id), |window| window.title = title_of(id));
+            harness.world().trigger(SpawnWindowTrigger(vec![window]));
+            harness.advance(Duration::from_secs(1));
+        }
+    }
+
+    let sorted = |(mut desktops, shown): (Vec<Vec<WinID>>, usize)| {
+        for windows in &mut desktops {
+            windows.sort_unstable();
+        }
+        (desktops, shown)
+    };
+    assert_eq!(
+        sorted(row(&mut harness, BUILTIN)),
+        sorted((all_reopened(&builtin), 0))
+    );
+    assert_eq!(
+        sorted(row(&mut harness, EXT)),
+        sorted((all_reopened(&ext), 0))
+    );
+    assert_no_strays(&mut harness);
+}
+
+/// A start after a display goes away with its Space kept does not jump from
+/// the staying display's empty desktop to a focused window in the kept Space.
+#[test]
+fn a_start_on_an_empty_desktop_does_not_jump_to_a_kept_space() {
+    let mut harness = two_displays();
+    harness.mock_state.set_spaces_follow_focus(true);
+    focus_window(&mut harness, 50);
+    run(&mut harness, "virtualadd");
+    for id in [50, 51, 52, 53] {
+        harness.mock_state.os_close_window(id);
+    }
+    harness.advance(SETTLE);
+    focus_window(&mut harness, 10);
+    assert_eq!(row(&mut harness, EXT), (vec![vec![], vec![]], 1));
+
+    restart_after(&mut harness, |harness| {
+        harness.mock_state.remove_display(BUILTIN);
+        let state = &mut harness.mock_state;
+        state.add_display(EXT, ext_bounds(), vec![EXT_SPACE, BUILTIN_SPACE]);
+        identify_displays(harness);
+        harness.mock_state.activate_display(EXT);
+    });
+    assert_eq!(harness.mock_state.shown_space(EXT), EXT_SPACE);
+    assert_eq!(
+        row(&mut harness, EXT),
+        (vec![vec![], vec![], vec![10, 11, 12]], 1)
+    );
+    assert_no_strays(&mut harness);
+}
+
+/// A hidden desktop that comes to a narrower display at a start shows the window
+/// with its focus there, which was at the right edge of the other display.
+#[test]
+fn a_desktop_shows_its_focus_on_a_narrower_display_after_a_start() {
+    let mut harness = two_displays();
+    harness.mock_state.set_spaces_follow_focus(true);
+    focus_window(&mut harness, 53);
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtual first");
+    for id in [50, 51, 52] {
+        focus_window(&mut harness, id);
+        run(&mut harness, "center");
+    }
+    focus_window(&mut harness, 53);
+    run(&mut harness, "virtual last");
+    restart_after(&mut harness, |harness| {
+        macos_unplugs(harness, Merge::DropsExternal);
+    });
+    let (desktops, _) = row(&mut harness, BUILTIN);
+    let with_53 = desktops.iter().position(|windows| windows.contains(&53));
+    let number = with_53.expect("window 53 is on a desktop") + 1;
+    run(&mut harness, "virtual first");
+    run(&mut harness, &format!("virtualnum {number}"));
+    assert_eq!(focused(&mut harness), Some(53));
+    let frame = harness.mock_state.ax_frame(53);
+    let display = builtin_alone_bounds();
+    assert!(
+        frame.min.x >= display.min.x && frame.max.x <= display.max.x,
+        "{frame:?}"
+    );
+}
+
+/// With one desktop on two displays and two on a third, the windows of the
+/// display that is away at the start join neither of the others.
+#[test]
+fn a_single_desktop_joins_no_other_single_one() {
+    for offline in [false, true] {
+        println!("offline: {offline}");
+        let mut harness = two_displays();
+        harness.mock_state.set_spaces_follow_focus(true);
+        let state = &mut harness.mock_state;
+        let bounds = IRect::new(2560, 0, 6400, 2160);
+        state.add_display(MONITOR_B, bounds, vec![B_SPACE]);
+        identify_displays(&harness);
+        spawn_row(&harness, B_SPACE, &[60, 61], bounds);
+        harness.world().write_message(Event::DisplayAdded {
+            display_id: MONITOR_B,
+        });
+        harness.advance(SETTLE);
+        focus_window(&mut harness, 60);
+        run(&mut harness, "virtualadd");
+        run(&mut harness, "virtual first");
+        focus_window(&mut harness, 61);
+        run(&mut harness, "virtualsendnum 2");
+        focus_window(&mut harness, 10);
+        let builtin = row(&mut harness, BUILTIN);
+        let ext = row(&mut harness, EXT);
+        let b = row(&mut harness, MONITOR_B);
+        assert_eq!((builtin.0.len(), ext.0.len()), (1, 1), "test setup");
+        assert_eq!(b, (vec![vec![60], vec![61]], 0), "test setup");
+
+        if offline {
+            restart_after(&mut harness, |harness| {
+                macos_unplugs(harness, Merge::DropsExternal);
+            });
+        } else {
+            unplug(&mut harness, Merge::DropsExternal);
+        }
+        let both = [builtin.0.clone(), ext.0.clone()].concat();
+        assert_eq!(row(&mut harness, BUILTIN), (both, 0));
+        assert_eq!(row(&mut harness, MONITOR_B), b);
+
+        replug(&mut harness, Merge::DropsExternal, NEW_SPACE);
+        assert_eq!(row(&mut harness, BUILTIN), builtin);
+        assert_eq!(row(&mut harness, EXT), ext);
+        assert_eq!(row(&mut harness, MONITOR_B), b);
+        assert_no_strays(&mut harness);
+    }
+}
+
+/// The user finds the window that they had last on a display that was away, also
+/// when macOS made a new Space for it.
+#[test]
+fn a_display_that_comes_back_has_its_last_window() {
+    for several in [true, false] {
+        for merge in MERGES {
+            for last in [51, 53, 50] {
+                println!("{merge:?}, {last} last, several: {several}");
+                let mut harness = two_displays();
+                harness.mock_state.set_spaces_follow_focus(true);
+                if several {
+                    focus_window(&mut harness, 50);
+                    run(&mut harness, "virtualadd");
+                    run(&mut harness, "virtual first");
+                }
+                focus_window(&mut harness, last);
+                focus_window(&mut harness, 10);
+                for round in 0..2 {
+                    unplug(&mut harness, merge);
+                    assert_eq!(focused(&mut harness), Some(10));
+                    replug(&mut harness, merge, NEW_SPACE + round);
+                }
+                focus_window(&mut harness, 10);
+                run(&mut harness, "focusdisplay north");
+                assert_eq!(focused(&mut harness), Some(last));
             }
         }
     }
