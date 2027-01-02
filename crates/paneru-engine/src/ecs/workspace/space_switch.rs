@@ -83,15 +83,18 @@ impl SpaceSwitch {
     }
 
     /// Lets a switch on another display finish without taking the keyboard.
-    pub(crate) fn yield_keyboard(&mut self, display: Option<Entity>) {
-        if let Some(pending) = self
+    /// Returns whether a switch yielded.
+    pub(crate) fn yield_keyboard(&mut self, display: Option<Entity>) -> bool {
+        let Some(pending) = self
             .0
             .as_mut()
-            .filter(|pending| Some(pending.display) != display)
-        {
-            pending.takes_keyboard = false;
-            pending.picked = None;
-        }
+            .filter(|pending| pending.takes_keyboard && Some(pending.display) != display)
+        else {
+            return false;
+        };
+        pending.takes_keyboard = false;
+        pending.picked = None;
+        true
     }
 
     /// Gives the keyboard to `display`'s pending switch, optionally on `window`.

@@ -28,6 +28,7 @@ use std::time::Duration;
 use tracing::{debug, warn};
 
 use super::desktops::Desktops;
+use super::space_switch::SpaceSwitch;
 use crate::ecs::focus::PendingSameAppFocus;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{
@@ -259,10 +260,25 @@ pub(crate) fn focus_nothing(world: &mut World) {
     }
 }
 
-/// A focus command of the user moves the hold to its window.
-pub(super) fn follow_own_focus(focused: On<Add<FocusedMarker>>, mut hold: ResMut<FocusHold>) {
+/// A focus command of the user moves the hold to its window. If it lands on
+/// another display than a pending Space switch, that switch yields the keyboard.
+pub(super) fn follow_own_focus(
+    focused: On<Add<FocusedMarker>>,
+    strips: Query<(&ChildOf, &LayoutStrip)>,
+    mut hold: ResMut<FocusHold>,
+    mut switch: ResMut<SpaceSwitch>,
+) {
     if let Some(held) = &mut hold.0 {
         held.focus = Some(focused.entity);
+        if held.waits_for_space {
+            let display = strips
+                .iter()
+                .find(|(_, strip)| strip.contains(focused.entity))
+                .map(|(parent, _)| parent.parent());
+            if switch.yield_keyboard(display) {
+                held.waits_for_space = false;
+            }
+        }
     }
 }
 
