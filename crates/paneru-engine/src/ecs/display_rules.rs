@@ -391,7 +391,7 @@ fn tiled_to_display(
             };
             keep_focus_in_place(world, target, gap, slot_width);
         }
-        if target_was_empty {
+        if target_was_empty && scope == RuleScope::All {
             focus_if_empty_active(world, display, target, entity);
         }
     } else {

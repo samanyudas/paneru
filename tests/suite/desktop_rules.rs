@@ -927,3 +927,30 @@ fn clicking_the_current_window_keeps_pending_rule_windows_from_stealing_focus() 
         (Some(1), Some(1))
     );
 }
+
+/// A display-only rule with `dont_focus = true` keeps native focus off a
+/// background app window arriving on an empty active desktop, matching the
+/// behavior before desktop rules.
+#[test]
+fn a_background_app_with_display_and_dont_focus_does_not_take_focus_on_an_empty_desktop() {
+    let mut harness =
+        two_displays_with(rule("display = \"built-in\"\ndont_focus = true")).with_finder();
+    harness.add_app(77, "mail", "Mail", |app| app.is_frontmost = false);
+    harness.advance(Duration::from_secs(1));
+    harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+    harness.mock_state.set_spaces_follow_focus(true);
+    focus_window(&mut harness, 10);
+    run(&mut harness, "virtualadd");
+    let state = harness.mock_state.clone();
+    let external = state.shown_space(EXT);
+    assert_eq!((focused(&mut harness), state.front_window()), (None, None));
+
+    let frame = IRect::from_corners(
+        ext_bounds().min,
+        ext_bounds().min + bevy::math::IVec2::new(400, 600),
+    );
+    let window = state.spawn_window(77, external, 20, frame);
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.advance(Duration::from_secs(3));
+    assert_eq!(state.front_window(), None);
+}
