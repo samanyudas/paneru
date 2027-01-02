@@ -917,3 +917,143 @@ fn escape_keeps_the_new_window_that_opened_on_the_same_desktop() {
         (Some(10), Some(10))
     );
 }
+
+/// Closing the overview with Escape while switching to another display whose
+/// Space switch lands in a third Space updates ActiveDisplayMarker along with
+/// ActiveWorkspaceMarker.
+#[test]
+fn closing_overview_while_switching_to_other_display_that_lands_in_third_space_updates_active_display()
+ {
+    let mut harness = three_desktops_and_a_display(true);
+    let state = harness.mock_state.clone();
+    // Put two windows on the built-in display into native full screen.
+    for (id, fs_space) in [(0, 910), (1, 911)] {
+        focus_window(&mut harness, id);
+        let bounds = state.display_bounds_of(TEST_WORKSPACE_ID).expect("builtin");
+        state.update_window(id, |window| {
+            window.workspace_id = fs_space;
+            window.is_full_screen = true;
+            window.frame = bounds;
+        });
+        state.activate_workspace(TEST_DISPLAY_ID, fs_space, true);
+        harness.run_event(Event::SpaceChanged);
+        harness.advance(Duration::from_secs(1));
+    }
+    // Return Built-in to its desktop Space and focus External so ActiveDisplayMarker
+    // starts on External.
+    state.activate_workspace(TEST_DISPLAY_ID, TEST_WORKSPACE_ID, false);
+    harness.run_event(Event::SpaceChanged);
+    harness.advance(Duration::from_secs(1));
+    focus_window(&mut harness, 11);
+    assert_eq!(active_display(&mut harness), EXT_DISPLAY_ID);
+
+    let (mut harness, log) = open(harness);
+    harness.advance(SETTLE);
+    state.hold_space_switches(true);
+
+    // Click the second full-screen stop on Built-in (window 1).
+    let main_row = shown(&log)
+        .rows
+        .into_iter()
+        .find(|row| row.display == TEST_DISPLAY_ID)
+        .expect("builtin row");
+    let fs_tab = main_row
+        .bar
+        .tabs
+        .iter()
+        .find(|tab| tab.picture.stop.full_screen == Some(1))
+        .expect("fs tab for 1");
+    let at = fs_tab.thumb.center() + main_row.bounds.min.as_dvec2();
+    harness.run(vec![Event::Overview(Input::Click(CGPoint::new(
+        at.x, at.y,
+    )))]);
+    harness.advance(Duration::from_millis(60));
+
+    // Close overview with Escape while Built-in is still waiting for Space 911.
+    harness.run_event(Event::Overview(Input::Close));
+    harness.advance(Duration::from_millis(60));
+
+    // macOS lands Built-in in the third full-screen Space (window 0, Space 910).
+    state.hold_space_switches(false);
+    state.focus_window(0);
+    harness.advance(Duration::from_secs(2));
+
+    assert_eq!(active_display(&mut harness), TEST_DISPLAY_ID);
+    assert_eq!(active_workspace_display(&mut harness), TEST_DISPLAY_ID);
+    assert_eq!(
+        (focused(&mut harness), state.front_window()),
+        (Some(0), Some(0))
+    );
+}
+
+/// Closing a hidden desktop in the overview bar that still held the
+/// pre-overview ActiveWorkspaceMarker must not steal SelectedVirtualMarker or
+/// Overview::at away from the desktop currently shown in the overview.
+#[test]
+fn closing_a_hidden_desktop_that_was_active_before_overview_keeps_current_stop_selected() {
+    let mut harness = TestHarness::new().with_windows(2).with_finder();
+    harness.settle();
+    harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+    harness.mock_state.set_spaces_follow_focus(true);
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtual first");
+    focus_window(&mut harness, 0);
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1], true), (vec![], false), (vec![], false)]
+    );
+
+    let (mut harness, log) = open(harness);
+    harness.advance(SETTLE);
+    let scene = shown(&log);
+    let row = &scene.rows[0];
+    // Move to Desktop 3 (empty) while ActiveWorkspaceMarker stays on Desktop 1.
+    let d3 = row.bar.tabs[2].thumb.center() + row.bounds.min.as_dvec2();
+    let d3_stop = row.bar.tabs[2].picture.stop.strip;
+    harness.run(vec![Event::Overview(Input::Click(CGPoint::new(
+        d3.x, d3.y,
+    )))]);
+    harness.advance(SETTLE);
+    assert_eq!(
+        harness
+            .world()
+            .resource::<Overview>()
+            .at()
+            .map(|at| at.stop),
+        Some(d3_stop)
+    );
+
+    // Click `x` on Desktop 1 (now hidden, still carrying pre-overview ActiveWorkspaceMarker).
+    let scene = shown(&log);
+    let row = &scene.rows[0];
+    let close_d1 = row.bar.tabs[0]
+        .close
+        .expect("close button on Desktop 1")
+        .center()
+        + row.bounds.min.as_dvec2();
+    harness.run(vec![Event::Overview(Input::Click(CGPoint::new(
+        close_d1.x, close_d1.y,
+    )))]);
+    harness.advance(SETTLE);
+
+    assert_eq!(
+        harness
+            .world()
+            .resource::<Overview>()
+            .at()
+            .map(|at| at.stop),
+        Some(d3_stop),
+        "closing hidden Desktop 1 must keep Desktop 3 (now Desktop 2) selected"
+    );
+    harness.run_event(Event::Overview(Input::Close));
+    harness.advance(SETTLE);
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1], false), (vec![], true)]
+    );
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (None, None)
+    );
+}
