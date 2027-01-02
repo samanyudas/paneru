@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
@@ -759,7 +760,18 @@ pub struct PreLaunchFrame(pub bevy::math::IRect);
 /// recorded the first time the engine sees it, which is before any layout can
 /// move it, however late a slow scan discovers it.
 #[derive(Resource, Clone, Debug, Default)]
-pub struct LaunchWindows(pub std::collections::HashSet<WinID>);
+pub struct LaunchWindows {
+    pub windows: HashSet<WinID>,
+    /// Those that closed since. An app can open a window again with the same ID.
+    pub closed: HashSet<WinID>,
+}
+
+impl LaunchWindows {
+    /// Whether window `id` is open since before the engine started.
+    pub fn is_open_since_launch(&self, id: WinID) -> bool {
+        self.windows.contains(&id) && !self.closed.contains(&id)
+    }
+}
 
 /// The smallest height a window has accepted, learned when it refused a
 /// smaller one. Stack layout never gives it less.
@@ -1796,7 +1808,10 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
     let window_manager: Box<dyn WindowManagerApi> = Box::new(WindowManagerOS::new(sender.clone()));
     let (watcher, lua_path) = setup_watchers(&*window_manager)?;
 
-    let launch_windows = LaunchWindows(window_manager.all_window_ids().into_iter().collect());
+    let launch_windows = LaunchWindows {
+        windows: window_manager.all_window_ids().into_iter().collect(),
+        ..Default::default()
+    };
     let mut app = BevyApp::new();
 
     app.add_plugins(MinimalPlugins)
@@ -1954,6 +1969,12 @@ impl WindowProperties {
 
     pub fn display_target(&self) -> Option<&crate::config::DisplayTarget> {
         self.params.iter().find_map(|props| props.display.as_ref())
+    }
+
+    /// The desktop a `[windows]` rule names, counted from 0.
+    pub fn desktop(&self) -> Option<u32> {
+        let number = self.params.iter().find_map(|props| props.virtual_workspace);
+        number.map(|number| number.saturating_sub(1))
     }
 
     pub fn dont_focus(&self) -> bool {

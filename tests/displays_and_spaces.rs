@@ -13,6 +13,7 @@ mod tests {
     pub(crate) use paneru_engine::test_support::*;
 
     mod desktop_focus;
+    mod desktop_rules;
     mod desktops_after_replug;
     mod desktops_after_restart;
     mod display;

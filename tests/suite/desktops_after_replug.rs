@@ -779,6 +779,43 @@ fn every_policy_keeps_every_desktop() {
     }
 }
 
+/// Only the policy `rules` sends windows to the desktops of their rules after a
+/// display change. The window beside one that had the keyboard gets it then, and
+/// the desktop in view stays. Mutants `rule_skips_display_change`,
+/// `rule_ignores_display_setting`, and `rule_keeps_keyboard`.
+#[test]
+fn a_display_change_sends_windows_to_their_desktops_under_the_rules_policy() {
+    for policy in ["restore", "keep", "rules"] {
+        println!("{policy}");
+        let toml = format!(
+            "[options]\ndisplay_layout_policy = \"{policy}\"\n[bindings]\n\
+             [windows.rule]\ntitle = \"^Window 5[13]$\"\nvirtual_workspace = 2\n"
+        );
+        let mut harness = two_displays_with(config(&toml));
+        harness.mock_state.set_spaces_follow_focus(true);
+        focus_window(&mut harness, 53);
+        assert_eq!(row(&mut harness, EXT).0.len(), 1, "no rule at the start");
+
+        unplug(&mut harness, Merge::DropsBuiltin);
+        let (desktops, shown) = row(&mut harness, BUILTIN);
+        assert_eq!(shown, 0);
+        let sent = policy == "rules";
+        let mut all = desktops.concat();
+        all.sort_unstable();
+        assert_eq!(all, [10, 11, 12, 50, 51, 52, 53]);
+        assert_eq!(desktops.len(), if sent { 2 } else { 1 });
+        if sent {
+            assert_eq!(desktops[1], [51, 53]);
+            let next = focused(&mut harness).expect("a window has the keyboard");
+            assert!(desktops[0].contains(&next), "{next}");
+            assert_eq!(harness.mock_state.front_window(), Some(next));
+        } else {
+            assert_eq!(focused(&mut harness), Some(53));
+        }
+        assert_no_strays(&mut harness);
+    }
+}
+
 /// The state document has the display of every row, also of an empty one.
 #[test]
 fn a_query_has_the_display_of_every_desktop() {

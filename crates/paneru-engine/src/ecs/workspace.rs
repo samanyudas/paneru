@@ -169,6 +169,7 @@ impl Plugin for WorkspaceEventsPlugin {
             (
                 focus_hold::end_hold_at_finder,
                 focus_hold::end_unanswered_hold,
+                focus_hold::end_newcomers,
             )
                 .chain()
                 .run_if(not(switches_space))

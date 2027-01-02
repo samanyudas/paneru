@@ -2697,10 +2697,16 @@ pub(super) fn window_removal_trigger(
     displays: DisplayViewports,
     initializing: Option<Res<Initializing>>,
     mut focus_history: ResMut<FocusHistory>,
+    mut launch_windows: Option<ResMut<LaunchWindows>>,
     mut ctx: WindowCtx,
 ) {
     let entity = trigger.event().entity;
     focus_history.forget(entity);
+    if let Some(launch_windows) = &mut launch_windows
+        && let Some(window) = ctx.windows.get(entity)
+    {
+        launch_windows.closed.insert(window.id());
+    }
     let focused = initializing
         .is_none()
         .then(|| ctx.windows.focused().map(|(_, focused)| focused))

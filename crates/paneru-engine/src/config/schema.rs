@@ -774,6 +774,10 @@ pub struct WindowParams {
     /// The display the window belongs on, when that display is present.
     #[serde(default)]
     pub display: Option<DisplayTarget>,
+    /// The number of the desktop that a new window goes to, counted from 1 from
+    /// the left.
+    #[serde(default, deserialize_with = "deserialize_desktop")]
+    pub virtual_workspace: Option<u32>,
     /// Keyboard shortcuts that should be passed through to this app instead of
     /// being intercepted by paneru. Uses the same `"modifier+modifier-key"`
     /// format as `[bindings]` (e.g. `"ctrl+alt-h"`).
@@ -808,6 +812,7 @@ impl WindowParams {
             grid: None,
             border_radius: None,
             display: None,
+            virtual_workspace: None,
             bindings_passthrough: Vec::new(),
             parsed_passthrough: Vec::new(),
         }
@@ -860,6 +865,25 @@ impl WindowParams {
             parts[5] / rows,
         ))
     }
+}
+
+/// The highest desktop that a `[windows]` rule can name, so the most that it can
+/// add to a display. macOS has no more Spaces on one.
+pub const MAX_RULE_DESKTOP: u32 = 16;
+
+/// Reads the number of a desktop. Any value that is none gives `None`, so the
+/// rest of its rule still counts.
+fn deserialize_desktop<'de, D>(deserializer: D) -> std::result::Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = toml::Value::deserialize(deserializer)?;
+    let number = value.as_integer().and_then(|n| u32::try_from(n).ok());
+    let number = number.filter(|number| (1..=MAX_RULE_DESKTOP).contains(number));
+    if number.is_none() {
+        warn!("virtual_workspace = {value} is no desktop from 1 to {MAX_RULE_DESKTOP}");
+    }
+    Ok(number)
 }
 
 /// The display a `[windows]` rule puts its windows on.

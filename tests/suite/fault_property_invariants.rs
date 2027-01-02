@@ -2153,6 +2153,12 @@ impl User {
             settled: false,
             counts: Counts::new(),
         };
+        let mut rule = WindowParams::new(".*", Some("com.example.second".into()));
+        rule.virtual_workspace = Some(2);
+        let options = user.mac.config.options();
+        user.mac.config = (options, vec![rule]).into();
+        let config = user.mac.config.clone();
+        user.mac.harness.world().insert_resource(config);
         user.know_one_desktop_each();
         user
     }
@@ -2849,21 +2855,19 @@ impl User {
                 return format!("click {id}");
             }
             2 if self.settled => {
+                let count = self.desktops[self.display].len();
+                if rng.bool() && self.watching[self.display].is_none() && self.answers() {
+                    // The window opens before the next desktop is in its place.
+                    let number = u32::try_from(pick % count).expect("a small number");
+                    self.press(&Operation::VirtualNumber(number));
+                }
                 let known = self.mac.windows.clone();
                 self.mac.act(&Act::Open(pick));
                 // With any number of desktops, a click while the strip moves to
                 // a new window can leave the clicked one out of view.
                 self.mac.wait(SETTLED);
                 if let Some(&id) = self.mac.windows.iter().find(|id| !known.contains(id)) {
-                    self.keyboard = None;
-                    self.emptied = false;
-                    let desktop = self.in_view();
-                    desktop.windows.push(id);
-                    desktop.order = None;
-                    desktop.left = Left {
-                        focus: Some(id),
-                        ..Left::default()
-                    };
+                    self.opens(id);
                 }
                 return format!("open {:?}", self.mac.windows.last());
             }
@@ -2897,6 +2901,39 @@ impl User {
         };
         self.mac.act(&act);
         format!("{act:?}")
+    }
+
+    /// Window `id` opens: on the second desktop, as the rule for its app says, or
+    /// on the one in view.
+    fn opens(&mut self, id: WinID) {
+        let here = self.shown[self.display];
+        let has_rule = self.mac.owner(id) == SECOND_APP;
+        let goes_to = if has_rule { 1 } else { here };
+        if has_rule {
+            self.count(if here == 1 {
+                "open on the desktop of the rule"
+            } else {
+                "open out of view"
+            });
+        }
+        if self.desktops[self.display].len() <= goes_to {
+            self.count("a rule adds a desktop");
+            self.desktops[self.display].push(Desktop::default());
+            self.rows[self.display].push(None);
+        }
+        let desktop = &mut self.desktops[self.display][goes_to];
+        desktop.windows.push(id);
+        desktop.order = None;
+        if goes_to == here {
+            desktop.left = Left {
+                focus: Some(id),
+                ..Left::default()
+            };
+            self.keyboard = None;
+            self.emptied = false;
+        } else if desktop.windows.len() == 1 {
+            desktop.left.focus = Some(id);
+        }
     }
 
     /// The user goes to an empty desktop, if there is one out of view, and stays

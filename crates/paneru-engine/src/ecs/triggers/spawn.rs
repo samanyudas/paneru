@@ -14,7 +14,7 @@ use tracing::{Level, debug, error, instrument, trace, warn};
 use super::rules::clamped_window_padding;
 use crate::config::Config;
 use crate::ecs::display::size_for_arrival;
-use crate::ecs::display_rules::RuleScope;
+use crate::ecs::display_rules::{DeferredDisplayRule, RuleScope, place_new_window};
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::params::{WindowCtx, Windows};
 use crate::ecs::state::PaneruState;
@@ -163,7 +163,7 @@ pub(in crate::ecs) fn spawn_window_trigger(
         if resources
             .launch_windows
             .as_ref()
-            .is_some_and(|launch| launch.0.contains(&window_id))
+            .is_some_and(|launch| launch.windows.contains(&window_id))
         {
             let pre_launch = margins.shown(frame);
             spawned.insert(PreLaunchFrame(pre_launch));
@@ -173,9 +173,11 @@ pub(in crate::ecs) fn spawn_window_trigger(
         if hidden {
             spawned.insert(Unmanaged::Hidden);
             if resources.initializing.is_none() {
+                let launch = resources.launch_windows.as_deref();
+                let scope = RuleScope::of_new_window(window_id, launch);
                 spawned.insert((
                     OpenedHidden,
-                    crate::ecs::display_rules::DeferredDisplayRule(RuleScope::Display),
+                    DeferredDisplayRule(scope),
                 ));
             }
         }
@@ -422,6 +424,7 @@ pub(in crate::ecs) fn recheck_window_level(
             .windows
             .parent_of(entity)
             .and_then(|parent| env.apps.get(parent).ok());
+        let scope = RuleScope::of_new_window(window.id(), env.launch_windows.as_deref());
         let properties = app.map(|app| WindowProperties::new(app, window, &env.config));
         let Some(properties) = properties
             .as_ref()
@@ -463,15 +466,10 @@ pub(in crate::ecs) fn recheck_window_level(
                 }
                 commands.reshuffle_around(entity);
                 if let Some(properties) = properties
-                    && properties.display_target().is_some()
+                    && scope.has_place_in(&properties)
                 {
                     commands.queue(move |world: &mut World| {
-                        crate::ecs::display_rules::place(
-                            world,
-                            entity,
-                            &properties,
-                            RuleScope::Display,
-                        );
+                        place_new_window(world, entity, &properties, scope);
                     });
                 }
             }
@@ -489,10 +487,10 @@ pub(in crate::ecs) fn recheck_window_level(
             commands.reposition_entity(entity, opened.min);
             commands.resize_entity(entity, opened.size());
         }
-        if properties.display_target().is_some() {
+        if scope.has_place_in(&properties) {
             let properties = properties.clone();
             commands.queue(move |world: &mut World| {
-                crate::ecs::display_rules::place(world, entity, &properties, RuleScope::Display);
+                place_new_window(world, entity, &properties, scope);
             });
         }
         // As in `focus_opened_window`, a background app's window does not
@@ -619,7 +617,7 @@ pub(super) fn size_new_column(
     let frame = spec.frame.filter(|_| !spec.window.is_minimized())?;
     let launched = spec
         .launch_windows
-        .is_some_and(|launch| launch.0.contains(&spec.window.id()));
+        .is_some_and(|launch| launch.windows.contains(&spec.window.id()));
     let rule_sets_width = WindowProperties::new(spec.app, spec.window, spec.config).sets_width();
     let mut new_window_width = spec.config.new_window_width().filter(|_| !launched);
     let awaits_title_match = new_window_width.is_some()
@@ -768,7 +766,7 @@ fn place_floating_new_window(
     entity: Entity,
     window: &Window,
     app: &Application,
-    properties: WindowProperties,
+    (properties, scope): (WindowProperties, RuleScope),
     (workspaces, window_manager, initializing): (&mut SpawnStrips, &WindowManager, bool),
     commands: &mut Commands,
 ) {
@@ -784,10 +782,8 @@ fn place_floating_new_window(
         // floats once it is restored.
         if minimized {
             entity_commands.try_insert((Unmanaged::Minimized, FloatsWhenRestored));
-            if !initializing && properties.display_target().is_some() {
-                entity_commands.try_insert(crate::ecs::display_rules::DeferredDisplayRule(
-                    RuleScope::Display,
-                ));
+            if !initializing && scope.has_place_in(&properties) {
+                entity_commands.try_insert(DeferredDisplayRule(scope));
             }
         } else {
             entity_commands.try_insert(Unmanaged::Floating);
@@ -801,16 +797,16 @@ fn place_floating_new_window(
     if !initializing && !minimized && !properties.dont_focus() {
         focus_opened_window(entity, window, app, &properties, commands);
     }
-    if !initializing && !minimized && properties.display_target().is_some() {
+    if !initializing && !minimized && scope.has_place_in(&properties) {
         commands.queue(move |world: &mut World| {
-            crate::ecs::display_rules::place(world, entity, &properties, RuleScope::Display);
+            place_new_window(world, entity, &properties, scope);
         });
     }
 }
 
 fn insert_new_window_into_strip(
     entity: Entity,
-    (window, app, properties): (&Window, &Application, &WindowProperties),
+    (window, app, properties, scope): (&Window, &Application, &WindowProperties, RuleScope),
     (workspaces, displays, window_manager): (&mut SpawnStrips, &SpawnDisplays, &WindowManager),
     (initializing, launch_windows, restore): (
         bool,
@@ -888,6 +884,9 @@ fn insert_new_window_into_strip(
             // Otherwise attempt inserting it after the current focus.
             focused_index.and_then(|idx| (idx + 1 < strip.len()).then_some(idx + 1))
         });
+        // The rule then moves it from there to its desktop.
+        let names_desktop = scope > RuleScope::Display && properties.desktop().is_some();
+        let insert_at = insert_at.filter(|_| !names_desktop);
 
         debug!("New window {entity} adding at {}", *strip);
         match insert_at {
@@ -930,15 +929,15 @@ fn insert_new_window_into_strip(
 
 fn finalize_new_window_focus(
     entity: Entity,
-    (window, app, properties): (&Window, &Application, WindowProperties),
+    (window, app, properties, scope): (&Window, &Application, WindowProperties, RuleScope),
     on_hidden_space: bool,
     workspaces: &SpawnStrips,
     (windows, commands): (&Windows, &mut Commands),
 ) {
-    if properties.display_target().is_some() {
+    if scope.has_place_in(&properties) {
         let properties = properties.clone();
         commands.queue(move |world: &mut World| {
-            crate::ecs::display_rules::place(world, entity, &properties, RuleScope::Display);
+            place_new_window(world, entity, &properties, scope);
         });
     }
     if properties.dont_focus() {
@@ -997,6 +996,7 @@ pub(in crate::ecs) fn apply_window_positions(
         };
 
         let properties = WindowProperties::new(app, window, &ctx.config);
+        let scope = RuleScope::of_new_window(window.id(), env.launch_windows.as_deref());
 
         let manual_override = env.overrides.get(window, app);
         if let Some(choice) = manual_override
@@ -1015,7 +1015,7 @@ pub(in crate::ecs) fn apply_window_positions(
                 entity,
                 window,
                 app,
-                properties,
+                (properties, scope),
                 (&mut env.workspaces, &env.window_manager, initializing),
                 &mut ctx.commands,
             );
@@ -1025,10 +1025,9 @@ pub(in crate::ecs) fn apply_window_positions(
         if !initializing && window.is_minimized() {
             if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
                 entity_commands.try_insert(Unmanaged::Minimized);
-                if properties.display_target().is_some() {
-                    entity_commands.try_insert(crate::ecs::display_rules::DeferredDisplayRule(
-                        RuleScope::Display,
-                    ));
+                if scope.has_place_in(&properties) {
+                    entity_commands
+                        .try_insert(DeferredDisplayRule(scope));
                 }
             }
             continue;
@@ -1056,7 +1055,7 @@ pub(in crate::ecs) fn apply_window_positions(
         // reshuffle after all windows are added.
         let on_hidden_space = insert_new_window_into_strip(
             entity,
-            (window, app, &properties),
+            (window, app, &properties, scope),
             (&mut env.workspaces, &env.displays, &env.window_manager),
             (
                 initializing,
@@ -1068,7 +1067,7 @@ pub(in crate::ecs) fn apply_window_positions(
         if !initializing {
             finalize_new_window_focus(
                 entity,
-                (window, app, properties),
+                (window, app, properties, scope),
                 on_hidden_space,
                 &env.workspaces,
                 (&ctx.windows, &mut ctx.commands),

@@ -1,0 +1,430 @@
+//! `virtual_workspace` in a `[windows]` rule puts new windows on a desktop.
+
+use std::time::Duration;
+
+use bevy::math::IRect;
+
+use crate::commands::Operation;
+use crate::config::Config;
+use crate::ecs::{SpawnWindowTrigger, Unmanaged};
+use crate::events::Event;
+use crate::manager::Window;
+use crate::platform::{Pid, WinID, WorkspaceId};
+
+use super::full_screen_desktops::{enter, row, swipe_to_the_desktops};
+use super::reconnect::{BUILTIN, EXT, builtin_bounds, ext_bounds, two_displays_with};
+use super::virtual_workspaces::{all_parked, desktops, focus_window, focused, frames, run};
+use super::*;
+
+/// A rule for the windows 20 to 29.
+fn rule(lines: &str) -> Config {
+    rule_with("", lines)
+}
+
+fn rule_with(options: &str, lines: &str) -> Config {
+    let toml = format!(
+        "[options]\n{options}\n[bindings]\n\
+         [windows.rule]\ntitle = \"^Window 2[0-9]$\"\n{lines}\n"
+    );
+    Config::try_from(toml.as_str()).expect("a valid config")
+}
+
+/// Windows 0, 1, and 2 on the first desktop, in view with the focus on window 1,
+/// and window 3 on the second.
+fn two_desktops(config: Config) -> TestHarness {
+    let mut harness = TestHarness::new()
+        .with_config(config)
+        .with_windows(4)
+        .with_finder();
+    harness.settle();
+    harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+    harness.mock_state.set_spaces_follow_focus(true);
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtual first");
+    focus_window(&mut harness, 3);
+    run(&mut harness, "virtualsendnum 2");
+    focus_window(&mut harness, 1);
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 2], true), (vec![3], false)],
+        "test setup"
+    );
+    harness
+}
+
+/// The app opens window `id` on the display in view. macOS gives it no focus yet.
+fn open_behind(harness: &mut TestHarness, id: WinID) {
+    let state = harness.mock_state.clone();
+    let space = state.shown_space(state.active_display());
+    let bounds = state.display_bounds_of(space).expect("a display");
+    let min = bounds.min + bevy::math::IVec2::new(0, TEST_MENUBAR_HEIGHT);
+    let frame = IRect::from_corners(min, min + bevy::math::IVec2::new(400, 600));
+    let window = state.spawn_window(TEST_PROCESS_ID, space, id, frame);
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+}
+
+fn open(harness: &mut TestHarness, id: WinID) {
+    open_behind(harness, id);
+    harness.mock_state.focus_window(id);
+    harness.advance(Duration::from_secs(1));
+}
+
+fn has_entity(harness: &mut TestHarness, id: WinID) -> bool {
+    let world = harness.world();
+    let mut windows = world.query::<&Window>();
+    windows.iter(world).any(|window| window.id() == id)
+}
+
+/// A new window goes to the right end of its desktop. What the user sees stays,
+/// and so does the keyboard. Mutants `rule_skips_open`, `rule_prepends`,
+/// `rule_follows_window`, and `rule_leaves_visible`.
+#[test]
+fn a_new_window_goes_to_the_desktop_of_its_rule() {
+    let mut harness = two_desktops(rule("virtual_workspace = 2"));
+    let before = frames(&harness, [0, 1, 2]);
+
+    open(&mut harness, 20);
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 2], true), (vec![3, 20], false)]
+    );
+    assert!(all_parked(&harness, [3, 20]));
+    assert_eq!(frames(&harness, [0, 1, 2]), before);
+    assert_eq!(focused(&mut harness), Some(1));
+    assert_eq!(harness.mock_state.front_window(), Some(1));
+
+    // Later, the user picks it in the Dock or with Command-Tab.
+    harness.advance(Duration::from_secs(3));
+    harness.mock_state.focus_window(20);
+    harness.advance(Duration::from_secs(1));
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 2], false), (vec![3, 20], true)]
+    );
+    assert_eq!(focused(&mut harness), Some(20));
+    assert!(!all_parked(&harness, [20]));
+}
+
+/// An app can come to the front a while after it opened its window. The user
+/// stays. A click on the window ends that.
+#[test]
+fn an_app_that_comes_to_the_front_late_does_not_take_the_user_along() {
+    let mut harness = two_desktops(rule("virtual_workspace = 2"));
+    open_behind(&mut harness, 20);
+    harness.advance(Duration::from_secs(1));
+    for _ in 0..2 {
+        harness.mock_state.focus_window(20);
+        harness.advance(Duration::from_millis(400));
+        assert_eq!(focused(&mut harness), Some(1));
+        assert_eq!(harness.mock_state.front_window(), Some(1));
+    }
+
+    open_behind(&mut harness, 21);
+    harness.advance(Duration::from_millis(100));
+    harness.run_cmd(Operation::FocusId(21));
+    harness.advance(Duration::from_secs(1));
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 2], false), (vec![3, 20, 21], true)]
+    );
+    assert_eq!(focused(&mut harness), Some(21));
+}
+
+/// Empty desktops are added at the end until there are enough, also for users who
+/// do not keep empty ones. Mutant `rule_skips_empty`.
+#[test]
+fn a_rule_adds_the_desktops_that_are_missing() {
+    for reap in [false, true] {
+        println!("reap: {reap}");
+        let options = format!("reap_empty_workspaces = {reap}");
+        let config = rule_with(&options, "virtual_workspace = 4");
+        let mut harness = two_desktops(config);
+        for (id, all) in [(20, vec![20]), (21, vec![20, 21])] {
+            open(&mut harness, id);
+            assert_eq!(
+                desktops(&mut harness),
+                [
+                    (vec![0, 1, 2], true),
+                    (vec![3], false),
+                    (vec![], false),
+                    (all, false)
+                ]
+            );
+        }
+    }
+}
+
+/// On its own desktop, a new window goes to the right end, or to the `index` of its
+/// rule. On another one `index` counts, too.
+#[test]
+fn a_new_window_goes_to_the_right_end_or_to_its_index() {
+    for (lines, first, second) in [
+        ("virtual_workspace = 1", vec![0, 1, 2, 20], vec![3]),
+        (
+            "virtual_workspace = 1\nindex = 0",
+            vec![20, 0, 1, 2],
+            vec![3],
+        ),
+        (
+            "virtual_workspace = 2\nindex = 0",
+            vec![0, 1, 2],
+            vec![20, 3],
+        ),
+        ("virtual_workspace = 17", vec![0, 1, 20, 2], vec![3]),
+    ] {
+        println!("{lines}");
+        let mut harness = two_desktops(rule(lines));
+        open(&mut harness, 20);
+        let focus = if first.contains(&20) { 20 } else { 1 };
+        assert_eq!(desktops(&mut harness), [(first, true), (second, false)]);
+        assert_eq!(focused(&mut harness), Some(focus));
+    }
+}
+
+/// A full-screen window has no number. Mutant `rule_counts_video`.
+#[test]
+fn a_rule_counts_no_full_screen_window() {
+    let mut harness = two_desktops(rule("virtual_workspace = 2"));
+    enter(&mut harness, 0);
+    swipe_to_the_desktops(&mut harness);
+    focus_window(&mut harness, 1);
+    assert_eq!(row(&mut harness), "1 f0 2");
+    open(&mut harness, 20);
+    assert_eq!(row(&mut harness), "1 f0 2");
+    let desktops = desktops(&mut harness);
+    assert_eq!(desktops[1], (vec![3, 20], false));
+    assert_eq!(focused(&mut harness), Some(1));
+}
+
+/// A floating window is on no desktop, also when another rule makes it float.
+/// Mutant `rule_moves_float`.
+#[test]
+fn a_rule_sends_no_floating_window_to_a_desktop() {
+    for lines in [
+        "virtual_workspace = 3\nfloating = true",
+        "virtual_workspace = 3\n[windows.other]\ntitle = \".*\"\n\
+         bundle_id = \"test\"\nfloating = true",
+    ] {
+        let mut harness = two_desktops(rule("virtual_workspace = 3"));
+        harness.world().insert_resource(rule(lines));
+        open(&mut harness, 20);
+        let entity = find_window_entity(20, harness.world());
+        let unmanaged = harness.world().get::<Unmanaged>(entity);
+        assert!(matches!(unmanaged, Some(Unmanaged::Floating)), "{lines}");
+        assert_eq!(desktops(&mut harness).len(), 2, "{lines}");
+        assert!(!all_parked(&harness, [20]), "{lines}");
+        assert_eq!(focused(&mut harness), Some(20), "{lines}");
+    }
+}
+
+/// A window that opens in full screen keeps its place in the row. Mutant
+/// `rule_moves_video`.
+#[test]
+fn a_window_that_opens_in_full_screen_stays() {
+    const SPACE: WorkspaceId = 120;
+    let mut harness = two_desktops(rule("virtual_workspace = 3"));
+    let state = harness.mock_state.clone();
+    let frame = IRect::new(0, 0, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    let window = state.spawn_window(TEST_PROCESS_ID, SPACE, 20, frame);
+    state.update_window(20, |window| window.is_full_screen = true);
+    state.activate_workspace(TEST_DISPLAY_ID, SPACE, true);
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    state.focus_window(20);
+    harness.run_event(Event::SpaceChanged);
+    harness.advance(Duration::from_secs(1));
+    assert_eq!(row(&mut harness), "1 f20 2");
+    assert_eq!(state.ax_frame(20), frame);
+    assert_eq!(focused(&mut harness), Some(20));
+}
+
+/// On an empty desktop, no window gets the keyboard.
+#[test]
+fn a_new_window_leaves_an_empty_desktop_empty() {
+    let mut harness = two_desktops(rule("virtual_workspace = 2"));
+    run(&mut harness, "virtualadd");
+    open(&mut harness, 20);
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 2], false), (vec![3, 20], false), (vec![], true)]
+    );
+    assert_eq!(focused(&mut harness), None);
+    assert!(all_parked(&harness, [0, 1, 2, 3, 20]));
+}
+
+/// An app that opens several windows at once has them all there, in their order.
+#[test]
+fn windows_that_open_at_once_go_to_the_desktop_together() {
+    let mut harness = two_desktops(rule("virtual_workspace = 2"));
+    for id in [20, 21, 22] {
+        open_behind(&mut harness, id);
+    }
+    harness.mock_state.focus_window(22);
+    harness.advance(Duration::from_secs(1));
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 2], true), (vec![3, 20, 21, 22], false)]
+    );
+    assert_eq!(focused(&mut harness), Some(1));
+}
+
+/// A window of before the start stays where it was. An app that opens a closed
+/// window again can use its old ID, and then the rule counts.
+#[test]
+fn a_rule_counts_for_windows_that_open_after_the_start() {
+    let mut harness = two_desktops(rule("virtual_workspace = 2"));
+    harness.existed_at_launch([20]);
+    open(&mut harness, 20);
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 20, 2], true), (vec![3], false)]
+    );
+
+    harness.mock_state.os_close_window(20);
+    harness.advance(Duration::from_secs(1));
+    harness.mock_state.os_settle_window_list();
+    assert!(!has_entity(&mut harness, 20));
+    focus_window(&mut harness, 1);
+    open(&mut harness, 20);
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 2], true), (vec![3, 20], false)]
+    );
+}
+
+/// A window that the user moved stays there, whatever happens to its app, until it
+/// opens again.
+#[test]
+fn a_rule_leaves_a_window_that_the_user_moved() {
+    let mut harness = two_desktops(rule("virtual_workspace = 2"));
+    open(&mut harness, 20);
+    harness.advance(Duration::from_secs(3));
+    focus_window(&mut harness, 20);
+    run(&mut harness, "virtualmovenum 1");
+    let moved = [(vec![0, 1, 2, 20], true), (vec![3], false)];
+    assert_eq!(desktops(&mut harness), moved);
+
+    harness.mock_state.os_minimize_window(20, true);
+    harness.advance(Duration::from_secs(1));
+    harness.mock_state.os_minimize_window(20, false);
+    harness.advance(Duration::from_secs(1));
+    assert_eq!(desktops(&mut harness), moved);
+}
+
+/// With a display, the number counts there, also when the two come from different
+/// rules. An absent display leaves the window where it opens.
+#[test]
+fn a_rule_names_a_desktop_of_another_display() {
+    for (lines, goes) in [
+        ("display = \"external\"\nvirtual_workspace = 2", true),
+        (
+            "virtual_workspace = 2\n[windows.app]\ntitle = \".*\"\n\
+             bundle_id = \"test\"\ndisplay = \"external\"",
+            true,
+        ),
+        ("display = \"Studio Display\"\nvirtual_workspace = 2", false),
+    ] {
+        println!("{lines}");
+        let mut harness = two_displays_with(rule(lines));
+        harness.mock_state.set_spaces_follow_focus(true);
+        focus_window(&mut harness, 10);
+        let on = |harness: &mut TestHarness, id| {
+            let space = harness.mock_state.shown_space(id);
+            desktops_in_row(harness.world(), id, space).0
+        };
+        let (builtin, ext) = (on(&mut harness, BUILTIN), on(&mut harness, EXT));
+        let before = frames(&harness, [10, 11, 12, 50, 51, 52, 53]);
+
+        open(&mut harness, 20);
+        if !goes {
+            assert_eq!(on(&mut harness, BUILTIN).concat().len(), 4);
+            assert_eq!(on(&mut harness, EXT), ext);
+            assert_eq!(focused(&mut harness), Some(20));
+            continue;
+        }
+        assert_eq!(on(&mut harness, BUILTIN), builtin);
+        assert_eq!(on(&mut harness, EXT), [ext[0].clone(), vec![20]]);
+        assert_eq!(focused(&mut harness), Some(10));
+        assert_eq!(
+            frames(&harness, [10, 11, 12, 50, 51, 52, 53]),
+            before,
+            "what the displays show stays"
+        );
+        let frame = harness.mock_state.ax_frame(20);
+        assert!(ext_bounds().contains(frame.min), "{frame:?}");
+        let shown = ext_bounds().intersect(frame).size();
+        assert!(shown.min_element() <= 40, "{frame:?} is out of sight");
+        assert!(builtin_bounds().intersect(frame).size().min_element() <= 40);
+    }
+}
+
+/// A reload of the config moves no window to another desktop.
+#[test]
+fn a_reload_sends_no_window_to_a_desktop() {
+    let mut harness = two_desktops(rule(""));
+    let toml = "[windows.rule]\ntitle = \"^Window [1-3]$\"\nvirtual_workspace = 3\n";
+    let file = format!("paneru-desktop-rules-{}.toml", std::process::id());
+    let path = std::env::temp_dir().join(file);
+    std::fs::write(&path, toml).expect("writing the config");
+    let mut config = harness.world().resource_mut::<Config>();
+    let reloaded = config.reload_config(&path);
+    std::fs::remove_file(&path).expect("removing the config");
+    reloaded.expect("a valid config");
+    harness.advance(Duration::from_secs(1));
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 2], true), (vec![3], false)]
+    );
+}
+
+/// A new native tab stays with its window, which the user moved.
+#[test]
+fn a_new_tab_stays_with_its_window() {
+    let mut harness = two_desktops(rule("virtual_workspace = 2"));
+    open(&mut harness, 20);
+    harness.advance(Duration::from_secs(3));
+    focus_window(&mut harness, 20);
+    run(&mut harness, "virtualmovenum 1");
+
+    let state = harness.mock_state.clone();
+    let frame = state.ax_frame(20);
+    let tab = state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 21, frame);
+    state.window_visible(20, false);
+    harness.world().trigger(SpawnWindowTrigger(vec![tab]));
+    state.focus_window(21);
+    harness.advance(Duration::from_secs(1));
+    let (mut first, in_view) = desktops(&mut harness)[0].clone();
+    first.sort_unstable();
+    assert_eq!((first, in_view), (vec![0, 1, 2, 20, 21], true));
+    assert_eq!(focused(&mut harness), Some(21));
+}
+
+/// A window that a hidden app opens goes to its desktop once the app shows. The
+/// user asked for the app, so they go along.
+#[test]
+fn a_window_of_a_hidden_app_goes_to_its_desktop_when_the_app_shows() {
+    const APP: Pid = 77;
+    let mut harness = two_desktops(rule("virtual_workspace = 2"));
+    let state = harness.mock_state.clone();
+    state.spawn_app(APP, "hidden", "Hidden");
+    state.update_app(APP, |app| app.is_hidden = true);
+    harness.advance(Duration::from_secs(1));
+    let frame = IRect::new(0, 0, 400, 600);
+    let window = state.spawn_window(APP, TEST_WORKSPACE_ID, 20, frame);
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.advance(Duration::from_secs(1));
+    let before = [(vec![0, 1, 2], true), (vec![3], false)];
+    assert_eq!(desktops(&mut harness), before);
+
+    state.update_app(APP, |app| app.is_hidden = false);
+    harness
+        .world()
+        .write_message(Event::ApplicationVisible { pid: APP });
+    harness.advance(Duration::from_millis(50));
+    state.focus_window(20);
+    harness.advance(Duration::from_secs(1));
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 2], false), (vec![3, 20], true)]
+    );
+    assert_eq!(focused(&mut harness), Some(20));
+}

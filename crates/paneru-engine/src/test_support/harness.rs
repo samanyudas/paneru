@@ -146,7 +146,7 @@ impl TestHarness {
     /// the `with_*window*` builders model.
     pub fn existed_at_launch(&mut self, ids: impl IntoIterator<Item = WinID>) {
         if let Some(mut launch) = self.app.world_mut().get_resource_mut::<LaunchWindows>() {
-            launch.0.extend(ids);
+            launch.windows.extend(ids);
         }
     }
 
