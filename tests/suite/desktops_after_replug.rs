@@ -821,6 +821,7 @@ fn a_display_change_sends_windows_to_their_desktops_under_the_rules_policy() {
 /// display. Mutants `rule_keeps_keyboard` and `rule_moves_video`.
 #[test]
 fn a_display_change_hands_focus_left_then_right_then_none_and_leaves_full_screen() {
+    const FS_SPACE: WorkspaceId = 951;
     // 1. Left neighbour gets focus when a middle/right window is sent away;
     //    right neighbour gets focus when the leftmost window is sent away.
     for (sent_id, expected_next) in [(1, 0), (0, 1)] {
@@ -858,7 +859,6 @@ fn a_display_change_hands_focus_left_then_right_then_none_and_leaves_full_screen
     harness.mock_state.set_spaces_follow_focus(true);
     let state = harness.mock_state.clone();
     let ext_space = state.shown_space(EXT);
-    const FS_SPACE: WorkspaceId = 951;
     state.update_window(51, |window| {
         window.workspace_id = FS_SPACE;
         window.is_full_screen = true;

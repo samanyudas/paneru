@@ -919,8 +919,8 @@ fn escape_keeps_the_new_window_that_opened_on_the_same_desktop() {
 }
 
 /// Closing the overview with Escape while switching to another display whose
-/// Space switch lands in a third Space updates ActiveDisplayMarker along with
-/// ActiveWorkspaceMarker.
+/// Space switch lands in a third Space updates `ActiveDisplayMarker` along with
+/// `ActiveWorkspaceMarker`.
 #[test]
 fn closing_overview_while_switching_to_other_display_that_lands_in_third_space_updates_active_display()
  {
@@ -987,8 +987,8 @@ fn closing_overview_while_switching_to_other_display_that_lands_in_third_space_u
 }
 
 /// Closing a hidden desktop in the overview bar that still held the
-/// pre-overview ActiveWorkspaceMarker must not steal SelectedVirtualMarker or
-/// Overview::at away from the desktop currently shown in the overview.
+/// pre-overview `ActiveWorkspaceMarker` must not steal `SelectedVirtualMarker` or
+/// `Overview::at` away from the desktop currently shown in the overview.
 #[test]
 fn closing_a_hidden_desktop_that_was_active_before_overview_keeps_current_stop_selected() {
     let mut harness = TestHarness::new().with_windows(2).with_finder();
@@ -1060,8 +1060,8 @@ fn closing_a_hidden_desktop_that_was_active_before_overview_keeps_current_stop_s
 
 /// Returning to the originally active desktop in the overview after visiting
 /// another desktop (which parked it) and starting a full-screen Space slide
-/// must unpark it and restore SelectedVirtualMarker even though it still held
-/// ActiveWorkspaceMarker from before the overview opened.
+/// must unpark it and restore `SelectedVirtualMarker` even though it still held
+/// `ActiveWorkspaceMarker` from before the overview opened.
 #[test]
 fn return_to_originally_active_desktop_after_cancelled_fullscreen_slide_unparks_it() {
     let mut harness = TestHarness::new().with_windows(3).with_finder();

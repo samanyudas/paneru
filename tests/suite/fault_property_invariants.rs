@@ -3022,7 +3022,22 @@ impl User {
         if behind_full_screen {
             state.set_spaces_follow_focus(true);
         }
-        let has_rule = pid == SECOND_APP;
+        self.record_opened_in_overview(
+            (id, pid == SECOND_APP, kind),
+            (target_display, display_id),
+            highlight,
+            did,
+        );
+        true
+    }
+
+    fn record_opened_in_overview(
+        &mut self,
+        (id, has_rule, kind): (WinID, bool, usize),
+        (target_display, display_id): (usize, u32),
+        highlight: &mut Option<WinID>,
+        did: &mut Vec<String>,
+    ) {
         if has_rule {
             self.count("a window opens with a rule");
         }
@@ -3066,7 +3081,6 @@ impl User {
             self.count("open a window on the other display in the overview");
             did.push(format!("open {id} on other display ({display_id})"));
         }
-        true
     }
 
     /// Clicks any hittable card (tiled, full-screen, or floating) on rows
@@ -3961,29 +3975,7 @@ impl User {
                 self.pick(id);
                 return format!("click {id}");
             }
-            2 if self.settled => {
-                if self.watching[self.display].is_some() {
-                    if self.open_with_rule_in_full_screen() {
-                        return format!("open {:?} in full screen", self.mac.windows.last());
-                    }
-                    return "skip open in full screen".into();
-                }
-                let count = self.desktops[self.display].len();
-                if rng.bool() && self.answers() {
-                    // The window opens before the next desktop is in its place.
-                    let number = u32::try_from(pick % count).expect("a small number");
-                    self.press(&Operation::VirtualNumber(number));
-                }
-                let known = self.mac.windows.clone();
-                self.mac.act(&Act::Open(pick));
-                // With any number of desktops, a click while the strip moves to
-                // a new window can leave the clicked one out of view.
-                self.mac.wait(SETTLED);
-                if let Some(&id) = self.mac.windows.iter().find(|id| !known.contains(id)) {
-                    self.opens(id);
-                }
-                return format!("open {:?}", self.mac.windows.last());
-            }
+            2 if self.settled => return self.open_in_act(pick, rng),
             3 if self.settled => return self.use_the_bar(rng),
             4 => Act::StopAnswering(pick),
             5 | 6 => {
@@ -4018,6 +4010,30 @@ impl User {
 
     /// Window `id` opens: on the second desktop, as the rule for its app says, or
     /// on the one in view.
+    fn open_in_act(&mut self, pick: usize, rng: &mut SplitMix64) -> String {
+        if self.watching[self.display].is_some() {
+            if self.open_with_rule_in_full_screen() {
+                return format!("open {:?} in full screen", self.mac.windows.last());
+            }
+            return "skip open in full screen".into();
+        }
+        let count = self.desktops[self.display].len();
+        if rng.bool() && self.answers() {
+            // The window opens before the next desktop is in its place.
+            let number = u32::try_from(pick % count).expect("a small number");
+            self.press(&Operation::VirtualNumber(number));
+        }
+        let known = self.mac.windows.clone();
+        self.mac.act(&Act::Open(pick));
+        // With any number of desktops, a click while the strip moves to
+        // a new window can leave the clicked one out of view.
+        self.mac.wait(SETTLED);
+        if let Some(&id) = self.mac.windows.iter().find(|id| !known.contains(id)) {
+            self.opens(id);
+        }
+        format!("open {:?}", self.mac.windows.last())
+    }
+
     fn opens(&mut self, id: WinID) {
         let here = self.shown[self.display];
         let has_rule = self.mac.owner(id) == SECOND_APP;

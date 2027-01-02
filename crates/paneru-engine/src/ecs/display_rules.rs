@@ -380,9 +380,7 @@ fn tiled_to_display(
     {
         source_entity.insert(ExposeFocusedSurvivorAfterRemoval);
     }
-    if target != shown {
-        arrive_out_of_view(world, source, &members, target);
-    } else {
+    if target == shown {
         if focused_index.is_some_and(|index| gap <= index) {
             let slot_width = if maximized {
                 target_viewport.width()
@@ -394,6 +392,8 @@ fn tiled_to_display(
         if target_was_empty {
             focus_if_empty_active(world, display, target, entity);
         }
+    } else {
+        arrive_out_of_view(world, source, &members, target);
     }
     hold_on_display(world, entity, members, target);
     true

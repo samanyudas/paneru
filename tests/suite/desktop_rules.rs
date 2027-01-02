@@ -439,10 +439,10 @@ fn a_window_of_a_hidden_app_goes_to_its_desktop_when_the_app_shows() {
 /// moving to that desktop number on the wrong display.
 #[test]
 fn a_rule_for_a_display_in_full_screen_does_not_move_the_window_on_this_one() {
+    const EXT_FS: WorkspaceId = 950;
     let mut harness = two_displays_with(rule("display = \"external\"\nvirtual_workspace = 2"));
     harness.mock_state.set_spaces_follow_focus(true);
     let state = harness.mock_state.clone();
-    const EXT_FS: WorkspaceId = 950;
     state.update_window(50, |window| {
         window.workspace_id = EXT_FS;
         window.is_full_screen = true;

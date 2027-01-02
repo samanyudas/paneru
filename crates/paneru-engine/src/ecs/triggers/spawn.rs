@@ -894,54 +894,83 @@ fn insert_new_window_into_strip(
         )
     });
     if is_active {
-        let focused_index = windows
-            .focused()
-            .and_then(|(_, focused)| strip.index_of(focused).ok());
-        // Attempt inserting the window at a pre-defined position.
-        let insert_at = properties.insertion().or_else(|| {
-            // Otherwise attempt inserting it after the current focus.
-            focused_index.and_then(|idx| (idx + 1 < strip.len()).then_some(idx + 1))
-        });
-        // The rule then moves it from there to its desktop.
-        let names_desktop = scope > RuleScope::Display && properties.desktop().is_some();
-        let insert_at = insert_at.filter(|_| !names_desktop);
-
-        debug!("New window {entity} adding at {}", *strip);
-        match insert_at {
-            Some(after) => {
-                debug!("New window inserted at {after}");
-                let insertion = after.min(strip.len());
-                strip.insert_at(insertion, entity);
-                // Keep the focused column at the same screen x when a
-                // window that will not take focus (dont_focus rule or
-                // background app) lands at or left of it: shifting the
-                // strip origin and any in-flight animation/scroll state
-                // by the new column's width absorbs the slot shift on
-                // the left without moving existing windows.
-                if (properties.dont_focus() || !app.is_frontmost())
-                    && focused_index.is_some_and(|idx| insertion <= idx)
-                    && let Some(width) = resized_width
-                        .or_else(|| windows.moving_frame(entity).map(|frame| frame.width()))
-                {
-                    crate::ecs::scroll::absorb_inserted_column(
-                        &strip,
-                        insertion,
-                        width,
-                        &mut strip_position,
-                        strip_reposition.map(Mut::into_inner),
-                        strip_scrolling.map(Mut::into_inner),
-                        config,
-                    );
-                }
-            }
-            None => strip.append(entity),
-        }
+        insert_into_active_strip(
+            entity,
+            (app, properties, scope, resized_width),
+            (
+                &mut strip,
+                &mut strip_position,
+                strip_reposition.map(Mut::into_inner),
+                strip_scrolling.map(Mut::into_inner),
+            ),
+            (windows, config),
+        );
         false
     } else {
         // The window opened on a Space the user is not looking at.
         debug!("New window {entity} appended to inactive {}", *strip);
         strip.append(entity);
         true
+    }
+}
+
+fn insert_into_active_strip(
+    entity: Entity,
+    (app, properties, scope, resized_width): (
+        &Application,
+        &WindowProperties,
+        RuleScope,
+        Option<i32>,
+    ),
+    (strip, strip_position, strip_reposition, strip_scrolling): (
+        &mut LayoutStrip,
+        &mut Position,
+        Option<&mut RepositionMarker>,
+        Option<&mut crate::ecs::Scrolling>,
+    ),
+    (windows, config): (&Windows, &Config),
+) {
+    let focused_index = windows
+        .focused()
+        .and_then(|(_, focused)| strip.index_of(focused).ok());
+    // Attempt inserting the window at a pre-defined position.
+    let insert_at = properties.insertion().or_else(|| {
+        // Otherwise attempt inserting it after the current focus.
+        focused_index.and_then(|idx| (idx + 1 < strip.len()).then_some(idx + 1))
+    });
+    // The rule then moves it from there to its desktop.
+    let names_desktop = scope > RuleScope::Display && properties.desktop().is_some();
+    let insert_at = insert_at.filter(|_| !names_desktop);
+
+    debug!("New window {entity} adding at {}", *strip);
+    match insert_at {
+        Some(after) => {
+            debug!("New window inserted at {after}");
+            let insertion = after.min(strip.len());
+            strip.insert_at(insertion, entity);
+            // Keep the focused column at the same screen x when a
+            // window that will not take focus (dont_focus rule or
+            // background app) lands at or left of it: shifting the
+            // strip origin and any in-flight animation/scroll state
+            // by the new column's width absorbs the slot shift on
+            // the left without moving existing windows.
+            if (properties.dont_focus() || !app.is_frontmost())
+                && focused_index.is_some_and(|idx| insertion <= idx)
+                && let Some(width) = resized_width
+                    .or_else(|| windows.moving_frame(entity).map(|frame| frame.width()))
+            {
+                crate::ecs::scroll::absorb_inserted_column(
+                    strip,
+                    insertion,
+                    width,
+                    strip_position,
+                    strip_reposition,
+                    strip_scrolling,
+                    config,
+                );
+            }
+        }
+        None => strip.append(entity),
     }
 }
 
