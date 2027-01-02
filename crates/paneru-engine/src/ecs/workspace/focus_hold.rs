@@ -49,8 +49,19 @@ const BUSY_WAIT: Duration = Duration::from_secs(2);
 #[derive(Debug, Default, Resource)]
 pub(crate) struct FocusHold {
     held: Option<Held>,
-    /// The windows that opened out of view, and when.
-    newcomers: Vec<(Entity, Duration)>,
+    /// The windows that opened out of view and have not been bounced yet.
+    newcomers: Vec<Newcomer>,
+    /// A newly spawned window whose focus report arrived before it joined a strip.
+    unplaced_focus: Option<Entity>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Newcomer {
+    window: Entity,
+    since: Duration,
+    /// A report for this newcomer was already refused in this frame; `ask_again`
+    /// transfers protection to `held` and retires the newcomer.
+    refused: bool,
 }
 
 #[derive(Debug)]
@@ -81,7 +92,8 @@ impl FocusHold {
             .map(LayoutStrip::id);
         let since = world.resource::<Time>().elapsed();
         let mut hold = world.resource_mut::<Self>();
-        hold.newcomers.retain(|&(window, _)| focus != Some(window));
+        hold.unplaced_focus = None;
+        hold.newcomers.retain(|entry| focus != Some(entry.window));
         hold.held = Some(Held {
             focus,
             heir: None,
@@ -89,6 +101,17 @@ impl FocusHold {
             space,
             since,
         });
+    }
+
+    /// Notes that macOS reported focus on a newly spawned window before it
+    /// joined any strip (for example while waiting for its full-screen button).
+    pub(crate) fn note_unplaced_focus(&mut self, window: Entity) {
+        self.unplaced_focus = Some(window);
+    }
+
+    /// Clears any recorded unplaced focus once macOS focus is confirmed elsewhere.
+    pub(crate) fn clear_unplaced_focus(&mut self) {
+        self.unplaced_focus = None;
     }
 
     /// Gives the focus to `heir` if it turns out during the hold that `window` has
@@ -114,14 +137,20 @@ impl FocusHold {
         window: Entity,
         shares_tabs: impl FnOnce(Entity, Entity) -> bool,
     ) -> bool {
-        let is_newcomer = self.newcomers.iter().any(|(other, _)| *other == window);
-        let refused = is_newcomer
-            || self.held.as_ref().is_some_and(|held| {
-                held.known.contains(&window)
-                    && held
-                        .focus
-                        .is_none_or(|focus| focus != window && !shares_tabs(focus, window))
-            });
+        if let Some(entry) = self
+            .newcomers
+            .iter_mut()
+            .find(|entry| entry.window == window)
+        {
+            entry.refused = true;
+            return false;
+        }
+        let refused = self.held.as_ref().is_some_and(|held| {
+            held.known.contains(&window)
+                && held
+                    .focus
+                    .is_none_or(|focus| focus != window && !shares_tabs(focus, window))
+        });
         if !refused {
             self.held = None;
         }
@@ -136,6 +165,18 @@ impl FocusHold {
     /// Ends the hold, because the user chose a focus.
     pub(crate) fn release(&mut self) {
         *self = Self::default();
+    }
+
+    /// Ends the hold after a user click or Mission Control exit. Clicking an
+    /// existing non-newcomer window keeps pending newcomers held; clicking
+    /// outside any tracked window (such as the Dock or menu bar) ends both.
+    pub(crate) fn release_for(&mut self, clicked: Option<Entity>) {
+        self.held = None;
+        self.unplaced_focus = None;
+        match clicked {
+            None => self.newcomers.clear(),
+            Some(window) => self.newcomers.retain(|entry| entry.window != window),
+        }
     }
 
     /// Whether the user can choose a focus with `event`, so that the reports
@@ -162,6 +203,22 @@ impl FocusHold {
             let mut focused = world.query_filtered::<Entity, With<FocusedMarker>>();
             let focused = focused.iter(world).next();
             Self::begin(world, focused);
+        }
+        {
+            let mut hold = world.resource_mut::<Self>();
+            let Self {
+                held, newcomers, ..
+            } = &mut *hold;
+            if let Some(held) = held.as_mut() {
+                newcomers.retain(|entry| {
+                    if entry.refused {
+                        held.known.insert(entry.window);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
         }
         match world
             .resource::<Self>()
@@ -250,10 +307,40 @@ pub(crate) fn focus_nothing(world: &mut World) {
     }
 }
 
+/// Whether `window` already holds the keyboard in the engine or macOS (including
+/// when a focus report arrived while it had not yet joined any strip).
+pub(crate) fn window_took_keyboard(world: &World, window: Entity) -> bool {
+    if world.get::<FocusedMarker>(window).is_some()
+        || world.resource::<FocusHold>().unplaced_focus == Some(window)
+    {
+        return true;
+    }
+    let Some(app_entity) = world.get::<ChildOf>(window).map(ChildOf::parent) else {
+        return false;
+    };
+    let Some(app) = world.get::<Application>(app_entity) else {
+        return false;
+    };
+    if !app.is_frontmost() {
+        return false;
+    }
+    let id = world.get::<Window>(window).map(|w| w.id());
+    app.ask_focused_window_id()
+        .take()
+        .and_then(Result::ok)
+        .is_some_and(|focused| Some(focused) == id)
+}
+
 /// Keeps the user where they are when `window`, which has just opened, is on a
 /// hidden desktop (either another desktop of its Space is selected, or its
 /// display currently shows another Space such as a full-screen window).
-pub(crate) fn stay_when_hidden(world: &mut World, window: Entity) {
+///
+/// This is the single place that decides keyboard ownership after a rule parks a
+/// newly opened window: if `window` already took the keyboard (for example while
+/// waiting for its full-screen button), focus returns to the user's window now
+/// under a `Held` guard; otherwise `window` is recorded as a newcomer until its
+/// initial activation arrives and bounces back.
+pub(crate) fn stay_when_hidden(world: &mut World, window: Entity, had_keyboard: bool) {
     let strip = world
         .query_filtered::<(
             &LayoutStrip,
@@ -281,6 +368,13 @@ pub(crate) fn stay_when_hidden(world: &mut World, window: Entity) {
                     .is_ok_and(|listed| listed.contains(&win.id()))
             })
     });
+    let took_keyboard = had_keyboard || window_took_keyboard(world, window);
+    {
+        let mut hold = world.resource_mut::<FocusHold>();
+        if hold.unplaced_focus == Some(window) {
+            hold.unplaced_focus = None;
+        }
+    }
     if selected && in_shown_space {
         return;
     }
@@ -288,15 +382,40 @@ pub(crate) fn stay_when_hidden(world: &mut World, window: Entity) {
     world
         .entity_mut(window)
         .remove::<(ReshuffleAroundMarker, EnsureVisibleMarker)>();
+    if took_keyboard {
+        let open = world
+            .get_resource::<crate::ecs::overview::Overview>()
+            .is_some_and(crate::ecs::overview::Overview::is_open);
+        if !open
+            && !world
+                .resource::<super::space_switch::KeyboardGoal>()
+                .is_pending()
+            && world.resource::<FocusHold>().held.is_none()
+        {
+            let focused = world
+                .query_filtered::<Entity, With<FocusedMarker>>()
+                .iter(world)
+                .find(|&other| other != window);
+            FocusHold::begin(world, focused);
+            focus_or_nothing(world, focused);
+        }
+        return;
+    }
     let now = world.resource::<Time>().elapsed();
     let mut hold = world.resource_mut::<FocusHold>();
-    hold.newcomers.push((window, now));
+    if !hold.newcomers.iter().any(|entry| entry.window == window) {
+        hold.newcomers.push(Newcomer {
+            window,
+            since: now,
+            refused: false,
+        });
+    }
 }
 
 /// A focus command of the user moves the hold to its window.
 pub(super) fn follow_own_focus(focused: On<Add<FocusedMarker>>, mut hold: ResMut<FocusHold>) {
     hold.newcomers
-        .retain(|&(window, _)| window != focused.entity);
+        .retain(|entry| entry.window != focused.entity);
     if let Some(held) = &mut hold.held {
         held.focus = Some(focused.entity);
     }
@@ -330,9 +449,9 @@ pub(super) fn end_hold_at_finder(
 /// Lets the reports of the windows that opened out of view count after a while.
 pub(super) fn end_newcomers(mut hold: ResMut<FocusHold>, time: Res<Time>) {
     let now = time.elapsed();
-    let is_new = |since: Duration| now.saturating_sub(since) < BUSY_WAIT;
-    if hold.newcomers.iter().any(|&(_, since)| !is_new(since)) {
-        hold.newcomers.retain(|&(_, since)| is_new(since));
+    let is_new = |entry: &Newcomer| now.saturating_sub(entry.since) < BUSY_WAIT;
+    if hold.newcomers.iter().any(|entry| !is_new(entry)) {
+        hold.newcomers.retain(is_new);
     }
 }
 

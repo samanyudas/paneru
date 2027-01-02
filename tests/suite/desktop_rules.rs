@@ -111,18 +111,20 @@ fn a_new_window_goes_to_the_desktop_of_its_rule() {
 }
 
 /// An app can come to the front a while after it opened its window. The user
-/// stays. A click on the window ends that.
+/// stays (even if a second report from that activation arrives before focus
+/// returns). Once macOS confirms focus back on the user's window, the next
+/// activation counts, and an explicit focus command always wins.
 #[test]
 fn an_app_that_comes_to_the_front_late_does_not_take_the_user_along() {
     let mut harness = two_desktops(rule("virtual_workspace = 2"));
     open_behind(&mut harness, 20);
     harness.advance(Duration::from_secs(1));
-    for _ in 0..2 {
-        harness.mock_state.focus_window(20);
-        harness.advance(Duration::from_millis(400));
-        assert_eq!(focused(&mut harness), Some(1));
-        assert_eq!(harness.mock_state.front_window(), Some(1));
-    }
+    harness.mock_state.focus_window(20);
+    harness.advance(Duration::from_millis(16));
+    harness.mock_state.focus_window(20);
+    harness.advance(Duration::from_millis(400));
+    assert_eq!(focused(&mut harness), Some(1));
+    assert_eq!(harness.mock_state.front_window(), Some(1));
 
     open_behind(&mut harness, 21);
     harness.advance(Duration::from_millis(100));
@@ -780,5 +782,148 @@ fn a_rule_keeps_the_user_in_full_screen_when_a_window_opens_on_its_desktop_behin
     assert_eq!(
         desktops(&mut harness),
         [(vec![0, 1, 2], false), (vec![20], true)]
+    );
+}
+
+fn open_background_mail_on_desktop_2() -> TestHarness {
+    let mut harness = two_desktops(rule("virtual_workspace = 2"));
+    harness.add_app(77, "mail", "Mail", |app| app.is_frontmost = false);
+    harness.advance(Duration::from_secs(1));
+    let window =
+        harness
+            .mock_state
+            .spawn_window(77, TEST_WORKSPACE_ID, 20, IRect::new(0, 0, 400, 600));
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.advance(Duration::from_millis(200));
+    assert!(all_parked(&harness, [20]));
+    assert_eq!(focused(&mut harness), Some(1));
+    harness
+}
+
+fn click_window_or_dock(harness: &mut TestHarness, window_id: Option<WinID>) {
+    use crate::events::MouseButton;
+    use crate::platform::Modifiers;
+    use objc2_core_foundation::CGPoint;
+
+    let point = window_id.map_or_else(
+        || CGPoint::new(300.0, f64::from(TEST_DISPLAY_HEIGHT - 10)),
+        |id| {
+            let center = harness.mock_state.ax_frame(id).center();
+            CGPoint::new(f64::from(center.x), f64::from(center.y))
+        },
+    );
+    let (modifiers, button) = (Modifiers::empty(), MouseButton::Left);
+    harness.world().write_message(Event::MouseDown {
+        point,
+        modifiers,
+        button,
+        window_id,
+        clicks: 1,
+        hold: None,
+    });
+    harness.world().write_message(Event::MouseUp {
+        point,
+        modifiers,
+        button,
+    });
+}
+
+/// A resizable window without an accessible full-screen button waits about one
+/// second before tiling. If macOS gives it focus during that wait, parking it
+/// onto a hidden rule desktop must still return the keyboard to the user.
+#[test]
+fn a_rule_window_without_a_full_screen_button_does_not_keep_the_keyboard() {
+    for no_button in [false, true] {
+        let mut harness = two_desktops(rule("virtual_workspace = 2"));
+        let state = harness.mock_state.clone();
+        let window = state.spawn_window(
+            TEST_PROCESS_ID,
+            TEST_WORKSPACE_ID,
+            20,
+            IRect::new(0, 0, 400, 600),
+        );
+        state.update_window(20, |w| w.traits.no_full_screen_button = no_button);
+        harness.world().trigger(SpawnWindowTrigger(vec![window]));
+        state.focus_window(20);
+        harness.advance(Duration::from_millis(500));
+        harness.advance(Duration::from_secs(5));
+        assert!(all_parked(&harness, [20]), "no_button={no_button}");
+        assert_eq!(
+            desktops(&mut harness),
+            [(vec![0, 1, 2], true), (vec![3, 20], false)],
+            "no_button={no_button}"
+        );
+        assert_eq!(
+            (focused(&mut harness), state.front_window()),
+            (Some(1), Some(1)),
+            "no_button={no_button}"
+        );
+    }
+}
+
+/// After an app's initial activation on a hidden desktop has bounced back and
+/// macOS has confirmed focus on the user's window, Command-Tab to that app
+/// counts even 500 ms later. A duplicate report before confirmation does not.
+#[test]
+fn command_tab_to_a_hidden_rule_window_works_once_focus_returns() {
+    for delay in [3000, 500] {
+        let mut harness = open_background_mail_on_desktop_2();
+        harness.mock_state.focus_window(20);
+        // Simulate a second report from the same activation arriving before
+        // macOS has confirmed the bounce-back to window 1.
+        harness.advance(Duration::from_millis(16));
+        harness.mock_state.focus_window(20);
+        harness.advance(Duration::from_millis(delay));
+        assert_eq!(
+            (focused(&mut harness), harness.mock_state.front_window()),
+            (Some(1), Some(1)),
+            "initial bounce, delay={delay}"
+        );
+        harness.mock_state.focus_window(20);
+        harness.advance(Duration::from_secs(3));
+        assert_eq!(
+            (focused(&mut harness), harness.mock_state.front_window()),
+            (Some(20), Some(20)),
+            "Command-Tab, delay={delay}"
+        );
+        assert!(!all_parked(&harness, [20]), "delay={delay}");
+    }
+}
+
+/// Clicking the Dock (no tracked window under the pointer) still lets the
+/// user open a hidden rule window right away.
+#[test]
+fn clicking_the_dock_to_open_a_hidden_rule_window_works_immediately() {
+    let mut harness = open_background_mail_on_desktop_2();
+    harness.mock_state.focus_window(20);
+    harness.advance(Duration::from_millis(500));
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (Some(1), Some(1))
+    );
+    click_window_or_dock(&mut harness, None);
+    harness.mock_state.focus_window(20);
+    harness.advance(Duration::from_secs(3));
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (Some(20), Some(20))
+    );
+    assert!(!all_parked(&harness, [20]));
+}
+
+/// Clicking in the current document while another app launches onto a hidden
+/// desktop does not clear the newcomer hold, so the launching app's activation
+/// 200 ms later still stays out of view.
+#[test]
+fn clicking_the_current_window_keeps_pending_rule_windows_from_stealing_focus() {
+    let mut harness = open_background_mail_on_desktop_2();
+    click_window_or_dock(&mut harness, Some(1));
+    harness.mock_state.focus_window(1);
+    harness.advance(Duration::from_millis(200));
+    harness.mock_state.focus_window(20);
+    harness.advance(Duration::from_secs(3));
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (Some(1), Some(1))
     );
 }

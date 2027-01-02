@@ -26,7 +26,7 @@ use super::scroll::absorb_inserted_column;
 use super::workspace::desktops::{
     arrive_out_of_view, desktop_at, focus_if_empty_active, send_from,
 };
-use super::workspace::focus_hold::stay_when_hidden;
+use super::workspace::focus_hold::{stay_when_hidden, window_took_keyboard};
 use super::workspace::is_in_fullscreen_space;
 use super::{
     Bounds, DockPosition, FocusedMarker, LaunchWindows, LayoutPosition, NativeFullscreenMarker,
@@ -154,9 +154,11 @@ pub(crate) fn place_new_window(
     properties: &WindowProperties,
     scope: RuleScope,
 ) {
+    let check_hidden = scope > RuleScope::Display && properties.desktop().is_some();
+    let had_keyboard = check_hidden && window_took_keyboard(world, entity);
     place(world, entity, properties, scope);
-    if scope > RuleScope::Display && properties.desktop().is_some() {
-        stay_when_hidden(world, entity);
+    if check_hidden {
+        stay_when_hidden(world, entity, had_keyboard);
     }
 }
 

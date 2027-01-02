@@ -731,8 +731,12 @@ fn apply_window_focus(
 
     if owner.is_none() && managed.is_none() {
         // The window just spawned and has not yet been inserted into the strip.
+        // Remember that macOS already gave it the keyboard so parking it later
+        // returns focus to the user.
+        env.hold.note_unplaced_focus(entity);
         return;
     }
+    env.hold.clear_unplaced_focus();
 
     if let Some((strip_entity, active)) = owner
         && !active
@@ -774,10 +778,33 @@ fn apply_window_focus(
     batch.current_focused = Some((entity, window_id));
 }
 
+#[derive(Clone, Copy)]
+enum FocusChoice {
+    None,
+    /// Clicked a tracked window: ends `held` without dropping unrelated newcomers.
+    Window(Entity),
+    /// Clicked outside any tracked window (Dock, menu bar) or exited Mission Control.
+    Outside,
+}
+
+impl FocusChoice {
+    fn is_chosen(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn release(self, hold: &mut FocusHold) {
+        match self {
+            Self::None => {}
+            Self::Window(entity) => hold.release_for(Some(entity)),
+            Self::Outside => hold.release_for(None),
+        }
+    }
+}
+
 struct CollectedFocus {
-    eligible: Vec<(WinID, Entity, bool)>,
+    eligible: Vec<(WinID, Entity, FocusChoice)>,
     saw_untracked: bool,
-    chosen: bool,
+    choice: FocusChoice,
     mouse_window: Option<WinID>,
 }
 
@@ -792,13 +819,13 @@ impl CollectedFocus {
 
 fn finish_focus_choice(
     clicked_window: Option<WinID>,
-    chosen: bool,
+    choice: FocusChoice,
     refused: bool,
     env: &mut WindowFocusEnv,
     ctx: &mut WindowCtx,
 ) {
-    if chosen {
-        env.hold.release();
+    if choice.is_chosen() {
+        choice.release(&mut env.hold);
         env.goal.clear();
         if env.switch.is_pending()
             && !env.overview.is_open()
@@ -816,8 +843,8 @@ fn finish_focus_choice(
 
 /// The focus notifications that count, each with its app and whether it comes
 /// after a choice of the user. Also returns whether one was for a window that
-/// the engine does not know, whether the user made a choice at all, and any
-/// window named by `MouseDown`.
+/// the engine does not know, what kind of user choice happened, and any window
+/// named by `MouseDown`.
 fn collect_eligible_focus_events(
     messages: &mut MessageReader<Event>,
     applications: &Query<&Application>,
@@ -827,16 +854,25 @@ fn collect_eligible_focus_events(
 
     let mut eligible = Vec::new();
     let mut saw_untracked = false;
-    let mut chosen = false;
+    let mut choice = FocusChoice::None;
     let mut mouse_window = None;
     for event in messages.read() {
-        chosen |= FocusHold::is_choice(event);
-        if let Event::MouseDown {
-            window_id: Some(window_id),
-            ..
-        } = *event
-        {
-            mouse_window = Some(window_id);
+        match *event {
+            Event::MissionControlExit => choice = FocusChoice::Outside,
+            Event::MouseDown { window_id, .. } => {
+                if let Some(id) = window_id {
+                    mouse_window = Some(id);
+                }
+                match window_id.and_then(|id| ctx.windows.find(id)) {
+                    Some((_, entity)) => {
+                        if !matches!(choice, FocusChoice::Outside) {
+                            choice = FocusChoice::Window(entity);
+                        }
+                    }
+                    None => choice = FocusChoice::Outside,
+                }
+            }
+            _ => {}
         }
         let Event::WindowFocused { window_id } = *event else {
             continue;
@@ -866,12 +902,12 @@ fn collect_eligible_focus_events(
             continue;
         }
 
-        eligible.push((window_id, parent, chosen));
+        eligible.push((window_id, parent, choice));
     }
     CollectedFocus {
         eligible,
         saw_untracked,
-        chosen,
+        choice,
         mouse_window,
     }
 }
@@ -1002,7 +1038,7 @@ pub(super) fn window_focused_trigger(
     let CollectedFocus {
         eligible,
         saw_untracked,
-        chosen,
+        choice,
         ..
     } = collected;
     process_pending_focus_questions(
@@ -1015,12 +1051,12 @@ pub(super) fn window_focused_trigger(
     );
 
     let mut spawned: Option<Entity> = None;
-    for (window_id, parent, chosen) in eligible {
+    for (window_id, parent, event_choice) in eligible {
         let Ok(app) = applications.get(parent) else {
             continue;
         };
-        if chosen {
-            env.hold.release();
+        if event_choice.is_chosen() {
+            event_choice.release(&mut env.hold);
             env.goal.clear();
         }
         if let Some(q_entity) = spawned.take()
@@ -1062,7 +1098,7 @@ pub(super) fn window_focused_trigger(
         }
     }
 
-    finish_focus_choice(clicked_window, chosen, batch.refused, &mut env, &mut ctx);
+    finish_focus_choice(clicked_window, choice, batch.refused, &mut env, &mut ctx);
 
     // Apply `FocusedMarker` at most once for the final target in this frame's
     // batch: queueing `try_insert(FocusedMarker)` for multiple entities in one
