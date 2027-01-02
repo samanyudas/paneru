@@ -375,6 +375,17 @@ pub enum Event {
         >,
     },
 
+    /// The wallpaper of a display arrived for the desktop bar of the window
+    /// overview, or failed. `generation` names the ask it answers.
+    OverviewWallpaper {
+        display_id: CGDirectDisplayID,
+        generation: u32,
+        result: std::result::Result<
+            crate::ecs::slice_photos::Photo,
+            crate::ecs::slice_photos::PhotoError,
+        >,
+    },
+
     /// An app icon is ready for the window overview, or its live pictures can
     /// start.
     OverviewReady,

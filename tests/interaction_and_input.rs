@@ -15,7 +15,6 @@ mod tests {
     mod interaction;
     mod mouse_focus;
     mod mouse_warp;
-    mod overview;
     mod pacing;
     mod settling;
 }

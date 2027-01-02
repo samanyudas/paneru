@@ -450,6 +450,7 @@ pub(super) fn focus_display(
     };
     let target_bounds = target.bounds();
     env.desktop_check.0 = None;
+    commands.insert_resource(crate::ecs::workspace::space_switch::KeyboardGoal::default());
 
     let strip = env
         .window_manager

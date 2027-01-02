@@ -22,9 +22,9 @@ use tracing::{Level, debug, error, instrument, warn};
 use crate::config::Config;
 use crate::ecs::display_homes::{DisplayHomes, Pass};
 use crate::ecs::layout::{Before, Column, LayoutStrip, PARKED_STRIP_SLIVER};
+use crate::ecs::overview::Overview;
 use crate::ecs::workspace::PreviousStripPosition;
-use crate::ecs::workspace::focus_hold::FocusHold;
-use crate::ecs::workspace::space_switch::SpaceSwitch;
+use crate::ecs::workspace::space_switch::{KeyboardGoal, SpaceSwitch};
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, EnsureVisibleMarker,
     FocusedMarker, LayoutPosition, ManualStripOffset, MaximumHeight, MinimumHeight,
@@ -802,12 +802,13 @@ fn cleanup_active_display_marker(
 ///
 /// macOS can make another display active for a moment while one goes to the
 /// Space that the engine asked for. The engine stays on that display, unless
-/// the user chooses a focus meanwhile.
+/// the user chooses a focus meanwhile. It also stays where the user is while the
+/// overview is open.
 #[instrument(level = Level::DEBUG, skip_all)]
 fn display_change_handler(
     mut messages: MessageReader<Event>,
-    hold: Res<FocusHold>,
-    switch: Res<SpaceSwitch>,
+    (goal, switch): (Res<KeyboardGoal>, Res<SpaceSwitch>),
+    overview: Option<ResMut<Overview>>,
     displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
     windows: Query<Entity, With<Window>>,
     window_manager: Res<WindowManager>,
@@ -816,7 +817,7 @@ fn display_change_handler(
     if !messages
         .read()
         .any(|event| matches!(event, Event::DisplayChanged))
-        || (switch.is_pending() && hold.waits_for_space())
+        || (switch.is_pending() && goal.is_pending())
     {
         return;
     }
@@ -831,6 +832,14 @@ fn display_change_handler(
         error!("Unable to get active display id!");
         return;
     };
+
+    // While the overview is open, macOS never moves where the user is.
+    if let Some(mut overview) = overview.filter(|overview| overview.is_open()) {
+        if overview.at().is_some_and(|at| at.display != active_id) {
+            overview.missed_focus();
+        }
+        return;
+    }
 
     for (display, entity, focused) in displays {
         let display_id = display.id();

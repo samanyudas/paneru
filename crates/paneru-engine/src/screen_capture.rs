@@ -15,7 +15,7 @@ use objc2::rc::Retained;
 use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBlendMode, CGColorSpace, CGColorSpaceModel, CGContext, CGDataProvider,
-    CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGInterpolationQuality,
+    CGDirectDisplayID, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGInterpolationQuality,
     CGPreflightScreenCaptureAccess,
 };
 use objc2_foundation::{NSArray, NSError};
@@ -475,6 +475,60 @@ impl WindowFilterCache {
             },
         );
     }
+}
+
+/// Photographs the wallpaper of `display` with the icons on it, at `size` points
+/// and `scale`, and no window: those are on layer 0 and above. It looks the
+/// windows up anew, so that none that has just opened is in the picture.
+pub(crate) fn capture_wallpaper(
+    display: CGDirectDisplayID,
+    size: IVec2,
+    scale: f64,
+    canceled: impl Fn() -> bool + Send + 'static,
+    done: impl Fn(Result<Photo, PhotoError>) + Send + 'static,
+) {
+    fetch_shareable_content(move |result| {
+        if canceled() {
+            return;
+        }
+        let snapshot = match result {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                done(Err(error));
+                return;
+            }
+        };
+        let content = snapshot.content();
+        // SAFETY: `content` is a valid immutable `SCShareableContent` snapshot.
+        let displays = unsafe { content.displays() };
+        let Some(screen) = displays.iter().find(|screen| {
+            // SAFETY: a plain property read of a valid `SCDisplay`.
+            unsafe { screen.displayID() == display }
+        }) else {
+            done(Err(PhotoError::Failed));
+            return;
+        };
+        let windows = shareable_windows(content);
+        let windows = windows.iter().filter(|window| {
+            // SAFETY: a plain property read of a valid `SCWindow`.
+            unsafe { window.windowLayer() >= 0 }
+        });
+        let windows = NSArray::from_retained_slice(&windows.collect::<Vec<_>>());
+        // SAFETY: `screen` and `windows` are valid objects of `content`.
+        let filter = unsafe {
+            SCContentFilter::initWithDisplay_excludingWindows(
+                SCContentFilter::alloc(),
+                &screen,
+                &windows,
+            )
+        };
+        let options = CaptureOptions {
+            check_blank: false,
+            digest: false,
+            sample_edge_color: false,
+        };
+        capture(&filter, size, scale, options, done);
+    });
 }
 
 /// Why `ScreenCaptureKit` gave no photo, from the error it passed.

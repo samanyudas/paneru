@@ -315,6 +315,7 @@ impl TryFrom<&Event> for LuaEvent {
             | E::SpaceCurrentChanged { .. }
             | E::Overview(_)
             | E::OverviewPhoto { .. }
+            | E::OverviewWallpaper { .. }
             | E::OverviewReady => return Err(NotMarshallable),
         })
     }

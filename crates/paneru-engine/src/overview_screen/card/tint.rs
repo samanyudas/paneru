@@ -20,7 +20,7 @@ const TOP: f64 = 0.60;
 const BOTTOM: f64 = 0.74;
 const FALL: f64 = 0.5;
 /// The tint for an icon with no colour of its own.
-pub(super) const GREY: Rgb = [0.52, 0.55, 0.60];
+pub(in crate::overview_screen) const GREY: Rgb = [0.52, 0.55, 0.60];
 
 /// The main colour of `icon`.
 pub(in super::super) fn of(icon: &CGImage) -> Rgb {
@@ -29,7 +29,7 @@ pub(in super::super) fn of(icon: &CGImage) -> Rgb {
 
 /// The colours of the glass at the top and the bottom of a card, for the main
 /// colour of its app's icon.
-pub(super) fn glass(main: Rgb) -> [CFRetained<CGColor>; 2] {
+pub(in crate::overview_screen) fn glass(main: Rgb) -> [CFRetained<CGColor>; 2] {
     stops(dark(main)).map(|([red, green, blue], alpha)| color(red, green, blue, alpha))
 }
 

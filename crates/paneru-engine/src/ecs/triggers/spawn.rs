@@ -690,19 +690,33 @@ fn home_strip(
     strips: &[(Entity, &LayoutStrip, bool, bool)],
     window_manager: &WindowManager,
 ) -> Option<(Entity, bool)> {
-    let (active_entity, active_id) = strips
-        .iter()
-        .find_map(|&(entity, strip, active, _)| active.then_some((entity, strip.id())))?;
+    let active = strips.iter().find_map(|&(entity, strip, active, _)| {
+        active.then_some((entity, strip.id(), strip.is_fullscreen()))
+    });
+    let shown_in = |space_id| {
+        strips
+            .iter()
+            .filter(|(_, other, _, _)| other.id() == space_id && !other.is_fullscreen())
+            .min_by_key(|(_, other, _, selected)| (!selected, other.virtual_index))
+            .map(|(entity, ..)| *entity)
+    };
     let on_space = |space_id| {
         window_manager
             .windows_in_workspace(space_id)
             .is_ok_and(|windows| windows.contains(&window_id))
     };
-    if on_space(active_id) {
-        return Some((active_entity, true));
+    if let Some((active_entity, active_id, active_is_fs)) = active
+        && on_space(active_id)
+    {
+        let target = if active_is_fs {
+            active_entity
+        } else {
+            shown_in(active_id).unwrap_or(active_entity)
+        };
+        return Some((target, true));
     }
 
-    let mut checked = vec![active_id];
+    let mut checked: Vec<_> = active.into_iter().map(|(_, id, _)| id).collect();
     for (_, strip, _, _) in strips {
         if checked.contains(&strip.id()) {
             continue;
@@ -711,17 +725,13 @@ fn home_strip(
         if !on_space(strip.id()) {
             continue;
         }
-        let target = strips
-            .iter()
-            .filter(|(_, other, _, _)| other.id() == strip.id() && !other.is_fullscreen())
-            .min_by_key(|(_, other, _, selected)| (!selected, other.virtual_index))
-            .map(|(entity, _, _, _)| entity);
-        if let Some(entity) = target {
-            return Some((*entity, false));
+        if let Some(entity) = shown_in(strip.id()) {
+            return Some((entity, false));
         }
     }
+    let (active_entity, active_id, _) = active?;
     debug!("Space of new window {window_id} unknown, using the active strip.");
-    Some((active_entity, true))
+    Some((shown_in(active_id).unwrap_or(active_entity), true))
 }
 
 type SpawnStrips<'w, 's> = Query<
