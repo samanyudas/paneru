@@ -2,15 +2,18 @@
 
 use std::time::{Duration, Instant};
 
+use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::query::With;
+use bevy::math::{DVec2, IRect};
 use objc2_core_foundation::CGPoint;
 
 use crate::commands::{Direction, Operation};
 use crate::config::Config;
-use crate::ecs::ActiveDisplayMarker;
+use crate::ecs::layout::LayoutStrip;
 use crate::ecs::overview::bar::{Bar, BarHit, Name, Tab};
 use crate::ecs::overview::layout::DRect;
 use crate::ecs::overview::{Input, RowScene, Scene};
+use crate::ecs::{ActiveDisplayMarker, ActiveWorkspaceMarker};
 use crate::events::Event;
 use crate::manager::Display;
 use crate::platform::WinID;
@@ -404,10 +407,48 @@ fn an_app_on_another_display_takes_the_keyboard_only_when_the_user_goes_there() 
 }
 
 /// The display that the engine has as the active one.
-fn active_display(harness: &mut TestHarness) -> u32 {
+pub(super) fn active_display(harness: &mut TestHarness) -> u32 {
     let world = harness.world();
     let mut displays = world.query_filtered::<&Display, With<ActiveDisplayMarker>>();
     displays.single(world).expect("one display").id()
+}
+
+/// The display that owns the strip with `ActiveWorkspaceMarker`.
+pub(super) fn active_workspace_display(harness: &mut TestHarness) -> u32 {
+    let world = harness.world();
+    let mut strips =
+        world.query_filtered::<&ChildOf, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>();
+    let display = strips.single(world).expect("one active strip").parent();
+    world.get::<Display>(display).expect("a display").id()
+}
+
+/// Where any card (tiled, floating, or full-screen) is on its display.
+pub(super) fn on_any_card(scene: &Scene, window: WinID) -> CGPoint {
+    let row = scene
+        .rows
+        .iter()
+        .find(|row| row.cards.iter().any(|card| card.window == window))
+        .expect("a row with the card");
+    let target = card(scene, window);
+    let pan = if target.floating { 0.0 } else { row.pan };
+    let at = target.frame.center() - DVec2::new(pan, 0.0) + row.bounds.min.as_dvec2();
+    CGPoint::new(at.x, at.y)
+}
+
+/// Spawns a floating Finder window on the external display.
+pub(super) fn spawn_floating_on_ext(harness: &mut TestHarness, id: WinID) {
+    let frame = IRect::new(-EXT_DISPLAY_WIDTH + 100, 100, -EXT_DISPLAY_WIDTH + 400, 300);
+    let win = harness
+        .mock_state
+        .spawn_window(FINDER, EXT_WORKSPACE_ID, id, frame);
+    harness
+        .mock_state
+        .update_window(id, |window| window.traits.fixed_size = true);
+    harness
+        .world()
+        .trigger(crate::ecs::SpawnWindowTrigger(vec![win]));
+    harness.settle();
+    harness.advance(SETTLE);
 }
 
 /// The user goes to an app with a window on a hidden desktop, as with Cmd-Tab.
@@ -703,4 +744,107 @@ fn a_closed_desktop_of_another_display_takes_no_keyboard() {
     harness.run(vec![Event::Overview(Input::Close)]);
     harness.advance(SETTLE);
     assert_eq!(focused(&mut harness), Some(10));
+}
+
+/// Clicking the stop already in view on another display moves the selection
+/// there, so a desktop shortcut switches that display and not the old one.
+#[test]
+fn a_desktop_shortcut_acts_on_the_display_whose_stop_was_clicked() {
+    let mut harness = three_desktops_and_a_display(true);
+    focus_window(&mut harness, 11);
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtualnum 1");
+    focus_window(&mut harness, 1);
+    assert_eq!(active_display(&mut harness), TEST_DISPLAY_ID);
+
+    let (mut harness, log) = open(harness);
+    let other = shown(&log)
+        .rows
+        .into_iter()
+        .find(|row| row.display == EXT_DISPLAY_ID)
+        .expect("other display");
+    let at = other.bar.tabs[0].thumb.center() + other.bounds.min.as_dvec2();
+    harness.run(vec![Event::Overview(Input::Click(CGPoint::new(
+        at.x, at.y,
+    )))]);
+    harness.advance(SETTLE);
+    assert!(is_open(&mut harness));
+    assert_eq!(active_display(&mut harness), EXT_DISPLAY_ID);
+
+    run(&mut harness, "virtual east");
+    let scene = shown(&log);
+    let main_bar = bar_of(
+        scene
+            .rows
+            .iter()
+            .find(|row| row.display == TEST_DISPLAY_ID)
+            .unwrap(),
+    );
+    let other_bar = bar_of(
+        scene
+            .rows
+            .iter()
+            .find(|row| row.display == EXT_DISPLAY_ID)
+            .unwrap(),
+    );
+    assert_eq!(main_bar, "[1] 2 3");
+    assert_eq!(other_bar, "1 [2]");
+}
+
+/// Clicking the stop already in view on another display and pressing Return
+/// focuses that display's window instead of the old display's.
+#[test]
+fn return_focuses_the_display_whose_stop_was_clicked() {
+    let mut harness = three_desktops_and_a_display(true);
+    focus_window(&mut harness, 1);
+
+    let (mut harness, log) = open(harness);
+    let other = shown(&log)
+        .rows
+        .into_iter()
+        .find(|row| row.display == EXT_DISPLAY_ID)
+        .expect("other display");
+    let at = other.bar.tabs[0].thumb.center() + other.bounds.min.as_dvec2();
+    harness.run(vec![Event::Overview(Input::Click(CGPoint::new(
+        at.x, at.y,
+    )))]);
+    harness.advance(SETTLE);
+    assert!(is_open(&mut harness));
+
+    harness.run(vec![Event::Overview(Input::Pick)]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (Some(11), Some(11))
+    );
+    assert_eq!(active_display(&mut harness), EXT_DISPLAY_ID);
+}
+
+/// Clicking a floating card on another display after a stray focus report there
+/// moves both active display and active workspace markers to that display.
+#[test]
+fn a_click_on_a_floating_card_on_another_display_moves_the_active_display() {
+    let mut harness = three_desktops_and_a_display(true);
+    spawn_floating_on_ext(&mut harness, 25);
+    focus_window(&mut harness, 1);
+    assert_eq!(active_display(&mut harness), TEST_DISPLAY_ID);
+
+    let (mut harness, log) = open(harness);
+    harness.advance(SETTLE);
+    harness.mock_state.focus_window(11);
+    harness.advance(Duration::from_millis(200));
+    assert!(is_open(&mut harness));
+
+    let click = Input::Click(on_any_card(&shown(&log), 25));
+    harness.run(vec![Event::Overview(click)]);
+    harness.advance(SETTLE);
+
+    assert!(!is_open(&mut harness));
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (Some(25), Some(25))
+    );
+    assert_eq!(active_display(&mut harness), EXT_DISPLAY_ID);
+    assert_eq!(active_workspace_display(&mut harness), EXT_DISPLAY_ID);
 }

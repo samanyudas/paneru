@@ -41,9 +41,9 @@ use spawn::{NewColumnSpec, size_new_column};
 use super::{
     ActiveDisplayMarker, AwaitingHandle, BProcess, DepartureConfirmed, DragReleasedOutsideMarker,
     FloatsWhenRestored, FocusOnDeminimize, FocusedMarker, FrontSwitchQuestion,
-    MissionControlActive, MouseHeldMarker, NativeFullscreenMarker, OpenedHidden, OpenedOffScreen,
-    PendingDestroyCheck, PreviousManagedStrip, Rejoin, SelectedVirtualMarker, StrayFocusEvent,
-    SystemTheme, Timeout, Unmanaged, WindowFocusQuestion,
+    MissionControlActive, MouseHeldMarker, OpenedHidden, OpenedOffScreen, PendingDestroyCheck,
+    PreviousManagedStrip, Rejoin, StrayFocusEvent, SystemTheme, Timeout, Unmanaged,
+    WindowFocusQuestion,
 };
 use crate::config::{Config, FocusOnClose};
 use crate::ecs::focus::FocusHistory;
@@ -380,17 +380,8 @@ pub(super) struct WindowFocusEnv<'w, 's> {
     hold: ResMut<'w, FocusHold>,
     window_manager: Res<'w, WindowManager>,
     opened_off_screen: Query<'w, 's, (), With<OpenedOffScreen>>,
-    hidden: Query<'w, 's, (), HiddenDesktop>,
-    parents: Query<'w, 's, &'static ChildOf, With<LayoutStrip>>,
-    displays: Query<'w, 's, &'static Display>,
     overview: ResMut<'w, Overview>,
 }
-
-type HiddenDesktop = (
-    With<LayoutStrip>,
-    Without<SelectedVirtualMarker>,
-    Without<NativeFullscreenMarker>,
-);
 
 struct FocusBatchState {
     current_focused: Option<(Entity, WinID)>,
@@ -437,7 +428,8 @@ fn resolve_reported_focus<'a>(
                 let floating = windows
                     .get_managed(current_entity)
                     .is_some_and(|(_, _, managed)| matches!(managed, Some(Unmanaged::Floating)));
-                if floating
+                if !env.overview.is_open()
+                    && floating
                     && let Some((_, strip, _)) = env
                         .workspaces
                         .iter()
@@ -570,34 +562,6 @@ fn keep_the_gone_window(follower: Entity, ctx: &mut WindowCtx) {
         .queue(move |world: &mut World| FocusHold::begin(world, gone));
 }
 
-/// Whether `window` is on a hidden desktop, or on another display than the one
-/// with the keyboard, while the overview is open. The user goes to those only
-/// from the overview then.
-fn is_out_of_the_overview(window: Entity, env: &mut WindowFocusEnv, windows: &Windows) -> bool {
-    if !env.overview.is_open() {
-        return false;
-    }
-    let display_of = |strip| env.parents.get(strip).ok().map(ChildOf::parent);
-    let mut strips = env.workspaces.iter();
-    let here = strips.find(|(.., active)| *active);
-    let here = here.and_then(|(strip, ..)| display_of(strip));
-    let mut strips = env.workspaces.iter();
-    let missed = match strips.find(|(_, strip, _)| strip.contains(window)) {
-        Some((home, ..)) => {
-            env.hidden.contains(home) || (here.is_some() && display_of(home) != here)
-        }
-        None => here
-            .and_then(|here| env.displays.get(here).ok())
-            .zip(windows.frame(window))
-            .is_some_and(|(here, frame)| !here.bounds().contains(frame.center())),
-    };
-    if missed {
-        debug!("{window} is not where the user is, and the overview is open");
-        env.overview.missed_focus();
-    }
-    missed
-}
-
 /// Applies one `WindowFocused` notification once the app's `focused_window_id`
 /// answer has arrived (or failed).
 fn apply_window_focus(
@@ -623,18 +587,19 @@ fn apply_window_focus(
         debug!("window {window_id} ({entity}) was never in view");
         return;
     }
+    let open = env.overview.is_open();
     let strips = env.workspaces.iter().map(|(_, strip, _)| strip);
-    if !env.hold.accepts(entity, |focus, window| {
+    if !env.hold.accepts(entity, open, |focus, window| {
         super::focus::shares_a_tab_group_in_strips(strips, &ctx.windows, focus, window)
     }) {
         debug!("window {window_id} ({entity}) did not get the focus from the user");
+        if open {
+            env.overview.missed_focus();
+        }
         batch.refused = true;
         return;
     }
     batch.refused = false;
-    if is_out_of_the_overview(entity, env, &ctx.windows) {
-        return;
-    }
     if replaces_a_gone_window(entity, env, &ctx.windows) {
         keep_the_gone_window(entity, ctx);
         return;

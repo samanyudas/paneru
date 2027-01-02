@@ -447,9 +447,9 @@ impl Rows {
         })
     }
 
-    /// The display that shows `window`.
-    pub fn display_of(&self, window: WinID) -> Option<CGDirectDisplayID> {
-        self.find(window).map(|(row, ..)| row.display)
+    /// The row that shows `window`.
+    pub fn row_of(&self, window: WinID) -> Option<&Row> {
+        self.find(window).map(|(row, ..)| row)
     }
 
     /// The row of `display`.
@@ -481,9 +481,9 @@ impl Rows {
         })
     }
 
-    /// The display at `point`, in global points.
-    pub fn display_at(&self, point: DVec2) -> Option<CGDirectDisplayID> {
-        self.at(point).map(|row| self.0[row].display)
+    /// The row at `point`, in global points.
+    pub fn row_at(&self, point: DVec2) -> Option<&Row> {
+        self.at(point).map(|row| &self.0[row])
     }
 
     /// The window whose card or map icon is at `point`, in global points,

@@ -130,19 +130,24 @@ impl FocusHold {
 
     /// Takes a report that `window` has the focus. Returns whether it counts,
     /// and then the hold is over. `shares_tabs` tells whether two windows are
-    /// tabs of one group.
+    /// tabs of one group. While `overview` is open, only a focus that the
+    /// engine itself asked for counts.
     pub(crate) fn accepts(
         &mut self,
         window: Entity,
+        overview: bool,
         shares_tabs: impl FnOnce(Entity, Entity) -> bool,
     ) -> bool {
-        let refused = self.0.as_ref().is_some_and(|held| {
-            held.known.contains(&window)
-                && (held.waits_for_space
-                    || held
-                        .focus
-                        .is_none_or(|focus| focus != window && !shares_tabs(focus, window)))
-        });
+        let refused = match &self.0 {
+            None => overview,
+            Some(held) => {
+                (overview || held.known.contains(&window))
+                    && (held.waits_for_space
+                        || held
+                            .focus
+                            .is_none_or(|focus| focus != window && !shares_tabs(focus, window)))
+            }
+        };
         if !refused {
             self.0 = None;
         }
