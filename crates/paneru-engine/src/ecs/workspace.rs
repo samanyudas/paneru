@@ -682,12 +682,13 @@ fn should_float_after_fullscreen(
         &Window,
         &ChildOf,
         Option<&crate::ecs::ManualPlacementOverride>,
+        Has<FocusedMarker>,
     )>,
     apps: &Query<&crate::manager::Application>,
     config: &Config,
     overrides: &crate::ecs::tile_overrides::TileOverrides,
 ) -> bool {
-    let Ok((win, child_of, manual)) = windows.get(window) else {
+    let Ok((win, child_of, manual, _)) = windows.get(window) else {
         return false;
     };
     let Ok(app) = apps.get(child_of.parent()) else {
@@ -714,6 +715,7 @@ pub(crate) struct WorkspaceDestroyEnv<'w, 's> {
             &'static Window,
             &'static ChildOf,
             Option<&'static crate::ecs::ManualPlacementOverride>,
+            Has<FocusedMarker>,
         ),
     >,
     apps: Query<'w, 's, &'static crate::manager::Application>,
@@ -753,6 +755,7 @@ struct FullscreenReturn {
     destroyed: Entity,
     fs_parent: Option<Entity>,
     was_active: bool,
+    focused: bool,
     window: Entity,
     marker: NativeFullscreenMarker,
 }
@@ -839,11 +842,13 @@ pub(crate) fn workspace_destroyed_handler(
                 } else {
                     let present_ids =
                         present_display_ids.get_or_insert_with(|| present_ids(&env.window_manager));
+                    let focused = env.windows.get(window).is_ok_and(|(.., focused)| focused);
                     restore_exited_fullscreen(
                         FullscreenReturn {
                             destroyed: entity,
                             fs_parent: parent,
                             was_active,
+                            focused,
                             window,
                             marker,
                         },
@@ -851,6 +856,7 @@ pub(crate) fn workspace_destroyed_handler(
                         &mut workspaces,
                         &env.displays,
                         &env.window_manager,
+                        &mut env.focus_history,
                         &mut commands,
                     );
                 }
@@ -871,6 +877,7 @@ fn restore_exited_fullscreen(
     workspaces: &mut DestroyableStrips,
     displays: &Query<(Entity, &Display, Has<ActiveDisplayMarker>)>,
     window_manager: &WindowManager,
+    focus_history: &mut FocusHistory,
     commands: &mut Commands,
 ) {
     let target =
@@ -878,6 +885,7 @@ fn restore_exited_fullscreen(
     let FullscreenReturn {
         destroyed,
         was_active,
+        focused,
         window,
         marker: NativeFullscreenMarker { origin },
         ..
@@ -893,9 +901,9 @@ fn restore_exited_fullscreen(
     if let Some((target_entity, preserve_index, on_shown_space)) = target
         && let Ok((mut strip, _, _, _, _, _)) = workspaces.get_mut(target_entity)
     {
+        let space = strip.id();
         debug!(
-            "previously fullscreened window {window} returning to strip {target_entity} (space {}, preserve_index={preserve_index})",
-            strip.id()
+            "previously fullscreened window {window} returning to strip {target_entity} (space {space}, preserve_index={preserve_index})",
         );
         if let Some(index) = index {
             strip.insert_at(index, window);
@@ -916,6 +924,9 @@ fn restore_exited_fullscreen(
             && let Ok(mut cmd) = commands.get_entity(target_entity)
         {
             cmd.try_insert(ActiveWorkspaceMarker);
+        }
+        if focused {
+            focus_history.record(space, window, None);
         }
         commands.reshuffle_around(window);
     } else {

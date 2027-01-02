@@ -296,9 +296,9 @@ struct Session {
     known: EntityHashSet,
     /// A new window that opened on `at.stop` while the overview was open.
     opened: Option<(Entity, Entity)>,
-    /// Native Spaces requested by an engine `SpaceSwitch` while open, so their
-    /// arrival (even late or sequential) never steals `at`.
-    requested: HashSet<(CGDirectDisplayID, WorkspaceId)>,
+    /// Native Spaces requested by an engine `SpaceSwitch` while open, in order,
+    /// so their arrivals (even late or repeated back-and-forth) never steal `at`.
+    requested: Vec<(CGDirectDisplayID, WorkspaceId)>,
     /// Names the pictures asked for since the overview opened.
     generation: u32,
     /// Whether the cards show pictures.
@@ -1420,8 +1420,15 @@ impl Overview {
         let places = contents.iter().map(Content::place).collect::<Vec<_>>();
         let switched = places != session.places;
         session.places = places;
-        if let Some(target) = desk.switching_target() {
-            session.requested.insert(target);
+        if let Some(target) = desk.switching_target()
+            && session
+                .requested
+                .iter()
+                .rev()
+                .find(|&&(display, _)| display == target.0)
+                != Some(&target)
+        {
+            session.requested.push(target);
         }
         if switched {
             session.turned = Some(now);
@@ -1478,22 +1485,40 @@ impl Session {
     fn replace(&mut self, contents: Vec<Content>, desk: &Desk) {
         // A display that switched native Spaces on its own (such as Ctrl+Arrow
         // or a full-screen exit, not an engine SpaceSwitch) takes the place there.
-        let switched = contents.iter().find_map(|row| {
-            let moved = self.contents.iter().any(|was| {
-                was.display == row.display && was.space != row.space && was.stop != row.stop
-            });
-            if !moved {
-                return None;
+        // Any Space change consumes that display's pending requests first, even
+        // when `stop` already showed the target before macOS arrived.
+        let mut switched = None;
+        for row in &contents {
+            let space_changed = self
+                .contents
+                .iter()
+                .any(|was| was.display == row.display && was.space != row.space);
+            if !space_changed {
+                continue;
             }
-            if self.requested.remove(&(row.display, row.space)) {
-                return None;
-            }
-            if self.requested.iter().any(|&(d, _)| d == row.display) {
+            let was_requested = if let Some(pos) = self
+                .requested
+                .iter()
+                .position(|&entry| entry == (row.display, row.space))
+            {
+                self.requested.remove(pos);
+                true
+            } else if self.requested.iter().any(|&(d, _)| d == row.display) {
                 self.requested.retain(|&(d, _)| d != row.display);
-                return None;
+                true
+            } else {
+                false
+            };
+            if !was_requested
+                && switched.is_none()
+                && self
+                    .contents
+                    .iter()
+                    .any(|was| was.display == row.display && was.stop != row.stop)
+            {
+                switched = Some(row.display);
             }
-            Some(row.display)
-        });
+        }
         let before = std::mem::replace(&mut self.rows, Rows::new(&contents));
         self.contents = contents;
         self.rows.keep_pans(&before);
@@ -1518,7 +1543,10 @@ impl Session {
                 None => desk.selected_in(row),
             }
         };
-        self.go_to(Place::new(row.display, row.stop, window), false);
+        self.go_to(
+            Place::new(row.display, row.stop, window),
+            switched.is_some(),
+        );
     }
 
     fn show_place(&mut self, screen: &mut dyn OverviewScreen, desk: &Desk) {

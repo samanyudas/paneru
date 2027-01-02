@@ -720,3 +720,192 @@ fn clicking_a_card_on_another_display_keeps_the_keyboard_after_a_space_timeout()
         (Some(11), Some(11))
     );
 }
+
+/// Pressing Control-Arrow on a display after a bar-initiated slide there has
+/// already finished must still move the overview selection to that display.
+#[test]
+fn control_arrow_selects_the_switched_display_after_a_finished_slide() {
+    for via_slide in [false, true] {
+        let (mut harness, log) = if via_slide {
+            let (mut harness, log) = open_sliding_main(false, false);
+            finish_held_space(&mut harness);
+            (harness, log)
+        } else {
+            let mut harness = three_desktops_and_a_display(true);
+            focus_window(&mut harness, 1);
+            enter(&mut harness, 1);
+            run(&mut harness, "virtual west");
+            open(harness)
+        };
+        assert_eq!(
+            harness.mock_state.shown_space(TEST_DISPLAY_ID),
+            TEST_WORKSPACE_ID
+        );
+        harness.run_event(stop_click(&log, EXT_DISPLAY_ID, 0));
+        assert_eq!(selected(&mut harness), Some(11));
+        harness
+            .mock_state
+            .activate_workspace(TEST_DISPLAY_ID, 101, true);
+        harness.run_event(Event::SpaceChanged);
+        harness.advance(SETTLE);
+        assert!(is_open(&mut harness));
+        harness.run_event(Event::Overview(Input::Pick));
+        harness.advance(SETTLE);
+        assert_eq!(
+            (focused(&mut harness), harness.mock_state.front_window()),
+            (Some(1), Some(1)),
+            "via_slide={via_slide}"
+        );
+    }
+}
+
+/// Clicking a card on another display and then clicking that real window while
+/// the first display slides to full screen keeps the keyboard past the 1 s retry.
+#[test]
+fn clicking_a_picked_window_on_another_display_keeps_the_keyboard_past_a_space_retry() {
+    use crate::events::MouseButton;
+    use crate::platform::Modifiers;
+
+    for click in [false, true] {
+        let (mut harness, log) = open_sliding_main(false, true);
+        next_frame(
+            &mut harness,
+            Event::Overview(Input::Click(on_any_card(&shown(&log), 11))),
+        );
+        harness.advance(Duration::from_millis(350));
+        assert_eq!(
+            (focused(&mut harness), harness.mock_state.front_window()),
+            (Some(11), Some(11))
+        );
+        if click {
+            let center = harness.mock_state.ax_frame(11).center();
+            let point = CGPoint::new(f64::from(center.x), f64::from(center.y));
+            let (modifiers, button) = (Modifiers::empty(), MouseButton::Left);
+            harness.world().write_message(Event::MouseDown {
+                point,
+                modifiers,
+                button,
+                window_id: Some(11),
+                clicks: 1,
+                hold: None,
+            });
+            harness.mock_state.focus_window(11);
+            harness.advance(Duration::from_millis(20));
+            harness.world().write_message(Event::MouseUp {
+                point,
+                modifiers,
+                button,
+            });
+        }
+        harness.advance(Duration::from_millis(500));
+        assert_eq!(
+            (focused(&mut harness), harness.mock_state.front_window()),
+            (Some(11), Some(11)),
+            "past 1 s retry, click={click}"
+        );
+        finish_held_space(&mut harness);
+        assert_eq!(
+            (focused(&mut harness), harness.mock_state.front_window()),
+            (Some(11), Some(11)),
+            "after arrival, click={click}"
+        );
+    }
+}
+
+/// Clicking a window on another display during a slow switch into full screen
+/// keeps the keyboard both before and after the 1 s retry window.
+#[test]
+fn clicking_a_window_on_another_display_during_a_slow_switch_keeps_the_keyboard() {
+    use crate::events::MouseButton;
+    use crate::platform::Modifiers;
+
+    for delay in [200, 1100] {
+        let mut harness = three_desktops_and_a_display(true);
+        focus_window(&mut harness, 1);
+        enter(&mut harness, 1);
+        run(&mut harness, "virtual west");
+        let state = harness.mock_state.clone();
+        state.hold_space_switches(true);
+        super::full_screen_desktops::start(&mut harness, "virtual east");
+        harness.advance(Duration::from_millis(50));
+        let point = CGPoint::new(-300.0, 300.0);
+        let (modifiers, button) = (Modifiers::empty(), MouseButton::Left);
+        harness.world().write_message(Event::MouseDown {
+            point,
+            modifiers,
+            button,
+            window_id: Some(11),
+            clicks: 1,
+            hold: None,
+        });
+        harness.world().write_message(Event::MouseUp {
+            point,
+            modifiers,
+            button,
+        });
+        state.focus_window(11);
+        harness.advance(Duration::from_millis(delay));
+        assert_eq!(
+            (focused(&mut harness), state.front_window()),
+            (Some(11), Some(11)),
+            "before arrival, delay={delay}"
+        );
+        finish_held_space(&mut harness);
+        assert_eq!(
+            (focused(&mut harness), state.front_window()),
+            (Some(11), Some(11)),
+            "after arrival, delay={delay}"
+        );
+    }
+}
+
+/// If the first in-flight full-screen request activates its app after the user
+/// clicked a window on another display, the user's click still wins when the
+/// slide finishes.
+#[test]
+fn clicking_a_window_on_another_display_wins_over_an_in_flight_full_screen_request() {
+    use crate::events::MouseButton;
+    use crate::platform::Modifiers;
+
+    let mut harness = three_desktops_and_a_display(true);
+    focus_window(&mut harness, 1);
+    enter(&mut harness, 1);
+    run(&mut harness, "virtual west");
+    let state = harness.mock_state.clone();
+    state.hold_space_switches(true);
+    super::full_screen_desktops::start(&mut harness, "virtual east");
+    harness.advance(Duration::from_millis(50));
+
+    let center = state.ax_frame(11).center();
+    let point = CGPoint::new(f64::from(center.x), f64::from(center.y));
+    let (modifiers, button) = (Modifiers::empty(), MouseButton::Left);
+    harness.world().write_message(Event::MouseDown {
+        point,
+        modifiers,
+        button,
+        window_id: Some(11),
+        clicks: 1,
+        hold: None,
+    });
+    harness.world().write_message(Event::MouseUp {
+        point,
+        modifiers,
+        button,
+    });
+    state.focus_window(11);
+    harness.advance(Duration::from_millis(100));
+    assert_eq!(
+        (focused(&mut harness), state.front_window()),
+        (Some(11), Some(11))
+    );
+
+    // The first request's activation arrives from macOS while the Space slides in.
+    state.focus_window(1);
+    harness.advance(Duration::from_millis(100));
+    finish_held_space(&mut harness);
+    assert_eq!(
+        (focused(&mut harness), state.front_window()),
+        (Some(11), Some(11)),
+        "late focus from the first full-screen request must not beat the user's click"
+    );
+}
