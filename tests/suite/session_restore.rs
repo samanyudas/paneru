@@ -1261,7 +1261,7 @@ fn test_startup_restore_brings_each_saved_strip_back_as_a_desktop() {
         Has<crate::ecs::ActiveWorkspaceMarker>,
         Option<&PreviousStripPosition>,
     )>();
-    let strips = query
+    let mut strips = query
         .iter(world)
         .filter(|(strip, _, _)| strip.id() == TEST_WORKSPACE_ID)
         .map(|(strip, active, previous)| {
@@ -1273,6 +1273,7 @@ fn test_startup_restore_brings_each_saved_strip_back_as_a_desktop() {
             )
         })
         .collect::<Vec<_>>();
+    strips.sort_by_key(|(index, ..)| *index);
     assert_eq!(
         strips,
         [

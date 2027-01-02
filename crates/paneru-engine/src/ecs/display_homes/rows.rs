@@ -29,7 +29,7 @@ use crate::ecs::native_membership::NativeMembership;
 use crate::ecs::workspace::desktops::keep_keyboard_in_view;
 use crate::ecs::workspace::full_screen::show;
 use crate::ecs::workspace::row::{Row, keep_rows};
-use crate::ecs::workspace::space_switch::SpaceSwitch;
+use crate::ecs::workspace::space_switch::{Goal, KeyboardGoal, SpaceSwitch};
 use crate::ecs::workspace::{
     merge_strips_of_one_desktop, show_beside_the_keyboard, spawn_snap_strip_guard,
 };
@@ -275,6 +275,7 @@ pub(crate) fn seat_rows(
         } else if home.is_some() && pass == Pass::Final && !std::mem::replace(&mut asked, true) {
             debug!("asking for the Space of the desktop");
             SpaceSwitch::begin(world, display.entity, target);
+            KeyboardGoal::give(world, Goal::new(display.entity, target, None));
         }
     }
     if !asked {

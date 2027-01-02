@@ -29,7 +29,7 @@ pub(crate) mod space_switch;
 
 use self::desktops::DesktopFocus;
 use self::focus_hold::{FocusHold, focus_nothing};
-use self::space_switch::SpaceSwitch;
+use self::space_switch::{KeyboardGoal, SpaceSwitch};
 use super::ActiveDisplayMarker;
 use crate::config::Config;
 use crate::ecs::focus::FocusHistory;
@@ -121,16 +121,17 @@ type DestroyableStrips<'w, 's> = Populated<
     ),
 >;
 
+fn workspace_or_display_activated(
+    workspace_activated: Query<(), Added<ActiveWorkspaceMarker>>,
+    display_activated: Query<(), Added<ActiveDisplayMarker>>,
+) -> bool {
+    !workspace_activated.is_empty() || !display_activated.is_empty()
+}
+
 impl Plugin for WorkspaceEventsPlugin {
     fn build(&self, app: &mut App) {
         const DISPLAY_CHANGE_CHECK_FREQ: Duration = Duration::from_secs(1);
         let switches_space = |switch: Res<SpaceSwitch>| switch.is_pending();
-
-        let workspace_or_display_activated =
-            |workspace_activated: Query<(), Added<ActiveWorkspaceMarker>>,
-             display_activated: Query<(), Added<ActiveDisplayMarker>>| {
-                !workspace_activated.is_empty() || !display_activated.is_empty()
-            };
 
         app.add_systems(
             PreUpdate,
@@ -138,9 +139,10 @@ impl Plugin for WorkspaceEventsPlugin {
                 .run_if(on_message::<Event>)
                 .in_set(super::PreUpdateSet::Dispatch),
         );
-        app.init_resource::<FocusHold>();
-        app.init_resource::<SpaceSwitch>();
-        app.register_required_components::<Display, row::Row>();
+        app.init_resource::<FocusHold>()
+            .init_resource::<SpaceSwitch>()
+            .init_resource::<KeyboardGoal>()
+            .register_required_components::<Display, row::Row>();
         app.add_systems(
             Update,
             desktops::reap_empty_desktops
@@ -532,7 +534,7 @@ fn workspace_change_handler(
     windows: Windows,
     mut workspaces: ChangeableWorkspaces,
     displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
-    window_manager: Res<WindowManager>,
+    (window_manager, overview): (Res<WindowManager>, Option<Res<Overview>>),
     mut native: ResMut<NativeMembership>,
     mut commands: Commands,
 ) {
@@ -611,30 +613,14 @@ fn workspace_change_handler(
 
     if insert_into.is_none()
         && let Some(old_space) = remove_from
-        && window_manager.is_fullscreen_space(active_display.id())
-        && let listed = window_manager
-            .windows_in_workspace(workspace_id)
-            .unwrap_or_default()
-        // The window can come from another display than the active strip's.
-        && let Some((old_strip, fullscreen_window)) = std::iter::once(old_space)
-            .chain(workspaces.iter().map(|(_, entity, _, _, _)| entity))
-            .find_map(|entity| {
-                let (strip, ..) = workspaces.get(entity).ok()?;
-                if strip.is_fullscreen() {
-                    return None;
-                }
-                fullscreen_window_in_strip(&listed, strip, &windows)
-                    .map(|window| (entity, window))
-            })
-        && let Ok((mut old_strip, old_strip_entity, ..)) = workspaces.get_mut(old_strip)
     {
-        debug!("workspace_change: space={workspace_id} fullscreen");
-        insert_into = spawn_fullscreen_strip(
-            (old_strip_entity, &mut old_strip),
-            fullscreen_window,
+        insert_into = detect_active_fullscreen_strip(
+            old_space,
             workspace_id,
             (display_entity, active_display),
-            false,
+            &mut workspaces,
+            &windows,
+            &window_manager,
             &mut commands,
         );
     }
@@ -642,9 +628,52 @@ fn workspace_change_handler(
     if let Some(into) = insert_into
         && let Ok(mut entity_commands) = commands.get_entity(into)
     {
-        entity_commands.try_insert(ActiveWorkspaceMarker);
+        if overview.as_deref().is_some_and(Overview::is_open) {
+            entity_commands.try_insert(SelectedVirtualMarker);
+        } else {
+            entity_commands.try_insert(ActiveWorkspaceMarker);
+        }
     }
     commands.queue(crate::ecs::display_homes::DisplayHomes::settle_deferred);
+}
+
+fn detect_active_fullscreen_strip(
+    old_space: Entity,
+    workspace_id: WorkspaceId,
+    (display_entity, active_display): (Entity, &Display),
+    workspaces: &mut ChangeableWorkspaces,
+    windows: &Windows,
+    window_manager: &WindowManager,
+    commands: &mut Commands,
+) -> Option<Entity> {
+    if !window_manager.is_fullscreen_space(active_display.id()) {
+        return None;
+    }
+    let listed = window_manager
+        .windows_in_workspace(workspace_id)
+        .unwrap_or_default();
+    // The window can come from another display than the active strip's.
+    let (old_strip, fullscreen_window) = std::iter::once(old_space)
+        .chain(workspaces.iter().map(|(_, entity, _, _, _)| entity))
+        .find_map(|entity| {
+            let (strip, ..) = workspaces.get(entity).ok()?;
+            if strip.is_fullscreen() {
+                return None;
+            }
+            fullscreen_window_in_strip(&listed, strip, windows).map(|window| (entity, window))
+        })?;
+    let Ok((mut old_strip, old_strip_entity, ..)) = workspaces.get_mut(old_strip) else {
+        return None;
+    };
+    debug!("workspace_change: space={workspace_id} fullscreen");
+    spawn_fullscreen_strip(
+        (old_strip_entity, &mut old_strip),
+        fullscreen_window,
+        workspace_id,
+        (display_entity, active_display),
+        false,
+        commands,
+    )
 }
 
 fn should_float_after_fullscreen(
@@ -1530,10 +1559,12 @@ pub(crate) fn show_beside_the_keyboard(
         return;
     };
     if let Some(previous) = previous {
-        let focus = focus.window(strip);
-        position.0 = shown_origin(previous, focus, child, &windows, &env);
+        let exposed = focus
+            .window(strip)
+            .and_then(|window| previous.has_to_show(window, &windows));
+        position.0 = shown_origin(previous, exposed, child, &windows, &env);
         spawn_snap_strip_guard(shown, &mut commands);
-        if let Some(focus) = focus {
+        if let Some(focus) = exposed {
             commands.ensure_visible_snap(focus, true);
         }
     }

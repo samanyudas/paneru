@@ -1,13 +1,11 @@
 //! A switch to another native Space that macOS has not finished: to a
 //! full-screen window, or from one to a desktop or to another one.
 //!
-//! The engine asks, and macOS answers later, or never, or shows yet another
-//! Space because the user went there. So nothing of the engine changes before
-//! the display shows the Space, and what the display shows decides in the end.
+//! A switch has no wish of its own for the keyboard; [`KeyboardGoal`] holds the
+//! one keyboard destination and delivers it once any pending switch ends.
 
 use bevy::ecs::entity::Entity;
 use bevy::ecs::hierarchy::ChildOf;
-use bevy::ecs::query::With;
 use bevy::ecs::resource::Resource;
 use bevy::ecs::world::World;
 use bevy::math::IRect;
@@ -15,29 +13,89 @@ use bevy::time::Time;
 use std::time::Duration;
 use tracing::{debug, warn};
 
-use super::desktops::focus_of;
+use super::desktops::{DesktopFocus, Desktops, focus_of, set_desktop_focus};
 use super::focus_hold::{FocusHold, focus_or_nothing};
 use super::full_screen::Visit;
-use super::show_beside_the_keyboard;
+use super::{show_beside_the_keyboard, spawn_restore_focus_guard};
 use crate::ecs::focus::FocusWindow;
 use crate::ecs::layout::LayoutStrip;
+use crate::ecs::overview::Overview;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, NativeFullscreenMarker, PointerFollowsFocus,
-    SelectedVirtualMarker,
+    SelectedVirtualMarker, SpawnCommandsExt,
 };
 use crate::events::Event;
 use crate::manager::{Application, Display, Window, WindowManager};
 use crate::platform::WorkspaceId;
 
-/// How long macOS gets to show the Space. A busy app can take more than a
-/// second to come to the front.
 const WAIT: Duration = Duration::from_secs(3);
-/// How long the engine waits before it asks again. macOS can lose the request,
-/// as when another app comes to the front in the same moment.
 const ASK_AGAIN: Duration = Duration::from_secs(1);
-/// When the user turns back before macOS has left the Space, macOS can still
-/// leave it for what was asked first. It starts to do that within this time.
 const TURN_BACK: Duration = Duration::from_millis(500);
+
+/// The one keyboard destination: set when the overview closes or by a desktop
+/// command without the overview.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Goal {
+    pub(crate) display: Entity,
+    pub(crate) stop: Entity,
+    pub(crate) window: Option<Entity>,
+}
+
+impl Goal {
+    pub(crate) fn new(display: Entity, stop: Entity, window: Option<Entity>) -> Self {
+        Self {
+            display,
+            stop,
+            window,
+        }
+    }
+}
+
+#[derive(Debug, Default, Resource)]
+pub(crate) struct KeyboardGoal(Option<Goal>);
+
+impl KeyboardGoal {
+    pub(crate) fn is_pending(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn target(&self) -> Option<(Entity, Entity)> {
+        self.0.map(|goal| (goal.display, goal.stop))
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    pub(crate) fn refuses_during_switch(
+        &self,
+        switch: &SpaceSwitch,
+        window: Entity,
+        owner: Option<Entity>,
+    ) -> bool {
+        let Some(goal) = self.0.filter(|_| switch.is_pending()) else {
+            return false;
+        };
+        if switch.target_on(goal.display).is_some() {
+            return true;
+        }
+        goal.window
+            .map_or(owner != Some(goal.stop), |target| window != target)
+    }
+
+    /// Gives the keyboard to `goal`: waits if `goal.display` is sliding, else
+    /// delivers now and keeps `goal` armed if another display still slides.
+    pub(crate) fn give(world: &mut World, goal: Goal) {
+        let switch = world.resource::<SpaceSwitch>();
+        if switch.target_on(goal.display).is_some() {
+            world.resource_mut::<Self>().0 = Some(goal);
+            return;
+        }
+        let any_switch = switch.is_pending();
+        deliver(world, goal);
+        world.resource_mut::<Self>().0 = any_switch.then_some(goal);
+    }
+}
 
 /// The switch that macOS has not finished, if there is one.
 #[derive(Debug, Default, Resource)]
@@ -46,22 +104,11 @@ pub(crate) struct SpaceSwitch(Option<Pending>);
 #[derive(Debug)]
 struct Pending {
     display: Entity,
-    /// The desktop or full-screen window to show.
     target: Entity,
-    /// The Spaces that macOS can show before the one of the target: the one
-    /// that the user left, and those that were asked for and passed.
     on_the_way: Vec<WorkspaceId>,
-    /// The window in full screen, when that is the target.
     visit: Option<Visit>,
-    /// Whether arriving at `target` takes the keyboard. Cleared when the user
-    /// goes to another display.
-    takes_keyboard: bool,
-    /// A window on `target`'s Space that the user picked before macOS showed it.
-    picked: Option<Entity>,
-    /// Whether the display has shown another Space than the target's.
     left: bool,
     since: Duration,
-    /// When the engine last asked.
     asked: Duration,
 }
 
@@ -70,52 +117,16 @@ impl SpaceSwitch {
         self.0.is_some()
     }
 
-    /// Where `display` is going.
     pub(crate) fn target_on(&self, display: Entity) -> Option<Entity> {
         let pending = self.0.as_ref()?;
         (pending.display == display).then_some(pending.target)
     }
 
-    /// The display and target that take the keyboard once macOS arrives.
-    pub(crate) fn keyboard_target(&self) -> Option<(Entity, Entity)> {
-        let pending = self.0.as_ref().filter(|pending| pending.takes_keyboard)?;
-        Some((pending.display, pending.target))
-    }
-
-    /// Lets a switch on another display finish without taking the keyboard.
-    /// Returns whether a switch yielded.
-    pub(crate) fn yield_keyboard(&mut self, display: Option<Entity>) -> bool {
-        let Some(pending) = self
-            .0
-            .as_mut()
-            .filter(|pending| pending.takes_keyboard && Some(pending.display) != display)
-        else {
-            return false;
-        };
-        pending.takes_keyboard = false;
-        pending.picked = None;
-        true
-    }
-
-    /// Gives the keyboard to `display`'s pending switch, optionally on `window`.
-    pub(crate) fn take_keyboard(&mut self, display: Entity, window: Option<Entity>) {
-        if let Some(pending) = self.0.as_mut().filter(|pending| pending.display == display) {
-            pending.takes_keyboard = true;
-            if window.is_some() {
-                pending.picked = window;
-            }
-        }
-    }
-
-    /// Whether `target` needs macOS: `display` shows another Space, or can be on
-    /// its way to one.
     pub(super) fn is_needed(world: &World, display: Entity, target: Entity) -> bool {
         world.resource::<Self>().target_on(display).is_some()
             || shown_on(world, display).map(|(space, _)| space) != space_of(world, target)
     }
 
-    /// Asks macOS for the Space of strip `target`, a desktop or a full-screen
-    /// window of `display`.
     pub(crate) fn begin(world: &mut World, display: Entity, target: Entity) {
         let (Some(space), Some((shown, bounds))) =
             (space_of(world, target), shown_on(world, display))
@@ -129,26 +140,20 @@ impl SpaceSwitch {
             on_the_way.extend(before.on_the_way);
             on_the_way.extend(space_of(world, before.target));
         }
-        FocusHold::wait_for_space(world);
         ask(world, target, (space, bounds));
         let now = world.resource::<Time>().elapsed();
-        let pending = Pending {
+        world.resource_mut::<Self>().0 = Some(Pending {
             display,
             target,
             on_the_way,
             visit: Visit::to(world, target),
-            takes_keyboard: true,
-            picked: None,
             left: shown != space,
             since: now,
             asked: now,
-        };
-        world.resource_mut::<Self>().0 = Some(pending);
+        });
     }
 }
 
-/// Asks macOS for `space`, the one of strip `target`, on the display with
-/// `bounds`.
 fn ask(world: &mut World, target: Entity, (space, bounds): (WorkspaceId, IRect)) {
     debug!("asking macOS for Space {space}");
     if world.get::<NativeFullscreenMarker>(target).is_none() {
@@ -174,16 +179,23 @@ fn space_of(world: &World, strip: Entity) -> Option<WorkspaceId> {
     world.get::<LayoutStrip>(strip).map(LayoutStrip::id)
 }
 
-/// The Space that `display` shows, and its bounds.
 fn shown_on(world: &World, display: Entity) -> Option<(WorkspaceId, IRect)> {
     let display = world.get::<Display>(display)?;
-    let window_manager = world.resource::<WindowManager>();
-    let space = window_manager.active_display_space(display.id()).ok()?;
+    let space = world
+        .resource::<WindowManager>()
+        .active_display_space(display.id())
+        .ok()?;
     Some((space, display.bounds()))
 }
 
-/// Ends the switch once the display shows the Space, or another one that the
-/// user went to, or when macOS does not answer.
+fn take_goal_if_closed(world: &mut World) -> Option<Goal> {
+    (!world
+        .get_resource::<Overview>()
+        .is_some_and(Overview::is_open))
+    .then(|| world.resource_mut::<KeyboardGoal>().0.take())
+    .flatten()
+}
+
 pub(super) fn finish_space_switch(world: &mut World) {
     let now = world.resource::<Time>().elapsed();
     let Some(mut pending) = world.resource_mut::<SpaceSwitch>().0.take() else {
@@ -192,19 +204,24 @@ pub(super) fn finish_space_switch(world: &mut World) {
     if let Some(visit) = &pending.visit
         && Visit::to(world, pending.target).is_none()
     {
-        // The window left full screen first. Its desktop shows instead.
         world.resource::<WindowManager>().finish_space_switch();
-        let left = !pending.takes_keyboard || !FocusHold::end_wait(world);
-        if left {
-            // The user has chosen a focus meanwhile.
-        } else if let Some(window) = visit.open_window(world) {
-            FocusHold::begin(world, Some(window));
-            focus_or_nothing(world, Some(window));
-        } else {
-            keep_shown(world);
+        let goal = take_goal_if_closed(world);
+        let owned = goal.is_some_and(|goal| goal.display == pending.display);
+        if owned {
+            match visit.open_window(world) {
+                Some(window) => {
+                    FocusHold::begin(world, Some(window));
+                    focus_or_nothing(world, Some(window));
+                }
+                None => keep_shown(world, pending.display),
+            }
         }
-        let visit = visit.clone().ends_at(now, left);
-        world.entity_mut(pending.display).insert(visit);
+        world
+            .entity_mut(pending.display)
+            .insert(visit.clone().ends_at(now, !owned));
+        if let Some(goal) = goal.filter(|goal| goal.display != pending.display) {
+            deliver(world, goal);
+        }
         return;
     }
     let waited = now.saturating_sub(pending.since);
@@ -214,7 +231,18 @@ pub(super) fn finish_space_switch(world: &mut World) {
     pending.left |= !arrived;
     if arrived && (pending.left || waited >= TURN_BACK) {
         world.resource::<WindowManager>().finish_space_switch();
-        show_target(world, &pending);
+        let goal = take_goal_if_closed(world);
+        if goal.is_none_or(|goal| goal.display != pending.display)
+            && world
+                .get::<NativeFullscreenMarker>(pending.target)
+                .is_none()
+            && let Err(err) = world.run_system_cached_with(show_beside_the_keyboard, pending.target)
+        {
+            warn!("can not show a desktop: {err}");
+        }
+        if let Some(goal) = goal {
+            deliver(world, goal);
+        }
         return;
     }
     let elsewhere = shown.is_none_or(|shown| !pending.on_the_way.contains(&shown));
@@ -232,67 +260,73 @@ pub(super) fn finish_space_switch(world: &mut World) {
     }
     debug!("macOS shows Space {shown:?} instead of {space:?}");
     world.resource::<WindowManager>().finish_space_switch();
-    if !pending.takes_keyboard || !FocusHold::end_wait(world) {
-        // The user has chosen a focus meanwhile.
+    let Some(goal) = take_goal_if_closed(world) else {
+        return;
+    };
+    if goal.display != pending.display {
+        deliver(world, goal);
     } else if elsewhere {
         ask_for_the_focus(world);
     } else {
-        keep_shown(world);
+        keep_shown(world, pending.display);
     }
 }
 
-/// Shows `target`, now that its Space is in view.
-fn show_target(world: &mut World, pending: &Pending) {
-    let target = pending.target;
-    let picked = pending
-        .picked
-        .filter(|&window| world.get::<Window>(window).is_some());
-    let takes_keyboard = pending.takes_keyboard
-        && (picked.is_some() || world.resource::<FocusHold>().waits_for_space());
-    if !takes_keyboard {
-        if world.get::<NativeFullscreenMarker>(target).is_none()
-            && let Err(err) = world.run_system_cached_with(show_beside_the_keyboard, target)
-        {
-            warn!("can not show a desktop: {err}");
-        }
+fn deliver(world: &mut World, goal: Goal) {
+    let Some(strip) = world
+        .get::<LayoutStrip>(goal.stop)
+        .filter(|_| world.get::<Display>(goal.display).is_some())
+    else {
         return;
+    };
+    let window = goal
+        .window
+        .filter(|&window| world.get::<Window>(window).is_some());
+    let tiled = window.is_some_and(|entity| strip.contains(entity));
+    let focus_seen = window.is_none()
+        && world
+            .get::<DesktopFocus>(goal.stop)
+            .is_some_and(|df| df.seen(strip).is_some());
+    let was_hidden =
+        !strip.is_fullscreen() && world.get::<SelectedVirtualMarker>(goal.stop).is_none();
+    let focus = window.or_else(|| focus_of(world, goal.stop));
+    if let Some(entity) = window.filter(|_| tiled) {
+        set_desktop_focus(world, goal.stop, entity, false);
     }
-    // A desktop that was hidden gets its focus back with its place.
-    let was_hidden = world.get::<NativeFullscreenMarker>(target).is_none()
-        && world.get::<SelectedVirtualMarker>(target).is_none();
-    let focus = picked.or_else(|| focus_of(world, target));
+    world.entity_mut(goal.display).insert(ActiveDisplayMarker);
     world
-        .entity_mut(pending.display)
-        .insert(ActiveDisplayMarker);
-    world
-        .entity_mut(target)
+        .entity_mut(goal.stop)
         .insert((ActiveWorkspaceMarker, PointerFollowsFocus));
+    world.flush();
     FocusHold::begin(world, focus);
-    if picked.is_some() || !was_hidden {
+    if window.is_some() || !was_hidden {
+        if let Some(entity) = focus.filter(|_| focus_seen) {
+            spawn_restore_focus_guard(entity, &mut world.commands());
+            world.flush();
+        }
         focus_or_nothing(world, focus);
+        if let Some(entity) = window.filter(|_| tiled) {
+            if was_hidden {
+                world.commands().ensure_visible_snap(entity, true);
+            } else {
+                world.commands().reshuffle_around(entity);
+            }
+            world.flush();
+        }
     }
 }
 
-/// Gives the keyboard back to what the display still shows.
-fn keep_shown(world: &mut World) {
-    let shown = world
-        .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
-        .iter(world)
-        .next();
-    let focus = shown.and_then(|shown| focus_of(world, shown));
-    FocusHold::begin(world, focus);
-    focus_or_nothing(world, focus);
+fn keep_shown(world: &mut World, display: Entity) {
+    if let Some(shown) = Desktops::shown_strip(world, display) {
+        deliver(world, Goal::new(display, shown, None));
+    }
 }
 
-/// Goes where macOS has the keyboard. What it reported while the overview was
-/// open did not count.
 pub(crate) fn follow_macos(world: &mut World) {
     world.write_message(Event::DisplayChanged);
     ask_for_the_focus(world);
 }
 
-/// Asks the app in front for its focused window again. What it reported during
-/// the switch did not count.
 fn ask_for_the_focus(world: &mut World) {
     let front = world
         .query::<&Application>()
