@@ -56,8 +56,10 @@ use crate::ecs::overview::Overview;
 use crate::ecs::params::{GlobalState, WindowCtx, Windows};
 use crate::ecs::systems::{app_listing_watch, launch_watch};
 use crate::ecs::tile_overrides::TileOverrides;
+use crate::ecs::workspace::desktops::set_desktop_focus;
 use crate::ecs::workspace::focus_hold::FocusHold;
 use crate::ecs::workspace::full_screen::close_gap;
+use crate::ecs::workspace::space_switch::{KeyboardGoal, SpaceSwitch};
 use crate::ecs::workspace::{PreviousStripPosition, RestoreFocusMarker};
 use crate::ecs::{
     ActiveWorkspaceMarker, Bounds, DockPosition, Initializing, LaunchWindows, Position,
@@ -371,6 +373,7 @@ const WINDOW_FOCUS_ANSWER_SEC: u64 = 2;
 #[derive(SystemParam)]
 pub(super) struct WindowFocusEnv<'w, 's> {
     workspaces: Query<'w, 's, (Entity, &'static mut LayoutStrip, Has<ActiveWorkspaceMarker>)>,
+    displays: Query<'w, 's, &'static Display>,
     restore_guards: Query<'w, 's, (Entity, &'static RestoreFocusMarker)>,
     released_outside: Query<'w, 's, (Entity, &'static DragReleasedOutsideMarker)>,
     mouse_held: Query<'w, 's, &'static MouseHeldMarker>,
@@ -378,9 +381,12 @@ pub(super) struct WindowFocusEnv<'w, 's> {
     global_state: GlobalState<'w>,
     confirmed_focus: Option<ResMut<'w, ConfirmedAppFocus>>,
     hold: ResMut<'w, FocusHold>,
+    switch: Res<'w, SpaceSwitch>,
+    goal: ResMut<'w, KeyboardGoal>,
     window_manager: Res<'w, WindowManager>,
     opened_off_screen: Query<'w, 's, (), With<OpenedOffScreen>>,
     overview: ResMut<'w, Overview>,
+    time: Res<'w, Time>,
 }
 
 struct FocusBatchState {
@@ -562,6 +568,94 @@ fn keep_the_gone_window(follower: Entity, ctx: &mut WindowCtx) {
         .queue(move |world: &mut World| FocusHold::begin(world, gone));
 }
 
+/// Handles a focus report while the overview is open or a Space switch is in
+/// flight. Returns `true` when the report is consumed and normal focus handling
+/// should stop.
+fn refused_by_overview_or_switch(
+    (entity, window, window_id): (Entity, &Window, WinID),
+    managed: Option<&Unmanaged>,
+    env: &mut WindowFocusEnv,
+    commands: &mut Commands,
+) -> bool {
+    let at = env.overview.at();
+    if at.is_none() && !env.switch.is_pending() {
+        return false;
+    }
+    let tiled_owner = env
+        .workspaces
+        .iter()
+        .find(|(_, strip, _)| strip.contains(entity))
+        .map(|(strip_entity, ..)| strip_entity);
+    if let Some(at) = at {
+        if tiled_owner.is_none() && managed.is_none() {
+            return true;
+        }
+        let on_stop = tiled_owner == Some(at.stop)
+            || (matches!(managed, Some(Unmanaged::Floating))
+                && env.workspaces.get(at.stop).is_ok_and(|(_, strip, _)| {
+                    !strip.is_fullscreen()
+                        && env
+                            .window_manager
+                            .windows_in_workspace(strip.id())
+                            .is_ok_and(|listed| listed.contains(&window_id))
+                })
+                && env.displays.iter().any(|display| {
+                    display.id() == at.display && display.bounds().contains(window.frame().center())
+                }));
+        if env
+            .overview
+            .take_focus_report(entity, window_id, on_stop, env.time.elapsed())
+            && tiled_owner == Some(at.stop)
+        {
+            let stop = at.stop;
+            commands.queue(move |world: &mut World| set_desktop_focus(world, stop, entity, true));
+        }
+        return true;
+    }
+    if env
+        .goal
+        .refuses_during_switch(&env.switch, entity, tiled_owner)
+    {
+        debug!("window {window_id} ({entity}) ignored while a Space switch is in flight");
+        return true;
+    }
+    false
+}
+
+/// Promotes `entity` to the front of its tab group if tiled, returning its
+/// owning strip `(strip_entity, is_active)`, owning workspace ID, and active
+/// workspace ID fallback.
+fn promote_tab_and_find_owner(
+    entity: Entity,
+    workspaces: &mut Query<(Entity, &mut LayoutStrip, Has<ActiveWorkspaceMarker>)>,
+) -> (
+    Option<(Entity, bool)>,
+    Option<crate::platform::WorkspaceId>,
+    Option<crate::platform::WorkspaceId>,
+) {
+    let mut owner = None;
+    let mut owning_workspace_id = None;
+    let mut active_workspace_id = None;
+    for (strip_entity, mut strip, active) in workspaces.iter_mut() {
+        if active {
+            active_workspace_id = Some(strip.id());
+        }
+        if owner.is_none() && strip.contains(entity) {
+            // Only a real reorder counts as a layout change. A repeat
+            // focus notification must not order the stack again.
+            if let Ok(index) = strip.index_of(entity)
+                && let Some(column) = strip.bypass_change_detection().get_column_mut(index)
+                && column.move_to_front(entity)
+            {
+                strip.set_changed();
+            }
+            owning_workspace_id = Some(strip.id());
+            owner = Some((strip_entity, active));
+        }
+    }
+    (owner, owning_workspace_id, active_workspace_id)
+}
+
 /// Applies one `WindowFocused` notification once the app's `focused_window_id`
 /// answer has arrived (or failed).
 fn apply_window_focus(
@@ -587,15 +681,19 @@ fn apply_window_focus(
         debug!("window {window_id} ({entity}) was never in view");
         return;
     }
-    let open = env.overview.is_open();
+    let managed = ctx
+        .windows
+        .get_managed(entity)
+        .and_then(|(_, _, managed)| managed);
+    if refused_by_overview_or_switch((entity, window, window_id), managed, env, &mut ctx.commands) {
+        return;
+    }
+
     let strips = env.workspaces.iter().map(|(_, strip, _)| strip);
-    if !env.hold.accepts(entity, open, |focus, window| {
+    if !env.hold.accepts(entity, |focus, window| {
         super::focus::shares_a_tab_group_in_strips(strips, &ctx.windows, focus, window)
     }) {
         debug!("window {window_id} ({entity}) did not get the focus from the user");
-        if open {
-            env.overview.missed_focus();
-        }
         batch.refused = true;
         return;
     }
@@ -619,10 +717,6 @@ fn apply_window_focus(
 
     let already_focused = batch.current_focused.is_some_and(|(_, id)| id == window_id);
 
-    let managed = ctx
-        .windows
-        .get_managed(entity)
-        .and_then(|(_, _, managed)| managed);
     if matches!(managed, Some(Unmanaged::Hidden)) {
         if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
             entity_commands.try_remove::<Unmanaged>();
@@ -632,31 +726,8 @@ fn apply_window_focus(
         return;
     }
 
-    // Handle tab switching: if the focused window is a tab, make it the leader.
-    // Also reactivate the owning virtual strip before treating duplicate
-    // focus as a no-op; the focus marker can be stale on a hidden strip.
-    // Track the active workspace as a fallback so focus_history can record
-    // a workspace id even when the entity hasn't been routed into a strip.
-    let mut owner = None;
-    let mut owning_workspace_id = None;
-    let mut active_workspace_id = None;
-    for (strip_entity, mut strip, active) in env.workspaces.iter_mut() {
-        if active {
-            active_workspace_id = Some(strip.id());
-        }
-        if owner.is_none() && strip.contains(entity) {
-            // Only a real reorder counts as a layout change. A repeat
-            // focus notification must not order the stack again.
-            if let Ok(index) = strip.index_of(entity)
-                && let Some(column) = strip.bypass_change_detection().get_column_mut(index)
-                && column.move_to_front(entity)
-            {
-                strip.set_changed();
-            }
-            owning_workspace_id = Some(strip.id());
-            owner = Some((strip_entity, active));
-        }
-    }
+    let (owner, owning_workspace_id, active_workspace_id) =
+        promote_tab_and_find_owner(entity, &mut env.workspaces);
 
     if owner.is_none() && managed.is_none() {
         // The window just spawned and has not yet been inserted into the strip.
@@ -890,6 +961,7 @@ pub(super) fn window_focused_trigger(
         };
         if chosen {
             env.hold.release();
+            env.goal.clear();
         }
         if let Some(q_entity) = spawned.take()
             && let Ok(mut entity_commands) = ctx.commands.get_entity(q_entity)
@@ -932,7 +1004,8 @@ pub(super) fn window_focused_trigger(
 
     if chosen {
         env.hold.release();
-    } else if batch.refused {
+        env.goal.clear();
+    } else if batch.refused && !env.switch.is_pending() {
         ctx.commands.queue(FocusHold::ask_again);
     }
 
@@ -1985,6 +2058,7 @@ pub(super) fn window_managed_trigger(
         &mut env.workspaces,
         &ctx,
     );
+    record_focused_deminimized(entity, landed_in, &env.workspaces, &mut ctx);
 
     if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
         entity_commands
@@ -2026,6 +2100,25 @@ pub(super) fn window_managed_trigger(
     // takes focus.
     if !landed_in.is_some_and(|(_, _, has_other_focused)| has_other_focused) {
         ctx.commands.reshuffle_around(entity);
+    }
+}
+
+fn record_focused_deminimized(
+    entity: Entity,
+    landed_in: Option<(Entity, bool, bool)>,
+    workspaces: &ManagedStrips,
+    ctx: &mut WindowCtx,
+) {
+    if let Some((strip_entity, ..)) = landed_in
+        && ctx.windows.focused().is_some_and(|(_, f)| f == entity)
+        && let Ok((_, strip, ..)) = workspaces.get(strip_entity)
+    {
+        let space = strip.id();
+        ctx.commands.queue(move |world: &mut World| {
+            world
+                .resource_mut::<FocusHistory>()
+                .record(space, entity, None);
+        });
     }
 }
 

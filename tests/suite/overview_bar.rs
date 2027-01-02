@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::overview::bar::{Bar, BarHit, Name, Tab};
 use crate::ecs::overview::layout::DRect;
-use crate::ecs::overview::{Input, RowScene, Scene};
+use crate::ecs::overview::{Input, Overview, RowScene, Scene};
 use crate::ecs::{ActiveDisplayMarker, ActiveWorkspaceMarker};
 use crate::events::Event;
 use crate::manager::Display;
@@ -23,7 +23,7 @@ use super::full_screen_desktops::{
     assert_view, enter, row, three_desktops, three_desktops_and_a_display, three_videos,
 };
 use super::overview::{Log, SETTLE, card, is_open, on_card, overview, record, shown, two_displays};
-use super::virtual_workspaces::{focus_window, focused, frames, run};
+use super::virtual_workspaces::{all_parked, desktops, focus_window, focused, frames, run};
 use super::*;
 
 pub(super) const NO_WINDOWS: [WinID; 0] = [];
@@ -168,7 +168,17 @@ fn a_click_on_a_desktop_shows_its_windows_at_once() {
         assert!(is_open(&mut harness), "on {stop}");
         assert_eq!(cards(&log), windows, "on {stop}");
         assert_eq!(shown(&log).selected, focus, "on {stop}");
-        assert_view(&mut harness, On(stop.parse().unwrap(), focus));
+        let number: usize = stop.parse().unwrap();
+        for (index, (desktop_windows, _)) in desktops(&mut harness).into_iter().enumerate() {
+            for id in desktop_windows {
+                assert_eq!(
+                    all_parked(&harness, [id]),
+                    index + 1 != number,
+                    "on {stop}: {id}"
+                );
+            }
+        }
+        assert_eq!(focused(&mut harness), Some(1), "overview keeps keyboard");
     }
     harness.run(vec![Event::Overview(Input::Close)]);
     harness.advance(SETTLE);
@@ -769,7 +779,14 @@ fn a_desktop_shortcut_acts_on_the_display_whose_stop_was_clicked() {
     )))]);
     harness.advance(SETTLE);
     assert!(is_open(&mut harness));
-    assert_eq!(active_display(&mut harness), EXT_DISPLAY_ID);
+    assert_eq!(
+        harness
+            .world()
+            .resource::<Overview>()
+            .at()
+            .map(|at| at.display),
+        Some(EXT_DISPLAY_ID)
+    );
 
     run(&mut harness, "virtual east");
     let scene = shown(&log);
@@ -789,6 +806,9 @@ fn a_desktop_shortcut_acts_on_the_display_whose_stop_was_clicked() {
     );
     assert_eq!(main_bar, "[1] 2 3");
     assert_eq!(other_bar, "1 [2]");
+    harness.run(vec![Event::Overview(Input::Close)]);
+    harness.advance(SETTLE);
+    assert_eq!(active_display(&mut harness), EXT_DISPLAY_ID);
 }
 
 /// Clicking the stop already in view on another display and pressing Return
@@ -847,4 +867,53 @@ fn a_click_on_a_floating_card_on_another_display_moves_the_active_display() {
     );
     assert_eq!(active_display(&mut harness), EXT_DISPLAY_ID);
     assert_eq!(active_workspace_display(&mut harness), EXT_DISPLAY_ID);
+}
+
+/// A window that opens on the stop in view while the overview is open becomes
+/// the selected one and keeps the keyboard after Escape.
+#[test]
+fn escape_keeps_the_new_window_that_opened_on_the_same_desktop() {
+    let mut harness = TestHarness::new().with_app(2, "quit.b", "Quit-B", |_| {});
+    let windows = [(0, TEST_PROCESS_ID), (1, 2), (2, TEST_PROCESS_ID)]
+        .into_iter()
+        .map(|(id, pid)| {
+            harness.mock_state.spawn_window(
+                pid,
+                TEST_WORKSPACE_ID,
+                id,
+                IRect::new(id * 300, 24, id * 300 + 300, 764),
+            )
+        })
+        .collect();
+    harness.existed_at_launch(0..3);
+    harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+    harness.mock_state.set_spaces_follow_focus(true);
+    harness
+        .world()
+        .trigger(crate::ecs::SpawnWindowTrigger(windows));
+    harness.mock_state.focus_window(0);
+    harness.advance(Duration::from_secs(4));
+    assert_eq!(focused(&mut harness), Some(0));
+
+    let (mut harness, _) = open(harness);
+    harness.advance(SETTLE);
+    let win = harness.mock_state.spawn_window(
+        TEST_PROCESS_ID,
+        TEST_WORKSPACE_ID,
+        10,
+        IRect::new(0, 24, 300, 764),
+    );
+    harness
+        .world()
+        .trigger(crate::ecs::SpawnWindowTrigger(vec![win]));
+    harness.mock_state.focus_window(10);
+    harness.advance(Duration::from_millis(500));
+    assert!(is_open(&mut harness));
+    assert_eq!(harness.mock_state.front_window(), Some(10));
+    harness.run_event(Event::Overview(Input::Close));
+    harness.advance(SETTLE);
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (Some(10), Some(10))
+    );
 }

@@ -18,8 +18,8 @@ use super::full_screen_desktops::{
 };
 use super::overview::{EXT_BOUNDS, Log, ONE_FRAME, SETTLE, is_open, on_card, selected, shown};
 use super::overview_bar::{
-    NO_WINDOWS, active_display, bar, bar_of, cards, click_on, close, next_frame, on_any_card, open,
-    spawn_floating_on_ext,
+    NO_WINDOWS, active_display, active_workspace_display, bar, bar_of, cards, click_on, close,
+    next_frame, on_any_card, open, spawn_floating_on_ext,
 };
 use super::virtual_workspaces::{desktops, focus_window, focused, run};
 use super::*;
@@ -607,4 +607,116 @@ fn a_click_on_a_card_where_the_keyboard_already_is_wins_over_a_late_space() {
             "card {target}"
         );
     }
+}
+
+fn stop_click(log: &Log, id: u32, n: usize) -> Event {
+    let row = shown(log)
+        .rows
+        .into_iter()
+        .find(|row| row.display == id)
+        .expect("a row for display");
+    let at = row.bar.tabs[n].thumb.center() + row.bounds.min.as_dvec2();
+    Event::Overview(Input::Click(CGPoint::new(at.x, at.y)))
+}
+
+fn finish_held_space(harness: &mut TestHarness) {
+    for _ in 0..20 {
+        if !harness.mock_state.os_show_asked_space() {
+            break;
+        }
+        harness.advance(Duration::from_millis(60));
+    }
+    harness.mock_state.hold_space_switches(false);
+    harness.advance(SETTLE);
+}
+
+fn open_sliding_main(from_external: bool, to_video: bool) -> (TestHarness, Log) {
+    let mut harness = three_desktops_and_a_display(true);
+    focus_window(&mut harness, 1);
+    enter(&mut harness, 1);
+    if to_video {
+        run(&mut harness, "virtual west");
+    }
+    if from_external {
+        focus_window(&mut harness, 11);
+    }
+    let (mut harness, log) = open(harness);
+    harness.mock_state.hold_space_switches(true);
+    next_frame(
+        &mut harness,
+        stop_click(&log, TEST_DISPLAY_ID, usize::from(to_video)),
+    );
+    harness.advance(Duration::from_millis(350));
+    (harness, log)
+}
+
+/// Clicking the visible stop on the display that already had the keyboard
+/// during another display's slide moves the selection back there, so Return
+/// focuses that display's window after the slide ends.
+#[test]
+fn return_stays_on_the_display_whose_visible_stop_was_clicked_during_a_slide() {
+    let (mut harness, log) = open_sliding_main(true, false);
+    assert_eq!(active_display(&mut harness), EXT_DISPLAY_ID);
+    next_frame(&mut harness, stop_click(&log, EXT_DISPLAY_ID, 0));
+    harness.advance(Duration::from_millis(350));
+    assert_eq!(active_workspace_display(&mut harness), EXT_DISPLAY_ID);
+    assert!(is_open(&mut harness));
+    assert_eq!(selected(&mut harness), Some(11));
+    finish_held_space(&mut harness);
+    assert_eq!(selected(&mut harness), Some(11));
+    harness.run_event(Event::Overview(Input::Pick));
+    harness.advance(SETTLE);
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (Some(11), Some(11))
+    );
+}
+
+/// Clicking a card on another display while the first display slides to a
+/// full-screen window keeps the keyboard on that card even past a 1 s retry.
+#[test]
+fn clicking_a_card_on_another_display_keeps_the_keyboard_past_a_space_retry() {
+    let (mut harness, log) = open_sliding_main(false, true);
+    next_frame(
+        &mut harness,
+        Event::Overview(Input::Click(on_any_card(&shown(&log), 11))),
+    );
+    harness.advance(Duration::from_millis(350));
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (Some(11), Some(11))
+    );
+    harness.advance(Duration::from_millis(500));
+    finish_held_space(&mut harness);
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (Some(11), Some(11))
+    );
+}
+
+/// Clicking a card on another display while the first display slides from full
+/// screen to a desktop keeps the keyboard on that card after a 3 s timeout and
+/// a late Space arrival.
+#[test]
+fn clicking_a_card_on_another_display_keeps_the_keyboard_after_a_space_timeout() {
+    let (mut harness, log) = open_sliding_main(false, false);
+    next_frame(
+        &mut harness,
+        Event::Overview(Input::Click(on_any_card(&shown(&log), 11))),
+    );
+    harness.advance(Duration::from_millis(350));
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (Some(11), Some(11))
+    );
+    harness.advance(Duration::from_millis(3150));
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (Some(11), Some(11))
+    );
+    finish_held_space(&mut harness);
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (Some(11), Some(11))
+    );
 }

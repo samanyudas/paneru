@@ -11,9 +11,6 @@
 //! answer is Finder in front without a focused window: a report counts only
 //! while its app is in front, so from then on the user must have picked it. The
 //! time limit is only for an answer that never comes.
-//!
-//! While a display is on its way to another native Space, the focus of the new
-//! one is not asked for yet, and no report counts.
 
 use bevy::ecs::entity::{Entity, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
@@ -28,7 +25,6 @@ use std::time::Duration;
 use tracing::{debug, warn};
 
 use super::desktops::Desktops;
-use super::space_switch::SpaceSwitch;
 use crate::ecs::focus::PendingSameAppFocus;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{
@@ -60,10 +56,6 @@ struct Held {
     /// The native Space that was in view.
     space: Option<WorkspaceId>,
     since: Duration,
-    /// Another Space comes into view first. See [`SpaceSwitch`].
-    ///
-    /// [`SpaceSwitch`]: super::space_switch::SpaceSwitch
-    waits_for_space: bool,
 }
 
 impl FocusHold {
@@ -85,7 +77,6 @@ impl FocusHold {
             known,
             space,
             since,
-            waits_for_space: false,
         })));
     }
 
@@ -97,26 +88,6 @@ impl FocusHold {
         }
     }
 
-    /// Lets no report count until the switch to another Space has ended.
-    pub(super) fn wait_for_space(world: &mut World) {
-        Self::begin(world, None);
-        if let Some(held) = &mut world.resource_mut::<Self>().0 {
-            held.waits_for_space = true;
-        }
-    }
-
-    /// Ends [`Self::wait_for_space`]. Returns whether it still went on, so that
-    /// the user has not chosen a focus meanwhile.
-    pub(super) fn end_wait(world: &mut World) -> bool {
-        let held = world.resource_mut::<Self>().0.take();
-        held.is_some_and(|held| held.waits_for_space)
-    }
-
-    /// Whether macOS has yet to say that the focus is where the engine put it.
-    pub(crate) fn is_held(&self) -> bool {
-        self.0.is_some()
-    }
-
     /// Whether the engine put the focus on `window`, and macOS has yet to say so.
     pub(super) fn is_on(&self, window: Entity) -> bool {
         self.0
@@ -124,31 +95,20 @@ impl FocusHold {
             .is_some_and(|held| held.focus == Some(window))
     }
 
-    /// Whether no report counts, because another Space comes into view first.
-    pub(crate) fn waits_for_space(&self) -> bool {
-        self.0.as_ref().is_some_and(|held| held.waits_for_space)
-    }
-
     /// Takes a report that `window` has the focus. Returns whether it counts,
     /// and then the hold is over. `shares_tabs` tells whether two windows are
-    /// tabs of one group. While `overview` is open, only a focus that the
-    /// engine itself asked for counts.
+    /// tabs of one group.
     pub(crate) fn accepts(
         &mut self,
         window: Entity,
-        overview: bool,
         shares_tabs: impl FnOnce(Entity, Entity) -> bool,
     ) -> bool {
-        let refused = match &self.0 {
-            None => overview,
-            Some(held) => {
-                (overview || held.known.contains(&window))
-                    && (held.waits_for_space
-                        || held
-                            .focus
-                            .is_none_or(|focus| focus != window && !shares_tabs(focus, window)))
-            }
-        };
+        let refused = self.0.as_ref().is_some_and(|held| {
+            held.known.contains(&window)
+                && held
+                    .focus
+                    .is_none_or(|focus| focus != window && !shares_tabs(focus, window))
+        });
         if !refused {
             self.0 = None;
         }
@@ -157,8 +117,7 @@ impl FocusHold {
 
     /// Ends the hold once another native Space is in view.
     pub(crate) fn stay_in(&mut self, space: Option<WorkspaceId>) {
-        self.0
-            .take_if(|held| !held.waits_for_space && held.space != space);
+        self.0.take_if(|held| held.space != space);
     }
 
     /// Ends the hold, because the user chose a focus.
@@ -174,11 +133,7 @@ impl FocusHold {
 
     /// Asks macOS for the held focus again.
     pub(crate) fn ask_again(world: &mut World) {
-        let held = world.resource::<Self>().0.as_ref();
-        match held
-            .filter(|held| !held.waits_for_space)
-            .map(|held| held.focus)
-        {
+        match world.resource::<Self>().0.as_ref().map(|held| held.focus) {
             Some(Some(window)) => world.commands().focus_entity(window, true),
             Some(None) => focus_nothing(world),
             None => {}
@@ -260,25 +215,10 @@ pub(crate) fn focus_nothing(world: &mut World) {
     }
 }
 
-/// A focus command of the user moves the hold to its window. If it lands on
-/// another display than a pending Space switch, that switch yields the keyboard.
-pub(super) fn follow_own_focus(
-    focused: On<Add<FocusedMarker>>,
-    strips: Query<(&ChildOf, &LayoutStrip)>,
-    mut hold: ResMut<FocusHold>,
-    mut switch: ResMut<SpaceSwitch>,
-) {
+/// A focus command of the user moves the hold to its window.
+pub(super) fn follow_own_focus(focused: On<Add<FocusedMarker>>, mut hold: ResMut<FocusHold>) {
     if let Some(held) = &mut hold.0 {
         held.focus = Some(focused.entity);
-        if held.waits_for_space {
-            let display = strips
-                .iter()
-                .find(|(_, strip)| strip.contains(focused.entity))
-                .map(|(parent, _)| parent.parent());
-            if switch.yield_keyboard(display) {
-                held.waits_for_space = false;
-            }
-        }
     }
 }
 

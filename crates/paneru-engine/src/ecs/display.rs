@@ -24,8 +24,7 @@ use crate::ecs::display_homes::{DisplayHomes, Pass};
 use crate::ecs::layout::{Before, Column, LayoutStrip, PARKED_STRIP_SLIVER};
 use crate::ecs::overview::Overview;
 use crate::ecs::workspace::PreviousStripPosition;
-use crate::ecs::workspace::focus_hold::FocusHold;
-use crate::ecs::workspace::space_switch::SpaceSwitch;
+use crate::ecs::workspace::space_switch::{KeyboardGoal, SpaceSwitch};
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, Bounds, DockPosition, EnsureVisibleMarker,
     FocusedMarker, LayoutPosition, ManualStripOffset, MaximumHeight, MinimumHeight,
@@ -808,7 +807,7 @@ fn cleanup_active_display_marker(
 #[instrument(level = Level::DEBUG, skip_all)]
 fn display_change_handler(
     mut messages: MessageReader<Event>,
-    (hold, switch): (Res<FocusHold>, Res<SpaceSwitch>),
+    (goal, switch): (Res<KeyboardGoal>, Res<SpaceSwitch>),
     overview: Option<ResMut<Overview>>,
     displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
     windows: Query<Entity, With<Window>>,
@@ -818,7 +817,7 @@ fn display_change_handler(
     if !messages
         .read()
         .any(|event| matches!(event, Event::DisplayChanged))
-        || (switch.is_pending() && hold.waits_for_space())
+        || (switch.is_pending() && goal.is_pending())
     {
         return;
     }

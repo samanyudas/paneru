@@ -19,7 +19,7 @@ use super::focus_hold::{FocusHold, focus_nothing, focus_or_nothing};
 use super::full_screen::{Visit, others_of};
 use super::parking::Parked;
 use super::row::{Row, home_of, keep_rows};
-use super::space_switch::SpaceSwitch;
+use super::space_switch::{Goal, KeyboardGoal, SpaceSwitch};
 use super::{PreviousStripPosition, show_beside_the_keyboard};
 use crate::commands::{Command, Direction, MoveFocus, Operation, filter_window_operations};
 use crate::config::Config;
@@ -28,9 +28,8 @@ use crate::ecs::focus::FocusHistory;
 use crate::ecs::layout::{Column, LayoutStrip, PARKED_STRIP_SLIVER};
 use crate::ecs::overview::{Overview, Place};
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, FocusedMarker,
-    NativeFullscreenMarker, PointerFollowsFocus, Position, PreviousManagedStrip,
-    SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt,
+    ActiveWorkspaceMarker, DockPosition, FocusedMarker, NativeFullscreenMarker, Position,
+    PreviousManagedStrip, SelectedVirtualMarker, SendMessageTrigger, SpawnCommandsExt,
 };
 use crate::events::Event;
 use crate::manager::{Display, Window, WindowManager};
@@ -86,9 +85,13 @@ pub(super) fn keep_desktop_focus(
     focused: Query<(Entity, Ref<FocusedMarker>)>,
     mut strips: Query<(Ref<LayoutStrip>, &mut DesktopFocus)>,
     history: Res<FocusHistory>,
+    overview: Option<Res<Overview>>,
 ) {
+    let overview_open = overview.as_deref().is_some_and(Overview::is_open);
     for (strip, mut focus) in &mut strips {
-        let here = focused.iter().find(|(window, _)| strip.contains(*window));
+        let here = (!overview_open)
+            .then(|| focused.iter().find(|(window, _)| strip.contains(*window)))
+            .flatten();
         let gained = here.as_ref().is_some_and(|(_, marker)| marker.is_added());
         if !gained && !strip.is_changed() {
             continue;
@@ -121,6 +124,21 @@ fn focus_order(strip: &LayoutStrip, focused: Entity, history: &FocusHistory) -> 
         .collect()
 }
 
+/// Sets `strip`'s desktop focus to `window`, preserving the full fallback order.
+pub(crate) fn set_desktop_focus(world: &mut World, strip: Entity, window: Entity, unseen: bool) {
+    let Some(order) = world
+        .get::<LayoutStrip>(strip)
+        .map(|strip| focus_order(strip, window, world.resource::<FocusHistory>()))
+        .filter(|order| !order.is_empty())
+    else {
+        return;
+    };
+    world.entity_mut(strip).insert(DesktopFocus {
+        order,
+        inherited: unseen,
+    });
+}
+
 /// Whether `operation` adds, shows, or closes a desktop, or sends a window to
 /// one.
 pub(crate) fn is_desktop_operation(operation: &Operation) -> bool {
@@ -151,23 +169,21 @@ pub(super) fn change_desktops(mut messages: MessageReader<Event>, mut commands: 
                 debug!("{operation:?} does nothing: no desktop is in view");
                 return;
             };
-            desktops.change(world, operation);
+            desktops.change(world, operation, true);
         });
     }
 }
 
-/// Does `operation` on the row of `display`, for a user who points at that
-/// display and not at the one with the keyboard.
-pub(crate) fn change_desktops_of(
+/// Does `operation` on `display`'s row while the overview is open, returning
+/// the display and stop the user moved to.
+pub(crate) fn change_in_overview(
     world: &mut World,
     display: CGDirectDisplayID,
     operation: Operation,
-) {
-    let Some(desktops) = row_of(world, display) else {
-        debug!("{operation:?} does nothing: no desktop is in view there");
-        return;
-    };
-    desktops.change(world, operation);
+) -> Option<(CGDirectDisplayID, Entity)> {
+    let desktops = row_of(world, display)?;
+    let target = desktops.change(world, operation, false)?;
+    Some((display, target))
 }
 
 /// Adds a desktop at the end of the row of `display`. The user stays where they
@@ -178,19 +194,20 @@ pub(crate) fn add_desktop_to(world: &mut World, display: CGDirectDisplayID) {
     }
 }
 
-/// Closes `desktop`, in view or not.
-pub(crate) fn close_desktop(world: &mut World, desktop: Entity) {
-    let Some(around) = Desktops::with_shown(world, desktop) else {
-        debug!("{desktop} is gone, so nobody can close it");
-        return;
-    };
+/// Closes `desktop` while the overview is open, returning `(display, gone, kept)`.
+pub(crate) fn close_desktop_in_overview(
+    world: &mut World,
+    desktop: Entity,
+) -> Option<(CGDirectDisplayID, Entity, Entity)> {
+    let around = Desktops::with_shown(world, desktop)?;
+    let display_id = world.get::<Display>(around.display)?.id();
     let shown = Desktops::on(world, around.display).map(|row| row.shown);
     let desktops = Desktops {
-        // Two apps that share a full-screen Space are no stop.
         shown: shown.unwrap_or(Entity::PLACEHOLDER),
         ..around
     };
-    desktops.close(world, desktop);
+    let (gone, kept) = desktops.close(world, desktop, true)?;
+    Some((display_id, gone, kept))
 }
 
 fn display_entity(world: &mut World, id: CGDirectDisplayID) -> Option<Entity> {
@@ -206,64 +223,23 @@ fn row_of(world: &mut World, display: CGDirectDisplayID) -> Option<Desktops> {
     Desktops::on(world, display)
 }
 
-/// Goes to `strip`, a desktop or the window `full_screen`. One that has left
-/// full screen since means the desktop that it is on now.
-pub(crate) fn go_to(world: &mut World, strip: Entity, full_screen: Option<WinID>) {
-    let Some(target) = stop_of(world, strip, full_screen) else {
-        debug!("{strip} is gone, so nobody can go there");
-        return;
-    };
-    let display = world.get::<ChildOf>(target).map(ChildOf::parent);
-    if let Some(desktops) = display.and_then(|display| Desktops::on(world, display))
-        && desktops.stops.contains(&target)
-    {
-        if target == desktops.shown {
-            desktops.take_keyboard(world);
-        } else {
-            desktops.show(world, Some(target));
-        }
-    }
-}
-
-/// Moves the engine's markers to `(display_id, stop)` while the overview is open.
-pub(crate) fn seat_stop(world: &mut World, display_id: CGDirectDisplayID, stop: Entity) {
-    if let Some(display) = display_entity(world, display_id)
-        && world.get::<LayoutStrip>(stop).is_some()
-    {
-        claim_stop(world, display, stop, None);
-    }
-}
-
-/// Claims `(display, stop)` for the keyboard. Returns `None` when a pending
-/// [`SpaceSwitch`] on `(display, stop)` will finish the handover on arrival, or
-/// `Some(changed)` once the markers are updated.
-fn claim_stop(
+/// Shows `strip` (a desktop or full-screen window) on its display while the
+/// overview is open, without giving any window the keyboard. Returns the
+/// resolved `(display_id, target)` so the overview sets `Place` directly.
+pub(crate) fn go_to_in_overview(
     world: &mut World,
-    display: Entity,
-    stop: Entity,
-    picked: Option<Entity>,
-) -> Option<bool> {
-    if world.resource::<SpaceSwitch>().target_on(display) == Some(stop) {
-        world
-            .resource_mut::<SpaceSwitch>()
-            .take_keyboard(display, picked);
-        if picked.is_none() {
-            FocusHold::wait_for_space(world);
-        }
+    strip: Entity,
+    full_screen: Option<WinID>,
+) -> Option<(CGDirectDisplayID, Entity)> {
+    let target = stop_of(world, strip, full_screen)?;
+    let display = world.get::<ChildOf>(target)?.parent();
+    let display_id = world.get::<Display>(display)?.id();
+    let desktops = Desktops::on(world, display)?;
+    if !desktops.stops.contains(&target) {
         return None;
     }
-    world
-        .resource_mut::<SpaceSwitch>()
-        .yield_keyboard(Some(display));
-    let moved_display = world.get::<ActiveDisplayMarker>(display).is_none();
-    let moved_stop = world.get::<ActiveWorkspaceMarker>(stop).is_none();
-    if moved_display {
-        world.entity_mut(display).insert(ActiveDisplayMarker);
-    }
-    if moved_stop {
-        world.entity_mut(stop).insert(ActiveWorkspaceMarker);
-    }
-    Some(moved_display || moved_stop)
+    desktops.show(world, Some(target), false);
+    Some((display_id, target))
 }
 
 fn stop_of(world: &mut World, strip: Entity, full_screen: Option<WinID>) -> Option<Entity> {
@@ -371,47 +347,69 @@ impl Desktops {
             .flatten()
     }
 
+    /// The strip that `display` currently shows (ignoring any pending `SpaceSwitch`).
+    pub(super) fn shown_strip(world: &mut World, display: Entity) -> Option<Entity> {
+        let id = world.get::<Display>(display)?.id();
+        let space = world
+            .resource::<WindowManager>()
+            .active_display_space(id)
+            .ok()?;
+        let mut strips = world.query::<(
+            Entity,
+            &LayoutStrip,
+            &ChildOf,
+            Has<SelectedVirtualMarker>,
+            Has<NativeFullscreenMarker>,
+        )>();
+        strips
+            .iter(world)
+            .find(|(_, strip, parent, selected, full_screen)| {
+                parent.parent() == display && strip.id() == space && (*selected || *full_screen)
+            })
+            .map(|(strip, ..)| strip)
+    }
+
     /// The stops of `display`, whether or not it has the keyboard.
     fn on(world: &mut World, display: Entity) -> Option<Self> {
-        let target = world.resource::<SpaceSwitch>().target_on(display);
-        let shown = target.or_else(|| {
-            let id = world.get::<Display>(display)?.id();
-            let space = world.resource::<WindowManager>().active_display_space(id);
-            let space = space.ok()?;
-            let mut strips = world.query::<(
-                Entity,
-                &LayoutStrip,
-                &ChildOf,
-                Has<SelectedVirtualMarker>,
-                Has<NativeFullscreenMarker>,
-            )>();
-            let mut strips = strips.iter(world);
-            let shown = strips.find(|(_, strip, parent, selected, full_screen)| {
-                parent.parent() == display && strip.id() == space && (*selected || *full_screen)
-            });
-            shown.map(|(strip, ..)| strip)
-        })?;
+        let shown = world
+            .resource::<SpaceSwitch>()
+            .target_on(display)
+            .or_else(|| Self::shown_strip(world, display))?;
         Self::with_shown(world, shown)
     }
 
-    fn change(&self, world: &mut World, operation: Operation) {
+    fn change(
+        &self,
+        world: &mut World,
+        operation: Operation,
+        take_keyboard: bool,
+    ) -> Option<Entity> {
         match operation {
             Operation::VirtualAdd => {
                 let added = self.add(world);
-                self.show(world, added);
+                self.show(world, added, take_keyboard)
             }
-            Operation::VirtualClose => self.close(world, self.shown),
+            Operation::VirtualClose => self
+                .close(world, self.shown, !take_keyboard)
+                .map(|(_, kept)| kept),
             Operation::Virtual(direction) => {
-                self.show(world, self.towards(&self.stops, &direction));
+                self.show(world, self.towards(&self.stops, &direction), take_keyboard)
             }
-            Operation::VirtualNumber(number) => self.show(world, self.numbered(number)),
-            Operation::VirtualMove(direction, focus) => {
+            Operation::VirtualNumber(number) => {
+                self.show(world, self.numbered(number), take_keyboard)
+            }
+            Operation::VirtualMove(direction, focus) if take_keyboard => {
                 self.send(world, self.towards(&self.strips, &direction), focus);
+                None
             }
-            Operation::VirtualMoveNumber(number, focus) => {
+            Operation::VirtualMoveNumber(number, focus) if take_keyboard => {
                 self.send(world, self.numbered(number), focus);
+                None
             }
-            _ => warn!("{operation:?} is not supported, so it does nothing"),
+            _ => {
+                warn!("{operation:?} is not supported, so it does nothing");
+                None
+            }
         }
     }
 
@@ -468,41 +466,27 @@ impl Desktops {
         target.filter(|&target| target != self.shown)
     }
 
-    /// Shows `target`. `show_active_workspace` parks the desktop it replaces and
-    /// gives the focus to the window that had it on `target`. In another native
-    /// Space, all that waits until macOS shows it.
-    fn show(&self, world: &mut World, target: Option<Entity>) {
-        let Some(target) = self.other(target) else {
-            return;
-        };
+    /// Shows `target` on `self.display`. When `take_keyboard` is true, gives it
+    /// the keyboard via [`KeyboardGoal`]; otherwise only updates the screen.
+    fn show(
+        &self,
+        world: &mut World,
+        target: Option<Entity>,
+        take_keyboard: bool,
+    ) -> Option<Entity> {
+        let target = self.other(target)?;
         world.entity_mut(self.display).remove::<Visit>();
         if SpaceSwitch::is_needed(world, self.display, target) {
             SpaceSwitch::begin(world, self.display, target);
-            Overview::sync_place(world, self.display, target);
-            return;
+        } else if !take_keyboard
+            && let Err(err) = world.run_system_cached_with(show_beside_the_keyboard, target)
+        {
+            warn!("can not show a desktop: {err}");
         }
-        claim_stop(world, self.display, target, None);
-        world.entity_mut(target).insert(PointerFollowsFocus);
-        // Only now, as the hold ends when another Space than this one comes into
-        // view, and the target can be on another display.
-        FocusHold::begin(world, focus_of(world, target));
-        Overview::sync_place(world, self.display, target);
-    }
-
-    /// Gives the keyboard to the stop in view when another display has it.
-    fn take_keyboard(&self, world: &mut World) {
-        let changed = claim_stop(world, self.display, self.shown, None);
-        if changed == Some(false) {
-            return;
+        if take_keyboard {
+            KeyboardGoal::give(world, Goal::new(self.display, target, None));
         }
-        Overview::sync_place(world, self.display, self.shown);
-        if changed.is_none() {
-            return;
-        }
-        world.entity_mut(self.shown).insert(PointerFollowsFocus);
-        let focus = focus_of(world, self.shown);
-        FocusHold::begin(world, focus);
-        focus_or_nothing(world, focus);
+        Some(target)
     }
 
     /// Adds an empty desktop after the last one, out of view.
@@ -525,21 +509,20 @@ impl Desktops {
         Some(added)
     }
 
-    /// Closes `desktop`. Its windows go to the right end of the one on its left,
-    /// or on its right when it is the first, which shows as the user left it.
-    /// The user stays, unless they are on `desktop`. The only desktop stays.
-    fn close(&self, world: &mut World, desktop: Entity) {
-        let Some(index) = self.strips.iter().position(|&strip| strip == desktop) else {
-            return;
-        };
+    /// Closes `desktop`. Outside the overview it follows the user to the heir;
+    /// inside the overview it updates only the screen and returns `(gone, kept)`.
+    fn close(
+        &self,
+        world: &mut World,
+        desktop: Entity,
+        overview: bool,
+    ) -> Option<(Entity, Entity)> {
+        let index = self.strips.iter().position(|&strip| strip == desktop)?;
         let heir = if index == 0 { 1 } else { index - 1 };
         let Some(&heir_strip) = self.strips.get(heir) else {
             debug!("the only desktop of Space {} stays", self.space);
-            return;
+            return None;
         };
-        // The two become one. Without a window on the heir, that is the one in
-        // view, so nothing moves. Nothing tells the two apart yet. Once
-        // desktops have names, the heir's name has to stay.
         let is_selected = world.get::<SelectedVirtualMarker>(desktop).is_some();
         let heir_is_empty = world
             .get::<LayoutStrip>(heir_strip)
@@ -565,37 +548,50 @@ impl Desktops {
                 row.swap(kept, gone);
             }
         } else {
+            let was_active = overview && world.get::<ActiveWorkspaceMarker>(gone).is_some();
             if heir_is_empty && let Some(focus) = world.get::<DesktopFocus>(gone).cloned() {
                 world.entity_mut(kept).insert(focus);
             }
-            self.show_heir(world, desktop, kept, heir_is_empty);
+            self.show_heir(world, desktop, kept, heir_is_empty, overview);
+            if was_active {
+                world.entity_mut(kept).insert(ActiveWorkspaceMarker);
+                world.flush();
+            }
         }
         world.despawn(gone);
+        Some((gone, kept))
     }
 
-    /// Shows `heir` where `closed` was in view. When `heir` is in view and
-    /// `was_empty`, its first windows show as the user left them, and take the
-    /// keyboard if the user is there. Without a window, nothing changes for them.
-    fn show_heir(&self, world: &mut World, closed: Entity, heir: Entity, was_empty: bool) {
-        let has_keyboard = world.get::<ActiveWorkspaceMarker>(closed).is_some();
+    fn show_heir(
+        &self,
+        world: &mut World,
+        closed: Entity,
+        heir: Entity,
+        was_empty: bool,
+        overview: bool,
+    ) {
         let is_target = world.resource::<SpaceSwitch>().target_on(self.display) == Some(closed);
-        if closed == self.shown && (has_keyboard || is_target) {
-            // The heir has a window of its own to focus.
-            let focused = world
+        if !overview
+            && closed == self.shown
+            && (world.get::<ActiveWorkspaceMarker>(closed).is_some() || is_target)
+        {
+            for window in world
                 .query_filtered::<Entity, With<FocusedMarker>>()
                 .iter(world)
-                .collect::<Vec<_>>();
-            for window in focused {
+                .collect::<Vec<_>>()
+            {
                 world.entity_mut(window).remove::<FocusedMarker>();
             }
-            self.show(world, Some(heir));
+            self.show(world, Some(heir), true);
+        } else if overview && is_target {
+            SpaceSwitch::begin(world, self.display, heir);
         } else if was_empty
             && world.get::<SelectedVirtualMarker>(heir).is_some()
             && let Some(focus) = focus_of(world, heir)
         {
-            // The windows come into view, scrolled to the one with the focus.
             world.commands().ensure_visible_snap(focus, true);
-            if heir == self.shown && world.get::<ActiveWorkspaceMarker>(heir).is_some() {
+            if !overview && heir == self.shown && world.get::<ActiveWorkspaceMarker>(heir).is_some()
+            {
                 FocusHold::begin(world, Some(focus));
                 focus_or_nothing(world, Some(focus));
             }
@@ -709,7 +705,7 @@ impl Desktops {
         }
         match (focus, focus_of(world, shown)) {
             (MoveFocus::Follow, _) => {
-                self.show(world, Some(target));
+                self.show(world, Some(target), true);
                 FocusHold::begin(world, Some(window));
                 world.commands().ensure_visible_snap(window, true);
             }
@@ -795,31 +791,32 @@ pub(crate) fn focus_id_of(world: &World, strip: Entity) -> Option<WinID> {
     world.get::<Window>(window).map(|window| window.id())
 }
 
-/// Hands the keyboard over when the overview closes at `at`: to `at.window`
-/// when `picked`, or else to `at.stop` (if `restore` or there are several stops).
-pub(crate) fn hand_over(world: &mut World, at: Place, picked: bool, restore: bool) {
+/// Hands the keyboard over once when the overview closes at `at`: to
+/// `at.window` when `picked`, or else to `opened` / the floating focus /
+/// `at.stop`'s remembered focus.
+pub(crate) fn hand_over(
+    world: &mut World,
+    at: Place,
+    picked: bool,
+    opened: Option<Entity>,
+    moved: bool,
+    missed_focus: bool,
+) {
     let display = display_entity(world, at.display);
-    let window = picked.then_some(at.window).flatten();
-    let entity = window.and_then(|id| {
-        world
+    if picked && let Some(id) = at.window {
+        let entity = world
             .query::<(Entity, &Window)>()
             .iter(world)
-            .find(|(_, win)| win.id() == id)
-            .map(|(entity, _)| entity)
-    });
-    if let Some(id) = window {
+            .find_map(|(entity, win)| (win.id() == id).then_some(entity));
         if let (Some(display), Some(_)) = (display, world.get::<LayoutStrip>(at.stop)) {
-            if claim_stop(world, display, at.stop, entity).is_none() {
-                return;
-            }
-            FocusHold::begin(world, entity);
+            KeyboardGoal::give(world, Goal::new(display, at.stop, entity));
         } else {
-            world.resource_mut::<SpaceSwitch>().yield_keyboard(display);
+            world.resource_mut::<KeyboardGoal>().clear();
             world.resource_mut::<FocusHold>().release();
+            world.trigger(SendMessageTrigger(Event::Command {
+                command: Command::Window(Operation::FocusId(id)),
+            }));
         }
-        world.trigger(SendMessageTrigger(Event::Command {
-            command: Command::Window(Operation::FocusId(id)),
-        }));
         return;
     }
     let Some(display) = display else { return };
@@ -829,41 +826,45 @@ pub(crate) fn hand_over(world: &mut World, at: Place, picked: bool, restore: boo
     else {
         return;
     };
-    let Some(changed) = claim_stop(world, display, desktops.shown, None) else {
+    let stop = desktops.shown;
+    let opened = opened.filter(|&w| world.get::<Window>(w).is_some());
+    if !moved
+        && !missed_focus
+        && !world.resource::<SpaceSwitch>().is_pending()
+        && opened.is_none()
+        && desktops.stops.len() <= 1
+    {
         return;
-    };
-    if restore || changed || desktops.stops.len() > 1 {
-        let next =
-            keep_focus_in_stop(world, desktops.shown).or_else(|| focus_of(world, desktops.shown));
-        FocusHold::begin(world, next);
-        focus_or_nothing(world, next);
     }
+    let window = opened.or_else(|| {
+        (!moved)
+            .then(|| keep_floating_focus_in_stop(world, stop))
+            .flatten()
+    });
+    KeyboardGoal::give(world, Goal::new(display, stop, window));
 }
 
-/// The focused window when it belongs to `stop`: tiled in `stop`, or floating
-/// in `stop`'s non-fullscreen Space.
-fn keep_focus_in_stop(world: &mut World, stop: Entity) -> Option<Entity> {
+/// The focused window when it is floating in `stop`'s non-fullscreen Space.
+fn keep_floating_focus_in_stop(world: &mut World, stop: Entity) -> Option<Entity> {
+    let space = world
+        .get::<LayoutStrip>(stop)
+        .filter(|strip| !strip.is_fullscreen())?
+        .id();
     let (focused, window_id) = world
         .query_filtered::<(Entity, &Window), With<FocusedMarker>>()
         .iter(world)
         .map(|(entity, window)| (entity, window.id()))
         .next()?;
-    if let Some((home, _)) = world
-        .query::<(Entity, &LayoutStrip)>()
+    let tiled = world
+        .query::<&LayoutStrip>()
         .iter(world)
-        .find(|(_, strip)| strip.contains(focused))
-    {
-        return (home == stop).then_some(focused);
-    }
-    if world.get::<NativeFullscreenMarker>(stop).is_some() {
-        return None;
-    }
-    let space = world.get::<LayoutStrip>(stop)?.id();
-    world
-        .resource::<WindowManager>()
-        .windows_in_workspace(space)
-        .is_ok_and(|windows| windows.contains(&window_id))
-        .then_some(focused)
+        .any(|strip| strip.contains(focused));
+    (!tiled
+        && world
+            .resource::<WindowManager>()
+            .windows_in_workspace(space)
+            .is_ok_and(|windows| windows.contains(&window_id)))
+    .then_some(focused)
 }
 
 /// Gives the keyboard to the desktop in view when a window of a hidden one has

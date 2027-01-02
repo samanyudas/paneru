@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use bevy::app::{App, PostUpdate, PreUpdate};
 use bevy::ecs::change_detection::DetectChanges as _;
-use bevy::ecs::entity::Entity;
+use bevy::ecs::entity::{Entity, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::message::MessageReader;
 use bevy::ecs::query::{Has, With};
@@ -41,11 +41,10 @@ use crate::ecs::params::Windows;
 use crate::ecs::slice_photos::{Photo, PhotoError};
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::workspace::desktops::{
-    DesktopFocus, add_desktop_to, change_desktops_of, close_desktop, focus_id_of, go_to, hand_over,
-    seat_stop,
+    DesktopFocus, add_desktop_to, change_in_overview, close_desktop_in_overview, focus_id_of,
+    go_to_in_overview, hand_over,
 };
-use crate::ecs::workspace::focus_hold::FocusHold;
-use crate::ecs::workspace::space_switch::{SpaceSwitch, follow_macos};
+use crate::ecs::workspace::space_switch::{KeyboardGoal, SpaceSwitch, follow_macos};
 use crate::ecs::{
     ActiveDisplayMarker, DockPosition, Initializing, MissionControlActive, NativeFullscreenMarker,
     Position, PostUpdateSet, PreUpdateSet, RepositionMarker, SelectedVirtualMarker,
@@ -293,6 +292,13 @@ struct Session {
     at: Place,
     /// Whether the user moved to another display or stop since opening.
     moved: bool,
+    /// Windows that existed when the overview opened, or already had a report.
+    known: EntityHashSet,
+    /// A new window that opened on `at.stop` while the overview was open.
+    opened: Option<(Entity, Entity)>,
+    /// Native Spaces requested by an engine `SpaceSwitch` while open, so their
+    /// arrival (even late or sequential) never steals `at`.
+    requested: HashSet<(CGDirectDisplayID, WorkspaceId)>,
     /// Names the pictures asked for since the overview opened.
     generation: u32,
     /// Whether the cards show pictures.
@@ -354,25 +360,50 @@ impl Overview {
         self.session.as_ref()?.at.window
     }
 
-    /// Notes that macOS moved the keyboard to where the user is not.
     pub(super) fn missed_focus(&mut self) {
         self.missed_focus = true;
     }
 
-    /// Keeps [`Place`] in step when a desktop command moves the markers while
-    /// the overview is open.
-    pub(crate) fn sync_place(world: &mut World, display: Entity, stop: Entity) {
-        let Some(display) = world.get::<Display>(display).map(Display::id) else {
-            return;
+    /// Handles a focus report while open: selects a new window on `at.stop`,
+    /// otherwise records missed focus. Returns whether `entity` became selected.
+    pub(super) fn take_focus_report(
+        &mut self,
+        entity: Entity,
+        window: WinID,
+        on_stop: bool,
+        now: Duration,
+    ) -> bool {
+        let Some(session) = self
+            .session
+            .as_mut()
+            .filter(|session| session.leaving.is_none())
+        else {
+            return false;
         };
+        if session.known.insert(entity) && on_stop {
+            session.at.window = Some(window);
+            session.opened = Some((session.at.stop, entity));
+            session.turned = Some(now);
+            return true;
+        }
+        self.missed_focus = true;
+        false
+    }
+
+    fn set_place(world: &mut World, display: CGDirectDisplayID, stop: Entity, reset: bool) {
+        if !reset
+            && world
+                .get_resource::<Self>()
+                .and_then(Self::at)
+                .is_some_and(|at| (at.display, at.stop) == (display, stop))
+        {
+            return;
+        }
         let window = focus_id_of(world, stop);
         if let Some(mut overview) = world.get_resource_mut::<Self>()
-            && let Some(session) = overview
-                .session
-                .as_mut()
-                .filter(|session| session.leaving.is_none())
+            && let Some(session) = overview.session.as_mut().filter(|s| s.leaving.is_none())
         {
-            session.moved |= (session.at.display, session.at.stop) != (display, stop);
+            session.moved |= reset || (session.at.display, session.at.stop) != (display, stop);
             session.at = Place::new(display, stop, window);
         }
     }
@@ -480,12 +511,12 @@ struct Desk<'w, 's> {
     strips: Strips<'w, 's>,
     full_screen: Query<'w, 's, (), With<NativeFullscreenMarker>>,
     switch: Res<'w, SpaceSwitch>,
+    goal: Res<'w, KeyboardGoal>,
     parents: Query<'w, 's, &'static ChildOf>,
     focus_history: Res<'w, FocusHistory>,
     origins: Query<'w, 's, StripOrigin>,
     desktop_focus: Query<'w, 's, &'static DesktopFocus>,
     stops: Res<'w, Stops>,
-    hold: Res<'w, FocusHold>,
     windows: Windows<'w, 's>,
     apps: Query<'w, 's, &'static Application>,
     window_manager: Res<'w, WindowManager>,
@@ -736,6 +767,14 @@ impl Desk<'_, '_> {
         stop.is_ok_and(|(_, strip, _)| strip.id() != row.space)
     }
 
+    fn switching_target(&self) -> Option<(CGDirectDisplayID, WorkspaceId)> {
+        self.displays.iter().find_map(|(entity, display, ..)| {
+            let target = self.switch.target_on(entity)?;
+            let (_, strip, _) = self.strips.get(target).ok()?;
+            Some((display.id(), strip.id()))
+        })
+    }
+
     fn focused(&self) -> Option<WinID> {
         self.windows.focused().map(|(window, _)| window.id())
     }
@@ -863,30 +902,54 @@ fn go_to_another_stop(
         };
         if let Some((display, hit)) = in_bar {
             commands.queue(move |world: &mut World| match hit {
-                BarHit::Stop(stop) => go_to(world, stop.strip, stop.full_screen),
-                BarHit::Close(desktop) => close_desktop(world, desktop),
+                BarHit::Stop(stop) => {
+                    if let Some((display, target)) =
+                        go_to_in_overview(world, stop.strip, stop.full_screen)
+                    {
+                        Overview::set_place(world, display, target, false);
+                    }
+                }
+                BarHit::Close(desktop) => {
+                    if let Some((display, gone, kept)) = close_desktop_in_overview(world, desktop) {
+                        let at = world.resource::<Overview>().at();
+                        if at.is_some_and(|at| at.stop == desktop || at.stop == gone) {
+                            Overview::set_place(world, display, kept, true);
+                        } else if at.is_some_and(|at| at.stop == kept)
+                            && let Some(mut overview) = world.get_resource_mut::<Overview>()
+                            && let Some(session) = overview.session.as_mut()
+                        {
+                            session.moved = true;
+                        }
+                    }
+                }
                 BarHit::Add => add_desktop_to(world, display),
                 BarHit::Nothing => {}
             });
             continue;
         }
-        let here = overview.at().map(|at| at.display);
-        let (display, operation) = match input {
-            Input::Desktop(operation) => (here, operation.clone()),
+        let pointer = match input {
+            Input::Desktop(operation) => (None, operation.clone()),
             Input::Swipe(way) => {
                 let way = focus_direction(config.swipe_gesture_direction(), *way);
                 let at = window_manager.cursor_position();
-                let under = at.and_then(|at| overview.row_at(&at));
-                let display = under.map(|row| row.display).or(here);
-                (display, Operation::Virtual(way))
+                let under = at
+                    .and_then(|at| overview.row_at(&at))
+                    .map(|row| row.display);
+                (under, Operation::Virtual(way))
             }
             _ => continue,
         };
-        if let Some(display) = display {
-            commands.queue(move |world: &mut World| {
-                change_desktops_of(world, display, operation);
-            });
-        }
+        commands.queue(move |world: &mut World| {
+            let display = pointer
+                .0
+                .or_else(|| world.resource::<Overview>().at().map(|at| at.display));
+            let reset = matches!(pointer.1, Operation::VirtualClose);
+            if let Some(display) = display
+                && let Some((display, target)) = change_in_overview(world, display, pointer.1)
+            {
+                Overview::set_place(world, display, target, reset);
+            }
+        });
     }
 }
 
@@ -999,15 +1062,11 @@ impl Overview {
         let contents = desk.contents();
         let mut rows = Rows::new(&contents);
         let active = desk
-            .switch
-            .keyboard_target()
-            .and_then(|(display, _)| desk.displays.get(display).ok().map(|(_, d, ..)| d.id()))
-            .or_else(|| {
-                desk.displays
-                    .iter()
-                    .find(|(.., active)| *active)
-                    .map(|(_, display, ..)| display.id())
-            });
+            .goal
+            .target()
+            .and_then(|(d, _)| desk.displays.get(d).ok())
+            .or_else(|| desk.displays.iter().find(|(.., active)| *active))
+            .map(|(_, display, ..)| display.id());
         let here = active.and_then(|display| rows.on(display));
         let Some(here) = here.or(rows.0.first()) else {
             debug!("no desktop to show in the overview");
@@ -1019,15 +1078,13 @@ impl Overview {
             .unwrap_or(here);
         let window = focused.or_else(|| row.cards().next().map(|card| card.window));
         let at = Place::new(row.display, row.stop, window);
-        if active != Some(at.display) {
-            let Place { display, stop, .. } = at;
-            commands.queue(move |world: &mut World| seat_stop(world, display, stop));
-        }
+        commands.queue(|world: &mut World| world.resource_mut::<KeyboardGoal>().clear());
         if let Some(selected) = at.window {
             rows.centre(selected);
         }
         self.generation = self.generation.wrapping_add(1);
         self.missed_focus = false;
+        let known = desk.windows.iter().map(|(_, entity)| entity).collect();
         let beside = desk.beside(&contents);
         let snapshot = contents.clone();
         let mut titles = Titles::new();
@@ -1037,6 +1094,9 @@ impl Overview {
             titles,
             at,
             moved: false,
+            known,
+            opened: None,
+            requested: desk.switching_target().into_iter().collect(),
             contents,
             beside,
             rows,
@@ -1089,12 +1149,15 @@ impl Overview {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let (at, restore) = (
-            session.at,
-            session.moved || std::mem::take(&mut self.missed_focus),
-        );
+        let at = session.at;
+        let opened = session
+            .opened
+            .filter(|&(stop, _)| stop == at.stop)
+            .map(|(_, entity)| entity);
+        let moved = session.moved;
+        let missed = std::mem::take(&mut self.missed_focus);
         self.leave(screen, desk, snapshot);
-        commands.queue(move |world: &mut World| hand_over(world, at, false, restore));
+        commands.queue(move |world: &mut World| hand_over(world, at, false, opened, moved, missed));
     }
 
     /// Closes the overview with each card heading for where its window is now,
@@ -1173,13 +1236,13 @@ impl Overview {
                     None => session.rows.step_off(session.at.display, direction),
                 };
                 if let Some(to) = to {
-                    session.select(to, screen, desk, commands);
+                    session.select(to, screen, desk);
                 }
                 return;
             }
             Input::Select(window) => {
                 if session.rows.contains(*window) && session.at.window != Some(*window) {
-                    session.select(*window, screen, desk, commands);
+                    session.select(*window, screen, desk);
                 }
                 return;
             }
@@ -1200,14 +1263,14 @@ impl Overview {
                 if session.landed
                     && let Some(middle) = middle
                 {
-                    session.select(middle, screen, desk, commands);
+                    session.select(middle, screen, desk);
                     return;
                 }
                 if let Some(middle) = middle
                     && let Some(row) = session.rows.row_of(middle)
                 {
                     let next = Place::new(row.display, row.stop, Some(middle));
-                    session.go_to(next, true, commands);
+                    session.go_to(next, true);
                 }
                 session.scrolled = Some(desk.time.elapsed());
                 session.show(screen, desk, Motion::Instant);
@@ -1233,12 +1296,12 @@ impl Overview {
             // that takes their windows, which the engine knows two frames on.
             session.leaving = Some(2);
             self.missed_focus = false;
-            commands.queue(move |world: &mut World| hand_over(world, at, true, false));
+            commands.queue(move |world: &mut World| hand_over(world, at, true, None, false, false));
         } else {
             if let Input::Click(at) = input
                 && let Some(row) = session.rows.row_at(point(at))
             {
-                session.go_to(Place::new(row.display, row.stop, None), true, commands);
+                session.go_to(Place::new(row.display, row.stop, None), true);
             }
             self.close_at_place(screen, desk, snapshot, commands);
         }
@@ -1304,7 +1367,7 @@ impl Overview {
             &fresh
         };
         if let Some(session) = self.session.as_mut() {
-            session.settle_scroll(contents, screen, desk, commands);
+            session.settle_scroll(contents, screen, desk);
             let now = desk.time.elapsed();
             session.photograph_wallpapers(screen, now, desk.switch.is_pending());
         }
@@ -1357,13 +1420,13 @@ impl Overview {
         let places = contents.iter().map(Content::place).collect::<Vec<_>>();
         let switched = places != session.places;
         session.places = places;
-        // The engine gives the keyboard to the windows of a desktop it shows.
-        if switched || desk.hold.is_held() {
+        if let Some(target) = desk.switching_target() {
+            session.requested.insert(target);
+        }
+        if switched {
             session.turned = Some(now);
         }
         if contents.is_empty() {
-            // The keyboard is for what is there instead, such as two apps that
-            // share a full-screen Space.
             self.close_and_follow(screen, commands);
             return Some(contents);
         }
@@ -1371,7 +1434,6 @@ impl Overview {
             return Some(contents);
         }
         let session = self.session.as_mut()?;
-        // Reading them asks the window server for the windows of each.
         let mut same_beside = true;
         if switched || contents != session.contents || now < session.stirred + STIR {
             let beside = desk.beside(&contents);
@@ -1397,7 +1459,7 @@ impl Overview {
             }
             return Some(contents);
         }
-        session.replace(contents.clone(), desk, commands);
+        session.replace(contents.clone(), desk);
         session.show_place(screen, desk);
         session.photograph(screen);
         Some(contents)
@@ -1405,30 +1467,33 @@ impl Overview {
 }
 
 impl Session {
-    /// Moves the user to `at` and keeps the engine's markers in step with it.
-    fn go_to(&mut self, at: Place, by_user: bool, commands: &mut Commands) {
-        let changed = (self.at.display, self.at.stop) != (at.display, at.stop);
+    /// Moves the user to `at` without touching engine markers or keyboard focus.
+    fn go_to(&mut self, at: Place, by_user: bool) {
+        self.moved |= by_user && (self.at.display, self.at.stop) != (at.display, at.stop);
         self.at = at;
-        self.moved |= by_user && changed;
-        if changed {
-            let Place { display, stop, .. } = at;
-            commands.queue(move |world: &mut World| seat_stop(world, display, stop));
-        }
     }
 
     /// Takes `contents` as what the displays show, and keeps [`Self::at`] on a
     /// valid stop and card.
-    fn replace(&mut self, contents: Vec<Content>, desk: &Desk, commands: &mut Commands) {
-        // A display that switched to another native Space on its own (such as
-        // Ctrl+Arrow or a full-screen window exiting) takes the place there.
-        let switched = contents
-            .iter()
-            .find(|row| {
-                self.contents.iter().any(|was| {
-                    was.display == row.display && was.space != row.space && was.stop != row.stop
-                })
-            })
-            .map(|row| row.display);
+    fn replace(&mut self, contents: Vec<Content>, desk: &Desk) {
+        // A display that switched native Spaces on its own (such as Ctrl+Arrow
+        // or a full-screen exit, not an engine SpaceSwitch) takes the place there.
+        let switched = contents.iter().find_map(|row| {
+            let moved = self.contents.iter().any(|was| {
+                was.display == row.display && was.space != row.space && was.stop != row.stop
+            });
+            if !moved {
+                return None;
+            }
+            if self.requested.remove(&(row.display, row.space)) {
+                return None;
+            }
+            if self.requested.iter().any(|&(d, _)| d == row.display) {
+                self.requested.retain(|&(d, _)| d != row.display);
+                return None;
+            }
+            Some(row.display)
+        });
         let before = std::mem::replace(&mut self.rows, Rows::new(&contents));
         self.contents = contents;
         self.rows.keep_pans(&before);
@@ -1453,7 +1518,7 @@ impl Session {
                 None => desk.selected_in(row),
             }
         };
-        self.go_to(Place::new(row.display, row.stop, window), false, commands);
+        self.go_to(Place::new(row.display, row.stop, window), false);
     }
 
     fn show_place(&mut self, screen: &mut dyn OverviewScreen, desk: &Desk) {
@@ -1520,18 +1585,12 @@ impl Session {
         })
     }
 
-    fn select(
-        &mut self,
-        window: WinID,
-        screen: &mut dyn OverviewScreen,
-        desk: &Desk,
-        commands: &mut Commands,
-    ) {
+    fn select(&mut self, window: WinID, screen: &mut dyn OverviewScreen, desk: &Desk) {
         let next = self.rows.row_of(window).map_or_else(
             || Place::new(self.at.display, self.at.stop, Some(window)),
             |row| Place::new(row.display, row.stop, Some(window)),
         );
-        self.go_to(next, true, commands);
+        self.go_to(next, true);
         self.show_place(screen, desk);
     }
 
@@ -1543,14 +1602,13 @@ impl Session {
         contents: &[Content],
         screen: &mut dyn OverviewScreen,
         desk: &Desk,
-        commands: &mut Commands,
     ) {
         let rests = |at| desk.time.elapsed().saturating_sub(at) >= SCROLL_PAUSE;
         if self.scrolled.is_some_and(rests)
             && self.contents == contents
             && let Some(selected) = self.at.window
         {
-            self.select(selected, screen, desk, commands);
+            self.select(selected, screen, desk);
         }
     }
 
