@@ -282,10 +282,17 @@ pub(crate) fn desktop_at(world: &mut World, around: Entity, number: u32) -> Opti
 }
 
 /// Sends `window` of `desktop` to the right end of `target`, another desktop of
-/// that Space. The user stays.
-pub(crate) fn send_from(world: &mut World, desktop: Entity, window: Entity, target: Entity) {
+/// that Space. The user stays. When `expose_source` is true, exposes a
+/// surviving column if removing `window` left `desktop` blank.
+pub(crate) fn send_from(
+    world: &mut World,
+    desktop: Entity,
+    window: Entity,
+    target: Entity,
+    expose_source: bool,
+) {
     if let Some(desktops) = Desktops::with_shown(world, desktop) {
-        desktops.send_window(world, window, target, MoveFocus::Stay);
+        desktops.send_window(world, window, target, MoveFocus::Stay, expose_source);
     }
 }
 
@@ -712,13 +719,20 @@ impl Desktops {
             .iter(world)
             .next();
         if let Some(window) = focused {
-            self.send_window(world, window, target, focus);
+            self.send_window(world, window, target, focus, true);
         }
     }
 
     /// Sends `window` of the shown desktop, with the native tabs grouped with it,
     /// to the right end of `target`. Without the keyboard on it, only it moves.
-    fn send_window(&self, world: &mut World, window: Entity, target: Entity, focus: MoveFocus) {
+    fn send_window(
+        &self,
+        world: &mut World,
+        window: Entity,
+        target: Entity,
+        focus: MoveFocus,
+        expose_source: bool,
+    ) {
         if !self.strips.contains(&self.shown) {
             debug!("a full-screen window goes to no other desktop");
             return;
@@ -745,9 +759,11 @@ impl Desktops {
         if let Some(mut strip) = world.get_mut::<LayoutStrip>(shown) {
             strip.extract_windows_into(&members, &mut sent);
         }
-        world
-            .entity_mut(shown)
-            .insert(ExposeFocusedSurvivorAfterRemoval);
+        if expose_source {
+            world
+                .entity_mut(shown)
+                .insert(ExposeFocusedSurvivorAfterRemoval);
+        }
         let before = join(world, sent, target);
         let members = members.into_iter().collect::<Vec<_>>();
         if has_keyboard(world, &members) {
@@ -837,7 +853,7 @@ fn send_by_id(world: &mut World, id: WinID, number: u32) {
         return;
     };
     if let Some(target) = desktops.other(desktops.numbered(number)) {
-        desktops.send_window(world, window, target, MoveFocus::Stay);
+        desktops.send_window(world, window, target, MoveFocus::Stay, true);
     }
 }
 

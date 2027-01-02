@@ -134,11 +134,11 @@ pub(crate) fn place(
     world.flush();
     let desktop = properties.desktop().filter(|_| scope > RuleScope::Display);
     let is_there = match properties.display_target() {
-        Some(target) => to_display(world, entity, target, desktop, properties),
+        Some(target) => to_display(world, entity, target, desktop, properties, scope),
         None => true,
     };
     if is_there && let Some(desktop) = desktop {
-        to_desktop(world, entity, desktop, properties);
+        to_desktop(world, entity, desktop, properties, scope);
     }
     if scope == RuleScope::All {
         fit(world, entity, properties);
@@ -161,7 +161,13 @@ pub(crate) fn place_new_window(
 }
 
 /// Sends tiled `entity` to the desktop `number` of its display, counted from 0.
-fn to_desktop(world: &mut World, entity: Entity, number: u32, properties: &WindowProperties) {
+fn to_desktop(
+    world: &mut World,
+    entity: Entity,
+    number: u32,
+    properties: &WindowProperties,
+    scope: RuleScope,
+) {
     if world.get::<Unmanaged>(entity).is_some() {
         return;
     }
@@ -174,7 +180,7 @@ fn to_desktop(world: &mut World, entity: Entity, number: u32, properties: &Windo
     };
     if target != source {
         debug!("moving window {entity} to desktop {number}, as its rule says");
-        send_from(world, source, entity, target);
+        send_from(world, source, entity, target, scope == RuleScope::All);
     }
     if let Some(index) = properties.insertion() {
         move_to_index(world, target, entity, index);
@@ -258,6 +264,7 @@ fn to_display(
     target: &DisplayTarget,
     desktop: Option<u32>,
     properties: &WindowProperties,
+    scope: RuleScope,
 ) -> bool {
     let mut displays = world
         .query::<(Entity, &Display)>()
@@ -272,7 +279,7 @@ fn to_display(
         return false;
     };
     match world.get::<Unmanaged>(entity) {
-        None => tiled_to_display(world, entity, display, desktop, properties),
+        None => tiled_to_display(world, entity, display, desktop, properties, scope),
         Some(Unmanaged::Floating) => {
             floating_to_display(world, entity, display, properties);
             true
@@ -290,6 +297,7 @@ fn tiled_to_display(
     display: Entity,
     desktop: Option<u32>,
     properties: &WindowProperties,
+    scope: RuleScope,
 ) -> bool {
     let Some(source) = strip_of(world, entity) else {
         return false;
@@ -367,7 +375,9 @@ fn tiled_to_display(
     for space in apply(world, vec![Arrival::crossing(target, gap, column, size)]) {
         compact_workspace_strips(world, space);
     }
-    if let Ok(mut source_entity) = world.get_entity_mut(source) {
+    if scope == RuleScope::All
+        && let Ok(mut source_entity) = world.get_entity_mut(source)
+    {
         source_entity.insert(ExposeFocusedSurvivorAfterRemoval);
     }
     if target != shown {
