@@ -23,7 +23,9 @@ use super::display_homes::{Arrival, WIDTH_TOLERANCE, apply};
 use super::layout::LayoutStrip;
 use super::native_membership::{NativeMembership, shown_on_another_display};
 use super::scroll::absorb_inserted_column;
-use super::workspace::desktops::{arrive_out_of_view, desktop_at, send_from};
+use super::workspace::desktops::{
+    arrive_out_of_view, desktop_at, focus_if_empty_active, send_from,
+};
 use super::workspace::focus_hold::stay_when_hidden;
 use super::workspace::is_in_fullscreen_space;
 use super::{
@@ -357,6 +359,9 @@ fn tiled_to_display(
     let focused_index = focused_in(world, target)
         .filter(|focused| !members.contains(focused))
         .and_then(|focused| world.get::<LayoutStrip>(target)?.index_of(focused).ok());
+    let target_was_empty = world
+        .get::<LayoutStrip>(target)
+        .is_some_and(LayoutStrip::is_empty);
     debug!("moving window {entity} to display {id}, as its rule says");
     let size = Size::new(width, target_viewport.height());
     for space in apply(world, vec![Arrival::crossing(target, gap, column, size)]) {
@@ -364,13 +369,18 @@ fn tiled_to_display(
     }
     if target != shown {
         arrive_out_of_view(world, source, &members, target);
-    } else if focused_index.is_some_and(|index| gap <= index) {
-        let slot_width = if maximized {
-            target_viewport.width()
-        } else {
-            width
-        };
-        keep_focus_in_place(world, target, gap, slot_width);
+    } else {
+        if focused_index.is_some_and(|index| gap <= index) {
+            let slot_width = if maximized {
+                target_viewport.width()
+            } else {
+                width
+            };
+            keep_focus_in_place(world, target, gap, slot_width);
+        }
+        if target_was_empty {
+            focus_if_empty_active(world, display, target, entity);
+        }
     }
     hold_on_display(world, entity, members, target);
     true

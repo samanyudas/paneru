@@ -739,7 +739,7 @@ impl Desktops {
         if let Some(mut strip) = world.get_mut::<LayoutStrip>(shown) {
             strip.extract_windows_into(&members, &mut sent);
         }
-        join(world, sent, target);
+        let before = join(world, sent, target);
         let members = members.into_iter().collect::<Vec<_>>();
         if has_keyboard(world, &members) {
             match focus {
@@ -750,9 +750,35 @@ impl Desktops {
                 }
                 MoveFocus::Stay => focus_what_is_left(world, shown),
             }
+        } else if before == 0 {
+            focus_if_empty_active(world, self.display, target, window);
         }
         world.flush();
     }
+}
+
+/// Gives the keyboard to `window` when it is the first window to arrive on an
+/// empty active desktop while the overview is closed and no goal is pending.
+pub(crate) fn focus_if_empty_active(
+    world: &mut World,
+    display: Entity,
+    target: Entity,
+    window: Entity,
+) {
+    if world.get::<ActiveWorkspaceMarker>(target).is_none()
+        || world
+            .get_resource::<Overview>()
+            .is_some_and(Overview::is_open)
+        || world.resource::<KeyboardGoal>().is_pending()
+        || world
+            .query_filtered::<Entity, With<FocusedMarker>>()
+            .iter(world)
+            .next()
+            .is_some()
+    {
+        return;
+    }
+    KeyboardGoal::give(world, Goal::new(display, target, Some(window)));
 }
 
 fn has_keyboard(world: &mut World, windows: &[Entity]) -> bool {

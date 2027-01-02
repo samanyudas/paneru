@@ -928,6 +928,42 @@ fn a_display_change_under_rules_leaves_floating_windows_alone() {
     }
 }
 
+/// Under `display_layout_policy = "rules"`, if the desktop in view is empty
+/// and a display change moves a ruled window onto it from a hidden desktop,
+/// that arriving window receives the keyboard instead of leaving focus on none.
+#[test]
+fn a_display_change_moving_a_window_onto_an_empty_in_view_desktop_focuses_it() {
+    let toml = "[options]\ndisplay_layout_policy = \"rules\"\n[bindings]\n\
+                [windows.rule]\ntitle = \"^Window 0$\"\nvirtual_workspace = 2\n";
+    let mut harness = TestHarness::new()
+        .with_config(config(toml))
+        .with_windows(2)
+        .with_finder();
+    harness.settle();
+    harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
+    harness.mock_state.set_spaces_follow_focus(true);
+    run(&mut harness, "virtualadd");
+    assert_eq!(
+        super::virtual_workspaces::desktops(&mut harness),
+        [(vec![0, 1], false), (vec![], true)]
+    );
+    assert_eq!(focused(&mut harness), None);
+    assert_eq!(harness.mock_state.front_window(), None);
+
+    harness.run_event(Event::DisplayConfigured {
+        display_id: TEST_DISPLAY_ID,
+    });
+    harness.advance(Duration::from_secs(2));
+    assert_eq!(
+        super::virtual_workspaces::desktops(&mut harness),
+        [(vec![1], false), (vec![0], true)]
+    );
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (Some(0), Some(0))
+    );
+}
+
 /// The state document has the display of every row, also of an empty one.
 #[test]
 fn a_query_has_the_display_of_every_desktop() {
