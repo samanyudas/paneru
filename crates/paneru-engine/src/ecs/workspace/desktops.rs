@@ -600,8 +600,12 @@ impl Desktops {
                 world.entity_mut(kept).insert(focus);
             }
             self.show_heir(world, desktop, kept, heir_is_empty, overview);
-            if was_active {
-                world.entity_mut(kept).insert(ActiveWorkspaceMarker);
+            if was_active
+                && let Some(active) = Self::shown_strip(world, self.display)
+                    .filter(|&strip| strip != gone)
+                    .or_else(|| world.get::<SelectedVirtualMarker>(kept).map(|_| kept))
+            {
+                world.entity_mut(active).insert(ActiveWorkspaceMarker);
                 world.flush();
             }
         }

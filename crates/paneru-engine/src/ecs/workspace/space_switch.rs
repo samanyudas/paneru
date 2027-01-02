@@ -266,7 +266,7 @@ pub(super) fn finish_space_switch(world: &mut World) {
     if goal.display != pending.display {
         deliver(world, goal);
     } else if elsewhere {
-        ask_for_the_focus(world);
+        follow_macos(world);
     } else {
         keep_shown(world, pending.display);
     }
