@@ -1088,6 +1088,33 @@ mod lua_setup_tests {
     }
 
     #[test]
+    fn setup_table_sets_virtual_workspace() {
+        for (value, expected) in [
+            ("1", Some(1)),
+            ("16", Some(16)),
+            ("17", None),
+            ("0", None),
+            ("-1", None),
+            ("2.5", None),
+            ("nil", None),
+            ("\"2\"", None),
+            ("true", None),
+            ("{ 2 }", None),
+        ] {
+            let config = config_from_source(&format!(
+                r#"return {{
+                    windows = {{
+                        rule = {{ title = ".*", index = 3, virtual_workspace = {value} }},
+                    }},
+                }}"#
+            ));
+            let rules = config.find_window_properties("Window", "", None, None, None);
+            assert_eq!(rules[0].virtual_workspace, expected, "{value}");
+            assert_eq!(rules[0].index, Some(3), "{value}");
+        }
+    }
+
+    #[test]
     fn non_table_argument_is_rejected() {
         let lua = Lua::new();
         assert!(config_from_lua(&lua, mlua::Value::Integer(3)).is_err());

@@ -814,6 +814,81 @@ fn a_display_change_sends_windows_to_their_desktops_under_the_rules_policy() {
     }
 }
 
+/// Under `display_layout_policy = "rules"`, when a display change sends the
+/// focused window to a hidden desktop, focus goes to the nearest neighbour on
+/// the left, else on the right, else none; a full-screen window keeps its place;
+/// and a rule naming both display and desktop lands on that desktop of that
+/// display. Mutants `rule_keeps_keyboard` and `rule_moves_video`.
+#[test]
+fn a_display_change_hands_focus_left_then_right_then_none_and_leaves_full_screen() {
+    // 1. Left neighbour gets focus when a middle/right window is sent away;
+    //    right neighbour gets focus when the leftmost window is sent away.
+    for (sent_id, expected_next) in [(1, 0), (0, 1)] {
+        let toml = format!(
+            "[options]\ndisplay_layout_policy = \"rules\"\n[bindings]\n\
+             [windows.rule]\ntitle = \"^Window {sent_id}$\"\nvirtual_workspace = 2\n"
+        );
+        let mut harness = TestHarness::new()
+            .with_config(config(&toml))
+            .with_windows(3)
+            .with_finder();
+        harness.settle();
+        harness.mock_state.set_spaces_follow_focus(true);
+        focus_window(&mut harness, sent_id);
+        harness.run_event(Event::DisplayConfigured);
+        harness.advance(Duration::from_secs(2));
+        let (desktops, shown) = desktops_in_row(
+            harness.world(),
+            TEST_DISPLAY_ID,
+            harness.mock_state.shown_space(TEST_DISPLAY_ID),
+        );
+        assert_eq!(shown, Some(0), "sent={sent_id}");
+        assert_eq!(desktops[1], [sent_id], "sent={sent_id}");
+        assert_eq!(focused(&mut harness), Some(expected_next), "sent={sent_id}");
+        assert_eq!(
+            harness.mock_state.front_window(),
+            Some(expected_next),
+            "sent={sent_id}"
+        );
+    }
+
+    // 2. Full-screen window keeps its place under `rules` during a display change.
+    let toml = "[options]\ndisplay_layout_policy = \"rules\"\n[bindings]\n\
+                [windows.rule]\ntitle = \"^Window 51$\"\nvirtual_workspace = 3\n";
+    let mut harness = two_displays_with(config(toml));
+    harness.mock_state.set_spaces_follow_focus(true);
+    let state = harness.mock_state.clone();
+    const FS_SPACE: WorkspaceId = 951;
+    state.update_window(51, |window| {
+        window.workspace_id = FS_SPACE;
+        window.is_full_screen = true;
+        window.frame = ext_bounds();
+    });
+    state.activate_workspace(EXT, FS_SPACE, true);
+    harness.run_event(Event::SpaceChanged);
+    harness.advance(Duration::from_secs(1));
+    harness.run_event(Event::DisplayConfigured);
+    harness.advance(Duration::from_secs(2));
+    assert_eq!(state.ax_frame(51), ext_bounds());
+    assert_eq!(row(&mut harness, EXT).0.len(), 1);
+
+    // 3. Replug with a rule naming both `display = "external"` and
+    //    `virtual_workspace = 2` puts the window on Desktop 2 of `external`.
+    let toml = "[options]\ndisplay_layout_policy = \"rules\"\n[bindings]\n\
+                [windows.rule]\ntitle = \"^Window 51$\"\n\
+                display = \"external\"\nvirtual_workspace = 2\n";
+    let mut harness = two_displays_with(config(toml));
+    harness.mock_state.set_spaces_follow_focus(true);
+    focus_window(&mut harness, 10);
+    unplug(&mut harness, Merge::DropsBuiltin);
+    replug(&mut harness, Merge::DropsBuiltin, NEW_SPACE);
+    let (ext_desktops, ext_shown) = row(&mut harness, EXT);
+    assert_eq!(ext_shown, 0);
+    assert_eq!(ext_desktops.len(), 2);
+    assert_eq!(ext_desktops[1], [51]);
+    assert_no_strays(&mut harness);
+}
+
 /// The state document has the display of every row, also of an empty one.
 #[test]
 fn a_query_has_the_display_of_every_desktop() {

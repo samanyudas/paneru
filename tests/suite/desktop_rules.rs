@@ -11,6 +11,7 @@ use crate::events::Event;
 use crate::manager::Window;
 use crate::platform::{Pid, WinID, WorkspaceId};
 
+use super::desktops_after_restart::Session;
 use super::full_screen_desktops::{enter, row, swipe_to_the_desktops};
 use super::reconnect::{BUILTIN, EXT, builtin_bounds, ext_bounds, two_displays_with};
 use super::virtual_workspaces::{all_parked, desktops, focus_window, focused, frames, run};
@@ -424,4 +425,190 @@ fn a_window_of_a_hidden_app_goes_to_its_desktop_when_the_app_shows() {
         [(vec![0, 1, 2], false), (vec![3, 20], true)]
     );
     assert_eq!(focused(&mut harness), Some(20));
+}
+
+/// When a rule names another display and a desktop, and that display currently
+/// shows a full-screen window, the window stays on its own desktop instead of
+/// moving to that desktop number on the wrong display.
+#[test]
+fn a_rule_for_a_display_in_full_screen_does_not_move_the_window_on_this_one() {
+    let mut harness = two_displays_with(rule("display = \"external\"\nvirtual_workspace = 2"));
+    harness.mock_state.set_spaces_follow_focus(true);
+    let state = harness.mock_state.clone();
+    const EXT_FS: WorkspaceId = 950;
+    state.update_window(50, |window| {
+        window.workspace_id = EXT_FS;
+        window.is_full_screen = true;
+        window.frame = ext_bounds();
+    });
+    state.activate_workspace(EXT, EXT_FS, true);
+    harness.run_event(Event::SpaceChanged);
+    harness.advance(Duration::from_secs(1));
+
+    focus_window(&mut harness, 10);
+    open(&mut harness, 20);
+    let space = state.shown_space(BUILTIN);
+    let (builtin, shown) = desktops_in_row(harness.world(), BUILTIN, space);
+    assert_eq!(shown, Some(0));
+    assert_eq!(
+        builtin.len(),
+        1,
+        "built-in must not gain a second desktop for an external-display rule"
+    );
+    assert!(builtin[0].contains(&20));
+}
+
+/// When a rule sends the last window of the desktop in view away on a display
+/// change, that desktop stays open and empty until the user leaves it (and is
+/// reaped then only when `reap_empty_workspaces` is on).
+#[test]
+fn a_rule_sending_the_last_window_away_keeps_its_desktop_open_until_left() {
+    for reap in [false, true] {
+        println!("reap: {reap}");
+        let toml = format!(
+            "[options]\ndisplay_layout_policy = \"rules\"\n\
+             reap_empty_workspaces = {reap}\n[bindings]\n\
+             [windows.rule]\ntitle = \"^Window 0$\"\nvirtual_workspace = 2\n"
+        );
+        let mut harness = TestHarness::new()
+            .with_config(Config::try_from(toml.as_str()).expect("valid config"))
+            .with_windows(1)
+            .with_finder();
+        harness.settle();
+        harness.mock_state.set_spaces_follow_focus(true);
+        assert_eq!(desktops(&mut harness), [(vec![0], true)]);
+
+        // A display change applies the `rules` policy and sends the only window
+        // on Desktop 1 away to Desktop 2.
+        harness.run_event(Event::DisplayConfigured);
+        harness.advance(Duration::from_secs(2));
+        assert_eq!(
+            desktops(&mut harness),
+            [(vec![], true), (vec![0], false)],
+            "reap={reap}: Desktop 1 stays open and empty while in view"
+        );
+        assert_eq!(focused(&mut harness), None, "reap={reap}");
+        assert!(all_parked(&harness, [0]), "reap={reap}");
+
+        // Leaving the empty desktop reaps it only when `reap_empty_workspaces` is on.
+        run(&mut harness, "virtual east");
+        let expected = if reap {
+            vec![(vec![0], true)]
+        } else {
+            vec![(vec![], false), (vec![0], true)]
+        };
+        assert_eq!(desktops(&mut harness), expected, "reap={reap}");
+        assert_eq!(focused(&mut harness), Some(0), "reap={reap}");
+    }
+}
+
+/// A late app in the saved session keeps its saved desktop even when a rule
+/// names another one, while a brand-new window of that app follows the rule.
+#[test]
+fn a_late_app_in_the_saved_session_keeps_its_saved_desktop_over_a_rule() {
+    const LATE: Pid = 77;
+    let mut harness = TestHarness::new().with_windows(1).with_finder();
+    harness.settle();
+    harness.add_app(LATE, "late.app", "Late", |app| app.is_frontmost = false);
+    let frame = IRect::new(0, 0, TEST_WINDOW_WIDTH, TEST_WINDOW_HEIGHT);
+    let window = harness
+        .mock_state
+        .spawn_window(LATE, TEST_WORKSPACE_ID, 20, frame);
+    harness
+        .mock_state
+        .update_window(20, |window| window.title = "Saved Mail".into());
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    harness.advance(Duration::from_secs(2));
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtual first");
+    focus_window(&mut harness, 20);
+    run(&mut harness, "virtualsendnum 3");
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0], true), (vec![], false), (vec![20], false)]
+    );
+    let session = Session::new("late-rule").save(&mut harness);
+    harness.mock_state.os_close_window(20);
+
+    let config = Config::try_from(
+        "[options]\n[bindings]\n\
+         [windows.mail]\nbundle_id = \"late.app\"\ntitle = \".*\"\nvirtual_workspace = 2\n",
+    )
+    .expect("valid config");
+    harness.restart_engine(&[TEST_PROCESS_ID], config, Some(session));
+    harness.advance(Duration::from_secs(4));
+
+    // Late app opens its saved window during startup restore grace: saved
+    // Desktop 3 wins over the rule's Desktop 2.
+    harness.add_app(LATE + 1, "late.app", "Late", |app| app.is_frontmost = false);
+    let saved = harness
+        .mock_state
+        .spawn_window(LATE + 1, TEST_WORKSPACE_ID, 30, frame);
+    harness
+        .mock_state
+        .update_window(30, |window| window.title = "Saved Mail".into());
+    harness.world().trigger(SpawnWindowTrigger(vec![saved]));
+    harness.advance(Duration::from_secs(2));
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0], true), (vec![], false), (vec![30], false)]
+    );
+
+    // A brand-new window of the same app (not in the saved session) goes to
+    // Desktop 2 as the rule says.
+    let fresh = harness
+        .mock_state
+        .spawn_window(LATE + 1, TEST_WORKSPACE_ID, 31, frame);
+    harness
+        .mock_state
+        .update_window(31, |window| window.title = "Compose".into());
+    harness.world().trigger(SpawnWindowTrigger(vec![fresh]));
+    harness.advance(Duration::from_secs(2));
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0], true), (vec![31], false), (vec![30], false)]
+    );
+}
+
+/// When two matching rules both name a desktop, the more specific rule wins in
+/// the same order as `display`.
+#[test]
+fn two_matching_rules_use_the_same_order_for_desktop_and_display() {
+    let config = Config::try_from(
+        "[options]\n[bindings]\n\
+         [windows.broad]\nbundle_id = \"test\"\ntitle = \".*\"\nvirtual_workspace = 2\n\
+         [windows.narrow]\nbundle_id = \"test\"\ntitle = \"^Window 20$\"\nvirtual_workspace = 3\n",
+    )
+    .expect("valid config");
+    let mut harness = two_desktops(config);
+    open(&mut harness, 20);
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 2], true), (vec![3], false), (vec![20], false)]
+    );
+    assert_eq!(focused(&mut harness), Some(1));
+}
+
+/// A window routed to a hidden desktop is parked on the first engine frame that
+/// processes its spawn, with no intermediate on-screen reposition write.
+#[test]
+fn a_rule_parks_a_new_window_on_its_first_frame_without_an_on_screen_write() {
+    let mut harness = two_desktops(rule("virtual_workspace = 2"));
+    let state = harness.mock_state.clone();
+    let writes_before = state.position_writes();
+    open_behind(&mut harness, 20);
+    harness.app.update();
+    harness.app.update();
+
+    assert!(
+        all_parked(&harness, [20]),
+        "window 20 must be parked immediately on its hidden desktop: {:?}",
+        state.ax_frame(20)
+    );
+    assert_eq!(
+        state.position_writes() - writes_before,
+        1,
+        "only the single parking reposition write should be sent"
+    );
 }

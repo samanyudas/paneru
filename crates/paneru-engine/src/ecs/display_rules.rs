@@ -249,7 +249,7 @@ fn resolve<T: Copy>(target: &DisplayTarget, displays: &[(T, &Display)]) -> Optio
 
 /// Moves `entity` to the display `target` names, when it is present and the
 /// window is on another one, and there to the desktop `desktop`, counted from
-/// 0, or the shown one. Returns whether `target` is present.
+/// 0, or the shown one. Returns whether `entity` is now on `target`.
 fn to_display(
     world: &mut World,
     entity: Entity,
@@ -271,34 +271,36 @@ fn to_display(
     };
     match world.get::<Unmanaged>(entity) {
         None => tiled_to_display(world, entity, display, desktop, properties),
-        Some(Unmanaged::Floating) => floating_to_display(world, entity, display, properties),
-        Some(Unmanaged::Minimized | Unmanaged::Hidden) => {}
+        Some(Unmanaged::Floating) => {
+            floating_to_display(world, entity, display, properties);
+            true
+        }
+        Some(Unmanaged::Minimized | Unmanaged::Hidden) => false,
     }
-    true
 }
 
 /// Moves tiled `entity`, with its native tabs, into the strip `display`
 /// shows, or that of desktop `desktop` there, at the rule's index or after the
-/// last column.
+/// last column. Returns whether `entity` is now on `display`.
 fn tiled_to_display(
     world: &mut World,
     entity: Entity,
     display: Entity,
     desktop: Option<u32>,
     properties: &WindowProperties,
-) {
+) -> bool {
     let Some(source) = strip_of(world, entity) else {
-        return;
+        return false;
     };
     let Some(source_display) = world.get::<ChildOf>(source).map(ChildOf::parent) else {
-        return;
+        return false;
     };
     if source_display == display {
         hold_if_shown_elsewhere(world, entity, source, display);
-        return;
+        return true;
     }
     let Some(id) = world.get::<Display>(display).map(Display::id) else {
-        return;
+        return false;
     };
     let strips = world
         .query_filtered::<(Entity, &LayoutStrip, Has<SelectedVirtualMarker>), Without<NativeFullscreenMarker>>()
@@ -306,17 +308,17 @@ fn tiled_to_display(
         .collect::<Vec<_>>();
     let Some(shown) = shown_strip(world.resource::<WindowManager>(), id, strips) else {
         debug!("display {id} shows no strip, so window {entity} stays");
-        return;
+        return false;
     };
     let desktop = desktop.and_then(|number| desktop_at(world, shown, number));
     let target = desktop.unwrap_or(shown);
     let (Some(source_viewport), Some(target_viewport)) =
         (viewport(world, source_display), viewport(world, display))
     else {
-        return;
+        return false;
     };
     let Some(strip) = world.get::<LayoutStrip>(source) else {
-        return;
+        return false;
     };
     let members = strip.tab_group(entity).unwrap_or_else(|| vec![entity]);
     let maximized = strip.maximized(entity).is_some();
@@ -326,7 +328,7 @@ fn tiled_to_display(
         .and_then(|index| strip.copy_column(index))
         .and_then(|column| column.retain(|window| members.contains(&window)))
     else {
-        return;
+        return false;
     };
     let gap = properties
         .insertion()
@@ -371,6 +373,7 @@ fn tiled_to_display(
         keep_focus_in_place(world, target, gap, slot_width);
     }
     hold_on_display(world, entity, members, target);
+    true
 }
 
 /// Shifts the strip `target` left by the `width` of the column it just took
