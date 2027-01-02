@@ -864,6 +864,36 @@ fn nothing_joins_when_one_display_has_two_desktops() {
     }
 }
 
+/// A start after a display goes away with its Space kept does not jump from
+/// the staying display's empty desktop to a focused window in the kept Space.
+#[test]
+fn a_start_on_an_empty_desktop_does_not_jump_to_a_kept_space() {
+    let mut harness = two_displays();
+    harness.mock_state.set_spaces_follow_focus(true);
+    focus_window(&mut harness, 50);
+    run(&mut harness, "virtualadd");
+    for id in [50, 51, 52, 53] {
+        harness.mock_state.os_close_window(id);
+    }
+    harness.advance(SETTLE);
+    focus_window(&mut harness, 10);
+    assert_eq!(row(&mut harness, EXT), (vec![vec![], vec![]], 1));
+
+    restart_after(&mut harness, |harness| {
+        harness.mock_state.remove_display(BUILTIN);
+        let state = &mut harness.mock_state;
+        state.add_display(EXT, ext_bounds(), vec![EXT_SPACE, BUILTIN_SPACE]);
+        identify_displays(harness);
+        harness.mock_state.activate_display(EXT);
+    });
+    assert_eq!(harness.mock_state.shown_space(EXT), EXT_SPACE);
+    assert_eq!(
+        row(&mut harness, EXT),
+        (vec![vec![], vec![], vec![10, 11, 12]], 1)
+    );
+    assert_no_strays(&mut harness);
+}
+
 /// A hidden desktop that comes to a narrower display at a start shows the window
 /// with its focus there, which was at the right edge of the other display.
 #[test]
