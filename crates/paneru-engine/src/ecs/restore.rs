@@ -1149,18 +1149,20 @@ fn restore_planned_strip(
     } else {
         display.bounds().max - PARKED_STRIP_SLIVER
     };
+    // On another display than before, the anchor can be past its edge, where the
+    // user did not scroll it.
+    let same_display = planned.display_id.is_none_or(|id| id == display.id());
+    let focus = view.filter(|_| same_display).map(|(a, x, _)| (a, x));
     let previous = PreviousStripPosition {
         origin: shown,
-        focus: view.map(|(anchor, x, _)| (anchor, x)),
+        focus,
     };
     let unseen = planned.view.is_some_and(|view| view.unseen);
-    let desktop_focus = view.map_or_else(DesktopFocus::default, |(anchor, ..)| {
-        if unseen {
-            DesktopFocus::unseen_on(anchor)
-        } else {
-            DesktopFocus::on(anchor)
-        }
-    });
+    let desktop_focus = match view {
+        Some((anchor, ..)) if unseen => DesktopFocus::unseen_on(anchor),
+        Some((anchor, ..)) => DesktopFocus::on(anchor),
+        None => DesktopFocus::default(),
+    };
     if let Some((anchor, ..)) = view.filter(|_| is_active && !unseen) {
         // The user can go to this display before a window of it has the focus.
         let space = planned.workspace_id;

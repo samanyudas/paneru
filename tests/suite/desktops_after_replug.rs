@@ -864,6 +864,38 @@ fn nothing_joins_when_one_display_has_two_desktops() {
     }
 }
 
+/// A hidden desktop that comes to a narrower display at a start shows the window
+/// with its focus there, which was at the right edge of the other display.
+#[test]
+fn a_desktop_shows_its_focus_on_a_narrower_display_after_a_start() {
+    let mut harness = two_displays();
+    harness.mock_state.set_spaces_follow_focus(true);
+    focus_window(&mut harness, 53);
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtual first");
+    for id in [50, 51, 52] {
+        focus_window(&mut harness, id);
+        run(&mut harness, "center");
+    }
+    focus_window(&mut harness, 53);
+    run(&mut harness, "virtual last");
+    restart_after(&mut harness, |harness| {
+        macos_unplugs(harness, Merge::DropsExternal);
+    });
+    let (desktops, _) = row(&mut harness, BUILTIN);
+    let with_53 = desktops.iter().position(|windows| windows.contains(&53));
+    let number = with_53.expect("window 53 is on a desktop") + 1;
+    run(&mut harness, "virtual first");
+    run(&mut harness, &format!("virtualnum {number}"));
+    assert_eq!(focused(&mut harness), Some(53));
+    let frame = harness.mock_state.ax_frame(53);
+    let display = builtin_alone_bounds();
+    assert!(
+        frame.min.x >= display.min.x && frame.max.x <= display.max.x,
+        "{frame:?}"
+    );
+}
+
 /// The user finds the window that they had last on a display that was away, also
 /// when macOS made a new Space for it.
 #[test]
