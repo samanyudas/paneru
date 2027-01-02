@@ -964,6 +964,43 @@ fn a_display_change_moving_a_window_onto_an_empty_in_view_desktop_focuses_it() {
     );
 }
 
+/// Under `display_layout_policy = "rules"`, when a display change moves a
+/// window off an inactive display whose remaining windows were scrolled past
+/// the left edge, the remaining window comes back into view instead of leaving
+/// the display blank.
+#[test]
+fn a_display_change_moving_a_window_off_an_inactive_display_keeps_remaining_windows_in_view() {
+    let toml = "[options]\ndisplay_layout_policy = \"rules\"\n[bindings]\n\
+                [windows.rule]\ntitle = \"^Window 10$\"\nvirtual_workspace = 2\n";
+    let mut harness = two_displays_with(config(toml));
+    harness.mock_state.set_spaces_follow_focus(true);
+    for id in [10, 12] {
+        focus_window(&mut harness, id);
+        harness.run_cmd(crate::commands::Operation::Maximize);
+        harness.advance(Duration::from_secs(1));
+    }
+    // Built-in now shows column [11 12] in view with column [10] tucked left.
+    assert!(
+        builtin_bounds().contains(harness.mock_state.ax_frame(12).center()),
+        "setup: Window 12 is in view on built-in"
+    );
+    // Focus External so Built-in is the inactive display when the rule runs.
+    focus_window(&mut harness, 50);
+    harness.run_event(Event::DisplayConfigured {
+        display_id: BUILTIN,
+    });
+    harness.advance(Duration::from_secs(2));
+
+    let (builtin_desktops, shown) = row(&mut harness, BUILTIN);
+    assert_eq!(shown, 0);
+    assert_eq!(builtin_desktops, [vec![11, 12], vec![10]]);
+    let frame12 = harness.mock_state.ax_frame(12);
+    assert!(
+        builtin_bounds().contains(frame12.center()),
+        "Window 12 must stay in view on built-in after Window 10 leaves: {frame12:?}"
+    );
+}
+
 /// The state document has the display of every row, also of an empty one.
 #[test]
 fn a_query_has_the_display_of_every_desktop() {

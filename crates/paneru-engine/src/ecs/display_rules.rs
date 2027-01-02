@@ -20,7 +20,7 @@ use tracing::{debug, warn};
 
 use super::display::{compact_workspace_strips, new_column_width, pending_size, shown_strip};
 use super::display_homes::{Arrival, WIDTH_TOLERANCE, apply};
-use super::layout::LayoutStrip;
+use super::layout::{ExposeFocusedSurvivorAfterRemoval, LayoutStrip};
 use super::native_membership::{NativeMembership, shown_on_another_display};
 use super::scroll::absorb_inserted_column;
 use super::workspace::desktops::{
@@ -29,9 +29,9 @@ use super::workspace::desktops::{
 use super::workspace::focus_hold::stay_when_hidden;
 use super::workspace::is_in_fullscreen_space;
 use super::{
-    Bounds, DockPosition, FocusedMarker, LaunchWindows, LayoutPosition, NativeFullscreenMarker, Position,
-    RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt, Unmanaged,
-    VerifyWindowPosition, WindowProperties,
+    Bounds, DockPosition, FocusedMarker, LaunchWindows, LayoutPosition, NativeFullscreenMarker,
+    Position, RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt,
+    Unmanaged, VerifyWindowPosition, WindowProperties,
 };
 use crate::config::{Config, DisplayTarget};
 use crate::manager::{Application, Display, Origin, Size, Window, WindowManager};
@@ -366,6 +366,9 @@ fn tiled_to_display(
     let size = Size::new(width, target_viewport.height());
     for space in apply(world, vec![Arrival::crossing(target, gap, column, size)]) {
         compact_workspace_strips(world, space);
+    }
+    if let Ok(mut source_entity) = world.get_entity_mut(source) {
+        source_entity.insert(ExposeFocusedSurvivorAfterRemoval);
     }
     if target != shown {
         arrive_out_of_view(world, source, &members, target);

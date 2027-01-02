@@ -25,7 +25,9 @@ use crate::commands::{Command, Direction, MoveFocus, Operation, filter_window_op
 use crate::config::Config;
 use crate::ecs::display_homes::joined_row;
 use crate::ecs::focus::FocusHistory;
-use crate::ecs::layout::{Column, LayoutStrip, PARKED_STRIP_SLIVER};
+use crate::ecs::layout::{
+    Column, ExposeFocusedSurvivorAfterRemoval, LayoutStrip, PARKED_STRIP_SLIVER,
+};
 use crate::ecs::overview::{Overview, Place};
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, FocusedMarker, NativeFullscreenMarker, Position,
@@ -739,6 +741,9 @@ impl Desktops {
         if let Some(mut strip) = world.get_mut::<LayoutStrip>(shown) {
             strip.extract_windows_into(&members, &mut sent);
         }
+        world
+            .entity_mut(shown)
+            .insert(ExposeFocusedSurvivorAfterRemoval);
         let before = join(world, sent, target);
         let members = members.into_iter().collect::<Vec<_>>();
         if has_keyboard(world, &members) {

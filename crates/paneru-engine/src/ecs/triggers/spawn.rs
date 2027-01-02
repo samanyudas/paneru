@@ -175,10 +175,7 @@ pub(in crate::ecs) fn spawn_window_trigger(
             if resources.initializing.is_none() {
                 let launch = resources.launch_windows.as_deref();
                 let scope = RuleScope::of_new_window(window_id, launch);
-                spawned.insert((
-                    OpenedHidden,
-                    DeferredDisplayRule(scope),
-                ));
+                spawned.insert((OpenedHidden, DeferredDisplayRule(scope)));
             }
         }
 
@@ -1047,8 +1044,7 @@ pub(in crate::ecs) fn apply_window_positions(
             if let Ok(mut entity_commands) = ctx.commands.get_entity(entity) {
                 entity_commands.try_insert(Unmanaged::Minimized);
                 if scope.has_place_in(&properties) {
-                    entity_commands
-                        .try_insert(DeferredDisplayRule(scope));
+                    entity_commands.try_insert(DeferredDisplayRule(scope));
                 }
             }
             continue;
