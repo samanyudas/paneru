@@ -187,9 +187,15 @@ impl FocusHold {
     }
 
     /// Asks macOS for the held focus again, or for the one that the user has when
-    /// nothing is held.
+    /// a hidden newcomer tried to take it while the overview is closed.
     pub(crate) fn ask_again(world: &mut World) {
         if !world.resource::<Self>().is_held() {
+            let open = world
+                .get_resource::<crate::ecs::overview::Overview>()
+                .is_some_and(crate::ecs::overview::Overview::is_open);
+            if open || world.resource::<Self>().newcomers.is_empty() {
+                return;
+            }
             let mut focused = world.query_filtered::<Entity, With<FocusedMarker>>();
             let focused = focused.iter(world).next();
             Self::begin(world, focused);

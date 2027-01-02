@@ -854,8 +854,19 @@ fn insert_new_window_into_strip(
         .or_else(|| displays.iter().find(|(_, _, _, active)| *active))
         .map(|(display_entity, display, dock, _)| (display_entity, display, dock));
     // A window in full screen is no column, and macOS keeps its size.
-    let sizing_display =
-        target_display.filter(|_| !is_in_fullscreen_space(window_manager, strip.id(), window.id()));
+    let in_untracked_fullscreen = displays.iter().any(|(_, display, _, _)| {
+        window_manager
+            .active_display_space(display.id())
+            .is_ok_and(|space| {
+                space != strip.id() && is_in_fullscreen_space(window_manager, space, window.id())
+            })
+    });
+    if in_untracked_fullscreen {
+        commands.trigger(SendMessageTrigger(Event::SpaceChanged));
+    }
+    let sizing_display = target_display.filter(|_| {
+        !in_untracked_fullscreen && !is_in_fullscreen_space(window_manager, strip.id(), window.id())
+    });
     let resized_width = sizing_display.and_then(|(display_entity, display, dock)| {
         let target_rule_width = (Some(display_entity) != active_display_entity)
             .then(|| properties.fixed_width_ratio())

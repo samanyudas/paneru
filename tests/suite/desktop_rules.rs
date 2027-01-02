@@ -32,10 +32,7 @@ fn rule_with(options: &str, lines: &str) -> Config {
 /// Windows 0, 1, and 2 on the first desktop, in view with the focus on window 1,
 /// and window 3 on the second.
 fn two_desktops(config: Config) -> TestHarness {
-    let mut harness = TestHarness::new()
-        .with_config(config)
-        .with_windows(4)
-        .with_finder();
+    let mut harness = TestHarness::new().with_windows(4).with_finder();
     harness.settle();
     harness.mock_state.lag_like_macos(TEST_PROCESS_ID);
     harness.mock_state.set_spaces_follow_focus(true);
@@ -44,6 +41,7 @@ fn two_desktops(config: Config) -> TestHarness {
     focus_window(&mut harness, 3);
     run(&mut harness, "virtualsendnum 2");
     focus_window(&mut harness, 1);
+    harness.world().insert_resource(config);
     assert_eq!(
         desktops(&mut harness),
         [(vec![0, 1, 2], true), (vec![3], false)],
@@ -405,8 +403,7 @@ fn a_window_of_a_hidden_app_goes_to_its_desktop_when_the_app_shows() {
     const APP: Pid = 77;
     let mut harness = two_desktops(rule("virtual_workspace = 2"));
     let state = harness.mock_state.clone();
-    state.spawn_app(APP, "hidden", "Hidden");
-    state.update_app(APP, |app| app.is_hidden = true);
+    harness.add_app(APP, "hidden", "Hidden", |app| app.is_hidden = true);
     harness.advance(Duration::from_secs(1));
     let frame = IRect::new(0, 0, 400, 600);
     let window = state.spawn_window(APP, TEST_WORKSPACE_ID, 20, frame);

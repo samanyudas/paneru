@@ -186,10 +186,25 @@ fn strip_of(world: &mut World, entity: Entity) -> Option<Entity> {
         .iter(world)
         .find(|(_, strip, fullscreen)| !fullscreen && strip.contains(entity))
         .map(|(entity, strip, _)| (entity, strip.id()))?;
-    // A window that was in full screen before the engine knew it can still be
-    // on an ordinary strip.
+    // A window that opened in full screen before `SpaceChanged` arrived can
+    // still sit on an ordinary strip while macOS already shows it on a
+    // full-screen Space.
     let id = world.get::<Window>(entity)?.id();
-    (!is_in_fullscreen_space(world.resource::<WindowManager>(), space_id, id)).then_some(strip)
+    let active_spaces = world
+        .query::<&Display>()
+        .iter(world)
+        .filter_map(|display| {
+            world
+                .resource::<WindowManager>()
+                .active_display_space(display.id())
+                .ok()
+        })
+        .collect::<Vec<_>>();
+    let window_manager = world.resource::<WindowManager>();
+    let in_full_screen = std::iter::once(space_id)
+        .chain(active_spaces)
+        .any(|space| is_in_fullscreen_space(window_manager, space, id));
+    (!in_full_screen).then_some(strip)
 }
 
 fn viewport(world: &World, display: Entity) -> Option<IRect> {
