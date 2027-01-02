@@ -45,7 +45,9 @@ struct PendingDesktopFocus {
 }
 
 /// The window display `bounds` shows as active in `strip`: the window that
-/// last had focus there when it is visible, otherwise the most visible window.
+/// last had focus there when it is visible. The display can have been away since,
+/// and its Space can be a new one, so next comes the visible window that had the
+/// focus last anywhere, and then the most visible window.
 /// A native tab behind another counts as hidden. Returns the window with its
 /// visible part.
 fn active_window_on_display(
@@ -73,7 +75,7 @@ fn active_window_on_display(
             strip
                 .window_iter()
                 .filter_map(|entity| Some((entity, visible(entity)?)))
-                .max_by_key(|(_, visible)| visible.width())
+                .max_by_key(|(entity, visible)| (focus_history.recency(*entity), visible.width()))
         })
 }
 

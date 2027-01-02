@@ -18,6 +18,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use bevy::ecs::system::RunSystemOnce as _;
 use bevy::math::{IRect, IVec2};
 use bevy::prelude::{ChildOf, Entity, Has, Or, With, Without, World};
 use objc2_core_foundation::CGPoint;
@@ -35,7 +36,7 @@ use crate::ecs::overview::{
     Input, Motion, Overview, OverviewScreen, OverviewScreenHandle, RowScene, Scene,
 };
 use crate::ecs::slice_photos::Photo;
-use crate::ecs::state::{PaneruState, SaveSession, StateFile};
+use crate::ecs::state::{PaneruState, SaveSession, StateFile, periodic_state_save};
 use crate::ecs::workspace::row::Row;
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, FocusedMarker,
@@ -2136,6 +2137,8 @@ struct User {
     settled: bool,
     /// First invariant violation noticed while the overview was open or just closed.
     overview_err: Option<String>,
+    /// The last engine saved the titles of the windows as it ended.
+    quit: bool,
     counts: Counts,
 }
 
@@ -2157,6 +2160,7 @@ impl User {
             emptied: false,
             settled: false,
             overview_err: None,
+            quit: false,
             counts: Counts::new(),
         };
         user.know_one_desktop_each();
@@ -2332,6 +2336,16 @@ impl User {
                 for _ in 0..3 {
                     self.mac.wait(600);
                 }
+                self.quit = rng.bool();
+                if self.quit {
+                    // Only a quit and a save after some minutes ask the apps for
+                    // the titles, which say which window is which after a start
+                    // of the Mac.
+                    let world = self.mac.harness.world();
+                    world
+                        .run_system_once(periodic_state_save)
+                        .expect("saving the session");
+                }
                 self.mac.stop_engine();
             }
             Leg::EngineStarts => {
@@ -2341,7 +2355,72 @@ impl User {
                     let space = self.mac.harness.mock_state.space_of(id);
                     self.mac.reported_spaces.insert(id, space);
                 }
-                self.mac.start_engine();
+                let can_restart = self.quit && self.answers() && self.videos().is_empty();
+                if can_restart && !APPS.into_iter().any(|pid| self.mac.hidden(pid)) && rng.bool() {
+                    self.restart_the_mac(rng);
+                } else {
+                    self.mac.start_engine();
+                }
+            }
+        }
+    }
+
+    /// The whole Mac starts again. The engine is there before the apps open
+    /// their windows, which have new IDs. Each opens on its own display if that is
+    /// there.
+    fn restart_the_mac(&mut self, rng: &mut SplitMix64) {
+        self.count(if self.mac.displays().len() == 1 {
+            "a start of the Mac with a display away"
+        } else {
+            "a start of the Mac"
+        });
+        let state = self.mac.harness.mock_state.clone();
+        let mut closed = Vec::new();
+        for id in self.mac.windows.clone() {
+            let home = self.desktop_of(id).map_or(0, |(display, _)| display);
+            let title = self.mac.window(id, |window| window.title.clone());
+            closed.push((id, self.mac.owner(id), home, title));
+            self.mac.close_window(id);
+        }
+        // macOS has one new Space for each display now.
+        for (display, bounds) in self.mac.displays() {
+            let space = self.mac.new_space();
+            let mac = &mut self.mac;
+            mac.harness
+                .mock_state
+                .add_display(display, bounds, vec![space]);
+        }
+        self.mac.last_merge = Merge::DropsExternal;
+        self.mac.start_engine();
+        self.mac.wait(SETTLED);
+        while !closed.is_empty() {
+            let (old, app, home, title) = closed.swap_remove(rng.usize(closed.len()));
+            let displays = self.mac.displays();
+            let own = displays
+                .iter()
+                .find(|(id, _)| *id == [BUILTIN, EXTERNAL][home]);
+            let (display, bounds) = *own.unwrap_or(&displays[0]);
+            let space = self.mac.desktop_of(display);
+            let min = bounds.min + IVec2::new(60, TEST_MENUBAR_HEIGHT);
+            let frame = IRect::from_corners(min, min + IVec2::new(500, 500));
+            let id = self.mac.next_window;
+            self.mac.next_window += 1;
+            let window = state.spawn_window(app, space, id, frame);
+            state.update_window(id, |window| window.title = title);
+            self.mac.windows.push(id);
+            self.mac.reported_spaces.insert(id, space);
+            let world = self.mac.harness.world();
+            world.trigger(SpawnWindowTrigger(vec![window]));
+            for desktop in self.desktops.iter_mut().flatten() {
+                let order = desktop.order.iter_mut().flatten();
+                for known in desktop.windows.iter_mut().chain(order) {
+                    if *known == old {
+                        *known = id;
+                    }
+                }
+            }
+            if rng.bool() {
+                self.mac.wait(SETTLED);
             }
         }
     }
@@ -3959,7 +4038,7 @@ fn prop_ecs_desktops_stay_as_the_user_left_them() {
     // Other seeds can lack a rare step.
     let is_default = prop_seeds(24).start == 0;
     assert!(
-        counts.len() == 46 || !is_default,
+        counts.len() == 47 || !is_default,
         "a step is missing: {counts:#?}"
     );
 }
