@@ -3552,21 +3552,21 @@ impl User {
         }
     }
 
-    fn finish_bar_slide(
+    fn wait_for_bar_slide(
         &mut self,
-        slide: BarSlide,
+        slide: &BarSlide,
         overview_closed: bool,
-        highlight: &mut Option<WinID>,
         did: &mut Vec<String>,
     ) {
-        let state = self.mac.harness.mock_state.clone();
         let remaining = slide.duration_ms.saturating_sub(slide.elapsed_ms);
         if overview_closed
             && self.display != slide.display
             && slide.duration_ms >= 1000
             && remaining > 20
             && matches!(slide.outcome, BarSlideOutcome::Arrives)
-            && let Some(win) = self.front()
+            && let Some(win) = self.front().filter(|&w| {
+                self.mac.display_of(w).map(|(id, _)| id) == Some([BUILTIN, EXTERNAL][self.display])
+            })
             && !self.mac.busy(self.mac.owner(win))
         {
             self.count("click the picked window during a slow slide");
@@ -3576,11 +3576,23 @@ impl User {
         } else if remaining > 0 {
             self.mac.wait(remaining);
         }
+    }
+
+    fn finish_bar_slide(
+        &mut self,
+        slide: BarSlide,
+        overview_closed: bool,
+        highlight: &mut Option<WinID>,
+        did: &mut Vec<String>,
+    ) {
+        let state = self.mac.harness.mock_state.clone();
+        self.wait_for_bar_slide(&slide, overview_closed, did);
         let d = slide.display;
         let id = [BUILTIN, EXTERNAL][d];
         // A third Space or timeout outcome only applies if the user did not turn
         // back to the Space already shown before the slide.
-        let outcome = if self.watching[d] == slide.before_watching {
+        let turned_back = self.watching[d] == slide.before_watching;
+        let outcome = if turned_back {
             BarSlideOutcome::Arrives
         } else {
             match slide.outcome {
@@ -3600,8 +3612,16 @@ impl User {
                 if slide.duration_ms >= 1000 {
                     self.count("slide finishes past a 1 s retry");
                 }
-                while state.os_show_asked_space() {
-                    self.mac.wait(60);
+                // If the user turned back to the Space macOS still shows and
+                // waited past `TURN_BACK` (500 ms), `SpaceSwitch` already ended
+                // without leaving that Space, so do not replay the stale slide.
+                if !(turned_back && slide.duration_ms >= 500) {
+                    while state.os_show_asked_space() {
+                        self.mac.wait(60);
+                    }
+                }
+                if turned_back && self.watching[d].is_some() {
+                    self.shown[d] = slide.before_shown;
                 }
                 state.hold_space_switches(false);
                 self.mac.wait(SETTLED);
@@ -4061,6 +4081,15 @@ impl User {
             return format!("open {:?} in full screen", self.mac.windows.last());
         }
         if self.settled
+            && self.answers()
+            && self.watching[self.display].is_none()
+            && self.shown[self.display] != 1
+            && rng.usize(8) == 0
+            && let Some(act) = self.open_hidden_newcomer(rng)
+        {
+            return act;
+        }
+        if self.settled
             && (videos || minimized || rng.bool())
             && let Some(act) = self.act_on_a_window(what, pick)
         {
@@ -4111,6 +4140,128 @@ impl User {
         format!("{act:?}")
     }
 
+    /// Spawns a `SECOND_APP` window on the active display's ordinary Space.
+    fn spawn_ruled_window(&mut self, no_full_screen_button: bool) -> Option<WinID> {
+        if self.mac.locked
+            || self.mac.busy(SECOND_APP)
+            || self.mac.hidden(SECOND_APP)
+            || self.mac.windows.len() >= MAX_WINDOWS
+        {
+            return None;
+        }
+        let display_id = [BUILTIN, EXTERNAL][self.display];
+        let (_, bounds) = self
+            .mac
+            .displays()
+            .into_iter()
+            .find(|(id, _)| *id == display_id)?;
+        let space = self.spaces[self.display];
+        let state = self.mac.harness.mock_state.clone();
+        if state.shown_space(display_id) != space {
+            return None;
+        }
+        let id = self.mac.next_window;
+        self.mac.next_window += 1;
+        let min = bounds.min + IVec2::new(60, 60);
+        let window = state.spawn_window(
+            SECOND_APP,
+            space,
+            id,
+            IRect::from_corners(min, min + IVec2::new(500, 500)),
+        );
+        if no_full_screen_button {
+            state.update_window(id, |w| w.traits.no_full_screen_button = true);
+        }
+        self.mac.windows.push(id);
+        self.mac.reported_spaces.insert(id, space);
+        self.mac
+            .harness
+            .world()
+            .trigger(SpawnWindowTrigger(vec![window]));
+        Some(id)
+    }
+
+    /// Exercises a ruled window that opens out of view (desktop 2): without a
+    /// full-screen button, or followed within 2 s by a user choice.
+    fn open_hidden_newcomer(&mut self, rng: &mut SplitMix64) -> Option<String> {
+        let state = self.mac.harness.mock_state.clone();
+        match rng.usize(4) {
+            0 => {
+                let id = self.spawn_ruled_window(true)?;
+                state.focus_window(id);
+                self.mac.wait(SETTLED);
+                self.opens(id);
+                self.count("open a ruled window without a full-screen button");
+                Some(format!("open {id} without full-screen button"))
+            }
+            1 => {
+                let id = self.spawn_ruled_window(false)?;
+                self.mac.wait(200);
+                // The app activates on its own, bounces back, and the user then
+                // Command-Tabs to it well within 2 s.
+                state.focus_window(id);
+                self.mac.wait(500);
+                state.focus_window(id);
+                self.mac.wait(SETTLED);
+                self.opens(id);
+                self.go_to(1);
+                self.expose(id);
+                self.count("Command-Tab to a hidden newcomer within 2 s");
+                Some(format!("open {id} and Command-Tab within 2 s"))
+            }
+            2 => {
+                let current = self.front().filter(|id| self.clickable().contains(id))?;
+                let id = self.spawn_ruled_window(false)?;
+                self.mac.wait(200);
+                self.click_real_window(current, 0);
+                self.mac.wait(200);
+                state.focus_window(id);
+                self.mac.wait(SETTLED);
+                self.opens(id);
+                if !self.floating.contains(&current) {
+                    self.expose(current);
+                }
+                self.count("click current window before hidden newcomer activates");
+                Some(format!(
+                    "open {id}, click {current}, refuse late activation"
+                ))
+            }
+            _ => {
+                let display_id = [BUILTIN, EXTERNAL][self.display];
+                let (_, bounds) = self
+                    .mac
+                    .displays()
+                    .into_iter()
+                    .find(|(id, _)| *id == display_id)?;
+                let id = self.spawn_ruled_window(false)?;
+                self.mac.wait(200);
+                let point =
+                    CGPoint::new(f64::from(bounds.center().x), f64::from(bounds.max.y - 10));
+                let (modifiers, button) = (Modifiers::empty(), MouseButton::Left);
+                self.mac.harness.world().write_message(Event::MouseDown {
+                    point,
+                    modifiers,
+                    button,
+                    window_id: None,
+                    clicks: 1,
+                    hold: None,
+                });
+                self.mac.harness.world().write_message(Event::MouseUp {
+                    point,
+                    modifiers,
+                    button,
+                });
+                state.focus_window(id);
+                self.mac.wait(SETTLED);
+                self.opens(id);
+                self.go_to(1);
+                self.expose(id);
+                self.count("click the Dock for a hidden newcomer within 2 s");
+                Some(format!("open {id} and click Dock within 2 s"))
+            }
+        }
+    }
+
     /// Window `id` opens: on the second desktop, as the rule for its app says, or
     /// on the one in view.
     fn open_in_act(&mut self, pick: usize, rng: &mut SplitMix64) -> String {
@@ -4125,6 +4276,9 @@ impl User {
             // The window opens before the next desktop is in its place.
             let number = u32::try_from(pick % count).expect("a small number");
             self.press(&Operation::VirtualNumber(number));
+            // Let macOS take the switch's focus request before the new window
+            // spawns; `Mac::press` runs `app.update()` without `deliver_events`.
+            self.mac.wait(16);
         }
         let known = self.mac.windows.clone();
         self.mac.act(&Act::Open(pick));
@@ -4780,12 +4934,10 @@ impl User {
         }
         state.hold_space_switches(false);
         self.display = other;
-        self.keyboard = Some(clicked);
+        self.keyboard = self.floating.contains(&clicked).then_some(clicked);
         self.emptied = false;
-        if self.watching[other].is_none() {
-            let left = &mut self.desktops[other][self.shown[other]].left;
-            left.focus = Some(clicked);
-            left.inherited = false;
+        if self.watching[other].is_none() && !self.floating.contains(&clicked) {
+            self.expose(clicked);
         }
         Some(format!(
             "{direction:?}, clicked window {clicked} on other display during slow slide"
@@ -5201,7 +5353,7 @@ fn prop_ecs_desktops_stay_as_the_user_left_them() {
     // Other seeds can lack a rare step.
     let is_default = prop_seeds(24) == (0..24);
     assert!(
-        counts.len() >= 59 || !is_default,
+        counts.len() >= 63 || !is_default,
         "a step is missing: {counts:#?}"
     );
 }
