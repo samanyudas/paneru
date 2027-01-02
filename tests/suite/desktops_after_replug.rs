@@ -864,6 +864,36 @@ fn nothing_joins_when_one_display_has_two_desktops() {
     }
 }
 
+/// The user finds the window that they had last on a display that was away, also
+/// when macOS made a new Space for it.
+#[test]
+fn a_display_that_comes_back_has_its_last_window() {
+    for several in [true, false] {
+        for merge in MERGES {
+            for last in [51, 53, 50] {
+                println!("{merge:?}, {last} last, several: {several}");
+                let mut harness = two_displays();
+                harness.mock_state.set_spaces_follow_focus(true);
+                if several {
+                    focus_window(&mut harness, 50);
+                    run(&mut harness, "virtualadd");
+                    run(&mut harness, "virtual first");
+                }
+                focus_window(&mut harness, last);
+                focus_window(&mut harness, 10);
+                for round in 0..2 {
+                    unplug(&mut harness, merge);
+                    assert_eq!(focused(&mut harness), Some(10));
+                    replug(&mut harness, merge, NEW_SPACE + round);
+                }
+                focus_window(&mut harness, 10);
+                run(&mut harness, "focusdisplay north");
+                assert_eq!(focused(&mut harness), Some(last));
+            }
+        }
+    }
+}
+
 /// A window in full screen is no second desktop, so the others still join. It
 /// stays in full screen, right of them, and goes back with its display. Mutant
 /// `one_desktop_never_joins`.
