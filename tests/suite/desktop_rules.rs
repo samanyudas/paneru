@@ -954,3 +954,22 @@ fn a_background_app_with_display_and_dont_focus_does_not_take_focus_on_an_empty_
     harness.advance(Duration::from_secs(3));
     assert_eq!(state.front_window(), None);
 }
+
+/// With `reap_empty_workspaces = true`, an empty desktop created to satisfy a
+/// rule stays until the user visits it, and is reaped once the user leaves it.
+#[test]
+fn an_empty_desktop_added_for_a_rule_is_reaped_after_visiting_it() {
+    let mut harness = two_desktops(rule_with(
+        "reap_empty_workspaces = true",
+        "virtual_workspace = 4",
+    ));
+    open(&mut harness, 20);
+    run(&mut harness, "virtualnum 3");
+    assert_eq!(focused(&mut harness), None);
+    run(&mut harness, "virtual first");
+    harness.advance(Duration::from_secs(2));
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 2], true), (vec![3], false), (vec![20], false)]
+    );
+}

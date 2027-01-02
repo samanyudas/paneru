@@ -7,7 +7,9 @@ use bevy::ecs::change_detection::{DetectChanges as _, DetectChangesMut as _, Ref
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::{Entity, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
+use bevy::ecs::lifecycle::Add;
 use bevy::ecs::message::MessageReader;
+use bevy::ecs::observer::On;
 use bevy::ecs::query::{Has, With, Without};
 use bevy::ecs::system::{Commands, Populated, Query, Res};
 use bevy::ecs::world::World;
@@ -260,9 +262,24 @@ fn stop_of(world: &mut World, strip: Entity, full_screen: Option<WinID>) -> Opti
 }
 
 /// An empty desktop that a `[windows]` rule needed, so that the one it names has
-/// its number. It stays, also for users who do not keep empty desktops.
+/// its number. It stays until the user visits it, also for users who do not keep
+/// empty desktops.
 #[derive(Component)]
 pub(super) struct AddedForRule;
+
+/// Once the user visits a rule-added desktop, it behaves like any other desktop
+/// and can be reaped when left empty.
+pub(super) fn clear_added_for_rule(
+    shown: On<Add<SelectedVirtualMarker>>,
+    added: Query<(), With<AddedForRule>>,
+    mut commands: Commands,
+) {
+    if added.contains(shown.entity)
+        && let Ok(mut entity) = commands.get_entity(shown.entity)
+    {
+        entity.try_remove::<AddedForRule>();
+    }
+}
 
 /// The desktop `number`, counted from 0, in the row of the desktop `around`. Adds
 /// empty ones until there are enough. `None` when it is in another native Space.
