@@ -25,7 +25,9 @@ use objc2_core_foundation::CGPoint;
 
 use super::*;
 use crate::commands::{Command, Direction, MoveFocus, Operation, ResizeDirection, Side};
-use crate::config::{Config, DisplayTarget, InitialWindowWidth, MainOptions, WindowParams};
+use crate::config::{
+    Config, DisplayLayoutPolicy, DisplayTarget, InitialWindowWidth, MainOptions, WindowParams,
+};
 use crate::ecs::conflict::{
     CONFLICT_WINDOW, MULTI_WINDOW_MIN_WINDOWS, MULTI_WINDOW_REVERSALS_EACH,
     SINGLE_WINDOW_REVERSALS, WindowConflictGuard,
@@ -2325,6 +2327,9 @@ impl User {
             self.mac.wait(SETTLED);
             if self.mac.displays().len() == 1 {
                 self.check_away(showed)?;
+                if rng.bool() && self.open_with_rule_while_away() {
+                    self.check_away(showed)?;
+                }
             } else {
                 self.comes_back(rng, matches!(leg, Leg::EngineStarts), showed)?;
             }
@@ -3017,32 +3022,49 @@ impl User {
         if behind_full_screen {
             state.set_spaces_follow_focus(true);
         }
+        let has_rule = pid == SECOND_APP;
+        if has_rule {
+            self.count("a window opens with a rule");
+        }
+        let goes_to = if has_rule {
+            1
+        } else {
+            self.shown[target_display]
+        };
+        if self.desktops[target_display].len() <= goes_to {
+            self.count("a rule adds a desktop");
+            self.desktops[target_display].push(Desktop::default());
+            self.rows[target_display].push(None);
+        }
+        let on_stop_in_view = kind == 0 && goes_to == self.shown[target_display];
         {
-            let desktop = &mut self.desktops[target_display][self.shown[target_display]];
+            let desktop = &mut self.desktops[target_display][goes_to];
             desktop.windows.push(id);
             desktop.order = None;
             desktop.left.frames.clear();
-            if kind == 0 || desktop.windows.len() == 1 {
+            if on_stop_in_view || desktop.windows.len() == 1 {
                 desktop.left.focus = Some(id);
                 desktop.left.inherited = true;
             }
         }
-        match kind {
-            0 => {
-                self.count("open a window on the stop in view in the overview");
-                self.keyboard = None;
-                self.emptied = false;
-                *highlight = Some(id);
-                did.push(format!("open {id} on stop in view ({display_id})"));
+        if on_stop_in_view {
+            self.count("open a window on the stop in view in the overview");
+            if has_rule {
+                self.count("open a window with a rule on the stop in view in the overview");
             }
-            1 | 2 => {
-                self.count("open a window on a hidden desktop in the overview");
-                did.push(format!("open {id} on hidden desktop ({display_id})"));
-            }
-            _ => {
-                self.count("open a window on the other display in the overview");
-                did.push(format!("open {id} on other display ({display_id})"));
-            }
+            self.keyboard = None;
+            self.emptied = false;
+            *highlight = Some(id);
+            did.push(format!("open {id} on stop in view ({display_id})"));
+        } else if has_rule && kind == 0 {
+            self.count("open a window with a rule out of view in the overview");
+            did.push(format!("open {id} with rule out of view ({display_id})"));
+        } else if matches!(kind, 1 | 2) {
+            self.count("open a window on a hidden desktop in the overview");
+            did.push(format!("open {id} on hidden desktop ({display_id})"));
+        } else {
+            self.count("open a window on the other display in the overview");
+            did.push(format!("open {id} on other display ({display_id})"));
         }
         true
     }
@@ -3907,6 +3929,14 @@ impl User {
             return self.use_the_bar(rng);
         }
         if self.settled
+            && self.answers()
+            && !self.mac.locked
+            && rng.usize(10) == 0
+            && self.display_change_with_rules()
+        {
+            return "display change with rules".into();
+        }
+        if self.settled
             && (videos || minimized || rng.bool())
             && let Some(act) = self.act_on_a_window(what, pick)
         {
@@ -3925,8 +3955,14 @@ impl User {
                 return format!("click {id}");
             }
             2 if self.settled => {
+                if self.watching[self.display].is_some() {
+                    if self.open_with_rule_in_full_screen() {
+                        return format!("open {:?} in full screen", self.mac.windows.last());
+                    }
+                    return "skip open in full screen".into();
+                }
                 let count = self.desktops[self.display].len();
-                if rng.bool() && self.watching[self.display].is_none() && self.answers() {
+                if rng.bool() && self.answers() {
                     // The window opens before the next desktop is in its place.
                     let number = u32::try_from(pick % count).expect("a small number");
                     self.press(&Operation::VirtualNumber(number));
@@ -3980,6 +4016,7 @@ impl User {
         let has_rule = self.mac.owner(id) == SECOND_APP;
         let goes_to = if has_rule { 1 } else { here };
         if has_rule {
+            self.count("a window opens with a rule");
             self.count(if here == 1 {
                 "open on the desktop of the rule"
             } else {
@@ -4004,6 +4041,227 @@ impl User {
         } else if desktop.windows.len() == 1 {
             desktop.left.focus = Some(id);
         }
+    }
+
+    /// Opens a ruled window of `SECOND_APP` on the ordinary Space behind a
+    /// full-screen window. The user stays in full screen.
+    fn open_with_rule_in_full_screen(&mut self) -> bool {
+        if self.mac.locked
+            || self.mac.busy(SECOND_APP)
+            || self.mac.hidden(SECOND_APP)
+            || self.mac.windows.len() >= MAX_WINDOWS
+        {
+            return false;
+        }
+        let display_id = [BUILTIN, EXTERNAL][self.display];
+        let Some((_, bounds)) = self
+            .mac
+            .displays()
+            .into_iter()
+            .find(|(id, _)| *id == display_id)
+        else {
+            return false;
+        };
+        let id = self.mac.next_window;
+        self.mac.next_window += 1;
+        let min = bounds.min + IVec2::new(60, 60);
+        let space = self.spaces[self.display];
+        let state = self.mac.harness.mock_state.clone();
+        let window = state.spawn_window(
+            SECOND_APP,
+            space,
+            id,
+            IRect::from_corners(min, min + IVec2::new(500, 500)),
+        );
+        self.mac.windows.push(id);
+        self.mac.reported_spaces.insert(id, space);
+        self.mac
+            .harness
+            .world()
+            .trigger(SpawnWindowTrigger(vec![window]));
+        state.set_spaces_follow_focus(false);
+        state.focus_window(id);
+        self.mac.wait(SETTLED);
+        state.set_spaces_follow_focus(true);
+        self.count("a window opens with a rule");
+        self.count("open a window with a rule while in full screen");
+        if self.desktops[self.display].len() <= 1 {
+            self.count("a rule adds a desktop");
+            self.desktops[self.display].push(Desktop::default());
+            self.rows[self.display].push(None);
+        }
+        let desktop = &mut self.desktops[self.display][1];
+        desktop.windows.push(id);
+        desktop.order = None;
+        desktop.left.frames.clear();
+        if desktop.windows.len() == 1 {
+            desktop.left.focus = Some(id);
+            desktop.left.inherited = true;
+        }
+        true
+    }
+
+    /// Opens a ruled window of `SECOND_APP` while the other display is away.
+    fn open_with_rule_while_away(&mut self) -> bool {
+        let here = usize::from(!self.mac.lid_open);
+        if self.mac.engine_off
+            || self.mac.locked
+            || self.mac.busy(SECOND_APP)
+            || self.mac.hidden(SECOND_APP)
+            || self.mac.windows.len() >= MAX_WINDOWS
+            || self.watching[here].is_some()
+        {
+            return false;
+        }
+        let display_id = [BUILTIN, EXTERNAL][here];
+        let Some((_, bounds)) = self
+            .mac
+            .displays()
+            .into_iter()
+            .find(|(id, _)| *id == display_id)
+        else {
+            return false;
+        };
+        let space = self.mac.harness.mock_state.shown_space(display_id);
+        let id = self.mac.next_window;
+        self.mac.next_window += 1;
+        let min = bounds.min + IVec2::new(60, 60);
+        let state = self.mac.harness.mock_state.clone();
+        let window = state.spawn_window(
+            SECOND_APP,
+            space,
+            id,
+            IRect::from_corners(min, min + IVec2::new(500, 500)),
+        );
+        self.mac.windows.push(id);
+        self.mac.reported_spaces.insert(id, space);
+        self.mac
+            .harness
+            .world()
+            .trigger(SpawnWindowTrigger(vec![window]));
+        state.focus_window(id);
+        self.mac.wait(SETTLED);
+        self.count("a window opens with a rule");
+        self.count("open a window with a rule while a display is away");
+        let (target_display, target_desktop) = if self.desktops[here].len() >= 2 {
+            (here, 1)
+        } else if !matches!(self.mac.last_merge, Merge::Keeps) {
+            (1 - here, 0)
+        } else {
+            (here, 0)
+        };
+        let desktop = &mut self.desktops[target_display][target_desktop];
+        desktop.windows.push(id);
+        desktop.order = None;
+        desktop.left.frames.clear();
+        if (target_display, target_desktop) == (here, self.shown[here]) {
+            desktop.left.focus = Some(id);
+            desktop.left.inherited = false;
+        } else if desktop.windows.len() == 1 {
+            desktop.left.focus = Some(id);
+            desktop.left.inherited = true;
+        }
+        true
+    }
+
+    /// Triggers a display change with `display_layout_policy = "rules"` so
+    /// every tiled `SECOND_APP` window moves to Desktop 2 of its display while
+    /// the desktop in view stays and focus moves to a neighbour if needed.
+    fn display_change_with_rules(&mut self) -> bool {
+        let has_min_second = self
+            .desktops
+            .iter()
+            .flatten()
+            .any(|d| d.minimized.iter().any(|&id| self.mac.owner(id) == SECOND_APP));
+        if has_min_second || self.mac.hidden(SECOND_APP) {
+            return false;
+        }
+        self.count("a display change with Apply Window Rules");
+        let saved_config = self.mac.config.clone();
+        let mut options = saved_config.options();
+        options.display_layout_policy = Some(DisplayLayoutPolicy::Rules);
+        let mut rule = WindowParams::new(".*", Some("com.example.second".into()));
+        rule.virtual_workspace = Some(2);
+        let rules_config: Config = (options, vec![rule]).into();
+        self.mac.harness.world().insert_resource(rules_config);
+        let front_before = self.front();
+        self.mac.send(Event::DisplayConfigured {
+            display_id: BUILTIN,
+        });
+        self.mac.wait(SETTLED);
+        self.mac.harness.world().insert_resource(saved_config);
+
+        for display in 0..2 {
+            let mut moved = Vec::new();
+            for index in 0..self.desktops[display].len() {
+                if index == 1 {
+                    continue;
+                }
+                let departing: Vec<WinID> = self.desktops[display][index]
+                    .windows
+                    .iter()
+                    .copied()
+                    .filter(|&id| self.mac.owner(id) == SECOND_APP)
+                    .collect();
+                if departing.is_empty() {
+                    continue;
+                }
+                let desktop = &mut self.desktops[display][index];
+                desktop.windows.retain(|id| !departing.contains(id));
+                desktop.order = None;
+                desktop.left.frames.clear();
+                let lost_focus = front_before.is_some_and(|id| departing.contains(&id))
+                    && display == self.display
+                    && index == self.shown[display]
+                    && self.watching[display].is_none()
+                    && self.keyboard.is_none();
+                if lost_focus {
+                    desktop.left.focus = None;
+                    desktop.left.inherited = true;
+                    self.emptied = desktop.windows.is_empty();
+                } else if desktop
+                    .left
+                    .focus
+                    .is_some_and(|id| departing.contains(&id))
+                {
+                    desktop.left.focus = None;
+                    desktop.left.inherited = true;
+                }
+                moved.extend(departing);
+            }
+            if moved.is_empty() {
+                continue;
+            }
+            if self.desktops[display].len() <= 1 {
+                self.count("a rule adds a desktop");
+                self.desktops[display].push(Desktop::default());
+                self.rows[display].push(None);
+            }
+            let target = &mut self.desktops[display][1];
+            let was_empty = target.windows.is_empty();
+            target.windows.extend(moved.iter().copied());
+            target.order = None;
+            target.left.frames.clear();
+            if was_empty && moved.len() == 1 {
+                target.left.focus = Some(moved[0]);
+                target.left.inherited = true;
+            } else if was_empty {
+                target.left.focus = None;
+                target.left.inherited = true;
+            }
+        }
+        // Refresh the in-view left focus if a neighbour took over after focus left.
+        if self.watching[self.display].is_none()
+            && self.keyboard.is_none()
+            && let Some(front) = self.front()
+            && self.in_view().windows.contains(&front)
+        {
+            self.emptied = false;
+            let in_view = self.in_view();
+            in_view.left.focus = Some(front);
+            in_view.left.inherited = false;
+        }
+        true
     }
 
     /// The user goes to an empty desktop, if there is one out of view, and stays
@@ -4575,7 +4833,8 @@ impl User {
             self.count("compare the focus");
             if front != expected {
                 return Err(format!(
-                    "window {front:?} has the keyboard instead of {expected:?}"
+                    "window {front:?} has the keyboard instead of {expected:?} (focused={focused:?}, display={}, shown={:?}, windows={windows:?}, floating={:?}, keyboard={:?})",
+                    self.display, self.shown, self.floating, self.keyboard
                 ));
             }
         }
