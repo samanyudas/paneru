@@ -3937,6 +3937,13 @@ impl User {
             return "display change with rules".into();
         }
         if self.settled
+            && self.watching[self.display].is_some()
+            && rng.usize(6) == 0
+            && self.open_with_rule_in_full_screen()
+        {
+            return format!("open {:?} in full screen", self.mac.windows.last());
+        }
+        if self.settled
             && (videos || minimized || rng.bool())
             && let Some(act) = self.act_on_a_window(what, pick)
         {
@@ -4123,6 +4130,14 @@ impl User {
             return false;
         };
         let space = self.mac.harness.mock_state.shown_space(display_id);
+        let strips_in_space = {
+            let world = self.mac.harness.world();
+            world
+                .query_filtered::<&LayoutStrip, Without<NativeFullscreenMarker>>()
+                .iter(world)
+                .filter(|strip| strip.id() == space)
+                .count()
+        };
         let id = self.mac.next_window;
         self.mac.next_window += 1;
         let min = bounds.min + IVec2::new(60, 60);
@@ -4145,7 +4160,7 @@ impl User {
         self.count("open a window with a rule while a display is away");
         let (target_display, target_desktop) = if self.desktops[here].len() >= 2 {
             (here, 1)
-        } else if !matches!(self.mac.last_merge, Merge::Keeps) {
+        } else if strips_in_space >= 2 {
             (1 - here, 0)
         } else {
             (here, 0)
@@ -4168,11 +4183,11 @@ impl User {
     /// every tiled `SECOND_APP` window moves to Desktop 2 of its display while
     /// the desktop in view stays and focus moves to a neighbour if needed.
     fn display_change_with_rules(&mut self) -> bool {
-        let has_min_second = self
-            .desktops
-            .iter()
-            .flatten()
-            .any(|d| d.minimized.iter().any(|&id| self.mac.owner(id) == SECOND_APP));
+        let has_min_second = self.desktops.iter().flatten().any(|d| {
+            d.minimized
+                .iter()
+                .any(|&id| self.mac.owner(id) == SECOND_APP)
+        });
         if has_min_second || self.mac.hidden(SECOND_APP) {
             return false;
         }
@@ -4219,11 +4234,7 @@ impl User {
                     desktop.left.focus = None;
                     desktop.left.inherited = true;
                     self.emptied = desktop.windows.is_empty();
-                } else if desktop
-                    .left
-                    .focus
-                    .is_some_and(|id| departing.contains(&id))
-                {
+                } else if desktop.left.focus.is_some_and(|id| departing.contains(&id)) {
                     desktop.left.focus = None;
                     desktop.left.inherited = true;
                 }
