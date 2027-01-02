@@ -3912,13 +3912,26 @@ impl User {
     fn look(&mut self) {
         let state = self.mac.harness.mock_state.clone();
         let front = self.front();
+        let engine_frames: HashMap<WinID, IRect> = {
+            let world = self.mac.harness.world();
+            world
+                .query::<&Window>()
+                .iter(world)
+                .map(|window| (window.id(), window.frame()))
+                .collect()
+        };
         for display in 0..2 {
             if self.watching[display].is_some() {
                 continue;
             }
             let desktop = &mut self.desktops[display][self.shown[display]];
             let windows = desktop.windows.iter();
-            desktop.left.frames = windows.map(|&id| (id, state.ax_frame(id))).collect();
+            desktop.left.frames = windows
+                .filter_map(|&id| {
+                    let frame = state.ax_frame(id);
+                    (engine_frames.get(&id) == Some(&frame)).then_some((id, frame))
+                })
+                .collect();
             if display == self.display && front.is_some_and(|id| desktop.windows.contains(&id)) {
                 desktop.left.focus = front;
                 desktop.left.inherited = false;
