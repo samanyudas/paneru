@@ -155,7 +155,7 @@ fn apply_window_rules(params: &mut WindowRuleParams, scope: RuleScope, commands:
         };
         let properties = WindowProperties::new(app, window, &params.config);
         if matches!(unmanaged, Some(Unmanaged::Hidden)) {
-            if scope == RuleScope::All || properties.display_target().is_some() {
+            if scope.has_place_in(&properties) {
                 commands.queue(move |world: &mut World| {
                     crate::ecs::display_rules::defer(world, entity, scope);
                 });
@@ -172,7 +172,7 @@ fn apply_window_rules(params: &mut WindowRuleParams, scope: RuleScope, commands:
                         entity_commands.try_remove::<FloatsWhenRestored>();
                     }
                 }
-                if scope == RuleScope::All || properties.display_target().is_some() {
+                if scope.has_place_in(&properties) {
                     commands.queue(move |world: &mut World| {
                         crate::ecs::display_rules::defer(world, entity, scope);
                     });
@@ -190,14 +190,14 @@ fn apply_window_rules(params: &mut WindowRuleParams, scope: RuleScope, commands:
             );
         }
         if matches!(unmanaged, Some(Unmanaged::Minimized)) {
-            if scope == RuleScope::All || properties.display_target().is_some() {
+            if scope.has_place_in(&properties) {
                 commands.queue(move |world: &mut World| {
                     crate::ecs::display_rules::defer(world, entity, scope);
                 });
             }
             continue;
         }
-        if scope == RuleScope::All || properties.display_target().is_some() {
+        if scope.has_place_in(&properties) {
             commands.queue(move |world: &mut World| {
                 crate::ecs::display_rules::place(world, entity, &properties, scope);
             });

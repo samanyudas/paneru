@@ -1,8 +1,12 @@
-//! The `display` of a `[windows]` rule, and the `rules` display layout
-//! policy, which applies the `[windows]` rules again after a display change.
+//! The `display` and the `virtual_workspace` of a `[windows]` rule, and the
+//! `rules` display layout policy, which applies the `[windows]` rules again
+//! after a display change.
 //!
 //! A window goes to the display its rule names only when that display is
 //! present. Otherwise it stays where it is, so a rule never strands a window.
+//!
+//! A desktop counts only for a window that opens, and after a display change
+//! under that policy. At any other time, a window is where the user wants it.
 
 use bevy::ecs::change_detection::{DetectChangesMut, Mut};
 use bevy::ecs::component::Component;
@@ -16,22 +20,27 @@ use tracing::{debug, warn};
 
 use super::display::{compact_workspace_strips, new_column_width, pending_size, shown_strip};
 use super::display_homes::{Arrival, WIDTH_TOLERANCE, apply};
-use super::layout::LayoutStrip;
+use super::layout::{ExposeFocusedSurvivorAfterRemoval, LayoutStrip};
 use super::native_membership::{NativeMembership, shown_on_another_display};
 use super::scroll::absorb_inserted_column;
+use super::workspace::desktops::{
+    arrive_out_of_view, desktop_at, focus_if_empty_active, send_from,
+};
+use super::workspace::focus_hold::{stay_when_hidden, window_took_keyboard};
 use super::workspace::is_in_fullscreen_space;
 use super::{
-    Bounds, DockPosition, FocusedMarker, LayoutPosition, NativeFullscreenMarker, Position,
-    RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt, Unmanaged,
-    VerifyWindowPosition, WindowProperties,
+    Bounds, DockPosition, FocusedMarker, LaunchWindows, LayoutPosition, NativeFullscreenMarker,
+    Position, RepositionMarker, ResizeMarker, Scrolling, SelectedVirtualMarker, SpawnCommandsExt,
+    Unmanaged, VerifyWindowPosition, WindowProperties,
 };
 use crate::config::{Config, DisplayTarget};
 use crate::manager::{Application, Display, Origin, Size, Window, WindowManager};
+use crate::platform::WinID;
 use crate::util::round_px;
 
 /// Applies the `[windows]` rules to every open window after a display
-/// change, under the `rules` policy: floating or tiled, then the display,
-/// then the width and the column index.
+/// change, under the `rules` policy: floating or tiled, then the display and
+/// the desktop, then the width and the column index.
 pub(crate) fn apply_after_display_change(world: &mut World) {
     if let Err(err) = world.run_system_once(super::triggers::reapply_window_rules) {
         warn!("can not apply the window rules after a display change: {err}");
@@ -40,19 +49,35 @@ pub(crate) fn apply_after_display_change(world: &mut World) {
 }
 
 /// What a rule asks of a window's place, once it is floating or tiled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RuleScope {
     /// Only the display.
     Display,
-    /// The display, the width, and the column index.
+    /// The display and the desktop, for a window that has just opened.
+    Opening,
+    /// The display, the desktop, the width, and the column index.
     All,
 }
 
 impl RuleScope {
-    pub(crate) fn merge(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::All, _) | (_, Self::All) => Self::All,
-            (Self::Display, Self::Display) => Self::Display,
+    /// For window `id`, which the engine has just found. One that was there
+    /// before the engine keeps its desktop.
+    pub(crate) fn of_new_window(id: WinID, launch: Option<&LaunchWindows>) -> Self {
+        if launch.is_some_and(|launch| launch.is_open_since_launch(id)) {
+            Self::Display
+        } else {
+            Self::Opening
+        }
+    }
+
+    /// Whether `properties` ask for a place.
+    pub(crate) fn has_place_in(self, properties: &WindowProperties) -> bool {
+        match self {
+            Self::Display => properties.display_target().is_some(),
+            Self::Opening => {
+                properties.display_target().is_some() || properties.desktop().is_some()
+            }
+            Self::All => true,
         }
     }
 }
@@ -62,15 +87,15 @@ impl RuleScope {
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DeferredDisplayRule(pub(crate) RuleScope);
 
-/// Records deferred rule placement for `entity`, upgrading `Display` to `All`
-/// if a wider scope was already queued.
+/// Records deferred rule placement for `entity`, with the wider scope if one was
+/// already queued.
 pub(crate) fn defer(world: &mut World, entity: Entity, scope: RuleScope) {
     let Ok(mut entry) = world.get_entity_mut(entity) else {
         return;
     };
     let merged = entry
         .get::<DeferredDisplayRule>()
-        .map_or(scope, |existing| existing.0.merge(scope));
+        .map_or(scope, |existing| existing.0.max(scope));
     entry.insert(DeferredDisplayRule(merged));
 }
 
@@ -93,7 +118,7 @@ pub(crate) fn apply_deferred(world: &mut World, entity: Entity) {
         return;
     };
     let properties = WindowProperties::new(app, window, world.resource::<Config>());
-    if scope == RuleScope::All || properties.display_target().is_some() {
+    if scope.has_place_in(&properties) {
         place(world, entity, &properties, scope);
     }
 }
@@ -107,13 +132,84 @@ pub(crate) fn place(
 ) {
     // Floating or tiling the window, queued before this, happens first.
     world.flush();
-    if let Some(target) = properties.display_target() {
-        to_display(world, entity, target, properties);
+    let desktop = properties.desktop().filter(|_| scope > RuleScope::Display);
+    let is_there = match properties.display_target() {
+        Some(target) => to_display(world, entity, target, desktop, properties, scope),
+        None => true,
+    };
+    if is_there && let Some(desktop) = desktop {
+        to_desktop(world, entity, desktop, properties, scope);
     }
     if scope == RuleScope::All {
         fit(world, entity, properties);
     }
     world.flush();
+}
+
+/// Applies the place `properties` give `entity`, a window that has just opened.
+/// One that goes out of view does not take the user along.
+pub(crate) fn place_new_window(
+    world: &mut World,
+    entity: Entity,
+    properties: &WindowProperties,
+    scope: RuleScope,
+) {
+    let check_hidden = scope > RuleScope::Display && properties.desktop().is_some();
+    let had_keyboard = check_hidden && window_took_keyboard(world, entity);
+    place(world, entity, properties, scope);
+    if check_hidden {
+        stay_when_hidden(world, entity, had_keyboard);
+    }
+}
+
+/// Sends tiled `entity` to the desktop `number` of its display, counted from 0.
+fn to_desktop(
+    world: &mut World,
+    entity: Entity,
+    number: u32,
+    properties: &WindowProperties,
+    scope: RuleScope,
+) {
+    if world.get::<Unmanaged>(entity).is_some() {
+        return;
+    }
+    let Some(source) = strip_of(world, entity) else {
+        return;
+    };
+    let Some(target) = desktop_at(world, source, number) else {
+        debug!("window {entity} stays, as no desktop there is number {number}");
+        return;
+    };
+    if target != source {
+        debug!("moving window {entity} to desktop {number}, as its rule says");
+        send_from(world, source, entity, target, scope == RuleScope::All);
+    }
+    if let Some(index) = properties.insertion() {
+        let keep_place = world.get::<SelectedVirtualMarker>(target).is_some()
+            && (properties.dont_focus()
+                || !world
+                    .get::<ChildOf>(entity)
+                    .and_then(|parent| world.get::<Application>(parent.parent()))
+                    .is_some_and(|app| app.is_frontmost()));
+        let focused_index = keep_place
+            .then(|| {
+                focused_in(world, target)
+                    .filter(|&focused| focused != entity)
+                    .and_then(|focused| world.get::<LayoutStrip>(target)?.index_of(focused).ok())
+            })
+            .flatten();
+        let before_index = world
+            .get::<LayoutStrip>(target)
+            .and_then(|strip| strip.index_of(entity).ok());
+        move_to_index(world, target, entity, index);
+        if let (Some(focused_idx), Some(was_at)) = (focused_index, before_index)
+            && index <= focused_idx
+            && was_at > focused_idx
+            && let Some(width) = pending_size(world, entity).map(|size| size.x)
+        {
+            keep_focus_in_place(world, target, index, width);
+        }
+    }
 }
 
 /// The strip holding `entity`, unless the window is in native full screen.
@@ -123,10 +219,25 @@ fn strip_of(world: &mut World, entity: Entity) -> Option<Entity> {
         .iter(world)
         .find(|(_, strip, fullscreen)| !fullscreen && strip.contains(entity))
         .map(|(entity, strip, _)| (entity, strip.id()))?;
-    // A window that was in full screen before the engine knew it can still be
-    // on an ordinary strip.
+    // A window that opened in full screen before `SpaceChanged` arrived can
+    // still sit on an ordinary strip while macOS already shows it on a
+    // full-screen Space.
     let id = world.get::<Window>(entity)?.id();
-    (!is_in_fullscreen_space(world.resource::<WindowManager>(), space_id, id)).then_some(strip)
+    let active_spaces = world
+        .query::<&Display>()
+        .iter(world)
+        .filter_map(|display| {
+            world
+                .resource::<WindowManager>()
+                .active_display_space(display.id())
+                .ok()
+        })
+        .collect::<Vec<_>>();
+    let window_manager = world.resource::<WindowManager>();
+    let in_full_screen = std::iter::once(space_id)
+        .chain(active_spaces)
+        .any(|space| is_in_fullscreen_space(window_manager, space, id));
+    (!in_full_screen).then_some(strip)
 }
 
 fn viewport(world: &World, display: Entity) -> Option<IRect> {
@@ -170,13 +281,16 @@ fn resolve<T: Copy>(target: &DisplayTarget, displays: &[(T, &Display)]) -> Optio
 }
 
 /// Moves `entity` to the display `target` names, when it is present and the
-/// window is on another one.
+/// window is on another one, and there to the desktop `desktop`, counted from
+/// 0, or the shown one. Returns whether `entity` is now on `target`.
 fn to_display(
     world: &mut World,
     entity: Entity,
     target: &DisplayTarget,
+    desktop: Option<u32>,
     properties: &WindowProperties,
-) {
+    scope: RuleScope,
+) -> bool {
     let mut displays = world
         .query::<(Entity, &Display)>()
         .iter(world)
@@ -187,51 +301,59 @@ fn to_display(
     });
     let Some(display) = resolve(target, &displays) else {
         debug!("the display of window {entity}'s rule ({target:?}) is absent");
-        return;
+        return false;
     };
     match world.get::<Unmanaged>(entity) {
-        None => tiled_to_display(world, entity, display, properties),
-        Some(Unmanaged::Floating) => floating_to_display(world, entity, display, properties),
-        Some(Unmanaged::Minimized | Unmanaged::Hidden) => {}
+        None => tiled_to_display(world, entity, display, desktop, properties, scope),
+        Some(Unmanaged::Floating) => {
+            floating_to_display(world, entity, display, properties);
+            true
+        }
+        Some(Unmanaged::Minimized | Unmanaged::Hidden) => false,
     }
 }
 
 /// Moves tiled `entity`, with its native tabs, into the strip `display`
-/// shows, at the rule's index or after the last column.
+/// shows, or that of desktop `desktop` there, at the rule's index or after the
+/// last column. Returns whether `entity` is now on `display`.
 fn tiled_to_display(
     world: &mut World,
     entity: Entity,
     display: Entity,
+    desktop: Option<u32>,
     properties: &WindowProperties,
-) {
+    scope: RuleScope,
+) -> bool {
     let Some(source) = strip_of(world, entity) else {
-        return;
+        return false;
     };
     let Some(source_display) = world.get::<ChildOf>(source).map(ChildOf::parent) else {
-        return;
+        return false;
     };
     if source_display == display {
         hold_if_shown_elsewhere(world, entity, source, display);
-        return;
+        return true;
     }
     let Some(id) = world.get::<Display>(display).map(Display::id) else {
-        return;
+        return false;
     };
     let strips = world
         .query_filtered::<(Entity, &LayoutStrip, Has<SelectedVirtualMarker>), Without<NativeFullscreenMarker>>()
         .iter(world)
         .collect::<Vec<_>>();
-    let Some(target) = shown_strip(world.resource::<WindowManager>(), id, strips) else {
+    let Some(shown) = shown_strip(world.resource::<WindowManager>(), id, strips) else {
         debug!("display {id} shows no strip, so window {entity} stays");
-        return;
+        return false;
     };
+    let desktop = desktop.and_then(|number| desktop_at(world, shown, number));
+    let target = desktop.unwrap_or(shown);
     let (Some(source_viewport), Some(target_viewport)) =
         (viewport(world, source_display), viewport(world, display))
     else {
-        return;
+        return false;
     };
     let Some(strip) = world.get::<LayoutStrip>(source) else {
-        return;
+        return false;
     };
     let members = strip.tab_group(entity).unwrap_or_else(|| vec![entity]);
     let maximized = strip.maximized(entity).is_some();
@@ -241,7 +363,7 @@ fn tiled_to_display(
         .and_then(|index| strip.copy_column(index))
         .and_then(|column| column.retain(|window| members.contains(&window)))
     else {
-        return;
+        return false;
     };
     let gap = properties
         .insertion()
@@ -270,20 +392,36 @@ fn tiled_to_display(
     let focused_index = focused_in(world, target)
         .filter(|focused| !members.contains(focused))
         .and_then(|focused| world.get::<LayoutStrip>(target)?.index_of(focused).ok());
+    let target_was_empty = world
+        .get::<LayoutStrip>(target)
+        .is_some_and(LayoutStrip::is_empty);
     debug!("moving window {entity} to display {id}, as its rule says");
     let size = Size::new(width, target_viewport.height());
     for space in apply(world, vec![Arrival::crossing(target, gap, column, size)]) {
         compact_workspace_strips(world, space);
     }
-    if focused_index.is_some_and(|index| gap <= index) {
-        let slot_width = if maximized {
-            target_viewport.width()
-        } else {
-            width
-        };
-        keep_focus_in_place(world, target, gap, slot_width);
+    if scope == RuleScope::All
+        && let Ok(mut source_entity) = world.get_entity_mut(source)
+    {
+        source_entity.insert(ExposeFocusedSurvivorAfterRemoval);
+    }
+    if target == shown {
+        if focused_index.is_some_and(|index| gap <= index) {
+            let slot_width = if maximized {
+                target_viewport.width()
+            } else {
+                width
+            };
+            keep_focus_in_place(world, target, gap, slot_width);
+        }
+        if target_was_empty && scope == RuleScope::All {
+            focus_if_empty_active(world, display, target, entity);
+        }
+    } else {
+        arrive_out_of_view(world, source, &members, target);
     }
     hold_on_display(world, entity, members, target);
+    true
 }
 
 /// Shifts the strip `target` left by the `width` of the column it just took
@@ -342,7 +480,7 @@ fn hold_if_shown_elsewhere(world: &mut World, entity: Entity, strip: Entity, dis
 /// opened on for about a second, so the write is checked and the window is
 /// sent back while the placement holds. The strip `target` scrolls the
 /// window into view, as a display that is already full would otherwise tuck
-/// it past its edge, unless `target` holds another focused window. The
+/// it past its edge, unless `target` is hidden or holds another focused window. The
 /// window then waits past the edge, the focus handler scrolls it into view
 /// if it takes focus, and macOS files it in the display's Space once it is
 /// in view.
@@ -352,7 +490,8 @@ fn hold_on_display(world: &mut World, entity: Entity, members: Vec<Entity>, targ
             .entity_mut(member)
             .insert(VerifyWindowPosition::default());
     }
-    let shown = focused_in(world, target).is_none_or(|focused| members.contains(&focused));
+    let shown = world.get::<SelectedVirtualMarker>(target).is_some()
+        && focused_in(world, target).is_none_or(|focused| members.contains(&focused));
     world
         .resource_mut::<NativeMembership>()
         .placed(members, None, true);
@@ -441,21 +580,28 @@ fn fit(world: &mut World, entity: Entity, properties: &WindowProperties) {
             world.commands().set_width_share(entity, ratio);
         }
     }
-    if let Some(index) = properties.insertion()
-        && let Some(mut strip) = world.get_mut::<LayoutStrip>(strip_entity)
-        && let Ok(mut at) = strip.index_of(entity)
-    {
-        let index = index.min(strip.len().saturating_sub(1));
-        // Adjacent swaps keep every other column in its order, and a
-        // stack's heights as they are.
-        while at < index {
-            strip.swap(at, at + 1);
-            at += 1;
-        }
-        while at > index {
-            strip.swap(at - 1, at);
-            at -= 1;
-        }
+    if let Some(index) = properties.insertion() {
+        move_to_index(world, strip_entity, entity, index);
+    }
+}
+
+fn move_to_index(world: &mut World, strip: Entity, entity: Entity, index: usize) {
+    let Some(mut strip) = world.get_mut::<LayoutStrip>(strip) else {
+        return;
+    };
+    let Ok(mut at) = strip.index_of(entity) else {
+        return;
+    };
+    let index = index.min(strip.len().saturating_sub(1));
+    // Adjacent swaps keep every other column in its order, and a stack's heights
+    // as they are.
+    while at < index {
+        strip.swap(at, at + 1);
+        at += 1;
+    }
+    while at > index {
+        strip.swap(at - 1, at);
+        at -= 1;
     }
 }
 

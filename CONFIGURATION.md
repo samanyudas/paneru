@@ -399,6 +399,7 @@ accessibility role/subrole.
 | `index` | Integer | Preferred position in the strip when spawned. |
 | `dont_focus` | Boolean | Prevent the window from taking focus when spawned. |
 | `width` | Positive Float or `"complement_focused"` | Initial width ratio for the window, a share of the display's tiling area inside the padding, as `preset_column_widths` are. Values above `1.0` create an oversized, horizontally scrollable window. `"complement_focused"` uses `1.0` minus the focused window's share of the tiling area; if there is no focused window or it is at least 95% wide, the new window starts at full width. |
+| `virtual_workspace` | Integer | The desktop that a new window goes to, from `1` to `16`, counted from the left without full-screen windows. It is a desktop of the display that the rule names, or else of the one where the window opens. Missing desktops are added at the end. The window goes to the right end of the desktop, or to `index`, and you stay where you are. With `display_layout_policy = "rules"` it counts after a display change, too. It does nothing for a floating window, and any other value counts as no desktop. |
 | `grid` | String | placement for floating windows: `"cols:rows:x:y:w:h"`. |
 | `horizontal_padding` | Integer | Gaps to the left/right of this window. |
 | `vertical_padding` | Integer | Gaps to the top/bottom of this window. |

@@ -7,7 +7,9 @@ use bevy::ecs::change_detection::{DetectChanges as _, DetectChangesMut as _, Ref
 use bevy::ecs::component::Component;
 use bevy::ecs::entity::{Entity, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
+use bevy::ecs::lifecycle::Add;
 use bevy::ecs::message::MessageReader;
+use bevy::ecs::observer::On;
 use bevy::ecs::query::{Has, With, Without};
 use bevy::ecs::system::{Commands, Populated, Query, Res};
 use bevy::ecs::world::World;
@@ -15,7 +17,7 @@ use objc2_core_graphics::CGDirectDisplayID;
 use std::cmp::Reverse;
 use tracing::{debug, warn};
 
-use super::focus_hold::{FocusHold, focus_nothing, focus_or_nothing};
+use super::focus_hold::{FocusHold, focus_or_nothing};
 use super::full_screen::{Visit, others_of};
 use super::parking::Parked;
 use super::row::{Row, home_of, keep_rows};
@@ -25,7 +27,9 @@ use crate::commands::{Command, Direction, MoveFocus, Operation, filter_window_op
 use crate::config::Config;
 use crate::ecs::display_homes::joined_row;
 use crate::ecs::focus::FocusHistory;
-use crate::ecs::layout::{Column, LayoutStrip, PARKED_STRIP_SLIVER};
+use crate::ecs::layout::{
+    Column, ExposeFocusedSurvivorAfterRemoval, LayoutStrip, PARKED_STRIP_SLIVER,
+};
 use crate::ecs::overview::{Overview, Place};
 use crate::ecs::{
     ActiveWorkspaceMarker, DockPosition, FocusedMarker, NativeFullscreenMarker, Position,
@@ -257,6 +261,72 @@ fn stop_of(world: &mut World, strip: Entity, full_screen: Option<WinID>) -> Opti
         .map(|(strip, _)| strip)
 }
 
+/// An empty desktop that a `[windows]` rule needed, so that the one it names has
+/// its number. It stays until the user visits it, also for users who do not keep
+/// empty desktops.
+#[derive(Component)]
+pub(super) struct AddedForRule;
+
+/// Once the user visits a rule-added desktop, it behaves like any other desktop
+/// and can be reaped when left empty.
+pub(super) fn clear_added_for_rule(
+    shown: On<Add<SelectedVirtualMarker>>,
+    added: Query<(), With<AddedForRule>>,
+    mut commands: Commands,
+) {
+    if added.contains(shown.entity)
+        && let Ok(mut entity) = commands.get_entity(shown.entity)
+    {
+        entity.try_remove::<AddedForRule>();
+    }
+}
+
+/// The desktop `number`, counted from 0, in the row of the desktop `around`. Adds
+/// empty ones until there are enough. `None` when it is in another native Space.
+pub(crate) fn desktop_at(world: &mut World, around: Entity, number: u32) -> Option<Entity> {
+    let mut row = Desktops::with_shown(world, around)?;
+    while row.numbered(number).is_none() {
+        let count = row.numbered.len();
+        let added = row.add(world)?;
+        world.entity_mut(added).insert(AddedForRule);
+        row = Desktops::with_shown(world, around)?;
+        if row.numbered.len() <= count {
+            return None;
+        }
+    }
+    let target = row.numbered(number)?;
+    row.strips.contains(&target).then_some(target)
+}
+
+/// Sends `window` of `desktop` to the right end of `target`, another desktop of
+/// that Space. The user stays. When `expose_source` is true, exposes a
+/// surviving column if removing `window` left `desktop` blank.
+pub(crate) fn send_from(
+    world: &mut World,
+    desktop: Entity,
+    window: Entity,
+    target: Entity,
+    expose_source: bool,
+) {
+    if let Some(desktops) = Desktops::with_shown(world, desktop) {
+        desktops.send_window(world, window, target, MoveFocus::Stay, expose_source);
+    }
+}
+
+/// Hides `windows`, which have just moved from `desktop` to `target`, a hidden one
+/// of another display. The user stays.
+pub(crate) fn arrive_out_of_view(
+    world: &mut World,
+    desktop: Entity,
+    windows: &[Entity],
+    target: Entity,
+) {
+    park(world, windows, target);
+    if has_keyboard(world, windows) {
+        focus_what_is_left(world, desktop);
+    }
+}
+
 type HiddenDesktops<'w, 's> = Populated<
     'w,
     's,
@@ -264,6 +334,7 @@ type HiddenDesktops<'w, 's> = Populated<
     (
         Without<SelectedVirtualMarker>,
         Without<NativeFullscreenMarker>,
+        Without<AddedForRule>,
     ),
 >;
 
@@ -665,13 +736,20 @@ impl Desktops {
             .iter(world)
             .next();
         if let Some(window) = focused {
-            self.send_window(world, window, target, focus);
+            self.send_window(world, window, target, focus, true);
         }
     }
 
     /// Sends `window` of the shown desktop, with the native tabs grouped with it,
     /// to the right end of `target`. Without the keyboard on it, only it moves.
-    fn send_window(&self, world: &mut World, window: Entity, target: Entity, focus: MoveFocus) {
+    fn send_window(
+        &self,
+        world: &mut World,
+        window: Entity,
+        target: Entity,
+        focus: MoveFocus,
+        expose_source: bool,
+    ) {
         if !self.strips.contains(&self.shown) {
             debug!("a full-screen window goes to no other desktop");
             return;
@@ -698,31 +776,74 @@ impl Desktops {
         if let Some(mut strip) = world.get_mut::<LayoutStrip>(shown) {
             strip.extract_windows_into(&members, &mut sent);
         }
-        join(world, sent, target);
-        let has_keyboard = world
-            .query_filtered::<Entity, With<FocusedMarker>>()
-            .iter(world)
-            .any(|focused| members.contains(&focused));
-        if !has_keyboard {
-            world.flush();
-            return;
+        if expose_source {
+            world
+                .entity_mut(shown)
+                .insert(ExposeFocusedSurvivorAfterRemoval);
         }
-        match (focus, focus_of(world, shown)) {
-            (MoveFocus::Follow, _) => {
-                self.show(world, Some(target), true);
-                FocusHold::begin(world, Some(window));
-                world.commands().ensure_visible_snap(window, true);
+        let before = join(world, sent, target);
+        let members = members.into_iter().collect::<Vec<_>>();
+        if has_keyboard(world, &members) {
+            match focus {
+                MoveFocus::Follow => {
+                    self.show(world, Some(target), true);
+                    FocusHold::begin(world, Some(window));
+                    world.commands().ensure_visible_snap(window, true);
+                }
+                MoveFocus::Stay => focus_what_is_left(world, shown),
             }
-            (MoveFocus::Stay, Some(next)) => {
-                FocusHold::begin(world, Some(next));
-                world.commands().focus_entity_for_command(next, true);
-            }
-            (MoveFocus::Stay, None) => {
-                FocusHold::begin(world, None);
-                focus_nothing(world);
-            }
+        } else if before == 0 {
+            focus_if_empty_active(world, self.display, target, window);
         }
         world.flush();
+    }
+}
+
+/// Gives the keyboard to `window` when it is the first window to arrive on an
+/// empty active desktop while the overview is closed and no goal is pending.
+pub(crate) fn focus_if_empty_active(
+    world: &mut World,
+    display: Entity,
+    target: Entity,
+    window: Entity,
+) {
+    if world.get::<ActiveWorkspaceMarker>(target).is_none()
+        || world
+            .get_resource::<Overview>()
+            .is_some_and(Overview::is_open)
+        || world.resource::<KeyboardGoal>().is_pending()
+        || world
+            .query_filtered::<Entity, With<FocusedMarker>>()
+            .iter(world)
+            .next()
+            .is_some()
+    {
+        return;
+    }
+    KeyboardGoal::give(world, Goal::new(display, target, Some(window)));
+}
+
+fn has_keyboard(world: &mut World, windows: &[Entity]) -> bool {
+    let mut focused = world.query_filtered::<Entity, With<FocusedMarker>>();
+    focused.iter(world).any(|window| windows.contains(&window))
+}
+
+/// Gives the keyboard to the window beside the one that left `desktop`, or to none.
+fn focus_what_is_left(world: &mut World, desktop: Entity) {
+    if world
+        .get_resource::<Overview>()
+        .is_some_and(Overview::is_open)
+        || world.resource::<KeyboardGoal>().is_pending()
+        || world.get::<SelectedVirtualMarker>(desktop).is_none()
+    {
+        return;
+    }
+    let next = focus_of(world, desktop);
+    if let Some(display) = world.get::<ChildOf>(desktop).map(ChildOf::parent) {
+        KeyboardGoal::give(world, Goal::new(display, desktop, next));
+    } else {
+        FocusHold::begin(world, next);
+        focus_or_nothing(world, next);
     }
 }
 
@@ -749,27 +870,34 @@ fn send_by_id(world: &mut World, id: WinID, number: u32) {
         return;
     };
     if let Some(target) = desktops.other(desktops.numbered(number)) {
-        desktops.send_window(world, window, target, MoveFocus::Stay);
+        desktops.send_window(world, window, target, MoveFocus::Stay, true);
     }
 }
 
 /// Puts `columns` at the right end of strip `to`, and returns how many columns
-/// it had. An app that misses the move gets it later.
+/// it had.
 fn join(world: &mut World, mut columns: LayoutStrip, to: Entity) -> usize {
-    for window in columns.all_windows() {
-        world.entity_mut(window).insert(Parked);
-    }
+    let windows = columns.all_windows();
     let Some(mut strip) = world.get_mut::<LayoutStrip>(to) else {
         return 0;
     };
     let before = strip.len();
     strip.append_strip(&mut columns);
+    park(world, &windows, to);
+    before
+}
+
+/// Lets `windows`, new on the strip `to`, go to their places there. An app that
+/// misses the move gets it later.
+fn park(world: &mut World, windows: &[Entity], to: Entity) {
+    for &window in windows {
+        world.entity_mut(window).insert(Parked);
+    }
     // A column can have the same place in its new strip as in its old one, so
     // ask for a new layout of the whole strip.
     if let Some(mut position) = world.get_mut::<Position>(to) {
         position.set_changed();
     }
-    before
 }
 
 /// The Space of desktop `strip`, or of the desktop that full-screen window

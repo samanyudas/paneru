@@ -171,6 +171,7 @@ impl Plugin for WorkspaceEventsPlugin {
             (
                 focus_hold::end_hold_at_finder,
                 focus_hold::end_unanswered_hold,
+                focus_hold::end_newcomers,
             )
                 .chain()
                 .run_if(not(switches_space))
@@ -228,6 +229,7 @@ impl Plugin for WorkspaceEventsPlugin {
         );
         app.add_observer(cleanup_active_workspace_marker)
             .add_observer(cleanup_selected_space_marker)
+            .add_observer(desktops::clear_added_for_rule)
             .add_observer(focus_hold::follow_own_focus);
     }
 }

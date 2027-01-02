@@ -511,6 +511,7 @@ fn test_grid_ratios() {
         grid: grid.map(Into::into),
         border_radius: None,
         display: None,
+        virtual_workspace: None,
         bindings_passthrough: vec![],
         parsed_passthrough: vec![],
     };
@@ -1087,6 +1088,33 @@ mod lua_setup_tests {
     }
 
     #[test]
+    fn setup_table_sets_virtual_workspace() {
+        for (value, expected) in [
+            ("1", Some(1)),
+            ("16", Some(16)),
+            ("17", None),
+            ("0", None),
+            ("-1", None),
+            ("2.5", None),
+            ("nil", None),
+            ("\"2\"", None),
+            ("true", None),
+            ("{ 2 }", None),
+        ] {
+            let config = config_from_source(&format!(
+                r#"return {{
+                    windows = {{
+                        rule = {{ title = ".*", index = 3, virtual_workspace = {value} }},
+                    }},
+                }}"#
+            ));
+            let rules = config.find_window_properties("Window", "", None, None, None);
+            assert_eq!(rules[0].virtual_workspace, expected, "{value}");
+            assert_eq!(rules[0].index, Some(3), "{value}");
+        }
+    }
+
+    #[test]
     fn non_table_argument_is_rejected() {
         let lua = Lua::new();
         assert!(config_from_lua(&lua, mlua::Value::Integer(3)).is_err());
@@ -1371,6 +1399,35 @@ fn window_rule_display_names_a_kind_or_a_display() {
         unset.find_window_properties("Window", "", None, None, None)[0].display,
         None
     );
+}
+
+/// A value that is no desktop leaves the file and the rest of its rule valid.
+#[test]
+fn a_window_rule_names_a_desktop_from_1_to_16() {
+    for (value, expected) in [
+        ("1", Some(1)),
+        ("2", Some(2)),
+        ("16", Some(16)),
+        ("17", None),
+        ("0", None),
+        ("-1", None),
+        ("4294967298", None),
+        ("9223372036854775807", None),
+        ("2.0", None),
+        ("2.5", None),
+        ("nan", None),
+        ("true", None),
+        ("\"2\"", None),
+        ("[2]", None),
+        ("{ number = 2 }", None),
+    ] {
+        let rule = "[windows.rule]\ntitle = \".*\"\nindex = 3\n";
+        let config = Config::try_from(format!("{rule}virtual_workspace = {value}\n").as_str());
+        let config = config.unwrap_or_else(|err| panic!("{value}: {err}"));
+        let rules = config.find_window_properties("Window", "", None, None, None);
+        assert_eq!(rules[0].virtual_workspace, expected, "{value}");
+        assert_eq!(rules[0].index, Some(3), "{value}");
+    }
 }
 
 #[test]
