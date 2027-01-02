@@ -19,7 +19,7 @@ use bevy::ecs::entity::{Entity, EntityHashSet};
 use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::Add;
 use bevy::ecs::observer::On;
-use bevy::ecs::query::{Or, With, Without};
+use bevy::ecs::query::{Has, Or, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::system::{Query, Res, ResMut};
 use bevy::ecs::world::World;
@@ -251,16 +251,37 @@ pub(crate) fn focus_nothing(world: &mut World) {
 }
 
 /// Keeps the user where they are when `window`, which has just opened, is on a
-/// hidden desktop.
+/// hidden desktop (either another desktop of its Space is selected, or its
+/// display currently shows another Space such as a full-screen window).
 pub(crate) fn stay_when_hidden(world: &mut World, window: Entity) {
-    let is_hidden = world
-        .query_filtered::<&LayoutStrip, (
-            Without<SelectedVirtualMarker>,
-            Without<NativeFullscreenMarker>,
-        )>()
+    let strip = world
+        .query_filtered::<(
+            &LayoutStrip,
+            &ChildOf,
+            Has<SelectedVirtualMarker>,
+        ), Without<NativeFullscreenMarker>>()
         .iter(world)
-        .any(|strip| strip.contains(window));
-    if !is_hidden {
+        .find(|(strip, ..)| strip.contains(window))
+        .map(|(strip, parent, selected)| (strip.id(), parent.parent(), selected));
+    let Some((space, display, selected)) = strip else {
+        return;
+    };
+    let shown_space = world.get::<Display>(display).and_then(|display| {
+        world
+            .resource::<WindowManager>()
+            .active_display_space(display.id())
+            .ok()
+    });
+    let in_shown_space = shown_space.is_none_or(|shown| {
+        shown == space
+            || world.get::<Window>(window).is_some_and(|win| {
+                world
+                    .resource::<WindowManager>()
+                    .windows_in_workspace(shown)
+                    .is_ok_and(|listed| listed.contains(&win.id()))
+            })
+    });
+    if selected && in_shown_space {
         return;
     }
     // Both would bring its desktop into view.

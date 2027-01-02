@@ -599,8 +599,6 @@ fn two_matching_rules_use_the_same_order_for_desktop_and_display() {
     assert_eq!(focused(&mut harness), Some(1));
 }
 
-/// A window routed to a hidden desktop is parked on the first engine frame that
-/// processes its spawn, with no intermediate on-screen reposition write.
 /// A window routed to a hidden desktop is parked on the very first engine frame
 /// that processes its spawn, with no intermediate on-screen reposition write.
 #[test]
@@ -715,7 +713,10 @@ fn a_rule_keeps_place_when_a_window_opens_while_the_overview_is_open() {
     assert_eq!(selected(&mut single), Some(0));
     single.run_event(Event::Overview(Input::Close));
     single.advance(SETTLE);
-    assert_eq!(desktops(&mut single), [(vec![0, 1], true), (vec![20], false)]);
+    assert_eq!(
+        desktops(&mut single),
+        [(vec![0, 1], true), (vec![20], false)]
+    );
     assert_eq!(
         (focused(&mut single), single.mock_state.front_window()),
         (Some(0), Some(0))
@@ -742,5 +743,42 @@ fn a_rule_keeps_place_when_a_window_opens_while_the_overview_is_open() {
     assert_eq!(
         (focused(&mut dual), dual.mock_state.front_window()),
         (Some(10), Some(10))
+    );
+}
+
+/// When the user is watching a full-screen window and a new window's rule puts
+/// it on the selected desktop behind full screen, the user stays in full screen
+/// and desktop shortcuts still leave full screen cleanly.
+#[test]
+fn a_rule_keeps_the_user_in_full_screen_when_a_window_opens_on_its_desktop_behind_it() {
+    let mut harness = two_desktops(rule("virtual_workspace = 2"));
+    run(&mut harness, "virtualnum 2");
+    assert_eq!(focused(&mut harness), Some(3));
+    enter(&mut harness, 3);
+    let fs_space = harness.mock_state.shown_space(TEST_DISPLAY_ID);
+    assert_ne!(fs_space, TEST_WORKSPACE_ID);
+
+    let state = harness.mock_state.clone();
+    let bounds = state
+        .display_bounds_of(TEST_WORKSPACE_ID)
+        .expect("a display");
+    let min = bounds.min + bevy::math::IVec2::new(0, TEST_MENUBAR_HEIGHT);
+    let frame = IRect::from_corners(min, min + bevy::math::IVec2::new(400, 600));
+    let window = state.spawn_window(TEST_PROCESS_ID, TEST_WORKSPACE_ID, 20, frame);
+    harness.world().trigger(SpawnWindowTrigger(vec![window]));
+    state.set_spaces_follow_focus(false);
+    state.focus_window(20);
+    harness.advance(Duration::from_secs(1));
+    state.set_spaces_follow_focus(true);
+
+    assert_eq!(state.shown_space(TEST_DISPLAY_ID), fs_space);
+    assert_eq!(focused(&mut harness), Some(3));
+    assert_eq!(state.front_window(), Some(3));
+
+    run(&mut harness, "virtual west");
+    assert_eq!(state.shown_space(TEST_DISPLAY_ID), TEST_WORKSPACE_ID);
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 2], false), (vec![20], true)]
     );
 }
