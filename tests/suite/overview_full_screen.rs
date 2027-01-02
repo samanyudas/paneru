@@ -17,7 +17,10 @@ use super::full_screen_desktops::{
     assert_view, enter, row, three_desktops, three_desktops_and_a_display, three_videos,
 };
 use super::overview::{EXT_BOUNDS, Log, ONE_FRAME, SETTLE, is_open, on_card, selected, shown};
-use super::overview_bar::{NO_WINDOWS, bar, bar_of, cards, click_on, close, next_frame, open};
+use super::overview_bar::{
+    NO_WINDOWS, active_display, bar, bar_of, cards, click_on, close, next_frame, on_any_card, open,
+    spawn_floating_on_ext,
+};
 use super::virtual_workspaces::{desktops, focus_window, focused, run};
 use super::*;
 
@@ -439,4 +442,169 @@ fn a_click_beside_the_card_stays_on_the_video() {
     harness.advance(SETTLE);
     assert!(!is_open(&mut harness));
     assert_view(&mut harness, Video(0));
+}
+
+/// While the overview is open on a full-screen window, a stray focus report on
+/// a desktop of the same display changes nothing.
+#[test]
+fn a_focus_on_a_desktop_changes_nothing_while_open_on_a_video() {
+    let mut harness = three_videos();
+    run(&mut harness, "virtual east");
+    assert_view(&mut harness, Video(0));
+
+    let (mut harness, _log) = open(harness);
+    harness.advance(SETTLE);
+    harness.mock_state.set_spaces_follow_focus(false);
+    harness.mock_state.focus_window(2);
+    harness.advance(Duration::from_millis(200));
+    assert!(is_open(&mut harness));
+
+    harness.mock_state.set_spaces_follow_focus(true);
+    harness.run(vec![Event::Overview(Input::Close)]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_view(&mut harness, Video(0));
+}
+
+/// While the overview is open on a desktop, a stray focus report on a
+/// full-screen window of the same display changes nothing.
+#[test]
+fn a_focus_on_a_video_changes_nothing_while_open_on_a_desktop() {
+    let mut harness = three_videos();
+    assert_view(&mut harness, On(1, Some(2)));
+
+    let (mut harness, _log) = open(harness);
+    harness.advance(SETTLE);
+    harness.mock_state.set_spaces_follow_focus(false);
+    harness.mock_state.focus_window(0);
+    harness.advance(Duration::from_millis(200));
+    assert!(is_open(&mut harness));
+
+    harness.mock_state.set_spaces_follow_focus(true);
+    harness.run(vec![Event::Overview(Input::Close)]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_view(&mut harness, On(1, Some(2)));
+}
+
+/// While the overview is open on a full-screen window, a stray focus report on
+/// a floating window of the desktop behind it changes nothing.
+#[test]
+fn a_focus_on_a_floating_window_changes_nothing_while_open_on_a_video() {
+    let mut harness = three_videos();
+    let frame = IRect::new(100, 100, 400, 300);
+    let win = harness
+        .mock_state
+        .spawn_window(FINDER, TEST_WORKSPACE_ID, 25, frame);
+    harness
+        .mock_state
+        .update_window(25, |window| window.traits.fixed_size = true);
+    harness
+        .world()
+        .trigger(crate::ecs::SpawnWindowTrigger(vec![win]));
+    harness.settle();
+    harness.advance(SETTLE);
+
+    run(&mut harness, "virtual east");
+    assert_view(&mut harness, Video(0));
+
+    let (mut harness, _log) = open(harness);
+    harness.advance(SETTLE);
+    harness.mock_state.set_spaces_follow_focus(false);
+    harness.mock_state.focus_window(25);
+    harness.advance(Duration::from_millis(200));
+    assert!(is_open(&mut harness));
+
+    harness.mock_state.set_spaces_follow_focus(true);
+    harness.run(vec![Event::Overview(Input::Close)]);
+    harness.advance(SETTLE);
+    assert!(!is_open(&mut harness));
+    assert_view(&mut harness, Video(0));
+}
+
+/// Clicking a floating card on another display while the first display slides
+/// from full screen to a desktop keeps focus on that floating card.
+#[test]
+fn a_click_on_a_floating_card_on_another_display_wins_over_a_late_space() {
+    let mut harness = three_desktops_and_a_display(true);
+    spawn_floating_on_ext(&mut harness, 25);
+    focus_window(&mut harness, 1);
+    enter(&mut harness, 1);
+
+    let (mut harness, log) = open(harness);
+    harness.mock_state.hold_space_switches(true);
+    let main_row = shown(&log)
+        .rows
+        .into_iter()
+        .find(|row| row.display == TEST_DISPLAY_ID)
+        .expect("main display");
+    let at = main_row.bar.tabs[0].thumb.center() + main_row.bounds.min.as_dvec2();
+    next_frame(
+        &mut harness,
+        Event::Overview(Input::Click(CGPoint::new(at.x, at.y))),
+    );
+    harness.advance(Duration::from_millis(60));
+
+    let click = Input::Click(on_any_card(&shown(&log), 25));
+    harness.run(vec![Event::Overview(click)]);
+    while harness.mock_state.os_show_asked_space() {
+        harness.advance(Duration::from_millis(100));
+    }
+    harness.mock_state.hold_space_switches(false);
+    harness.advance(SETTLE);
+
+    assert!(!is_open(&mut harness));
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (Some(25), Some(25))
+    );
+    assert_eq!(active_display(&mut harness), EXT_DISPLAY_ID);
+}
+
+/// Clicking any card on a display that already had the keyboard while another
+/// display slides to a new Space keeps the keyboard on that clicked card.
+#[test]
+fn a_click_on_a_card_where_the_keyboard_already_is_wins_over_a_late_space() {
+    for target in [11, 25] {
+        let mut harness = three_desktops_and_a_display(true);
+        spawn_floating_on_ext(&mut harness, 25);
+        focus_window(&mut harness, 1);
+        enter(&mut harness, 1);
+        focus_window(&mut harness, 11);
+        assert_eq!(active_display(&mut harness), EXT_DISPLAY_ID);
+
+        let (mut harness, log) = open(harness);
+        harness.mock_state.hold_space_switches(true);
+        let main_row = shown(&log)
+            .rows
+            .into_iter()
+            .find(|row| row.display == TEST_DISPLAY_ID)
+            .expect("main display");
+        let at = main_row.bar.tabs[0].thumb.center() + main_row.bounds.min.as_dvec2();
+        next_frame(
+            &mut harness,
+            Event::Overview(Input::Click(CGPoint::new(at.x, at.y))),
+        );
+        harness.advance(Duration::from_millis(60));
+
+        let click = Input::Click(on_any_card(&shown(&log), target));
+        harness.run(vec![Event::Overview(click)]);
+        while harness.mock_state.os_show_asked_space() {
+            harness.advance(Duration::from_millis(100));
+        }
+        harness.mock_state.hold_space_switches(false);
+        harness.advance(SETTLE);
+
+        assert!(!is_open(&mut harness), "card {target}");
+        assert_eq!(
+            (focused(&mut harness), harness.mock_state.front_window()),
+            (Some(target), Some(target)),
+            "card {target}"
+        );
+        assert_eq!(
+            active_display(&mut harness),
+            EXT_DISPLAY_ID,
+            "card {target}"
+        );
+    }
 }

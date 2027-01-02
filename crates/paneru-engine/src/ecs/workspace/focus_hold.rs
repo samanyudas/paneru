@@ -32,6 +32,7 @@ use std::time::Duration;
 use tracing::{debug, warn};
 
 use super::desktops::Desktops;
+use super::space_switch::SpaceSwitch;
 use crate::ecs::focus::PendingSameAppFocus;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{
@@ -142,21 +143,26 @@ impl FocusHold {
 
     /// Takes a report that `window` has the focus. Returns whether it counts,
     /// and then the hold is over. `shares_tabs` tells whether two windows are
-    /// tabs of one group.
+    /// tabs of one group. While `overview` is open, only a focus that the
+    /// engine itself asked for counts.
     pub(crate) fn accepts(
         &mut self,
         window: Entity,
+        overview: bool,
         shares_tabs: impl FnOnce(Entity, Entity) -> bool,
     ) -> bool {
         let is_newcomer = self.newcomers.iter().any(|(other, _)| *other == window);
         let refused = is_newcomer
-            || self.held.as_ref().is_some_and(|held| {
-                held.known.contains(&window)
-                    && (held.waits_for_space
-                        || held
-                            .focus
-                            .is_none_or(|focus| focus != window && !shares_tabs(focus, window)))
-            });
+            || match &self.held {
+                None => overview,
+                Some(held) => {
+                    (overview || held.known.contains(&window))
+                        && (held.waits_for_space
+                            || held
+                                .focus
+                                .is_none_or(|focus| focus != window && !shares_tabs(focus, window)))
+                }
+            };
         if !refused {
             self.held = None;
         }
@@ -296,12 +302,27 @@ pub(crate) fn stay_when_hidden(world: &mut World, window: Entity) {
     hold.newcomers.push((window, now));
 }
 
-/// A focus command of the user moves the hold to its window.
-pub(super) fn follow_own_focus(focused: On<Add<FocusedMarker>>, mut hold: ResMut<FocusHold>) {
+/// A focus command of the user moves the hold to its window. If it lands on
+/// another display than a pending Space switch, that switch yields the keyboard.
+pub(super) fn follow_own_focus(
+    focused: On<Add<FocusedMarker>>,
+    strips: Query<(&ChildOf, &LayoutStrip)>,
+    mut hold: ResMut<FocusHold>,
+    mut switch: ResMut<SpaceSwitch>,
+) {
     hold.newcomers
         .retain(|&(window, _)| window != focused.entity);
     if let Some(held) = &mut hold.held {
         held.focus = Some(focused.entity);
+        if held.waits_for_space {
+            let display = strips
+                .iter()
+                .find(|(_, strip)| strip.contains(focused.entity))
+                .map(|(parent, _)| parent.parent());
+            if switch.yield_keyboard(display) {
+                held.waits_for_space = false;
+            }
+        }
     }
 }
 

@@ -799,8 +799,6 @@ fn cleanup_active_display_marker(
     }
 }
 
-type ActiveStrip = (With<LayoutStrip>, With<ActiveWorkspaceMarker>);
-
 /// Handles display change events.
 ///
 /// macOS can make another display active for a moment while one goes to the
@@ -811,7 +809,7 @@ type ActiveStrip = (With<LayoutStrip>, With<ActiveWorkspaceMarker>);
 fn display_change_handler(
     mut messages: MessageReader<Event>,
     (hold, switch): (Res<FocusHold>, Res<SpaceSwitch>),
-    (overview, active_strip): (Option<ResMut<Overview>>, Query<&ChildOf, ActiveStrip>),
+    overview: Option<ResMut<Overview>>,
     displays: Query<(&Display, Entity, Has<ActiveDisplayMarker>)>,
     windows: Query<Entity, With<Window>>,
     window_manager: Res<WindowManager>,
@@ -836,16 +834,11 @@ fn display_change_handler(
         return;
     };
 
-    // While the overview is open, the keyboard stays where the user is.
-    let stays_on = overview
-        .filter(|overview| overview.is_open())
-        .and_then(|overview| Some((overview, active_strip.iter().next()?.parent())));
-    if let Some((mut overview, here)) = stays_on
-        && displays
-            .iter()
-            .any(|(display, entity, _)| display.id() == active_id && entity != here)
-    {
-        overview.missed_focus();
+    // While the overview is open, macOS never moves where the user is.
+    if let Some(mut overview) = overview.filter(|overview| overview.is_open()) {
+        if overview.at().is_some_and(|at| at.display != active_id) {
+            overview.missed_focus();
+        }
         return;
     }
 

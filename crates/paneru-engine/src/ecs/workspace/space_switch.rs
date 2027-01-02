@@ -17,12 +17,13 @@ use tracing::{debug, warn};
 
 use super::desktops::focus_of;
 use super::focus_hold::{FocusHold, focus_or_nothing};
-use super::full_screen::{Visit, show};
+use super::full_screen::Visit;
+use super::show_beside_the_keyboard;
 use crate::ecs::focus::FocusWindow;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{
-    ActiveDisplayMarker, ActiveWorkspaceMarker, FocusedMarker, NativeFullscreenMarker,
-    PointerFollowsFocus, SelectedVirtualMarker,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, NativeFullscreenMarker, PointerFollowsFocus,
+    SelectedVirtualMarker,
 };
 use crate::events::Event;
 use crate::manager::{Application, Display, Window, WindowManager};
@@ -52,8 +53,11 @@ struct Pending {
     on_the_way: Vec<WorkspaceId>,
     /// The window in full screen, when that is the target.
     visit: Option<Visit>,
-    /// The display that had the keyboard.
-    keyboard: Option<Entity>,
+    /// Whether arriving at `target` takes the keyboard. Cleared when the user
+    /// goes to another display.
+    takes_keyboard: bool,
+    /// A window on `target`'s Space that the user picked before macOS showed it.
+    picked: Option<Entity>,
     /// Whether the display has shown another Space than the target's.
     left: bool,
     since: Duration,
@@ -70,6 +74,37 @@ impl SpaceSwitch {
     pub(crate) fn target_on(&self, display: Entity) -> Option<Entity> {
         let pending = self.0.as_ref()?;
         (pending.display == display).then_some(pending.target)
+    }
+
+    /// The display and target that take the keyboard once macOS arrives.
+    pub(crate) fn keyboard_target(&self) -> Option<(Entity, Entity)> {
+        let pending = self.0.as_ref().filter(|pending| pending.takes_keyboard)?;
+        Some((pending.display, pending.target))
+    }
+
+    /// Lets a switch on another display finish without taking the keyboard.
+    /// Returns whether a switch yielded.
+    pub(crate) fn yield_keyboard(&mut self, display: Option<Entity>) -> bool {
+        let Some(pending) = self
+            .0
+            .as_mut()
+            .filter(|pending| pending.takes_keyboard && Some(pending.display) != display)
+        else {
+            return false;
+        };
+        pending.takes_keyboard = false;
+        pending.picked = None;
+        true
+    }
+
+    /// Gives the keyboard to `display`'s pending switch, optionally on `window`.
+    pub(crate) fn take_keyboard(&mut self, display: Entity, window: Option<Entity>) {
+        if let Some(pending) = self.0.as_mut().filter(|pending| pending.display == display) {
+            pending.takes_keyboard = true;
+            if window.is_some() {
+                pending.picked = window;
+            }
+        }
     }
 
     /// Whether `target` needs macOS: `display` shows another Space, or can be on
@@ -102,7 +137,8 @@ impl SpaceSwitch {
             target,
             on_the_way,
             visit: Visit::to(world, target),
-            keyboard: display_with_keyboard(world),
+            takes_keyboard: true,
+            picked: None,
             left: shown != space,
             since: now,
             asked: now,
@@ -134,15 +170,6 @@ fn ask(world: &mut World, target: Entity, (space, bounds): (WorkspaceId, IRect))
     }
 }
 
-/// The display of the desktop or full-screen window that the user is on.
-fn display_with_keyboard(world: &mut World) -> Option<Entity> {
-    world
-        .query_filtered::<&ChildOf, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
-        .iter(world)
-        .next()
-        .map(ChildOf::parent)
-}
-
 fn space_of(world: &World, strip: Entity) -> Option<WorkspaceId> {
     world.get::<LayoutStrip>(strip).map(LayoutStrip::id)
 }
@@ -167,7 +194,7 @@ pub(super) fn finish_space_switch(world: &mut World) {
     {
         // The window left full screen first. Its desktop shows instead.
         world.resource::<WindowManager>().finish_space_switch();
-        let left = !FocusHold::end_wait(world);
+        let left = !pending.takes_keyboard || !FocusHold::end_wait(world);
         if left {
             // The user has chosen a focus meanwhile.
         } else if let Some(window) = visit.open_window(world) {
@@ -205,7 +232,7 @@ pub(super) fn finish_space_switch(world: &mut World) {
     }
     debug!("macOS shows Space {shown:?} instead of {space:?}");
     world.resource::<WindowManager>().finish_space_switch();
-    if !FocusHold::end_wait(world) {
+    if !pending.takes_keyboard || !FocusHold::end_wait(world) {
         // The user has chosen a focus meanwhile.
     } else if elsewhere {
         ask_for_the_focus(world);
@@ -217,53 +244,33 @@ pub(super) fn finish_space_switch(world: &mut World) {
 /// Shows `target`, now that its Space is in view.
 fn show_target(world: &mut World, pending: &Pending) {
     let target = pending.target;
+    let picked = pending
+        .picked
+        .filter(|&window| world.get::<Window>(window).is_some());
+    let takes_keyboard = pending.takes_keyboard
+        && (picked.is_some() || world.resource::<FocusHold>().waits_for_space());
+    if !takes_keyboard {
+        if world.get::<NativeFullscreenMarker>(target).is_none()
+            && let Err(err) = world.run_system_cached_with(show_beside_the_keyboard, target)
+        {
+            warn!("can not show a desktop: {err}");
+        }
+        return;
+    }
     // A desktop that was hidden gets its focus back with its place.
     let was_hidden = world.get::<NativeFullscreenMarker>(target).is_none()
         && world.get::<SelectedVirtualMarker>(target).is_none();
-    let picked = picked_on_the_way(world, target);
-    world.entity_mut(target).insert(PointerFollowsFocus);
-    if world.resource::<FocusHold>().waits_for_space()
-        && display_with_keyboard(world) == pending.keyboard
-    {
-        // The user has not gone elsewhere, so the keyboard comes along, also
-        // from another display. What macOS said about the active display
-        // during the switch did not count.
-        world
-            .entity_mut(pending.display)
-            .insert(ActiveDisplayMarker);
-        world.entity_mut(target).insert(ActiveWorkspaceMarker);
-    }
-    if !show(world, target) {
-        return;
-    }
-    if picked.is_some() {
-        FocusHold::begin(world, picked);
-        focus_or_nothing(world, picked);
-    } else if !was_hidden {
-        let focus = focus_of(world, target);
+    let focus = picked.or_else(|| focus_of(world, target));
+    world
+        .entity_mut(pending.display)
+        .insert(ActiveDisplayMarker);
+    world
+        .entity_mut(target)
+        .insert((ActiveWorkspaceMarker, PointerFollowsFocus));
+    FocusHold::begin(world, focus);
+    if picked.is_some() || !was_hidden {
         focus_or_nothing(world, focus);
     }
-}
-
-/// The window with the focus, when it is in the Space of `target`, which macOS
-/// has just shown: one of `target`, or a floating one. So the user chose it on
-/// the way.
-fn picked_on_the_way(world: &mut World, target: Entity) -> Option<Entity> {
-    let (picked, window) = world
-        .query_filtered::<(Entity, &Window), With<FocusedMarker>>()
-        .iter(world)
-        .map(|(entity, window)| (entity, window.id()))
-        .next()?;
-    let mut strips = world.query::<(Entity, &LayoutStrip)>();
-    let mut strips = strips.iter(world);
-    let is_there = match strips.find(|(_, strip)| strip.contains(picked)) {
-        Some((home, _)) => home == target,
-        None => world
-            .resource::<WindowManager>()
-            .windows_in_workspace(space_of(world, target)?)
-            .is_ok_and(|windows| windows.contains(&window)),
-    };
-    is_there.then_some(picked)
 }
 
 /// Gives the keyboard back to what the display still shows.

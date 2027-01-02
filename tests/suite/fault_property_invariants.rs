@@ -18,6 +18,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use bevy::ecs::system::RunSystemOnce as _;
 use bevy::math::{IRect, IVec2};
 use bevy::prelude::{ChildOf, Entity, Has, Or, With, Without, World};
 use objc2_core_foundation::CGPoint;
@@ -31,13 +32,16 @@ use crate::ecs::conflict::{
 };
 use crate::ecs::layout::{Column, LayoutStrip};
 use crate::ecs::overview::bar::{Name, Tab};
-use crate::ecs::overview::{Input, Motion, OverviewScreen, OverviewScreenHandle, RowScene, Scene};
+use crate::ecs::overview::{
+    Input, Motion, Overview, OverviewScreen, OverviewScreenHandle, RowScene, Scene,
+};
 use crate::ecs::slice_photos::Photo;
-use crate::ecs::state::{PaneruState, SaveSession, StateFile};
+use crate::ecs::state::{PaneruState, SaveSession, StateFile, periodic_state_save};
 use crate::ecs::workspace::row::Row;
 use crate::ecs::{
-    DockPosition, FocusedMarker, NativeFullscreenMarker, Position, RepositionMarker, Scrolling,
-    SelectedVirtualMarker, SpawnWindowTrigger, Unmanaged, WidthLimits, WidthRatio,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, DockPosition, FocusedMarker,
+    NativeFullscreenMarker, Position, RepositionMarker, Scrolling, SelectedVirtualMarker,
+    SpawnWindowTrigger, Unmanaged, WidthLimits, WidthRatio,
 };
 use crate::events::Event;
 use crate::manager::{Display, DockFrame, Size, Window};
@@ -2131,6 +2135,10 @@ struct User {
     emptied: bool,
     /// Nothing has moved since the last check, and every app answers.
     settled: bool,
+    /// First invariant violation noticed while the overview was open or just closed.
+    overview_err: Option<String>,
+    /// The last engine saved the titles of the windows as it ended.
+    quit: bool,
     counts: Counts,
 }
 
@@ -2151,6 +2159,8 @@ impl User {
             keyboard: None,
             emptied: false,
             settled: false,
+            overview_err: None,
+            quit: false,
             counts: Counts::new(),
         };
         let mut rule = WindowParams::new(".*", Some("com.example.second".into()));
@@ -2332,6 +2342,16 @@ impl User {
                 for _ in 0..3 {
                     self.mac.wait(600);
                 }
+                self.quit = rng.bool();
+                if self.quit {
+                    // Only a quit and a save after some minutes ask the apps for
+                    // the titles, which say which window is which after a start
+                    // of the Mac.
+                    let world = self.mac.harness.world();
+                    world
+                        .run_system_once(periodic_state_save)
+                        .expect("saving the session");
+                }
                 self.mac.stop_engine();
             }
             Leg::EngineStarts => {
@@ -2341,7 +2361,72 @@ impl User {
                     let space = self.mac.harness.mock_state.space_of(id);
                     self.mac.reported_spaces.insert(id, space);
                 }
-                self.mac.start_engine();
+                let can_restart = self.quit && self.answers() && self.videos().is_empty();
+                if can_restart && !APPS.into_iter().any(|pid| self.mac.hidden(pid)) && rng.bool() {
+                    self.restart_the_mac(rng);
+                } else {
+                    self.mac.start_engine();
+                }
+            }
+        }
+    }
+
+    /// The whole Mac starts again. The engine is there before the apps open
+    /// their windows, which have new IDs. Each opens on its own display if that is
+    /// there.
+    fn restart_the_mac(&mut self, rng: &mut SplitMix64) {
+        self.count(if self.mac.displays().len() == 1 {
+            "a start of the Mac with a display away"
+        } else {
+            "a start of the Mac"
+        });
+        let state = self.mac.harness.mock_state.clone();
+        let mut closed = Vec::new();
+        for id in self.mac.windows.clone() {
+            let home = self.desktop_of(id).map_or(0, |(display, _)| display);
+            let title = self.mac.window(id, |window| window.title.clone());
+            closed.push((id, self.mac.owner(id), home, title));
+            self.mac.close_window(id);
+        }
+        // macOS has one new Space for each display now.
+        for (display, bounds) in self.mac.displays() {
+            let space = self.mac.new_space();
+            let mac = &mut self.mac;
+            mac.harness
+                .mock_state
+                .add_display(display, bounds, vec![space]);
+        }
+        self.mac.last_merge = Merge::DropsExternal;
+        self.mac.start_engine();
+        self.mac.wait(SETTLED);
+        while !closed.is_empty() {
+            let (old, app, home, title) = closed.swap_remove(rng.usize(closed.len()));
+            let displays = self.mac.displays();
+            let own = displays
+                .iter()
+                .find(|(id, _)| *id == [BUILTIN, EXTERNAL][home]);
+            let (display, bounds) = *own.unwrap_or(&displays[0]);
+            let space = self.mac.desktop_of(display);
+            let min = bounds.min + IVec2::new(60, TEST_MENUBAR_HEIGHT);
+            let frame = IRect::from_corners(min, min + IVec2::new(500, 500));
+            let id = self.mac.next_window;
+            self.mac.next_window += 1;
+            let window = state.spawn_window(app, space, id, frame);
+            state.update_window(id, |window| window.title = title);
+            self.mac.windows.push(id);
+            self.mac.reported_spaces.insert(id, space);
+            let world = self.mac.harness.world();
+            world.trigger(SpawnWindowTrigger(vec![window]));
+            for desktop in self.desktops.iter_mut().flatten() {
+                let order = desktop.order.iter_mut().flatten();
+                for known in desktop.windows.iter_mut().chain(order) {
+                    if *known == old {
+                        *known = id;
+                    }
+                }
+            }
+            if rng.bool() {
+                self.mac.wait(SETTLED);
             }
         }
     }
@@ -2660,75 +2745,387 @@ impl User {
             command: Command::Overview,
         });
         self.mac.wait(40);
+        if !self.mac.harness.world().resource::<Overview>().is_open() {
+            return "overview did not open".into();
+        }
         let mut did = Vec::new();
+        let mut closed_by_card = false;
         for _ in 0..=rng.usize(6) {
-            let display = if rng.usize(4) == 0 {
-                1 - self.display
-            } else {
-                self.display
-            };
-            let id = [BUILTIN, EXTERNAL][display];
-            let mut rows = bars.borrow().clone().into_iter();
-            let Some(row) = rows.find(|row: &RowScene| row.display == id) else {
-                did.push(format!("no bar on display {id}"));
-                continue;
-            };
-            let tab = rng.pick(&row.bar.tabs).clone();
-            let number = match tab.picture.name {
-                Name::Desktop(number) => number as usize - 1,
-                Name::FullScreen(_) => 0,
-            };
-            let at = match rng.usize(4) {
-                0 => {
-                    self.count("add a desktop in the bar");
-                    self.desktops[display].push(Desktop::default());
-                    self.rows[display].push(None);
-                    did.push(format!("add on {id}"));
-                    row.bar.add
-                }
-                1 if let Some(close) = tab.close => {
-                    self.count(if tab.in_view {
-                        "close the desktop in view in the bar"
-                    } else {
-                        "close another desktop in the bar"
-                    });
-                    self.close_desktop(display, number);
-                    did.push(format!("close {number} on {id}"));
-                    close
-                }
-                _ => {
-                    self.click_a_stop(display, number, &tab);
-                    did.push(format!("go to {:?} on {id}", tab.picture.name));
-                    tab.thumb
-                }
-            };
-            let at = at.center() + row.bounds.min.as_dvec2();
-            let click = Input::Click(CGPoint::new(at.x, at.y));
-            self.mac.send(Event::Overview(click));
-            self.mac.wait(*rng.pick(&[40, 160, SETTLED]));
-            if rng.usize(4) == 0
-                && let Some(id) = self.choose(rng.usize(12), Self::is_elsewhere)
+            if self.step_in_bar(&bars, rng, &mut did) {
+                closed_by_card = true;
+                break;
+            }
+            if !self.mac.harness.mock_state.os_show_asked_space() {
+                let res = self.check_overview_open(&bars);
+                self.record_overview_err(res, &did);
+            }
+            if rng.usize(3) == 0
+                && let Some(stray) = self.choose_stray_focus(rng)
             {
-                // An app comes to the front where the user is not.
                 self.count("an app gets the keyboard behind the overview");
-                self.mac.harness.mock_state.focus_window(id);
-                self.mac.wait(*rng.pick(&[40, SETTLED]));
-                did.push(format!("{id} comes to the front"));
+                self.send_stray_focus(stray, *rng.pick(&[40, SETTLED]));
+                did.push(format!("{stray} comes to the front"));
+                if !self.mac.harness.mock_state.os_show_asked_space() {
+                    let res = self.check_overview_open(&bars);
+                    self.record_overview_err(res, &did);
+                }
             }
         }
-        self.mac.send(Event::Overview(Input::Close));
+        if !closed_by_card {
+            // Settle any in-flight Space switch before checking Return vs Escape.
+            self.mac.wait(SETTLED);
+            let res = self.check_overview_open(&bars);
+            self.record_overview_err(res, &did);
+            let use_pick = rng.bool()
+                && (self.watching[self.display].is_some()
+                    || !self.in_view().windows.is_empty()
+                    || self.floating_on(self.display).is_empty());
+            if use_pick {
+                self.count("pick with Return in the overview");
+                did.push("Return".into());
+                self.mac.send(Event::Overview(Input::Pick));
+            } else {
+                did.push("Escape".into());
+                self.mac.send(Event::Overview(Input::Close));
+            }
+        }
+        self.mac.wait(SETTLED);
+        let res = self.check_overview_closed();
+        self.record_overview_err(res, &did);
         format!("in the bar: {did:?}")
     }
 
-    /// Whether window `id` is on a hidden desktop or on the other display, and
-    /// macOS shows no other Space for it.
-    fn is_elsewhere(&self, id: WinID) -> bool {
-        self.desktop_of(id).is_some_and(|(display, number)| {
-            let desktop = &self.desktops[display][number];
-            self.watching[display].is_none()
-                && !desktop.minimized.contains(&id)
-                && (display != self.display || number != self.shown[display])
-        })
+    fn record_overview_err(&mut self, res: Result<(), String>, did: &[String]) {
+        if self.overview_err.is_none()
+            && let Err(err) = res
+        {
+            self.overview_err = Some(format!("{err} during {did:?}"));
+        }
+    }
+
+    /// Clicks one floating card among the rows matching `display_filter`, if any.
+    fn click_floating_card(
+        &mut self,
+        rows: &[RowScene],
+        display_filter: Option<u32>,
+        rng: &mut SplitMix64,
+        note: impl FnOnce(WinID, u32) -> String,
+        did: &mut Vec<String>,
+    ) -> bool {
+        let float_cards = rows
+            .iter()
+            .filter(|r| display_filter.is_none_or(|d| r.display == d))
+            .flat_map(|r| {
+                r.cards
+                    .iter()
+                    .filter(|c| c.floating && self.floating.contains(&c.window))
+                    .map(move |c| (r.clone(), c.clone()))
+            })
+            .collect::<Vec<_>>();
+        if float_cards.is_empty() {
+            return false;
+        }
+        let (card_row, card) = rng.pick(&float_cards).clone();
+        self.count("click a floating card in the overview");
+        let at = card.frame.center() + card_row.bounds.min.as_dvec2();
+        self.mac
+            .send(Event::Overview(Input::Click(CGPoint::new(at.x, at.y))));
+        self.display = usize::from(card_row.display == EXTERNAL);
+        self.keyboard = Some(card.window);
+        self.emptied = false;
+        did.push(note(card.window, card_row.display));
+        true
+    }
+
+    /// Runs one step inside the open overview. Returns whether a card click
+    /// closed the overview.
+    fn step_in_bar(
+        &mut self,
+        bars: &Rc<RefCell<Vec<RowScene>>>,
+        rng: &mut SplitMix64,
+        did: &mut Vec<String>,
+    ) -> bool {
+        let display = if rng.usize(3) == 0 {
+            1 - self.display
+        } else {
+            self.display
+        };
+        let id = [BUILTIN, EXTERNAL][display];
+        let rows_now = bars.borrow().clone();
+        let Some(row) = rows_now.iter().find(|row| row.display == id).cloned() else {
+            did.push(format!("no bar on display {id}"));
+            return false;
+        };
+        if rng.bool()
+            && self.click_floating_card(
+                &rows_now,
+                None,
+                rng,
+                |w, d| format!("click floating {w} on {d}"),
+                did,
+            )
+        {
+            return true;
+        }
+        let tab = rng.pick(&row.bar.tabs).clone();
+        let number = match tab.picture.name {
+            Name::Desktop(number) => number as usize - 1,
+            Name::FullScreen(_) => 0,
+        };
+        let crosses_space =
+            tab.picture.stop.full_screen.is_some() != self.watching[display].is_some();
+        let mut held_space = false;
+        let rect = match rng.usize(5) {
+            0 => {
+                self.count("add a desktop in the bar");
+                self.desktops[display].push(Desktop::default());
+                self.rows[display].push(None);
+                did.push(format!("add on {id}"));
+                Some(row.bar.add)
+            }
+            1 if let Some(close) = tab.close => {
+                self.count(if tab.in_view {
+                    "close the desktop in view in the bar"
+                } else {
+                    "close another desktop in the bar"
+                });
+                self.close_desktop(display, number);
+                did.push(format!("close {number} on {id}"));
+                Some(close)
+            }
+            2 if self.rows[self.display].len() > 1 => {
+                let dir = if rng.bool() {
+                    Direction::East
+                } else {
+                    Direction::West
+                };
+                self.count("use a desktop shortcut in the overview");
+                self.go_through_the_row(&dir);
+                self.mac.press(&Operation::Virtual(dir.clone()));
+                did.push(format!("shortcut {dir:?}"));
+                None
+            }
+            _ => {
+                if crosses_space && rng.bool() {
+                    self.mac.harness.mock_state.hold_space_switches(true);
+                    held_space = true;
+                }
+                self.click_a_stop(display, number, &tab);
+                did.push(format!("go to {:?} on {id}", tab.picture.name));
+                Some(tab.thumb)
+            }
+        };
+        if let Some(rect) = rect {
+            let at = rect.center() + row.bounds.min.as_dvec2();
+            self.mac
+                .send(Event::Overview(Input::Click(CGPoint::new(at.x, at.y))));
+        }
+        if !held_space {
+            self.mac.wait(*rng.pick(&[40, 160, SETTLED]));
+            return false;
+        }
+        self.finish_held_space_in_bar(display, bars, rng, did)
+    }
+
+    fn finish_held_space_in_bar(
+        &mut self,
+        display: usize,
+        bars: &Rc<RefCell<Vec<RowScene>>>,
+        rng: &mut SplitMix64,
+        did: &mut Vec<String>,
+    ) -> bool {
+        let id = [BUILTIN, EXTERNAL][display];
+        self.mac.wait(60);
+        let other_id = [BUILTIN, EXTERNAL][1 - display];
+        let rows_sliding = bars.borrow().clone();
+        if self.click_floating_card(
+            &rows_sliding,
+            Some(other_id),
+            rng,
+            |w, d| format!("click floating {w} on {d} while {id} slides"),
+            did,
+        ) {
+            while self.mac.harness.mock_state.os_show_asked_space() {
+                self.mac.wait(100);
+            }
+            self.mac.harness.mock_state.hold_space_switches(false);
+            return true;
+        }
+        if let Some(stray) = self.choose_stray_focus(rng) {
+            self.count("an app gets the keyboard while a display slides");
+            self.send_stray_focus(stray, 60);
+            did.push(format!("{stray} comes to the front while sliding"));
+        }
+        self.mac.harness.mock_state.hold_space_switches(false);
+        self.mac.wait(SETTLED);
+        false
+    }
+
+    fn floating_on(&self, display: usize) -> Vec<WinID> {
+        let state = &self.mac.harness.mock_state;
+        self.floating
+            .iter()
+            .copied()
+            .filter(|&id| state.space_of(id) == self.spaces[display])
+            .collect()
+    }
+
+    /// Picks a window on any other stop (tiled on a hidden desktop, tiled on a
+    /// desktop behind full screen, a full-screen window, a floating window, or a
+    /// window on the other display).
+    fn choose_stray_focus(&self, rng: &mut SplitMix64) -> Option<WinID> {
+        let mut candidates = Vec::new();
+        for &id in &self.mac.windows {
+            if self.mac.window(id, |window| window.minimized) {
+                continue;
+            }
+            if let Some((display, _)) = self.home_of(id) {
+                if self.watching[self.display] != Some(id) && self.watching[display] != Some(id)
+                    || display != self.display
+                {
+                    candidates.push(id);
+                }
+            } else if self.floating.contains(&id) {
+                let display =
+                    usize::from(self.mac.harness.mock_state.space_of(id) == self.spaces[1]);
+                let is_current = display == self.display
+                    && self.watching[display].is_none()
+                    && self.keyboard == Some(id);
+                if !is_current {
+                    candidates.push(id);
+                }
+            } else if let Some((display, number)) = self.desktop_of(id) {
+                let is_current = display == self.display
+                    && self.watching[display].is_none()
+                    && number == self.shown[display];
+                if !is_current {
+                    candidates.push(id);
+                }
+            }
+        }
+        (!candidates.is_empty()).then(|| *rng.pick(&candidates))
+    }
+
+    /// Simulates a background app taking focus on `id` while the overview stays
+    /// open, without causing macOS to switch Spaces behind the overview.
+    fn send_stray_focus(&mut self, id: WinID, wait_ms: u64) {
+        let state = self.mac.harness.mock_state.clone();
+        let display = if let Some((d, _)) = self.home_of(id) {
+            d
+        } else if let Some((d, _)) = self.desktop_of(id) {
+            d
+        } else {
+            usize::from(state.space_of(id) == self.spaces[1])
+        };
+        let other_space = if self.home_of(id).is_some() {
+            self.watching[display] != Some(id)
+        } else {
+            self.watching[display].is_some()
+        };
+        if other_space {
+            state.set_spaces_follow_focus(false);
+        }
+        state.focus_window(id);
+        self.mac.wait(wait_ms);
+        if other_space {
+            state.set_spaces_follow_focus(true);
+        }
+    }
+
+    /// While the overview is open and settled, the overview's selection and stop
+    /// must agree with the engine's active display and active workspace markers.
+    fn check_overview_open(&mut self, bars: &Rc<RefCell<Vec<RowScene>>>) -> Result<(), String> {
+        let world = self.mac.harness.world();
+        let overview = world.resource::<Overview>();
+        if !overview.is_open() {
+            return Err("overview closed unexpectedly".into());
+        }
+        let Some(at) = overview.at() else {
+            return Err("overview open without a Place".into());
+        };
+        let selected = at.window;
+        let expected_display = [BUILTIN, EXTERNAL][self.display];
+        let mut active_displays = world.query_filtered::<&Display, With<ActiveDisplayMarker>>();
+        let active_display = active_displays.single(world).map(Display::id).ok();
+        let mut active_strips = world
+            .query_filtered::<(Entity, &ChildOf), (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>(
+            );
+        let active_strip = active_strips
+            .single(world)
+            .ok()
+            .and_then(|(strip, parent)| {
+                let display = world.get::<Display>(parent.parent())?.id();
+                Some((display, strip))
+            });
+        if at.display != expected_display || active_display != Some(expected_display) {
+            return Err(format!(
+                "open overview: at.display={}, active display={active_display:?}, expected {expected_display}",
+                at.display
+            ));
+        }
+        let Some((ws_display, active_strip)) = active_strip else {
+            return Err("open overview: no single ActiveWorkspaceMarker".into());
+        };
+        if ws_display != expected_display || at.stop != active_strip {
+            return Err(format!(
+                "open overview: at.stop={:?} differs from ActiveWorkspaceMarker {active_strip:?} on display {ws_display}",
+                at.stop
+            ));
+        }
+        let rows = bars.borrow();
+        let Some(row) = rows.iter().find(|row| row.display == expected_display) else {
+            return Err(format!(
+                "open overview: no row drawn for active display {expected_display}"
+            ));
+        };
+        if row.stop != active_strip {
+            return Err(format!(
+                "open overview: drawn stop {:?} differs from ActiveWorkspaceMarker {:?}",
+                row.stop, active_strip
+            ));
+        }
+        if row.cards.is_empty() {
+            if selected.is_some() {
+                return Err(format!(
+                    "open overview: selection {selected:?} on empty stop of display {expected_display}"
+                ));
+            }
+        } else if !selected.is_some_and(|w| row.cards.iter().any(|c| c.window == w)) {
+            return Err(format!(
+                "open overview: selection {selected:?} is not on active display {expected_display} (cards: {:?})",
+                row.cards.iter().map(|c| c.window).collect::<Vec<_>>()
+            ));
+        }
+        Ok(())
+    }
+
+    /// After the overview closes, active display/workspace markers, macOS, and
+    /// the engine must agree on the user's last place.
+    fn check_overview_closed(&mut self) -> Result<(), String> {
+        let expected_display = [BUILTIN, EXTERNAL][self.display];
+        {
+            let world = self.mac.harness.world();
+            if world.resource::<Overview>().is_open() {
+                return Err("overview stayed open after close".into());
+            }
+            let mut active_displays = world.query_filtered::<&Display, With<ActiveDisplayMarker>>();
+            let active_display = active_displays.single(world).map(Display::id).ok();
+            let mut active_strips = world
+                .query_filtered::<&ChildOf, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>();
+            let ws_display = active_strips
+                .single(world)
+                .ok()
+                .and_then(|parent| world.get::<Display>(parent.parent()).map(Display::id));
+            if active_display != Some(expected_display) || ws_display != Some(expected_display) {
+                return Err(format!(
+                    "after overview close: markers are display={active_display:?} ws={ws_display:?}, expected {expected_display}"
+                ));
+            }
+        }
+        if self.answers() {
+            self.check_focus()?;
+        }
+        Ok(())
     }
 
     fn click_a_stop(&mut self, display: usize, number: usize, tab: &Tab) {
@@ -3440,6 +3837,9 @@ impl User {
                 ));
             }
         }
+        if let Some(err) = self.overview_err.take() {
+            return Err(err);
+        }
         self.check_rows()?;
         self.check_orders()?;
         if !self.answers() {
@@ -3549,13 +3949,26 @@ impl User {
     fn look(&mut self) {
         let state = self.mac.harness.mock_state.clone();
         let front = self.front();
+        let engine_frames: HashMap<WinID, IRect> = {
+            let world = self.mac.harness.world();
+            world
+                .query::<&Window>()
+                .iter(world)
+                .map(|window| (window.id(), window.frame()))
+                .collect()
+        };
         for display in 0..2 {
             if self.watching[display].is_some() {
                 continue;
             }
             let desktop = &mut self.desktops[display][self.shown[display]];
             let windows = desktop.windows.iter();
-            desktop.left.frames = windows.map(|&id| (id, state.ax_frame(id))).collect();
+            desktop.left.frames = windows
+                .filter_map(|&id| {
+                    let frame = state.ax_frame(id);
+                    (engine_frames.get(&id) == Some(&frame)).then_some((id, frame))
+                })
+                .collect();
             if display == self.display && front.is_some_and(|id| desktop.windows.contains(&id)) {
                 desktop.left.focus = front;
                 desktop.left.inherited = false;
@@ -3675,7 +4088,7 @@ fn prop_ecs_desktops_stay_as_the_user_left_them() {
     // Other seeds can lack a rare step.
     let is_default = prop_seeds(24).start == 0;
     assert!(
-        counts.len() == 42 || !is_default,
+        counts.len() == 47 || !is_default,
         "a step is missing: {counts:#?}"
     );
 }
@@ -3700,6 +4113,19 @@ fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
     if seed % 4 >= 2 {
         let act = user.begin_with_videos(seed % 4 == 3, rng.usize(12));
         act.map_err(|err| format!("with two videos, {err}\n{place:?}"))?;
+        if seed % 8 == 7 {
+            user.mac.wait(SETTLED);
+            user.settled = true;
+            if let Some(id) = user.choose(0, |u, id| {
+                u.desktop_of(id)
+                    .is_some_and(|(d, n)| d == 1 && n == u.shown[1])
+            }) {
+                user.pick(id);
+                user.mac.wait(SETTLED);
+                user.press(&Operation::FloatId(id));
+                user.mac.wait(SETTLED);
+            }
+        }
     }
     for _ in 0..30 {
         if user.can_travel() && rng.usize(8) == 0 {
@@ -3710,6 +4136,10 @@ fn use_desktops(seed: u64, counts: &mut Counts) -> Result<(), String> {
         }
         let watching = user.watching;
         let act = user.act(&mut rng);
+        if let Some(err) = user.overview_err.take() {
+            trace.push((act, 0));
+            return Err(format!("{err}\n{place:?}: {trace:?}"));
+        }
         if (0..2).any(|display| watching[display].is_some() && user.watching[display].is_none()) {
             user.apps_put_windows_back();
         }
