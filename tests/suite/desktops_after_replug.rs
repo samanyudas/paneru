@@ -835,13 +835,12 @@ fn a_display_change_hands_focus_left_then_right_then_none_and_leaves_full_screen
         harness.settle();
         harness.mock_state.set_spaces_follow_focus(true);
         focus_window(&mut harness, sent_id);
-        harness.run_event(Event::DisplayConfigured);
+        harness.run_event(Event::DisplayConfigured {
+            display_id: TEST_DISPLAY_ID,
+        });
         harness.advance(Duration::from_secs(2));
-        let (desktops, shown) = desktops_in_row(
-            harness.world(),
-            TEST_DISPLAY_ID,
-            harness.mock_state.shown_space(TEST_DISPLAY_ID),
-        );
+        let space = harness.mock_state.shown_space(TEST_DISPLAY_ID);
+        let (desktops, shown) = desktops_in_row(harness.world(), TEST_DISPLAY_ID, space);
         assert_eq!(shown, Some(0), "sent={sent_id}");
         assert_eq!(desktops[1], [sent_id], "sent={sent_id}");
         assert_eq!(focused(&mut harness), Some(expected_next), "sent={sent_id}");
@@ -858,6 +857,7 @@ fn a_display_change_hands_focus_left_then_right_then_none_and_leaves_full_screen
     let mut harness = two_displays_with(config(toml));
     harness.mock_state.set_spaces_follow_focus(true);
     let state = harness.mock_state.clone();
+    let ext_space = state.shown_space(EXT);
     const FS_SPACE: WorkspaceId = 951;
     state.update_window(51, |window| {
         window.workspace_id = FS_SPACE;
@@ -867,10 +867,11 @@ fn a_display_change_hands_focus_left_then_right_then_none_and_leaves_full_screen
     state.activate_workspace(EXT, FS_SPACE, true);
     harness.run_event(Event::SpaceChanged);
     harness.advance(Duration::from_secs(1));
-    harness.run_event(Event::DisplayConfigured);
+    harness.run_event(Event::DisplayConfigured { display_id: EXT });
     harness.advance(Duration::from_secs(2));
     assert_eq!(state.ax_frame(51), ext_bounds());
-    assert_eq!(row(&mut harness, EXT).0.len(), 1);
+    assert_eq!(state.shown_space(EXT), FS_SPACE);
+    assert_eq!(desktops_in_row(harness.world(), EXT, ext_space).0.len(), 1);
 
     // 3. Replug with a rule naming both `display = "external"` and
     //    `virtual_workspace = 2` puts the window on Desktop 2 of `external`.
@@ -887,6 +888,44 @@ fn a_display_change_hands_focus_left_then_right_then_none_and_leaves_full_screen
     assert_eq!(ext_desktops.len(), 2);
     assert_eq!(ext_desktops[1], [51]);
     assert_no_strays(&mut harness);
+}
+
+/// Under `display_layout_policy = "rules"`, a display change leaves floating
+/// windows floating and creates no desktop for their `virtual_workspace` rule,
+/// including when `floating` and `virtual_workspace` come from two rules.
+/// Mutant `rule_moves_float` on display changes.
+#[test]
+fn a_display_change_under_rules_leaves_floating_windows_alone() {
+    for rules in [
+        "[windows.rule]\ntitle = \"^Window 0$\"\nfloating = true\nvirtual_workspace = 3\n",
+        "[windows.desk]\ntitle = \"^Window 0$\"\nvirtual_workspace = 3\n\
+         [windows.flt]\ntitle = \".*\"\nbundle_id = \"test\"\nfloating = true\n",
+    ] {
+        let toml = format!("[options]\ndisplay_layout_policy = \"rules\"\n[bindings]\n{rules}");
+        let mut harness = TestHarness::new()
+            .with_config(config(&toml))
+            .with_windows(2)
+            .with_finder();
+        harness.settle();
+        harness.mock_state.set_spaces_follow_focus(true);
+        let before = harness.mock_state.ax_frame(0);
+        harness.run_event(Event::DisplayConfigured {
+            display_id: TEST_DISPLAY_ID,
+        });
+        harness.advance(Duration::from_secs(2));
+        let entity = find_window_entity(0, harness.world());
+        assert!(
+            matches!(
+                harness.world().get::<crate::ecs::Unmanaged>(entity),
+                Some(crate::ecs::Unmanaged::Floating)
+            ),
+            "{rules}"
+        );
+        let space = harness.mock_state.shown_space(TEST_DISPLAY_ID);
+        let (desktops, _) = desktops_in_row(harness.world(), TEST_DISPLAY_ID, space);
+        assert_eq!(desktops.len(), 1, "{rules}: float must add no desktop");
+        assert_eq!(harness.mock_state.ax_frame(0), before, "{rules}");
+    }
 }
 
 /// The state document has the display of every row, also of an empty one.

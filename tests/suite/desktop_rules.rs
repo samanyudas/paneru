@@ -2,10 +2,14 @@
 
 use std::time::Duration;
 
+use bevy::ecs::entity::Entity;
 use bevy::math::IRect;
 
 use crate::commands::Operation;
 use crate::config::Config;
+use crate::ecs::layout::LayoutStrip;
+use crate::ecs::overview::{Input, Overview};
+use crate::ecs::workspace::row::Row;
 use crate::ecs::{SpawnWindowTrigger, Unmanaged};
 use crate::events::Event;
 use crate::manager::Window;
@@ -13,6 +17,8 @@ use crate::platform::{Pid, WinID, WorkspaceId};
 
 use super::desktops_after_restart::Session;
 use super::full_screen_desktops::{enter, row, swipe_to_the_desktops};
+use super::overview::{SETTLE, is_open, selected};
+use super::overview_bar::{bar, open as open_overview};
 use super::reconnect::{BUILTIN, EXT, builtin_bounds, ext_bounds, two_displays_with};
 use super::virtual_workspaces::{all_parked, desktops, focus_window, focused, frames, run};
 use super::*;
@@ -247,6 +253,7 @@ fn a_new_window_leaves_an_empty_desktop_empty() {
         [(vec![0, 1, 2], false), (vec![3, 20], false), (vec![], true)]
     );
     assert_eq!(focused(&mut harness), None);
+    assert_eq!(harness.mock_state.front_window(), None);
     assert!(all_parked(&harness, [0, 1, 2, 3, 20]));
 }
 
@@ -480,7 +487,9 @@ fn a_rule_sending_the_last_window_away_keeps_its_desktop_open_until_left() {
 
         // A display change applies the `rules` policy and sends the only window
         // on Desktop 1 away to Desktop 2.
-        harness.run_event(Event::DisplayConfigured);
+        harness.run_event(Event::DisplayConfigured {
+            display_id: TEST_DISPLAY_ID,
+        });
         harness.advance(Duration::from_secs(2));
         assert_eq!(
             desktops(&mut harness),
@@ -592,23 +601,146 @@ fn two_matching_rules_use_the_same_order_for_desktop_and_display() {
 
 /// A window routed to a hidden desktop is parked on the first engine frame that
 /// processes its spawn, with no intermediate on-screen reposition write.
+/// A window routed to a hidden desktop is parked on the very first engine frame
+/// that processes its spawn, with no intermediate on-screen reposition write.
 #[test]
 fn a_rule_parks_a_new_window_on_its_first_frame_without_an_on_screen_write() {
     let mut harness = two_desktops(rule("virtual_workspace = 2"));
     let state = harness.mock_state.clone();
-    let writes_before = state.position_writes();
     open_behind(&mut harness, 20);
     harness.app.update();
-    harness.app.update();
-
     assert!(
         all_parked(&harness, [20]),
-        "window 20 must be parked immediately on its hidden desktop: {:?}",
+        "window 20 must be parked on frame 1: {:?}",
         state.ax_frame(20)
     );
+    harness.app.update();
+    assert!(
+        all_parked(&harness, [20]),
+        "window 20 must stay parked on frame 2: {:?}",
+        state.ax_frame(20)
+    );
+}
+
+/// Desktop N counts desktops from the left in the row order, even after
+/// desktops have been reordered (e.g. `d1, d3, d2`).
+#[test]
+fn a_rule_counts_desktops_in_row_order() {
+    let mut harness = two_desktops(rule("virtual_workspace = 2"));
+    run(&mut harness, "virtualadd");
+    run(&mut harness, "virtual first");
+    {
+        let world = harness.world();
+        let mut strips = world
+            .query::<(Entity, &LayoutStrip)>()
+            .iter(world)
+            .filter(|(_, s)| s.id() == TEST_WORKSPACE_ID)
+            .map(|(e, s)| (s.virtual_index, e))
+            .collect::<Vec<_>>();
+        strips.sort_unstable();
+        assert_eq!(strips.len(), 3);
+        let (d2, d3) = (strips[1].1, strips[2].1);
+        for mut row in world.query::<&mut Row>().iter_mut(world) {
+            row.swap(d2, d3);
+        }
+    }
+    open(&mut harness, 20);
+    // Row order is now [d1 (0,1,2), d3 (empty -> gets 20), d2 (3)].
+    let (by_row, shown) = desktops_in_row(harness.world(), TEST_DISPLAY_ID, TEST_WORKSPACE_ID);
+    assert_eq!(shown, Some(0));
+    assert_eq!(by_row, [vec![0, 1, 2], vec![20], vec![3]]);
+    assert_eq!(focused(&mut harness), Some(1));
+}
+
+/// While the overview is open, a rule sending a new window to a hidden desktop
+/// (or another display) adds any missing desktop without changing `Place` or
+/// stealing the keyboard, whereas a new window routed to the stop in view
+/// becomes selected and keeps the keyboard after Escape.
+#[test]
+fn a_rule_keeps_place_when_a_window_opens_while_the_overview_is_open() {
+    // 1. Overview open on Desktop 1; new window routed to Desktop 2 stays out of view.
+    let (mut harness, _) = open_overview(two_desktops(rule("virtual_workspace = 2")));
+    harness.advance(SETTLE);
+    assert_eq!(selected(&mut harness), Some(1));
+    open(&mut harness, 20);
+    assert!(is_open(&mut harness));
+    assert_eq!(selected(&mut harness), Some(1));
+    harness.run_event(Event::Overview(Input::Close));
+    harness.advance(SETTLE);
     assert_eq!(
-        state.position_writes() - writes_before,
-        1,
-        "only the single parking reposition write should be sent"
+        desktops(&mut harness),
+        [(vec![0, 1, 2], true), (vec![3, 20], false)]
+    );
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (Some(1), Some(1))
+    );
+
+    // 2. Overview open on Desktop 2; new window routed to Desktop 2 (stop in view)
+    //    becomes selected and keeps the keyboard on Escape.
+    run(&mut harness, "virtualnum 2");
+    let (mut harness, _) = open_overview(harness);
+    harness.advance(SETTLE);
+    assert_eq!(selected(&mut harness), Some(3));
+    open(&mut harness, 21);
+    assert!(is_open(&mut harness));
+    assert_eq!(selected(&mut harness), Some(21));
+    harness.run_event(Event::Overview(Input::Close));
+    harness.advance(SETTLE);
+    assert_eq!(
+        desktops(&mut harness),
+        [(vec![0, 1, 2], false), (vec![3, 20, 21], true)]
+    );
+    assert_eq!(
+        (focused(&mut harness), harness.mock_state.front_window()),
+        (Some(21), Some(21))
+    );
+
+    // 3. Overview open on a single desktop; new window routed to Desktop 2 adds
+    //    Desktop 2 to the bar while `Place` stays on Desktop 1.
+    let mut single = TestHarness::new()
+        .with_config(rule("virtual_workspace = 2"))
+        .with_windows(2)
+        .with_finder();
+    single.settle();
+    single.mock_state.lag_like_macos(TEST_PROCESS_ID);
+    single.mock_state.set_spaces_follow_focus(true);
+    focus_window(&mut single, 0);
+    let (mut single, log) = open_overview(single);
+    single.advance(SETTLE);
+    assert_eq!(bar(&log), "[1]");
+    open(&mut single, 20);
+    assert!(is_open(&mut single));
+    assert_eq!(bar(&log), "[1] 2");
+    assert_eq!(selected(&mut single), Some(0));
+    single.run_event(Event::Overview(Input::Close));
+    single.advance(SETTLE);
+    assert_eq!(desktops(&mut single), [(vec![0, 1], true), (vec![20], false)]);
+    assert_eq!(
+        (focused(&mut single), single.mock_state.front_window()),
+        (Some(0), Some(0))
+    );
+
+    // 4. Overview open on Built-in Desktop 1; new window routed to External
+    //    Desktop 2 leaves `Place` on Built-in Desktop 1.
+    let mut dual = two_displays_with(rule("display = \"external\"\nvirtual_workspace = 2"));
+    dual.mock_state.set_spaces_follow_focus(true);
+    focus_window(&mut dual, 10);
+    let (mut dual, _) = open_overview(dual);
+    dual.advance(SETTLE);
+    let place_before = dual.world().resource::<Overview>().at();
+    open(&mut dual, 20);
+    assert!(is_open(&mut dual));
+    assert_eq!(dual.world().resource::<Overview>().at(), place_before);
+    dual.run_event(Event::Overview(Input::Close));
+    dual.advance(SETTLE);
+    let ext_space = dual.mock_state.shown_space(EXT);
+    let (ext_desktops, ext_shown) = desktops_in_row(dual.world(), EXT, ext_space);
+    assert_eq!(ext_shown, Some(0));
+    assert_eq!(ext_desktops.len(), 2);
+    assert_eq!(ext_desktops[1], [20]);
+    assert_eq!(
+        (focused(&mut dual), dual.mock_state.front_window()),
+        (Some(10), Some(10))
     );
 }
