@@ -774,21 +774,70 @@ fn apply_window_focus(
     batch.current_focused = Some((entity, window_id));
 }
 
+struct CollectedFocus {
+    eligible: Vec<(WinID, Entity, bool)>,
+    saw_untracked: bool,
+    chosen: bool,
+    mouse_window: Option<WinID>,
+}
+
+impl CollectedFocus {
+    fn clicked_window(&self) -> Option<WinID> {
+        self.eligible
+            .last()
+            .map(|(window_id, ..)| *window_id)
+            .or(self.mouse_window)
+    }
+}
+
+fn finish_focus_choice(
+    clicked_window: Option<WinID>,
+    chosen: bool,
+    refused: bool,
+    env: &mut WindowFocusEnv,
+    ctx: &mut WindowCtx,
+) {
+    if chosen {
+        env.hold.release();
+        env.goal.clear();
+        if env.switch.is_pending()
+            && !env.overview.is_open()
+            && let Some((_, entity)) =
+                clicked_window.and_then(|window_id| ctx.windows.find(window_id))
+        {
+            ctx.commands.queue(move |world: &mut World| {
+                KeyboardGoal::adopt_clicked(world, entity);
+            });
+        }
+    } else if refused && !env.switch.is_pending() {
+        ctx.commands.queue(FocusHold::ask_again);
+    }
+}
+
 /// The focus notifications that count, each with its app and whether it comes
 /// after a choice of the user. Also returns whether one was for a window that
-/// the engine does not know, and whether the user made a choice at all.
+/// the engine does not know, whether the user made a choice at all, and any
+/// window named by `MouseDown`.
 fn collect_eligible_focus_events(
     messages: &mut MessageReader<Event>,
     applications: &Query<&Application>,
     ctx: &mut WindowCtx,
-) -> (Vec<(WinID, Entity, bool)>, bool, bool) {
+) -> CollectedFocus {
     const STRAY_FOCUS_RETRY_SEC: u64 = 2;
 
     let mut eligible = Vec::new();
     let mut saw_untracked = false;
     let mut chosen = false;
+    let mut mouse_window = None;
     for event in messages.read() {
         chosen |= FocusHold::is_choice(event);
+        if let Event::MouseDown {
+            window_id: Some(window_id),
+            ..
+        } = *event
+        {
+            mouse_window = Some(window_id);
+        }
         let Event::WindowFocused { window_id } = *event else {
             continue;
         };
@@ -819,7 +868,12 @@ fn collect_eligible_focus_events(
 
         eligible.push((window_id, parent, chosen));
     }
-    (eligible, saw_untracked, chosen)
+    CollectedFocus {
+        eligible,
+        saw_untracked,
+        chosen,
+        mouse_window,
+    }
 }
 
 fn process_pending_focus_questions(
@@ -943,8 +997,14 @@ pub(super) fn window_focused_trigger(
 
     // Collect newer eligible focus notifications before applying any deferred
     // answers so a newer notification supersedes even a ready deferred answer.
-    let (eligible, saw_untracked, chosen) =
-        collect_eligible_focus_events(&mut messages, &applications, &mut ctx);
+    let collected = collect_eligible_focus_events(&mut messages, &applications, &mut ctx);
+    let clicked_window = collected.clicked_window();
+    let CollectedFocus {
+        eligible,
+        saw_untracked,
+        chosen,
+        ..
+    } = collected;
     process_pending_focus_questions(
         &questions,
         &applications,
@@ -1002,12 +1062,7 @@ pub(super) fn window_focused_trigger(
         }
     }
 
-    if chosen {
-        env.hold.release();
-        env.goal.clear();
-    } else if batch.refused && !env.switch.is_pending() {
-        ctx.commands.queue(FocusHold::ask_again);
-    }
+    finish_focus_choice(clicked_window, chosen, batch.refused, &mut env, &mut ctx);
 
     // Apply `FocusedMarker` at most once for the final target in this frame's
     // batch: queueing `try_insert(FocusedMarker)` for multiple entities in one

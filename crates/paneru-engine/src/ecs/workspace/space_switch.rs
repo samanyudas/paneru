@@ -16,6 +16,7 @@ use tracing::{debug, warn};
 use super::desktops::{DesktopFocus, Desktops, focus_of, set_desktop_focus};
 use super::focus_hold::{FocusHold, focus_or_nothing};
 use super::full_screen::Visit;
+use super::parking::is_in_sight;
 use super::{PreviousStripPosition, show_beside_the_keyboard, spawn_restore_focus_guard};
 use crate::ecs::focus::FocusWindow;
 use crate::ecs::layout::LayoutStrip;
@@ -95,6 +96,53 @@ impl KeyboardGoal {
         deliver(world, goal);
         world.resource_mut::<Self>().0 = any_switch.then_some(goal);
     }
+
+    /// Adopts a window clicked on a non-sliding display while another display
+    /// still slides, so an in-flight first request on that other display cannot
+    /// steal the keyboard when it activates or finishes sliding.
+    pub(crate) fn adopt_clicked(world: &mut World, window: Entity) {
+        let Some(sliding_display) = world
+            .resource::<SpaceSwitch>()
+            .0
+            .as_ref()
+            .map(|pending| pending.display)
+        else {
+            return;
+        };
+        if world
+            .get_resource::<Overview>()
+            .is_some_and(Overview::is_open)
+        {
+            return;
+        }
+        let Some((display, stop)) = owner_of_clicked(world, window) else {
+            return;
+        };
+        if display == sliding_display {
+            return;
+        }
+        world.entity_mut(display).insert(ActiveDisplayMarker);
+        world.resource_mut::<Self>().0 = Some(Goal::new(display, stop, Some(window)));
+    }
+}
+
+fn owner_of_clicked(world: &mut World, window: Entity) -> Option<(Entity, Entity)> {
+    let tiled = world
+        .query::<(Entity, &LayoutStrip, &ChildOf)>()
+        .iter(world)
+        .find_map(|(stop, strip, parent)| {
+            strip.contains(window).then_some((parent.parent(), stop))
+        });
+    if tiled.is_some() {
+        return tiled;
+    }
+    let center = world.get::<Window>(window)?.frame().center();
+    let display = world
+        .query::<(Entity, &Display)>()
+        .iter(world)
+        .find_map(|(entity, display)| display.bounds().contains(center).then_some(entity))?;
+    let stop = Desktops::shown_strip(world, display)?;
+    Some((display, stop))
 }
 
 /// The switch that macOS has not finished, if there is one.
@@ -252,7 +300,19 @@ pub(super) fn finish_space_switch(world: &mut World) {
             && let Some(space) = space
             && let Some((_, bounds)) = shown_on(world, pending.display)
         {
-            ask(world, pending.target, (space, bounds));
+            let full_screen = world
+                .get::<NativeFullscreenMarker>(pending.target)
+                .is_some();
+            let overview_open = world
+                .get_resource::<Overview>()
+                .is_some_and(Overview::is_open);
+            let goal_here = world
+                .resource::<KeyboardGoal>()
+                .target()
+                .is_some_and(|(display, _)| display == pending.display);
+            if !full_screen || overview_open || goal_here {
+                ask(world, pending.target, (space, bounds));
+            }
             pending.asked = now;
         }
         world.resource_mut::<SpaceSwitch>().0 = Some(pending);
@@ -290,6 +350,11 @@ fn deliver(world: &mut World, goal: Goal) {
     let was_hidden =
         !strip.is_fullscreen() && world.get::<SelectedVirtualMarker>(goal.stop).is_none();
     let focus = window.or_else(|| focus_of(world, goal.stop));
+    let focus_in_sight = focus.is_some_and(|entity| {
+        let frame = world.get::<Window>(entity).map(|w| w.frame());
+        let bounds = world.get::<Display>(goal.display).map(Display::bounds);
+        matches!((frame, bounds), (Some(frame), Some(bounds)) if is_in_sight(frame, &[bounds]))
+    });
     if let Some(entity) = window.filter(|_| tiled) {
         set_desktop_focus(world, goal.stop, entity, false);
     }
@@ -305,7 +370,7 @@ fn deliver(world: &mut World, goal: Goal) {
     world.flush();
     FocusHold::begin(world, focus);
     if window.is_some() || !was_hidden {
-        if let Some(entity) = focus.filter(|_| focus_seen) {
+        if let Some(entity) = focus.filter(|_| focus_seen && focus_in_sight) {
             spawn_restore_focus_guard(entity, &mut world.commands());
             world.flush();
         }
@@ -316,6 +381,13 @@ fn deliver(world: &mut World, goal: Goal) {
             } else {
                 world.commands().reshuffle_around(entity);
             }
+            world.flush();
+        } else if let Some(entity) = focus.filter(|_| !was_hidden && !focus_in_sight)
+            && world
+                .get::<LayoutStrip>(goal.stop)
+                .is_some_and(|strip| !strip.is_fullscreen() && strip.contains(entity))
+        {
+            world.commands().reshuffle_around(entity);
             world.flush();
         }
     }
